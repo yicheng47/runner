@@ -30,6 +30,13 @@ impl std::fmt::Display for ClientError {
         }
     }
 }
+#[derive(Debug)]
+pub enum RemoteRequestError {
+    BeforeSubmission(ClientError),
+    NoReply(ClientError),
+    Daemon(Box<runner_core::protocol::ClientError>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolResponse {
     pub value: Value,
@@ -495,9 +502,33 @@ impl SocketClient {
         &self,
         computer: String,
         request: runner_core::companion::ClientMessage,
-    ) -> Result<runner_core::remote::RemoteResult, ClientError> {
-        self.invoke_protocol(move |daemon| daemon.remote_request(computer, request))
-            .await
+    ) -> Result<runner_core::remote::RemoteResult, RemoteRequestError> {
+        use runner_core::protocol::{socket::DispatchedCallError, Request, Response};
+        let transport = self.transport.clone();
+        let request = Request::remote_request { computer, request };
+        let local_error = |error: runner_core::protocol::ClientError| {
+            if error.message == wire::PROTOCOL_MISMATCH {
+                ClientError::Protocol(VERSION_SKEW_MESSAGE.into())
+            } else if self.transport.is_closed() {
+                ClientError::NotRunning
+            } else {
+                ClientError::Protocol(error.message)
+            }
+        };
+        match tokio::task::spawn_blocking(move || transport.call_checked(request)).await {
+            Ok(Ok(Response::remote_request(result))) => {
+                result.map_err(|error| RemoteRequestError::Daemon(Box::new(error)))
+            }
+            Ok(Err(DispatchedCallError::PreDispatch(error))) => {
+                Err(RemoteRequestError::BeforeSubmission(local_error(error)))
+            }
+            Ok(Err(DispatchedCallError::PostDispatch(error))) => {
+                Err(RemoteRequestError::NoReply(local_error(error)))
+            }
+            Ok(Ok(_)) | Err(_) => Err(RemoteRequestError::NoReply(ClientError::Protocol(
+                "No valid reply from the local Runner daemon.".into(),
+            ))),
+        }
     }
 
     pub async fn runtime_catalog(
@@ -933,10 +964,149 @@ mod skew_tests {
         server.join().unwrap();
     }
 
+    fn accept_client(listener: std::os::unix::net::UnixListener) -> std::os::unix::net::UnixStream {
+        use runner_core::protocol::{Request, Response};
+        let (mut stream, _) = listener.accept().unwrap();
+        let _hello: wire::Hello = Frame::read(&mut stream).unwrap().decode().unwrap();
+        Frame::json(
+            wire::WELCOME,
+            &wire::Welcome {
+                exe_sha256: "test".into(),
+                pid: 1,
+                started_at: "now".into(),
+                app_clients: 0,
+            },
+        )
+        .unwrap()
+        .write(&mut stream)
+        .unwrap();
+
+        // Answer app_version probe from SocketClient::connect_endpoint.
+        let probe: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+        assert!(matches!(probe.request, Request::app_version { .. }));
+        Frame::json(
+            wire::RESPONSE,
+            &wire::Reply {
+                id: probe.id,
+                response: Response::app_version(Ok("0.0.0-test".into())),
+            },
+        )
+        .unwrap()
+        .write(&mut stream)
+        .unwrap();
+
+        stream
+    }
+
+    #[tokio::test]
+    async fn checked_remote_write_preserves_daemon_evidence_and_distinguishes_local_loss() {
+        use runner_core::companion::{ActionRequest, ClientMessage, ErrorCode};
+        use runner_core::protocol::{
+            ClientError as DaemonError, RemoteDispatch, Request, Response, WorktreeError,
+        };
+
+        for fault in ["disconnect", "corrupt"] {
+            let root = tempfile::tempdir().unwrap();
+            let endpoint = IpcEndpoint(root.path().join("remote.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let server = std::thread::spawn(move || {
+                let mut stream = accept_client(listener);
+                for (index, response) in [
+                    Response::remote_request(Err(DaemonError::remote_unsent("new wording"))),
+                    Response::remote_request(Err(DaemonError {
+                        remote_dispatch: Some(Box::new(RemoteDispatch::HostError(
+                            ErrorCode::Failed,
+                        ))),
+                        worktree_error: Some(Box::new(WorktreeError::dirty())),
+                        ..DaemonError::msg("new wording")
+                    })),
+                    Response::remote_request(Err(DaemonError::msg("legacy"))),
+                    Response::app_version(Ok("wrong reply type".into())),
+                    Response::remote_request(Err(DaemonError::msg("unused"))),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let call: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+                    let Request::remote_request { request, .. } = call.request else {
+                        panic!()
+                    };
+                    assert_eq!(request.id(), Some(index as u64), "unexpected replay");
+                    if index == 4 {
+                        if fault == "corrupt" {
+                            Frame {
+                                kind: wire::RESPONSE,
+                                payload: b"{invalid".to_vec(),
+                            }
+                            .write(&mut stream)
+                            .unwrap();
+                        }
+                        return;
+                    }
+                    Frame::json(
+                        wire::RESPONSE,
+                        &wire::Reply {
+                            id: call.id,
+                            response,
+                        },
+                    )
+                    .unwrap()
+                    .write(&mut stream)
+                    .unwrap();
+                }
+            });
+            let client = SocketClient::connect_endpoint(endpoint).await.unwrap();
+            let write = |id| {
+                client.remote_request(
+                    "host".into(),
+                    ClientMessage::Action(Box::new(ActionRequest::StopMission {
+                        id,
+                        mission: "target".into(),
+                    })),
+                )
+            };
+            for (id, expected) in [
+                (0, Some(RemoteDispatch::Unsent)),
+                (1, Some(RemoteDispatch::HostError(ErrorCode::Failed))),
+                (2, None),
+            ] {
+                let RemoteRequestError::Daemon(error) = write(id).await.unwrap_err() else {
+                    panic!()
+                };
+                assert_eq!(error.remote_dispatch.as_deref(), expected.as_ref());
+                if id == 1 {
+                    assert_eq!(error.worktree_error(), Some(&WorktreeError::dirty()));
+                }
+            }
+            assert!(matches!(
+                write(3).await,
+                Err(RemoteRequestError::NoReply(_))
+            ));
+            let RemoteRequestError::NoReply(error) = write(4).await.unwrap_err() else {
+                panic!("reply loss must not be mistaken for a local refusal")
+            };
+            assert_eq!(
+                error,
+                if fault == "corrupt" {
+                    ClientError::Protocol(VERSION_SKEW_MESSAGE.into())
+                } else {
+                    ClientError::NotRunning
+                }
+            );
+            server.join().unwrap();
+            assert!(matches!(
+                write(5).await,
+                Err(RemoteRequestError::BeforeSubmission(
+                    ClientError::NotRunning
+                ))
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn checked_write_reports_unknown_and_never_retries_when_reply_is_lost_or_corrupt() {
         use runner_core::protocol::{
-            Request, Response, SessionCaller, SessionOpError, SessionSendArgs, SessionSendKeyArgs,
+            Request, SessionCaller, SessionOpError, SessionSendArgs, SessionSendKeyArgs,
             SessionSendPayload,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -957,35 +1127,7 @@ mod skew_tests {
             let writes_seen = Arc::new(AtomicUsize::new(0));
             let server_writes = Arc::clone(&writes_seen);
             let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _hello: wire::Hello = Frame::read(&mut stream).unwrap().decode().unwrap();
-                Frame::json(
-                    wire::WELCOME,
-                    &wire::Welcome {
-                        exe_sha256: "test".into(),
-                        pid: 1,
-                        started_at: "now".into(),
-                        app_clients: 0,
-                    },
-                )
-                .unwrap()
-                .write(&mut stream)
-                .unwrap();
-
-                // Answer app_version probe from SocketClient::connect_endpoint.
-                let probe: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
-                assert!(matches!(probe.request, Request::app_version { .. }));
-                Frame::json(
-                    wire::RESPONSE,
-                    &wire::Reply {
-                        id: probe.id,
-                        response: Response::app_version(Ok("0.0.0-test".into())),
-                    },
-                )
-                .unwrap()
-                .write(&mut stream)
-                .unwrap();
-
+                let mut stream = accept_client(listener);
                 // Accept the write request, simulate PTY write completing once, then fault the reply.
                 let call: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
                 assert!(matches!(

@@ -1966,6 +1966,7 @@ fn remote_worktree_failed_launch_downgrade_and_stale_delayed_replies_never_fall_
                     runner_core::protocol::WorktreeError::stale_target(),
                 )),
                 upload_error: None,
+                remote_dispatch: None,
                 wsl_settings_hint: false,
             }),
         );
@@ -2912,6 +2913,7 @@ fn remote_staged_placement_retry_scopes_to_original_choice_for_shell_and_chat() 
                     runner_core::protocol::WorktreeError::stale_target(),
                 )),
                 upload_error: None,
+                remote_dispatch: None,
                 wsl_settings_hint: false,
             }),
         );

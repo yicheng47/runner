@@ -295,3 +295,233 @@ async fn timeout_keeps_route_upgrade_blocked_until_the_writer_finishes_the_last_
     assert!(!session.has_pending_write());
     assert_eq!(*session.outgoing_bytes_tx.borrow(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_host_success_and_refusal_lose_to_the_deadline_before_the_timer_runs() {
+    let (mut session, _, mut host) = session_with_host_records().await;
+    let (first, success) = oneshot::channel();
+    let (second, refusal) = oneshot::channel();
+    assert!(session.request(rename(1, "first"), first));
+    assert!(session.request(rename(2, "second"), second));
+    assert_eq!(drain_renames(&mut session, &mut host), ["first", "second"]);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let (last, mut survivor) = oneshot::channel();
+    assert!(session.request(rename(3, "last"), last));
+    let mut feeds = HashSet::new();
+    answer(&mut session, &mut feeds, 1, false);
+    answer(&mut session, &mut feeds, 2, true);
+    for receive in [success, refusal] {
+        let error = receive.await.unwrap().unwrap_err();
+        assert_eq!(error.message, "Remote request timed out");
+        assert!(error.remote_dispatch.is_none());
+    }
+    assert!(survivor.try_recv().is_err());
+    assert_eq!(drain_renames(&mut session, &mut host), ["last"]);
+    session.result(
+        c::ResultMessage {
+            id: 3,
+            result: 3.into(),
+        },
+        &mut feeds,
+    );
+    assert_eq!(survivor.await.unwrap().unwrap(), 3);
+    assert!(!session.has_pending_replies());
+}
+
+#[tokio::test(start_paused = true)]
+async fn premature_reply_cannot_acknowledge_a_queued_write() {
+    let (mut session, mut handle, mut host) = session_with_host_records().await;
+    let (tx, mut commands) = mpsc::channel(1);
+    handle.tx = tx;
+    let mut call = Box::pin(handle.request(|id| rename(id, "never sent")));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    let Command::Request(message, reply, guard) = commands.try_recv().unwrap().command else {
+        panic!()
+    };
+    let id = message.id().unwrap();
+    assert!(session.admit_request(message, reply, guard));
+    session.result(
+        c::ResultMessage {
+            id,
+            result: serde_json::Value::Null,
+        },
+        &mut HashSet::new(),
+    );
+    assert_eq!(session.queued, 0);
+    assert_eq!(*session.outgoing_bytes_tx.borrow(), 0);
+    assert_eq!(call.await.unwrap_err().0, Dispatch::Unsent);
+    assert!(drain_renames(&mut session, &mut host).is_empty());
+}
+
+fn answer(session: &mut Session, feeds: &mut HashSet<String>, id: u64, refused: bool) {
+    if refused {
+        session.refused(
+            id,
+            &c::ErrorMessage {
+                id: Some(id),
+                code: c::ErrorCode::BadRequest,
+                message: "untrusted".into(),
+                worktree_error: None,
+                version_gate: None,
+                versions: None,
+            },
+        );
+    } else {
+        let reply = c::ResultMessage {
+            id,
+            result: serde_json::json!({"projects":[],"tabs":[],"missions":[],"sessions":{}}),
+        };
+        assert!(session.result(reply, feeds).is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn premature_replies_cannot_change_feeds_or_leave_uploads_queued() {
+    for refused in [false, true] {
+        let (mut session, _, _) = session_with_host_records().await;
+        let mut feeds = HashSet::new();
+        let (reply, follow) = oneshot::channel();
+        session.request(
+            c::ClientMessage::Follow(c::MissionRequest {
+                id: 1,
+                mission: "mission".into(),
+            }),
+            reply,
+        );
+        answer(&mut session, &mut feeds, 1, refused);
+        assert!(feeds.is_empty());
+        assert_eq!(session.queued, 0);
+
+        let (reply, overview) = oneshot::channel();
+        assert!(!session.explicit_overview(None, 2, reply));
+        answer(&mut session, &mut feeds, 2, refused);
+
+        let (reply, admit) = oneshot::channel();
+        assert!(session.upload_request(
+            c::ClientMessage::UploadStart(c::UploadStartRequest {
+                id: 3,
+                name: "file".into(),
+                size: 1,
+                media_type: None,
+                terminal_session: None,
+            }),
+            Instant::now() + Duration::from_secs(10),
+            CancellationToken::new(),
+            None,
+            reply,
+        ));
+        let UploadAdmit::Admitted(upload) = admit.await.unwrap() else {
+            panic!()
+        };
+        answer(&mut session, &mut feeds, 3, refused);
+        for receive in [follow, overview, upload] {
+            let error = receive.await.unwrap().unwrap_err();
+            assert_eq!(error.message, replies::PREMATURE_REPLY);
+            assert!(error.remote_dispatch.is_none());
+        }
+        assert_eq!(*session.outgoing_bytes_tx.borrow(), 0);
+        assert!(!session.has_pending_replies());
+        assert!(session.frame().unwrap().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn joined_overviews_reject_premature_and_late_replies_before_expiry_sweep() {
+    for refused in [false, true] {
+        for dispatched in [false, true] {
+            let (mut session, _) = session().await;
+            session.overview(1, HashSet::from([7])).unwrap();
+            let (reply, receive) = oneshot::channel();
+            assert!(session.explicit_overview(Some(7), 2, reply));
+            if dispatched {
+                assert!(session.frame().unwrap().is_some());
+                tokio::time::advance(Duration::from_secs(30)).await;
+            }
+            answer(&mut session, &mut HashSet::new(), 1, refused);
+            let error = receive.await.unwrap().unwrap_err();
+            assert_eq!(
+                error.message,
+                if dispatched {
+                    "Remote request timed out"
+                } else {
+                    replies::PREMATURE_REPLY
+                }
+            );
+            assert!(session.overviews.is_empty());
+            assert_eq!(*session.outgoing_bytes_tx.borrow(), 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paste_commit_replies_cannot_dispatch_queued_pastes_or_defeat_the_deadline() {
+    use runner_core::attachments::RemoteUploadError;
+    for refused in [false, true] {
+        for (dispatched, expired) in [(false, false), (false, true), (true, true)] {
+            let (mut session, _, _) = session_with_host_records().await;
+            let state = Arc::new(AtomicU8::new(COMMIT_PENDING));
+            let (reply, receive) = oneshot::channel();
+            assert!(session.commit_terminal_paste(
+                "s1".into(),
+                vec!["upload".into()],
+                1,
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+                state.clone(),
+                reply,
+            ));
+            if dispatched {
+                assert!(session.frame().unwrap().is_some());
+            }
+            if expired {
+                tokio::time::advance(Duration::from_secs(5)).await;
+            }
+            answer(&mut session, &mut HashSet::new(), 1, refused);
+            match (dispatched, expired, receive.await.unwrap()) {
+                (true, true, CommitReply::PostDispatchLost)
+                | (false, true, CommitReply::PreDispatch(RemoteUploadError::TimedOut))
+                | (false, false, CommitReply::PreDispatch(RemoteUploadError::Failed { .. })) => {}
+                _ => panic!("unexpected paste outcome"),
+            }
+            assert_eq!(
+                state.load(Ordering::Acquire),
+                if dispatched {
+                    COMMIT_DISPATCHED
+                } else {
+                    COMMIT_ABORTED
+                }
+            );
+            assert_eq!(*session.outgoing_bytes_tx.borrow(), 0);
+            assert!(session.frame().unwrap().is_none());
+            assert!(!session.has_pending_replies());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fail_pending_separates_dispatched_and_queued_writes() {
+    let (mut session, mut handle, mut host) = session_with_host_records().await;
+    let (tx, mut commands) = mpsc::channel(2);
+    handle.tx = tx;
+    let mut first = Box::pin(handle.request(|id| rename(id, "first")));
+    let mut second = Box::pin(handle.request(|id| rename(id, "second")));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    for _ in 0..2 {
+        let Command::Request(message, reply, guard) = commands.try_recv().unwrap().command else {
+            panic!()
+        };
+        assert!(session.admit_request(message, reply, guard));
+    }
+    let Message::Binary(bytes) = session.frame().unwrap().unwrap().message else {
+        panic!()
+    };
+    let received = host.receive(&bytes).unwrap().unwrap();
+    let message: c::ClientMessage = serde_json::from_slice(&received).unwrap();
+    assert_eq!(message, rename(message.id().unwrap(), "first"));
+    session.fail_pending("disconnected");
+    assert_eq!(first.await.unwrap_err().0, Dispatch::PossiblyDispatched);
+    assert_eq!(second.await.unwrap_err().0, Dispatch::Unsent);
+    assert!(drain_renames(&mut session, &mut host).is_empty());
+    assert!(!session.has_pending_replies());
+}

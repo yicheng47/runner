@@ -26,6 +26,13 @@ impl RoleRejection {
         Self::Resuming,
     ];
 
+    pub fn safe_companion_message(message: &str) -> Option<&'static str> {
+        Self::ALL
+            .into_iter()
+            .map(Self::companion_message)
+            .find(|allowed| *allowed == message)
+    }
+
     pub(crate) const fn companion_message(self) -> &'static str {
         match self {
             Self::NotRunning => "The mission is not running.",
@@ -93,6 +100,9 @@ pub enum Error {
         message: String,
     },
 
+    #[error(transparent)]
+    RemoteRequest(Box<runner_core::protocol::ClientError>),
+
     #[error("{0}")]
     RemoteUpload(#[from] runner_core::attachments::RemoteUploadError),
 
@@ -120,7 +130,8 @@ impl Error {
 
     pub fn context(self, context: &str) -> Self {
         match self {
-            Self::RuntimeVersionGate(_)
+            Self::RemoteRequest(_)
+            | Self::RuntimeVersionGate(_)
             | Self::PathUnavailable { .. }
             | Self::GitTimeout { .. } => self,
             Self::Worktree { error, message } => Self::Worktree {
@@ -133,6 +144,9 @@ impl Error {
     }
 
     pub fn into_client_error(self) -> runner_core::protocol::ClientError {
+        if let Self::RemoteRequest(error) = self {
+            return *error;
+        }
         let message = self.to_string();
         let wsl_settings_hint = matches!(self, Self::Wsl(_));
         let (version_gate, worktree_error, upload_error) = match self {
@@ -146,6 +160,7 @@ impl Error {
             version_gate,
             worktree_error: worktree_error.map(Box::new),
             upload_error: upload_error.map(Box::new),
+            remote_dispatch: None,
             wsl_settings_hint,
         }
     }
@@ -195,7 +210,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl From<runner_core::protocol::ClientError> for Error {
     fn from(error: runner_core::protocol::ClientError) -> Self {
-        if let Some(gate) = error.version_gate {
+        if error.remote_dispatch.is_some() {
+            Self::RemoteRequest(Box::new(error))
+        } else if let Some(gate) = error.version_gate {
             Self::RuntimeVersionGate(gate)
         } else if let Some(worktree_error) = error.worktree_error {
             Self::Worktree {

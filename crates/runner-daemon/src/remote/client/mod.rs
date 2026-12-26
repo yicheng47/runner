@@ -4160,6 +4160,7 @@ impl Client {
         computer: String,
         mut request: c::ClientMessage,
     ) -> runner_core::protocol::ClientResult<remote::RemoteResult> {
+        use runner_core::protocol::{ClientError, RemoteDispatch};
         if matches!(
             request,
             c::ClientMessage::Hello(_)
@@ -4170,12 +4171,12 @@ impl Client {
                 | c::ClientMessage::Detach(_)
                 | c::ClientMessage::Ping(_)
         ) {
-            return Err("Use the terminal client path for terminal requests; the channel manages its handshake.".into());
+            return Err(ClientError::remote_unsent("Use the terminal client path for terminal requests; the channel manages its handshake."));
         }
         if matches!(request, c::ClientMessage::StreamPriority(_)) {
-            return Err(
-                "Stream priority is managed automatically from desktop window visibility.".into(),
-            );
+            return Err(ClientError::remote_unsent(
+                "Stream priority is managed automatically from desktop window visibility.",
+            ));
         }
         if matches!(
             request,
@@ -4184,16 +4185,29 @@ impl Client {
                 | c::ClientMessage::UploadCancel(_)
                 | c::ClientMessage::TerminalPasteUploads(_)
         ) {
-            return Err("Upload requests must use the dedicated remote upload path.".into());
+            return Err(ClientError::remote_unsent(
+                "Upload requests must use the dedicated remote upload path.",
+            ));
         }
-        let route = self.route(&computer).await?;
+        let route = self
+            .route(&computer)
+            .await
+            .map_err(ClientError::remote_unsent)?;
         let result = route
             .request(move |id| {
                 request.set_id(id);
                 request
             })
             .await
-            .map_err(|(_, error)| error)?;
+            .map_err(|(dispatch, mut error)| {
+                if error.remote_dispatch.is_none() {
+                    error.remote_dispatch = Some(Box::new(match dispatch {
+                        route::Dispatch::Unsent => RemoteDispatch::Unsent,
+                        route::Dispatch::PossiblyDispatched => RemoteDispatch::PossiblyDispatched,
+                    }));
+                }
+                error
+            })?;
         let features = route.features.lock().unwrap().clone();
         Ok(remote::RemoteResult {
             result,

@@ -5755,7 +5755,7 @@ async fn mission_link_and_unlink_preserve_local_passthrough_and_isolate_remote_c
             &self,
             _computer: &str,
             _request: runner_core::companion::ClientMessage,
-        ) -> Result<runner_core::remote::RemoteResult, CliError> {
+        ) -> Result<runner_core::remote::RemoteResult, RemoteRequestError> {
             *self.remote_requests.lock().unwrap() += 1;
             panic!("should not contact remote host");
         }

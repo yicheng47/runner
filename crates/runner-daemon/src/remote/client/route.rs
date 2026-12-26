@@ -4,6 +4,10 @@ use futures_util::{SinkExt, StreamExt};
 use runner_core::companion::channel::{
     self, BrowserConnect, BrowserPair, NoiseKeys, Records, Reject,
 };
+pub(super) use runner_core::remote::{
+    CREATE_TAB_UNSUPPORTED_ERROR, CREWLESS_MISSION_UNSUPPORTED_ERROR,
+    START_CHAT_PROMPT_UNSUPPORTED_ERROR, WORKTREE_UNSUPPORTED_ERROR,
+};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -12,6 +16,8 @@ use std::{
     },
 };
 use tokio_tungstenite::tungstenite::Message;
+
+mod replies;
 
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,6 +110,7 @@ struct StreamPriorityGuard {
 
 enum OutgoingGuard {
     Request(u64, Arc<OnceLock<Dispatch>>),
+    Overview(u64),
     UploadRequest(UploadRequestGuard),
     Commit(CommitDispatchGuard),
     StreamPriority(StreamPriorityGuard),
@@ -826,7 +833,19 @@ impl Handle {
             Err(_) => Err("Remote request timed out".into()),
         };
         // A timeout racing first dispatch must also prevent that dispatch if it wins.
-        result.map_err(|error| (*dispatch.get_or_init(|| Dispatch::Unsent), error))
+        let dispatch = *dispatch.get_or_init(|| Dispatch::Unsent);
+        if dispatch == Dispatch::Unsent
+            && (result.is_ok()
+                || result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.remote_dispatch.as_deref(),
+                        Some(runner_core::protocol::RemoteDispatch::HostError(_))
+                    )
+                }))
+        {
+            return Err((dispatch, replies::PREMATURE_REPLY.into()));
+        }
+        result.map_err(|error| (dispatch, error))
     }
     pub async fn overview(
         &self,
@@ -1165,11 +1184,8 @@ async fn send(
 }
 pub(super) fn request_error(error: &c::ErrorMessage) -> &'static str {
     let message = error.message.as_str();
-    if let Some(rejection) = crate::error::RoleRejection::ALL
-        .into_iter()
-        .find(|rejection| rejection.companion_message() == message)
-    {
-        return rejection.companion_message();
+    if let Some(reason) = crate::error::RoleRejection::safe_companion_message(message) {
+        return reason;
     }
     match message {
         "The project has running chats or missions." => {
@@ -2663,14 +2679,6 @@ fn required_feature_error(
     }
     None
 }
-pub(super) const WORKTREE_UNSUPPORTED_ERROR: &str =
-    "The remote computer no longer supports that worktree action. Refresh and choose again.";
-pub(super) const CREWLESS_MISSION_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to start a mission without a crew. Pass --crew <name> or update Runner on that computer.";
-pub(super) const START_CHAT_PROMPT_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to start a chat with an initial prompt. Omit --prompt/--prompt-file or update Runner on that computer.";
-pub(super) const CREATE_TAB_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to create a tab for a remote session launch. Update Runner on that computer.";
 pub(super) const UPLOAD_UNSUPPORTED_ERROR: &str =
     "Update Runner on the remote computer to paste images or files.";
 pub(super) struct Session {
@@ -2955,12 +2963,12 @@ impl Session {
                         continue;
                     }
                 }
-                Some(OutgoingGuard::StreamPriority(_))
+                Some(OutgoingGuard::StreamPriority(_) | OutgoingGuard::Overview(_))
                     if !self.records.can_emit_data_frame(front.bytes.len()) =>
                 {
                     return Ok(None);
                 }
-                Some(OutgoingGuard::StreamPriority(_)) | None => {}
+                Some(OutgoingGuard::StreamPriority(_) | OutgoingGuard::Overview(_)) | None => {}
             }
             let outgoing = self.outgoing.pop_front().unwrap();
             self.queued -= outgoing.bytes.len();
@@ -3072,225 +3080,6 @@ impl Session {
         });
         self.publish_outgoing_bytes();
         Ok(())
-    }
-    fn overview(&mut self, id: u64, share_owners: HashSet<u64>) -> Result<()> {
-        let can_share = !share_owners.is_empty() && !self.has_pending_write();
-        self.queue(c::ClientMessage::Overview(c::OverviewRequest { id }))?;
-        self.overviews.insert(
-            id,
-            FollowerOverview {
-                deadline: Instant::now() + Duration::from_secs(30),
-                reply: None,
-            },
-        );
-        if can_share {
-            self.shareable_overview = Some(ShareableOverview {
-                id,
-                owners: share_owners,
-            });
-        }
-        Ok(())
-    }
-    fn explicit_overview(
-        &mut self,
-        owner: Option<u64>,
-        id: u64,
-        reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
-    ) -> bool {
-        let now = Instant::now();
-        if let Some(owner) = owner {
-            if let Some(shareable) = self.shareable_overview.as_ref() {
-                if shareable.owners.contains(&owner) {
-                    let shared_id = shareable.id;
-                    if let Some(entry) = self.overviews.get_mut(&shared_id) {
-                        if entry.reply.is_none() && entry.deadline > now {
-                            entry.reply = Some(reply);
-                            self.shareable_overview = None;
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        self.request(c::ClientMessage::Overview(c::OverviewRequest { id }), reply);
-        false
-    }
-    fn revoke_shareable_owner(&mut self, owner: u64) {
-        if let Some(shareable) = &mut self.shareable_overview {
-            shareable.owners.remove(&owner);
-            if shareable.owners.is_empty() {
-                self.shareable_overview = None;
-            }
-        }
-    }
-    fn has_pending_replies(&self) -> bool {
-        !self.pending.is_empty()
-            || !self.pending_commits.is_empty()
-            || self.active_writes.load(Ordering::Acquire) > 0
-            || self.overviews.values().any(|entry| entry.reply.is_some())
-    }
-    fn fail_pending(&mut self, error: impl Into<runner_core::protocol::ClientError> + Clone) {
-        self.session_closed.cancel();
-        for (_, pending) in self.pending.drain() {
-            let _ = pending.reply.send(Err(error.clone().into()));
-        }
-        for (_, commit) in self.pending_commits.drain() {
-            if commit.commit_state.load(Ordering::Acquire) == COMMIT_DISPATCHED {
-                let _ = commit.reply.send(CommitReply::PostDispatchLost);
-            } else {
-                let _ = commit.commit_state.compare_exchange(
-                    COMMIT_PENDING,
-                    COMMIT_ABORTED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                let _ = commit.reply.send(CommitReply::PreDispatch(
-                    runner_core::attachments::RemoteUploadError::Disconnected,
-                ));
-            }
-        }
-        for (_, overview) in self.overviews.drain() {
-            if let Some(reply) = overview.reply {
-                let _ = reply.send(Err(error.clone().into()));
-            }
-        }
-        self.shareable_overview = None;
-    }
-    fn deadline(&self) -> Instant {
-        self.pending
-            .values()
-            .map(|p| p.deadline)
-            .chain(self.pending_commits.values().map(|c| c.deadline))
-            .chain(self.attachments.values().copied())
-            .chain(self.overviews.values().map(|o| o.deadline))
-            .min()
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
-    }
-    fn expire(&mut self, terminals: &mut terminal::Terminals, handle: &Handle, now: Instant) {
-        self.purge_cancelled_outgoing();
-        let expired: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, p)| p.deadline <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in expired {
-            if let Some(pos) = self.outgoing.iter().position(|o| match &o.guard {
-                Some(OutgoingGuard::Request(request_id, _)) => *request_id == id,
-                Some(OutgoingGuard::UploadRequest(guard)) => guard.request_id == id,
-                _ => false,
-            }) {
-                let removed = self.outgoing.remove(pos).unwrap();
-                self.queued -= removed.bytes.len();
-                self.publish_outgoing_bytes();
-            }
-            if let Some(pending) = self.pending.remove(&id) {
-                let _ = pending.reply.send(Err("Remote request timed out".into()));
-            }
-        }
-        let expired_commits: Vec<_> = self
-            .pending_commits
-            .iter()
-            .filter(|(_, c)| c.deadline <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in expired_commits {
-            if let Some(pos) = self.outgoing.iter().position(|o| {
-                matches!(
-                    &o.guard,
-                    Some(OutgoingGuard::Commit(guard)) if guard.request_id == id
-                )
-            }) {
-                let removed = self.outgoing.remove(pos).unwrap();
-                self.queued -= removed.bytes.len();
-                self.publish_outgoing_bytes();
-            }
-            if let Some(commit) = self.pending_commits.remove(&id) {
-                if commit.commit_state.load(Ordering::Acquire) == COMMIT_DISPATCHED {
-                    let _ = commit.reply.send(CommitReply::PostDispatchLost);
-                } else {
-                    let _ = commit.commit_state.compare_exchange(
-                        COMMIT_PENDING,
-                        COMMIT_ABORTED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    let _ = commit.reply.send(CommitReply::PreDispatch(
-                        runner_core::attachments::RemoteUploadError::TimedOut,
-                    ));
-                }
-            }
-        }
-        let expired: Vec<_> = self
-            .attachments
-            .iter()
-            .filter(|(_, deadline)| **deadline <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in expired {
-            self.attachments.remove(&id);
-            if let Some(pending) = self.pending.remove(&id) {
-                let _ = pending.reply.send(Err("Remote request timed out".into()));
-            }
-            terminals.refused(id, "Remote request timed out", false, handle);
-        }
-        let expired: Vec<_> = self
-            .overviews
-            .iter()
-            .filter(|(_, entry)| entry.deadline <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in expired {
-            if let Some(entry) = self.overviews.remove(&id) {
-                if self.shareable_overview.as_ref().is_some_and(|s| s.id == id) {
-                    self.shareable_overview = None;
-                }
-                if let Some(reply) = entry.reply {
-                    let _ = reply.send(Err("Remote request timed out".into()));
-                }
-            }
-        }
-    }
-    fn result(
-        &mut self,
-        result: c::ResultMessage,
-        feeds: &mut HashSet<String>,
-    ) -> Option<c::Overview> {
-        self.attachments.remove(&result.id);
-        if let Some(commit) = self.pending_commits.remove(&result.id) {
-            let _ = commit
-                .reply
-                .send(CommitReply::HostResult(Ok(result.result)));
-            return None;
-        }
-        match self.pending.remove(&result.id) {
-            Some(pending) => {
-                if let Some((mission, follow)) = pending.subscription {
-                    if follow {
-                        feeds.insert(mission);
-                    } else {
-                        feeds.remove(&mission);
-                    }
-                }
-                let _ = pending.reply.send(Ok(result.result));
-            }
-            _ => {
-                if let Some(entry) = self.overviews.remove(&result.id) {
-                    if self
-                        .shareable_overview
-                        .as_ref()
-                        .is_some_and(|s| s.id == result.id)
-                    {
-                        self.shareable_overview = None;
-                    }
-                    if let Some(reply) = entry.reply {
-                        let _ = reply.send(Ok(result.result.clone()));
-                    }
-                    return serde_json::from_value(result.result).ok();
-                }
-            }
-        }
-        None
     }
     pub(super) fn request(
         &mut self,
@@ -3980,67 +3769,103 @@ async fn wait_backoff(
                 let Some(queued) = queued else {
                     return BackoffOutcome::Exit;
                 };
-                match queued.command {
-                    Command::Follow(owner, follow) => {
-                        apply_offline_follow(followers, pending_new_followers, owner, follow);
-                        if !follow
-                            && followers.is_empty()
-                            && terminals.is_empty()
-                            && pending_wake_commands.is_empty()
-                        {
-                            return BackoffOutcome::Exit;
-                        }
-                    }
-                    Command::Detach(target, subscriber) => {
-                        terminals.remove(&target, subscriber);
-                        if followers.is_empty()
-                            && terminals.is_empty()
-                            && pending_wake_commands.is_empty()
-                        {
-                            return BackoffOutcome::Exit;
-                        }
-                    }
-                    Command::Request(message, reply, _) if respect_retry_after => {
-                        terminals.viewport(&message);
-                        let _ = reply.send(Err(handle.failure().into()));
-                    }
-                    Command::Overview { reply, .. } if respect_retry_after => {
-                        let _ = reply.send(Err(handle.failure().into()));
-                    }
-                    Command::Claim { reply, .. } if respect_retry_after => {
-                        let _ = reply.send(Err(handle.failure().into()));
-                    }
-                    Command::Attach(_, reply) if respect_retry_after => {
-                        let _ = reply.send(Err(handle.failure()));
-                    }
-                    Command::BeginUpload { reply, .. } => {
-                        let _ = reply.send(Err(
-                            runner_core::attachments::RemoteUploadError::Disconnected,
-                        ));
-                    }
-                    Command::UploadRequest { reply, .. } => {
-                        let _ = reply.send(UploadAdmit::Rejected(
-                            runner_core::protocol::ClientError::upload(
-                                runner_core::attachments::RemoteUploadError::Disconnected,
-                            ),
-                        ));
-                    }
-                    Command::CommitTerminalPaste { reply, .. } => {
-                        let _ = reply.send(CommitReply::PreDispatch(
-                            runner_core::attachments::RemoteUploadError::Disconnected,
-                        ));
-                    }
-                    Command::CancelUpload { .. } => {}
-                    other => {
-                        pending_wake_commands.push_front(QueuedCommand {
-                            command: other,
-                            admitted_sleep_gen: queued.admitted_sleep_gen,
-                        });
-                        return BackoffOutcome::Retry;
-                    }
+                let releases = queued.releases_interest();
+                let reason = respect_retry_after.then(|| handle.failure());
+                let policy = reason.as_deref().map_or(Offline::Wait, Offline::refuse);
+                if let Some(waiting) = queued.offline(policy, followers, pending_new_followers, terminals) {
+                    pending_wake_commands.push_front(waiting);
+                    return BackoffOutcome::Retry;
+                }
+                if releases && followers.is_empty() && terminals.is_empty() && pending_wake_commands.is_empty() {
+                    return BackoffOutcome::Exit;
                 }
             }
         }
+    }
+}
+
+enum Offline<'a> {
+    Wait,
+    Refuse { request: &'a str, attach: &'a str },
+}
+
+impl<'a> Offline<'a> {
+    fn refuse(reason: &'a str) -> Self {
+        Self::Refuse {
+            request: reason,
+            attach: reason,
+        }
+    }
+
+    fn fenced(fenced: bool) -> Self {
+        if fenced {
+            Self::refuse(SLEEPING_ERROR)
+        } else {
+            Self::Wait
+        }
+    }
+}
+
+impl QueuedCommand {
+    fn releases_interest(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Follow(_, false) | Command::Detach(..)
+        )
+    }
+
+    fn offline(
+        self,
+        policy: Offline<'_>,
+        followers: &mut HashSet<u64>,
+        pending_new_followers: &mut HashSet<u64>,
+        terminals: &mut terminal::Terminals,
+    ) -> Option<Self> {
+        match (self.command, policy) {
+            (Command::Follow(owner, follow), _) => {
+                apply_offline_follow(followers, pending_new_followers, owner, follow);
+            }
+            (Command::Detach(target, subscriber), _) => terminals.remove(&target, subscriber),
+            (Command::Request(message, reply, _), Offline::Refuse { request, .. }) => {
+                terminals.viewport(&message);
+                let _ = reply.send(Err(request.into()));
+            }
+            (
+                Command::Overview { reply, .. } | Command::Claim { reply, .. },
+                Offline::Refuse { request, .. },
+            ) => {
+                let _ = reply.send(Err(request.into()));
+            }
+            (Command::Attach(_, reply), Offline::Refuse { attach, .. }) => {
+                let _ = reply.send(Err(attach.to_owned()));
+            }
+            (Command::BeginUpload { reply, .. }, _) => {
+                let _ = reply.send(Err(
+                    runner_core::attachments::RemoteUploadError::Disconnected,
+                ));
+            }
+            (Command::UploadRequest { reply, .. }, _) => {
+                let _ = reply.send(UploadAdmit::Rejected(
+                    runner_core::protocol::ClientError::upload(
+                        runner_core::attachments::RemoteUploadError::Disconnected,
+                    ),
+                ));
+            }
+            (Command::CommitTerminalPaste { reply, .. }, _) => {
+                let _ = reply.send(CommitReply::PreDispatch(
+                    runner_core::attachments::RemoteUploadError::Disconnected,
+                ));
+            }
+            (Command::CancelUpload { .. }, _) => {}
+            (
+                command @ (Command::Request(..)
+                | Command::Overview { .. }
+                | Command::Claim { .. }
+                | Command::Attach(..)),
+                Offline::Wait,
+            ) => return Some(Self { command, ..self }),
+        }
+        None
     }
 }
 
@@ -4053,48 +3878,22 @@ fn drain_commands_with_error(
     request_error: &str,
     attach_error: &str,
 ) {
-    let mut handle_cmd = |command: Command| match command {
-        Command::Request(message, reply, _) => {
-            terminals.viewport(&message);
-            let _ = reply.send(Err(request_error.to_owned().into()));
-        }
-        Command::Overview { reply, .. } => {
-            let _ = reply.send(Err(request_error.to_owned().into()));
-        }
-        Command::Claim { reply, .. } => {
-            let _ = reply.send(Err(request_error.to_owned().into()));
-        }
-        Command::Attach(_, reply) => {
-            let _ = reply.send(Err(attach_error.to_owned()));
-        }
-        Command::Follow(owner, follow) => {
-            apply_offline_follow(followers, pending_new_followers, owner, follow);
-        }
-        Command::Detach(target, subscriber) => terminals.remove(&target, subscriber),
-        Command::BeginUpload { reply, .. } => {
-            let _ = reply.send(Err(
-                runner_core::attachments::RemoteUploadError::Disconnected,
-            ));
-        }
-        Command::UploadRequest { reply, .. } => {
-            let _ = reply.send(UploadAdmit::Rejected(
-                runner_core::protocol::ClientError::upload(
-                    runner_core::attachments::RemoteUploadError::Disconnected,
-                ),
-            ));
-        }
-        Command::CommitTerminalPaste { reply, .. } => {
-            let _ = reply.send(CommitReply::PreDispatch(
-                runner_core::attachments::RemoteUploadError::Disconnected,
-            ));
-        }
-        Command::CancelUpload { .. } => {}
+    let mut refuse = |queued: QueuedCommand| {
+        queued.offline(
+            Offline::Refuse {
+                request: request_error,
+                attach: attach_error,
+            },
+            followers,
+            pending_new_followers,
+            terminals,
+        );
     };
     while let Some(queued) = pending.pop_front() {
-        handle_cmd(queued.command);
+        refuse(queued);
     }
     while let Ok(queued) = commands.try_recv() {
-        handle_cmd(queued.command);
+        refuse(queued);
     }
 }
 
@@ -4107,87 +3906,9 @@ fn drain_park_commands_on_wake(
     applied_sleep_gen: u64,
 ) {
     while let Ok(queued) = commands.try_recv() {
-        let admitted_sleep_gen = queued.admitted_sleep_gen;
-        match queued.command {
-            Command::Follow(owner, follow) => {
-                apply_offline_follow(followers, pending_new_followers, owner, follow);
-            }
-            Command::Detach(target, subscriber) => {
-                terminals.remove(&target, subscriber);
-            }
-            Command::Request(message, reply, guard) => {
-                if admitted_sleep_gen < applied_sleep_gen {
-                    terminals.viewport(&message);
-                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                } else {
-                    pending.push_back(QueuedCommand {
-                        command: Command::Request(message, reply, guard),
-                        admitted_sleep_gen,
-                    });
-                }
-            }
-            Command::Overview { owner, reply } => {
-                if admitted_sleep_gen < applied_sleep_gen {
-                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                } else {
-                    pending.push_back(QueuedCommand {
-                        command: Command::Overview { owner, reply },
-                        admitted_sleep_gen,
-                    });
-                }
-            }
-            Command::Claim {
-                session,
-                cols,
-                rows,
-                cell_width,
-                cell_height,
-                reply,
-            } => {
-                if admitted_sleep_gen < applied_sleep_gen {
-                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                } else {
-                    pending.push_back(QueuedCommand {
-                        command: Command::Claim {
-                            session,
-                            cols,
-                            rows,
-                            cell_width,
-                            cell_height,
-                            reply,
-                        },
-                        admitted_sleep_gen,
-                    });
-                }
-            }
-            Command::Attach(config, reply) => {
-                if admitted_sleep_gen < applied_sleep_gen {
-                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned()));
-                } else {
-                    pending.push_back(QueuedCommand {
-                        command: Command::Attach(config, reply),
-                        admitted_sleep_gen,
-                    });
-                }
-            }
-            Command::BeginUpload { reply, .. } => {
-                let _ = reply.send(Err(
-                    runner_core::attachments::RemoteUploadError::Disconnected,
-                ));
-            }
-            Command::UploadRequest { reply, .. } => {
-                let _ = reply.send(UploadAdmit::Rejected(
-                    runner_core::protocol::ClientError::upload(
-                        runner_core::attachments::RemoteUploadError::Disconnected,
-                    ),
-                ));
-            }
-            Command::CommitTerminalPaste { reply, .. } => {
-                let _ = reply.send(CommitReply::PreDispatch(
-                    runner_core::attachments::RemoteUploadError::Disconnected,
-                ));
-            }
-            Command::CancelUpload { .. } => {}
+        let policy = Offline::fenced(queued.admitted_sleep_gen < applied_sleep_gen);
+        if let Some(waiting) = queued.offline(policy, followers, pending_new_followers, terminals) {
+            pending.push_back(waiting);
         }
     }
 }
@@ -4303,52 +4024,12 @@ async fn wait_initial_list_refresh(
                 let Some(queued) = queued else {
                     return InitialRefreshWait::Exit;
                 };
-                match queued.command {
-                    Command::Follow(owner, follow) => {
-                        apply_offline_follow(followers, pending_new_followers, owner, follow);
-                        if !follow
-                            && followers.is_empty()
-                            && terminals.is_empty()
-                            && pending_wake_commands.is_empty()
-                            && commands.is_empty()
-                        {
-                            return InitialRefreshWait::Exit;
-                        }
-                    }
-                    Command::Detach(target, subscriber) => {
-                        terminals.remove(&target, subscriber);
-                        if followers.is_empty()
-                            && terminals.is_empty()
-                            && pending_wake_commands.is_empty()
-                            && commands.is_empty()
-                        {
-                            return InitialRefreshWait::Exit;
-                        }
-                    }
-                    Command::BeginUpload { reply, .. } => {
-                        let _ = reply.send(Err(
-                            runner_core::attachments::RemoteUploadError::Disconnected,
-                        ));
-                    }
-                    Command::UploadRequest { reply, .. } => {
-                        let _ = reply.send(UploadAdmit::Rejected(
-                            runner_core::protocol::ClientError::upload(
-                                runner_core::attachments::RemoteUploadError::Disconnected,
-                            ),
-                        ));
-                    }
-                    Command::CommitTerminalPaste { reply, .. } => {
-                        let _ = reply.send(CommitReply::PreDispatch(
-                            runner_core::attachments::RemoteUploadError::Disconnected,
-                        ));
-                    }
-                    Command::CancelUpload { .. } => {}
-                    other => {
-                        pending_wake_commands.push_back(QueuedCommand {
-                            command: other,
-                            admitted_sleep_gen: queued.admitted_sleep_gen,
-                        });
-                    }
+                let releases = queued.releases_interest();
+                if let Some(waiting) = queued.offline(Offline::Wait, followers, pending_new_followers, terminals) {
+                    pending_wake_commands.push_back(waiting);
+                }
+                if releases && followers.is_empty() && terminals.is_empty() && pending_wake_commands.is_empty() && commands.is_empty() {
+                    return InitialRefreshWait::Exit;
                 }
             }
         }
@@ -4533,57 +4214,10 @@ async fn run(
                         let Some(queued) = queued else {
                             break 'outer;
                         };
-                        match queued.command {
-                            Command::Follow(owner, follow) => {
-                                apply_offline_follow(
-                                    &mut followers,
-                                    &mut pending_new_followers,
-                                    owner,
-                                    follow,
-                                );
-                            }
-                            Command::Detach(target, subscriber) => {
-                                terminals.remove(&target, subscriber);
-                            }
-                            Command::Request(message, reply, _) => {
-                                terminals.viewport(&message);
-                                let _ = reply.send(Err(
-                                    remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
-                                ));
-                            }
-                            Command::Overview { reply, .. } => {
-                                let _ = reply.send(Err(
-                                    remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
-                                ));
-                            }
-                            Command::Claim { reply, .. } => {
-                                let _ = reply.send(Err(
-                                    remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
-                                ));
-                            }
-                            Command::Attach(_, reply) => {
-                                let _ = reply
-                                    .send(Err(remote::OUTGOING_TURNED_OFF_ERROR.to_owned()));
-                            }
-                            Command::BeginUpload { reply, .. } => {
-                                let _ = reply.send(Err(
-                                    runner_core::attachments::RemoteUploadError::Disconnected,
-                                ));
-                            }
-                            Command::UploadRequest { reply, .. } => {
-                                let _ = reply.send(UploadAdmit::Rejected(
-                                    runner_core::protocol::ClientError::upload(
-                                        runner_core::attachments::RemoteUploadError::Disconnected,
-                                    ),
-                                ));
-                            }
-                            Command::CommitTerminalPaste { reply, .. } => {
-                                let _ = reply.send(CommitReply::PreDispatch(
-                                    runner_core::attachments::RemoteUploadError::Disconnected,
-                                ));
-                            }
-                            Command::CancelUpload { .. } => {}
-                        }
+                        queued.offline(
+                            Offline::refuse(remote::OUTGOING_TURNED_OFF_ERROR),
+                            &mut followers, &mut pending_new_followers, &mut terminals,
+                        );
                     }
                     input = inputs.recv() => {
                         if input.is_none() {
@@ -4733,78 +4367,11 @@ async fn run(
                         let fenced = snap.sleeping
                             || released < snap.generation
                             || queued.admitted_sleep_gen < snap.last_sleep_gen;
-                        let admitted_sleep_gen = queued.admitted_sleep_gen;
-                        match queued.command {
-                            Command::Follow(owner, follow) => {
-                                apply_offline_follow(
-                                    &mut followers,
-                                    &mut pending_new_followers,
-                                    owner,
-                                    follow,
-                                );
-                            }
-                            Command::Detach(target, subscriber) => {
-                                terminals.remove(&target, subscriber);
-                            }
-                            Command::Request(message, reply, guard) => {
-                                if fenced {
-                                    terminals.viewport(&message);
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else {
-                                    pending_wake_commands.push_back(QueuedCommand {
-                                        command: Command::Request(message, reply, guard),
-                                        admitted_sleep_gen,
-                                    });
-                                }
-                            }
-                            Command::Overview { owner, reply } => {
-                                if fenced {
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else {
-                                    pending_wake_commands.push_back(QueuedCommand {
-                                        command: Command::Overview { owner, reply },
-                                        admitted_sleep_gen,
-                                    });
-                                }
-                            }
-                            Command::Claim { session, cols, rows, cell_width, cell_height, reply } => {
-                                if fenced {
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else {
-                                    pending_wake_commands.push_back(QueuedCommand {
-                                        command: Command::Claim { session, cols, rows, cell_width, cell_height, reply },
-                                        admitted_sleep_gen,
-                                    });
-                                }
-                            }
-                            Command::Attach(config, reply) => {
-                                if fenced {
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned()));
-                                } else {
-                                    pending_wake_commands.push_back(QueuedCommand {
-                                        command: Command::Attach(config, reply),
-                                        admitted_sleep_gen,
-                                    });
-                                }
-                            }
-                            Command::BeginUpload { reply, .. } => {
-                                let _ = reply.send(Err(
-                                    runner_core::attachments::RemoteUploadError::Disconnected,
-                                ));
-                            }
-                            Command::UploadRequest { reply, .. } => {
-                                let _ = reply.send(UploadAdmit::Rejected(
-                                    runner_core::protocol::ClientError::upload(
-                                        runner_core::attachments::RemoteUploadError::Disconnected,
-                                    ),
-                                ));
-                            }
-                            Command::CommitTerminalPaste { reply, .. } => {
-                                let _ = reply.send(CommitReply::PreDispatch(
-                                    runner_core::attachments::RemoteUploadError::Disconnected,
-                                ));
-                            }
-                            Command::CancelUpload { .. } => {}
+                        if let Some(waiting) = queued.offline(
+                            Offline::fenced(fenced),
+                            &mut followers, &mut pending_new_followers, &mut terminals,
+                        ) {
+                            pending_wake_commands.push_back(waiting);
                         }
                         if followers.is_empty()
                             && terminals.is_empty()
@@ -6474,13 +6041,7 @@ async fn run(
                             };
                             match message {
                                 c::HostMessage::Result(result) => {
-                                    if session.pending.contains_key(&result.id)
-                                        || session.pending_commits.contains_key(&result.id)
-                                        || session
-                                            .overviews
-                                            .get(&result.id)
-                                            .is_some_and(|entry| entry.reply.is_some())
-                                    {
+                                    if session.awaiting_reply(result.id) {
                                         last_use = Instant::now();
                                     }
                                     if let Err(err) = terminals.attach_result(result.id, &result.result, &mut session, &handle) {
@@ -6492,47 +6053,7 @@ async fn run(
                                 }
                                 c::HostMessage::Error(error) => {
                                     if let Some(id) = error.id {
-                                        let client_error = || {
-                                            let message = if let Some(gate) =
-                                                error.version_gate.as_ref()
-                                            {
-                                                gate.to_string()
-                                            } else if let Some(wt_err) =
-                                                error.worktree_error.as_ref()
-                                            {
-                                                wt_err.safe_message()
-                                            } else {
-                                                request_error(&error).into()
-                                            };
-                                            runner_core::protocol::ClientError {
-                                                message,
-                                                version_gate: error.version_gate.clone(),
-                                                worktree_error: error
-                                                    .worktree_error
-                                                    .clone()
-                                                    .map(Box::new),
-                                                upload_error: None,
-                                                wsl_settings_hint: false,
-                                            }
-                                        };
-                                        if let Some(commit) = session.pending_commits.remove(&id) {
-                                            let _ = commit.reply.send(CommitReply::HostError {
-                                                code: error.code.clone(),
-                                                message: request_error(&error).into(),
-                                            });
-                                        }
-                                        if let Some(pending) = session.pending.remove(&id) {
-                                            let _ = pending.reply.send(Err(client_error()));
-                                        }
-                                        session.attachments.remove(&id);
-                                        if let Some(entry) = session.overviews.remove(&id) {
-                                            if session.shareable_overview.as_ref().is_some_and(|s| s.id == id) {
-                                                session.shareable_overview = None;
-                                            }
-                                            if let Some(reply) = entry.reply {
-                                                let _ = reply.send(Err(client_error()));
-                                            }
-                                        }
+                                        session.refused(id, &error);
                                         terminals.refused(
                                             id,
                                             "The remote computer refused terminal attachment.",
@@ -6978,6 +6499,90 @@ mod tests {
     use super::*;
     mod expiry;
 
+    #[test]
+    fn wake_drains_local_commands_and_only_keeps_current_requests_in_order() {
+        let (tx, mut commands) = mpsc::channel(8);
+        let mut followers = HashSet::new();
+        let mut new = HashSet::new();
+        let mut terminals = terminal::Terminals::default();
+        let mut waiting = VecDeque::new();
+        let enqueue = |command, admitted_sleep_gen| {
+            tx.try_send(QueuedCommand {
+                command,
+                admitted_sleep_gen,
+            })
+            .unwrap();
+        };
+        let request = |id, generation| {
+            let (reply, receive) = oneshot::channel();
+            enqueue(
+                Command::request(c::ClientMessage::Overview(c::OverviewRequest { id }), reply),
+                generation,
+            );
+            receive
+        };
+        enqueue(Command::Follow(7, true), 1);
+        let mut first = request(1, 2);
+        let mut stale = request(2, 1);
+        enqueue(Command::Follow(7, false), 1);
+        enqueue(Command::Follow(8, true), 1);
+        let mut last = request(3, 2);
+        let (reply, mut upload) = oneshot::channel();
+        enqueue(
+            Command::BeginUpload {
+                generation: 2,
+                terminal_session: None,
+                required_features: &[],
+                reply,
+            },
+            2,
+        );
+        drain_park_commands_on_wake(
+            &mut commands,
+            &mut followers,
+            &mut new,
+            &mut terminals,
+            &mut waiting,
+            2,
+        );
+        assert_eq!(followers, HashSet::from([8]));
+        assert_eq!(new, followers);
+        assert_eq!(
+            stale.try_recv().unwrap().unwrap_err().message,
+            SLEEPING_ERROR
+        );
+        assert!(matches!(
+            upload.try_recv(),
+            Ok(Err(
+                runner_core::attachments::RemoteUploadError::Disconnected
+            ))
+        ));
+        assert_eq!(
+            waiting
+                .iter()
+                .map(|queued| match &queued.command {
+                    Command::Request(message, ..) => message.id().unwrap(),
+                    _ => panic!(),
+                })
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        let mut queued = request(4, 2);
+        drain_commands_with_error(
+            &mut waiting,
+            &mut commands,
+            &mut followers,
+            &mut new,
+            &mut terminals,
+            "closing",
+            "attach failed",
+        );
+        for receive in [&mut first, &mut last, &mut queued] {
+            assert_eq!(receive.try_recv().unwrap().unwrap_err().message, "closing");
+        }
+        assert!(waiting.is_empty() && commands.is_empty());
+    }
+
     async fn session() -> (Session, Handle) {
         use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
         let host = remote::HostKey::generate().unwrap();
@@ -7108,6 +6713,8 @@ mod tests {
                 .is_none());
         }
         session.overview(3, HashSet::new()).unwrap();
+        assert!(session.frame().unwrap().is_some());
+        assert!(session.frame().unwrap().is_some());
         assert!(session
             .result(
                 c::ResultMessage {
@@ -9545,6 +9152,8 @@ mod tests {
             })),
             reply1,
         ));
+        assert!(session.frame().unwrap().is_some());
+        assert!(session.frame().unwrap().is_some());
         drop(rx1);
         assert!(session.has_pending_write());
 

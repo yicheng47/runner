@@ -3,10 +3,20 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteDispatch {
+    Unsent,
+    PossiblyDispatched,
+    HostError(crate::companion::ErrorCode),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 #[error("{message}")]
 pub struct ClientError {
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_dispatch: Option<Box<RemoteDispatch>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_gate: Option<super::runtime::RuntimeVersionGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,7 +36,15 @@ impl ClientError {
             version_gate: None,
             worktree_error: None,
             upload_error: None,
+            remote_dispatch: None,
             wsl_settings_hint: false,
+        }
+    }
+
+    pub fn remote_unsent(message: impl Into<String>) -> Self {
+        Self {
+            remote_dispatch: Some(Box::new(RemoteDispatch::Unsent)),
+            ..Self::msg(message)
         }
     }
 
@@ -36,6 +54,7 @@ impl ClientError {
             version_gate: None,
             worktree_error: None,
             upload_error: None,
+            remote_dispatch: None,
             wsl_settings_hint: true,
         }
     }
@@ -46,6 +65,7 @@ impl ClientError {
             version_gate: None,
             worktree_error: None,
             upload_error: Some(Box::new(error)),
+            remote_dispatch: None,
             wsl_settings_hint: false,
         }
     }

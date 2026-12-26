@@ -398,6 +398,7 @@ impl runner_core::protocol::Transport for RefusedMissionStart {
                         version_gate: self.1.clone(),
                         worktree_error: None,
                         upload_error: None,
+                        remote_dispatch: None,
                         wsl_settings_hint: false,
                     },
                 )),

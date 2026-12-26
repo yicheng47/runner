@@ -660,6 +660,7 @@ mod tests {
             version_gate: None,
             worktree_error: Some(Box::new(kind)),
             upload_error: None,
+            remote_dispatch: None,
             wsl_settings_hint: false,
         }
     }
