@@ -91,6 +91,75 @@ impl LinkGroups {
     }
 }
 
+/// Partitions filtered candidate rows into `(pinned_rows, section_rows)` while
+/// keeping linked chat/mission groups atomic under both Pinned and status
+/// filters. Pinned rows are returned in canonical pin order; callers apply
+/// their own section ordering to `section_rows`.
+pub(super) fn partition_linked_candidates<T>(
+    candidates: Vec<(bool, T)>,
+    pinned_section: bool,
+    is_pin_excluded_head: impl Fn(&str) -> bool,
+    source_of: impl Fn(&T) -> &SidebarRow,
+) -> (Vec<T>, Vec<T>) {
+    let groups = LinkGroups::of_rows(candidates.iter().map(|(_, row)| source_of(row)));
+    let mut pinned_ids = std::collections::HashSet::new();
+    if pinned_section {
+        for (_, row) in &candidates {
+            let node = source_of(row).node();
+            if node.pinned_position.is_some() {
+                let id = node.id.as_str();
+                let head = groups.head(id).unwrap_or(id);
+                if is_pin_excluded_head(head) {
+                    continue;
+                }
+                pinned_ids.insert(head.to_owned());
+            }
+        }
+        let pinned_heads: Vec<String> = pinned_ids.iter().cloned().collect();
+        for head in pinned_heads {
+            for mission_id in groups.missions(&head) {
+                pinned_ids.insert(mission_id.clone());
+            }
+        }
+    }
+    let mut shown: std::collections::HashSet<String> = candidates
+        .iter()
+        .filter(|(matched, row)| *matched && !pinned_ids.contains(&source_of(row).node().id))
+        .map(|(_, row)| source_of(row).node().id.clone())
+        .collect();
+    let heads: Vec<String> = shown
+        .iter()
+        .filter_map(|id| groups.head(id).map(str::to_owned))
+        .filter(|head| !pinned_ids.contains(head))
+        .collect();
+    shown.extend(heads);
+    for (_, row) in &candidates {
+        let id = &source_of(row).node().id;
+        if !pinned_ids.contains(id) && groups.head(id).is_some_and(|head| shown.contains(head)) {
+            shown.insert(id.clone());
+        }
+    }
+    let mut pinned_rows = Vec::new();
+    let mut section_rows = Vec::new();
+    for (_, row) in candidates {
+        let id = &source_of(&row).node().id;
+        if pinned_ids.contains(id) {
+            pinned_rows.push(row);
+        } else if shown.contains(id) {
+            section_rows.push(row);
+        }
+    }
+    pinned_rows.sort_by_cached_key(|row| {
+        let node = source_of(row).node();
+        (
+            node.pinned_position.unwrap_or(i64::MAX),
+            node.position,
+            node.id.clone(),
+        )
+    });
+    (pinned_rows, section_rows)
+}
+
 pub(super) fn is_agent_chat(member: &SessionDisplay) -> bool {
     !Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell)
         && member.archived_at.is_none()
@@ -443,7 +512,7 @@ impl super::Sidebar {
         cx: &gpui::App,
     ) -> Vec<ChatChoice> {
         if self.front_page.is_remote() {
-            let Some(overview) = self.remote_overview(cx) else {
+            let Some(overview) = self.remote_overview_ref(cx) else {
                 return Vec::new();
             };
             let mut missions = HashMap::<&str, usize>::new();
@@ -531,11 +600,14 @@ impl super::Sidebar {
         cx: &mut gpui::Context<Self>,
     ) {
         let mission_info = if self.front_page.is_remote() {
-            self.remote_overview(cx).and_then(|overview| {
-                let mission = overview.missions.into_iter().find(|m| m.id == mission_id)?;
+            self.remote_overview_ref(cx).and_then(|overview| {
+                let mission = overview.missions.iter().find(|m| m.id == mission_id)?;
                 Some((
-                    mission.project,
-                    mission.linked_chat.map(|chat| chat.session_id),
+                    mission.project.clone(),
+                    mission
+                        .linked_chat
+                        .as_ref()
+                        .map(|chat| chat.session_id.clone()),
                 ))
             })
         } else {
@@ -1322,11 +1394,13 @@ impl Sidebar {
                 layout,
                 members,
                 attention,
+                rollup,
             } => self.render_tab_row(
                 node,
                 layout,
                 members,
                 attention,
+                rollup,
                 shortcut_index,
                 drop_kind,
                 parent_id,

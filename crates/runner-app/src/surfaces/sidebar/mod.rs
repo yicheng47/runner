@@ -31,8 +31,6 @@ mod tests;
 mod view;
 mod worktree_archive;
 
-use elements::sidebar_tab_target;
-
 pub(crate) use active::{
     SidebarPreviewData, SidebarPreviewHostSection, SidebarPreviewMission, SidebarPreviewRoleGroup,
     SidebarPreviewRow,
@@ -88,6 +86,7 @@ enum SidebarRow {
         layout: PaneLayout,
         members: Vec<SessionDisplay>,
         attention: AttentionState,
+        rollup: runner_app::ui::agent_status::StatusRollup,
     },
     Mission {
         node: NodeRow,
@@ -126,15 +125,10 @@ impl SidebarRow {
         let target = match self {
             Self::Tab {
                 layout, members, ..
-            } => {
-                let session_id = sidebar_tab_target(layout, members)
-                    .map(|target| target.session_id.clone())
-                    .unwrap_or_default();
-                SidebarActivationTarget::Tab {
-                    tab_id: node.id.clone(),
-                    session_id,
-                }
-            }
+            } => SidebarActivationTarget::Tab {
+                tab_id: node.id.clone(),
+                session_id: elements::resolve_tab_activation_session(layout, members, None),
+            },
             Self::Mission { summary, .. } => SidebarActivationTarget::Mission {
                 mission_id: summary.mission.id.clone(),
                 project_id: resolve_project(node),
@@ -148,11 +142,6 @@ impl SidebarRow {
 
     fn shortcut_row_with_index(&self, index: &SidebarProjectionIndex) -> SidebarShortcutRow {
         self.shortcut_row_with_project(|node| index.node_project_id(node).map(str::to_owned))
-    }
-
-    #[cfg(test)]
-    fn shortcut_row(&self, nodes: &[impl SidebarNodeRef]) -> SidebarShortcutRow {
-        self.shortcut_row_with_project(|node| node_project_id(nodes, node))
     }
 }
 

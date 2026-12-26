@@ -8341,6 +8341,799 @@ fn all_hosts_single_projection_per_paint_no_stale_hints_hidden_and_view_switch_b
         .unwrap();
 }
 
+/// Deterministic before/after scale verification across 10, 100, and 1,000 rows:
+/// - Expanded All Hosts paint builds 1 projection + 1 index, walks at most 9 shortcut rows,
+///   performs 0 `overview.sidebar` clones, 0 source-collection copies, 0 linear helper scans,
+///   and exactly N tab status scans (1 per tab, down from 4N baseline).
+/// - Standalone `sync_sidebar_shortcut_rows` builds 1 projection + 1 index, walks at most 9 rows,
+///   and performs 0 `overview.sidebar` clones and N tab status scans.
+/// - Expanded Projects and Active paints through `NativeRoot` each build 1 projection + 1 index
+///   (eliminating the duplicate pre-render shortcut walk) and 1 tab status scan per local tab.
+#[test]
+fn all_hosts_and_single_host_projection_work_counts_scale_linearly_at_10_100_1000_rows() {
+    use crate::surfaces::sidebar::projection_metrics::measure;
+    use runner_core::companion::{SidebarNode, SidebarNodeKind};
+
+    let _theme = ThemeGuard::new();
+    let mut all_hosts_paint_visits = Vec::new();
+    let mut all_hosts_sync_visits = Vec::new();
+
+    for n in [10usize, 100, 1_000] {
+        let local_n = n / 2;
+        let remote_n = n - local_n;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, clients) = fixture(&mut cx, temp.path());
+        enable_front_page(&fake);
+        fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+        let self_comp = Computer {
+            id: "self".into(),
+            name: "My Mac".into(),
+            is_self: true,
+            online: true,
+            fingerprint: "local-fp".into(),
+            ..Default::default()
+        };
+        let host_a = make_computer(
+            "win-pc",
+            "Win PC",
+            "windows",
+            true,
+            true,
+            Some("192.168.1.30:4800"),
+            None,
+        );
+        fake.set_computers(vec![self_comp, host_a]);
+
+        let mut ov = empty_overview();
+        ov.projects.push(runner_core::companion::Project {
+            id: "rproj".into(),
+            name: "RemoteProj".into(),
+        });
+        let mut rsidebar = vec![SidebarNode {
+            kind: SidebarNodeKind::Project,
+            id: "rproj".into(),
+            parent: None,
+            position: 0,
+            pinned_position: None,
+        }];
+        for i in 0..remote_n {
+            let sid = format!("rs-{i}");
+            let tid = format!("rt-{i}");
+            ov.sessions.insert(
+                sid.clone(),
+                make_remote_session(&format!("R{i}"), SessionKind::Chat, Status::Idle, None),
+            );
+            ov.tabs.push(make_remote_tab(
+                &tid,
+                &format!("RTab {i}"),
+                &sid,
+                Some("rproj"),
+                false,
+            ));
+            rsidebar.push(SidebarNode {
+                kind: SidebarNodeKind::Tab,
+                id: tid,
+                parent: Some("rproj".into()),
+                position: (i + 1) as i64,
+                pinned_position: None,
+            });
+        }
+        ov.sidebar = Some(rsidebar);
+        if n == 10 {
+            // Positive control: prove `remote_sidebar_nodes_copies` fires when `sidebar_nodes`
+            // clones a present `overview.sidebar` Vec, so the `== 0` assertions below catch regressions.
+            let (_, m_control) = measure(|| crate::surfaces::remote_client::sidebar_nodes(&ov));
+            assert_eq!(
+                m_control.remote_sidebar_nodes_copies, 1,
+                "positive control must record overview.sidebar Vec clone: {m_control:?}"
+            );
+        }
+        fake.set_per_computer_overview("win-pc", ov.clone());
+
+        store.update(&mut cx, |store, cx| {
+            let proj = runner_daemon::ops::project::project_create(
+                &store.test_core,
+                "LocalProj".into(),
+                None,
+            )
+            .unwrap();
+            let conn = store.test_core.db.get().unwrap();
+            let proj_node_id = runner_daemon::repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+                .unwrap()
+                .id;
+            let mut sql = String::from(
+                "INSERT OR IGNORE INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-scale', 'r-scale', 'Scale', 'claude', 'claude', '2026-10-06T00:00:00Z', '2026-10-06T00:00:00Z');",
+            );
+            for i in 0..local_n {
+                sql.push_str(&format!(
+                    "INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command, title)
+                     VALUES ('ls-{i}', 'r-scale', NULL, NULL, 'running', 'claude', 'claude', 'L{i}');"
+                ));
+            }
+            conn.execute_batch(&sql).unwrap();
+            for i in 0..local_n {
+                let sid = format!("ls-{i}");
+                let layout = PaneLayout::single(Some(&sid), &[]);
+                runner_daemon::repo::node::create_tab(
+                    &conn,
+                    Some(&proj_node_id),
+                    &format!("LTab {i}"),
+                    (i + 1) as i64,
+                    &layout.serialize().unwrap(),
+                )
+                .unwrap();
+            }
+            store.refresh_sessions(cx);
+            store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+            store.projects = runner_daemon::repo::project::list(&conn).unwrap();
+            cx.notify();
+            store.update_settings(
+                |settings| {
+                    settings.sidebar_collapsed_hosts.clear();
+                    settings.sidebar_collapsed_projects.clear();
+                    settings.sidebar_projects_open = true;
+                    settings.sidebar_chats_open = true;
+                    settings.sidebar_collapsed_active_groups.clear();
+                    if let Some(v) = settings.sidebar.view_mut(PresetKind::AllHosts) {
+                        v.statuses = crate::app_settings::StatusFlags::all();
+                    }
+                    true
+                },
+                false,
+                cx,
+            );
+        });
+        clients.update(&mut cx, |c, cx| {
+            c.refresh(cx);
+            c.connections.insert("win-pc".into(), Connection::Connected);
+            c.overviews.insert("win-pc".into(), ov);
+            cx.notify();
+        });
+
+        let window = add_window(&mut cx, &store, temp.path(), "all-hosts-scale");
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+        wait_for_computers(&mut visual, &clients, &["self", "win-pc"]);
+
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.apply_tab_rows(cx);
+                root.choose_all_hosts(window, cx);
+                root.set_sidebar_collapsed(false, false, cx);
+            })
+            .unwrap();
+        refresh_and_render(&mut visual);
+
+        // 1. Expanded All Hosts paint through NativeRoot.
+        let (_, m_paint) = measure(|| {
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        });
+        assert_eq!(
+            m_paint.all_hosts_projection_builds, 1,
+            "N={n} All Hosts paint must build 1 projection: {m_paint:?}"
+        );
+        assert_eq!(
+            m_paint.index_builds, 1,
+            "N={n} All Hosts paint must build 1 index: {m_paint:?}"
+        );
+        assert_eq!(m_paint.rendered_rows, n, "N={n} rendered rows: {m_paint:?}");
+        assert_eq!(
+            m_paint.shortcut_rows_walked, 9,
+            "N={n} All Hosts paint shortcut walk must cap at 9: {m_paint:?}"
+        );
+        assert_eq!(m_paint.remote_sidebar_nodes_copies, 0, "{m_paint:?}");
+        assert_eq!(m_paint.source_collection_copies(), 0, "{m_paint:?}");
+        assert_eq!(m_paint.linear_helper_scans, 0, "{m_paint:?}");
+        assert_eq!(
+            m_paint.tab_status_scans, n,
+            "N={n} All Hosts paint must scan each tab status once: {m_paint:?}"
+        );
+        assert!(
+            m_paint.lookup_visits <= 6 * n + 64,
+            "N={n} All Hosts paint lookup visits must stay linear: {m_paint:?}"
+        );
+        all_hosts_paint_visits.push(m_paint.lookup_visits);
+
+        // 2. Standalone sync_sidebar_shortcut_rows in All Hosts.
+        let (_, m_sync) = measure(|| {
+            window
+                .update(&mut visual, |root, _, cx| {
+                    root.sync_sidebar_shortcut_rows(cx);
+                })
+                .unwrap();
+        });
+        assert_eq!(m_sync.all_hosts_projection_builds, 1, "{m_sync:?}");
+        assert_eq!(m_sync.index_builds, 1, "{m_sync:?}");
+        assert_eq!(m_sync.shortcut_rows_walked, 9, "{m_sync:?}");
+        assert_eq!(m_sync.remote_sidebar_nodes_copies, 0, "{m_sync:?}");
+        assert_eq!(m_sync.source_collection_copies(), 0, "{m_sync:?}");
+        assert_eq!(m_sync.linear_helper_scans, 0, "{m_sync:?}");
+        assert_eq!(m_sync.tab_status_scans, n, "{m_sync:?}");
+        assert!(
+            m_sync.lookup_visits <= 6 * n + 64,
+            "N={n} All Hosts sync lookup visits must stay linear: {m_sync:?}"
+        );
+        all_hosts_sync_visits.push(m_sync.lookup_visits);
+
+        // 3. Expanded Projects paint through NativeRoot (single projection, no duplicate pre-render walk).
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+            })
+            .unwrap();
+        refresh_and_render(&mut visual);
+        let (_, m_proj) = measure(|| {
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        });
+        assert_eq!(m_proj.workspace_projection_builds, 1, "{m_proj:?}");
+        assert_eq!(m_proj.index_builds, 1, "{m_proj:?}");
+        assert_eq!(m_proj.rendered_rows, local_n, "{m_proj:?}");
+        assert_eq!(
+            m_proj.shortcut_rows_walked,
+            local_n.min(9),
+            "N={n} Projects paint shortcut walk must cap at 9: {m_proj:?}"
+        );
+        assert_eq!(m_proj.source_collection_copies(), 0, "{m_proj:?}");
+        assert_eq!(m_proj.linear_helper_scans, 0, "{m_proj:?}");
+        assert_eq!(m_proj.tab_status_scans, local_n, "{m_proj:?}");
+
+        // 4. Expanded Active paint through NativeRoot (single projection, single tab status scan).
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.select_sidebar_view(SidebarSelection::View(PresetKind::Active), window, cx);
+            })
+            .unwrap();
+        refresh_and_render(&mut visual);
+        let (_, m_active) = measure(|| {
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        });
+        assert_eq!(m_active.active_projection_builds, 1, "{m_active:?}");
+        assert_eq!(m_active.index_builds, 1, "{m_active:?}");
+        assert_eq!(m_active.rendered_rows, local_n, "{m_active:?}");
+        assert_eq!(
+            m_active.shortcut_rows_walked,
+            local_n.min(9),
+            "N={n} Active paint shortcut walk must cap at 9: {m_active:?}"
+        );
+        assert_eq!(m_active.source_collection_copies(), 0, "{m_active:?}");
+        assert_eq!(m_active.linear_helper_scans, 0, "{m_active:?}");
+        assert_eq!(m_active.tab_status_scans, local_n, "{m_active:?}");
+    }
+
+    assert!(
+        all_hosts_paint_visits[2] <= all_hosts_paint_visits[1] * 12,
+        "All Hosts paint lookup visits scaled super-linearly: {all_hosts_paint_visits:?}"
+    );
+    assert!(
+        all_hosts_sync_visits[2] <= all_hosts_sync_visits[1] * 12,
+        "All Hosts sync lookup visits scaled super-linearly: {all_hosts_sync_visits:?}"
+    );
+}
+
+/// Covers Active and Projects shared-index parity:
+/// 1. Local Projects host-only Files tab resolves its parent project name through `SidebarProjectionIndex`
+///    with zero linear scans, and both clicking the row and `SelectTab1` activate the Files tab.
+/// 2. Older peer (`overview.sidebar == None`) preserves project grouping, pins, linked missions,
+///    and All Hosts shortcut ordering (default and pinned-section).
+/// 3. Single-host remote Active and Projects views on the older peer build one projection/index per paint,
+///    and both clicking the split row and dispatching `SelectTab1` preserve focused pane 2 (`old-s2`)
+///    after `focus_pane`.
+#[test]
+fn active_and_projects_shared_indexing_preserves_files_only_older_peer_pins_and_split_focus_parity()
+{
+    use crate::surfaces::sidebar::projection_metrics::measure;
+    use runner_core::companion::SplitDirection;
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let legacy_peer = make_computer(
+        "old-peer",
+        "Legacy Peer",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.40:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, legacy_peer]);
+
+    // Build an older-peer overview with `sidebar: None`, 1 project, 1 pinned idle split tab,
+    // 1 linked mission, and 1 unpinned chat tab.
+    let mut ov = empty_overview();
+    ov.sidebar = None;
+    ov.projects.push(runner_core::companion::Project {
+        id: "p-old".into(),
+        name: "LegacyRepo".into(),
+    });
+    ov.sessions.insert(
+        "old-s1".into(),
+        make_remote_session("Old Pane 1", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "old-s2".into(),
+        make_remote_session("Old Pane 2", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "old-other".into(),
+        make_remote_session("Old Other", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "old-m-slot".into(),
+        make_remote_session("Old Slot", SessionKind::Chat, Status::Working, None),
+    );
+    ov.tabs.push(Tab {
+        id: "old-split".into(),
+        name: "Legacy Split".into(),
+        project: Some("p-old".into()),
+        pinned: true,
+        panes: Pane::Split {
+            split: SplitDirection::Row,
+            sizes: [0.5, 0.5],
+            a: Box::new(Pane::Leaf {
+                session: Some("old-s1".into()),
+            }),
+            b: Box::new(Pane::Leaf {
+                session: Some("old-s2".into()),
+            }),
+        },
+        shells: Vec::new(),
+        has_local_files: false,
+    });
+    ov.tabs.push(make_remote_tab(
+        "old-tab-2",
+        "Legacy Chat 2",
+        "old-other",
+        Some("p-old"),
+        false,
+    ));
+    ov.missions.push(make_remote_mission(
+        "old-mission",
+        "Legacy Mission",
+        "old-m-slot",
+        Some("p-old"),
+        Some("old-s1"),
+        false,
+    ));
+    fake.set_per_computer_overview("old-peer", ov.clone());
+
+    let (files_tab_id, local_chat_tab_id) = store.update(&mut cx, |store, cx| {
+        let proj = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "HostFilesProject".into(),
+            Some(temp.path().to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let conn = store.test_core.db.get().unwrap();
+        let proj_node_id = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+            .unwrap()
+            .id;
+        let files_layout = PaneLayout::single_app(runner_core::pane_layout::PaneApp::Files(
+            runner_core::pane_layout::FilesPaneState {
+                root: temp.path().to_path_buf(),
+                tree_filter: None,
+                navigator: runner_core::pane_layout::FilesPaneNavigator::Files,
+            },
+        ));
+        let files_tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node_id),
+            "",
+            0,
+            &files_layout.serialize().unwrap(),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO roles (id, handle, display_name, runtime, command, created_at, updated_at)
+             VALUES ('r-local', 'r-local', 'Local', 'claude', 'claude', '2026-10-06T00:00:00Z', '2026-10-06T00:00:00Z');
+             INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command, title)
+             VALUES ('loc-c1', 'r-local', NULL, NULL, 'running', 'claude', 'claude', 'Local Chat');",
+        )
+        .unwrap();
+        let chat_layout = PaneLayout::single(Some("loc-c1"), &[]);
+        let chat_tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node_id),
+            "Local Chat",
+            1,
+            &chat_layout.serialize().unwrap(),
+        )
+        .unwrap();
+        store.refresh_sessions(cx);
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.projects = runner_daemon::repo::project::list(&conn).unwrap();
+        cx.notify();
+        store.update_settings(
+            |settings| {
+                settings.sidebar.current = SidebarSelection::View(PresetKind::Projects);
+                settings.sidebar_projects_open = true;
+                settings.sidebar_chats_open = true;
+                settings.sidebar_collapsed_projects.clear();
+                settings.sidebar_collapsed_active_groups.clear();
+                settings.sidebar_collapsed_hosts.clear();
+                true
+            },
+            false,
+            cx,
+        );
+        (files_tab.id, chat_tab.id)
+    });
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections
+            .insert("old-peer".into(), Connection::Connected);
+        c.overviews.insert("old-peer".into(), ov);
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "shared-index-parity");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "old-peer"]);
+
+    // 1. Local Projects with host-only Files tab: 0 linear scans, 1 projection build, #1 == Files tab.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+            root.set_sidebar_collapsed(false, false, cx);
+            assert!(root.tabs.activate(&local_chat_tab_id));
+            root.route = AppRoute::Chat;
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let (_, m_files) = measure(|| {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    });
+    assert_eq!(m_files.workspace_projection_builds, 1, "{m_files:?}");
+    assert_eq!(m_files.index_builds, 1, "{m_files:?}");
+    assert_eq!(m_files.tab_status_scans, 2, "{m_files:?}");
+    // Measure Sidebar directly (outside NativeRoot borrow, matching real GPUI render order)
+    // so NativeRoot's active chat pane header lookup is isolated from Sidebar.
+    let sidebar_handle = window
+        .read_with(&visual, |root, _| root.sidebar.clone())
+        .unwrap();
+    let (_, m_sidebar_files) = visual.update(|window, cx| {
+        measure(|| {
+            sidebar_handle.update(cx, |sidebar, cx| {
+                let _ = sidebar.render_sidebar_contents(window, cx);
+            });
+        })
+    });
+    assert_eq!(
+        m_sidebar_files.linear_helper_scans, 0,
+        "host-only Files tab must resolve project name via SidebarProjectionIndex: {m_sidebar_files:?}"
+    );
+    assert_eq!(m_sidebar_files.workspace_projection_builds, 1);
+    assert_eq!(m_sidebar_files.index_builds, 1);
+    assert_eq!(m_sidebar_files.tab_status_scans, 2);
+    // Real click on the host-only Files row activates `files_tab_id`.
+    let files_row_bounds = bounds_of(&mut visual, "SIDEBAR_ITEM_TITLE:HostFilesProject")
+        .expect("host-only Files row rendered with project name");
+    visual.simulate_click(files_row_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(
+                root.tabs.active_tab_id(),
+                Some(files_tab_id.as_str()),
+                "clicking host-only Files row in Projects must activate files_tab_id"
+            );
+        })
+        .unwrap();
+
+    // Switch back to local chat, then dispatch SelectTab1 -> must match click destination.
+    window
+        .update(&mut visual, |root, window, cx| {
+            let rows = root.sidebar.read(cx).test_numbered_shortcut_rows();
+            assert_eq!(
+                rows[0].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::Tab {
+                    tab_id: files_tab_id.clone(),
+                    session_id: String::new(),
+                }
+            );
+            assert!(root.tabs.activate(&local_chat_tab_id));
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    visual.dispatch_action(crate::SelectTab1);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.tabs.active_tab_id(), Some(files_tab_id.as_str()));
+        })
+        .unwrap();
+
+    // 2. Older peer (`overview.sidebar == None`) in All Hosts: single projection build, host-only
+    // Files tab excluded from All Hosts, and older-peer linked/pinned order preserved.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    let (_, m_old_ah) = measure(|| {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    });
+    assert_eq!(m_old_ah.all_hosts_projection_builds, 1, "{m_old_ah:?}");
+    assert_eq!(m_old_ah.index_builds, 1, "{m_old_ah:?}");
+    window
+        .read_with(&visual, |root, cx| {
+            let rows = root.sidebar.read(cx).test_numbered_shortcut_rows();
+            let keys: Vec<&str> = rows.iter().map(|r| r.node_id.as_str()).collect();
+            let expected_local = format!("local:{local_chat_tab_id}");
+            assert_eq!(
+                keys,
+                vec![
+                    expected_local.as_str(),
+                    "remote:old-peer:old-split",
+                    "remote:old-peer:old-mission",
+                    "remote:old-peer:old-tab-2",
+                ],
+                "All Hosts keeps host-only Files tab out of All Hosts and preserves older-peer linked order: {keys:?}"
+            );
+        })
+        .unwrap();
+    // With Pinned section enabled in All Hosts, older-peer pinned split + linked mission move above local.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                if let Some(v) = settings.sidebar.view_mut(PresetKind::AllHosts) {
+                    v.pinned_section = true;
+                }
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            let rows = root.sidebar.read(cx).test_numbered_shortcut_rows();
+            let keys: Vec<&str> = rows.iter().map(|r| r.node_id.as_str()).collect();
+            let expected_local = format!("local:{local_chat_tab_id}");
+            assert_eq!(
+                keys,
+                vec![
+                    "remote:old-peer:old-split",
+                    "remote:old-peer:old-mission",
+                    expected_local.as_str(),
+                    "remote:old-peer:old-tab-2",
+                ],
+                "All Hosts pinned section lifts older-peer pinned split + linked mission to #1/#2: {keys:?}"
+            );
+        })
+        .unwrap();
+
+    // 3. Switch to single-host remote Active view on the older peer, focus pane 2 (`old-s2`)
+    // via `focus_pane`, and verify real click and `SelectTab1` both target `old-split` + `old-s2`.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_remote_tab_from_all_hosts(
+                "old-peer",
+                "old-split".into(),
+                "old-s1".into(),
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.all_hosts_mode = false;
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Active), window, cx);
+            let pane2 = root
+                .remote_client
+                .tab_layout("old-split")
+                .expect("old-split layout")
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.as_deref() == Some("old-s2"))
+                .expect("pane 2")
+                .id
+                .clone();
+            root.focus_pane(&pane2, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let (_, m_old_active) = measure(|| {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    });
+    assert_eq!(m_old_active.active_projection_builds, 1, "{m_old_active:?}");
+    assert_eq!(m_old_active.index_builds, 1, "{m_old_active:?}");
+    assert_eq!(m_old_active.linear_helper_scans, 0, "{m_old_active:?}");
+
+    window
+        .update(&mut visual, |root, _, cx| {
+            let rs = root.remote_client.sidebar().expect("remote sidebar");
+            let rows = rs.read(cx).test_numbered_shortcut_rows();
+            assert_eq!(
+                rows[0].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::Tab {
+                    tab_id: "old-split".into(),
+                    session_id: "old-s2".into(),
+                },
+                "single-host remote Active shortcut #1 must preserve focused pane 2 after focus_pane"
+            );
+            assert_eq!(
+                rows[1].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::Mission {
+                    mission_id: "old-mission".into(),
+                    project_id: Some("p-old".into()),
+                }
+            );
+            // Switch away to old-tab-2 before testing real click vs SelectTab1.
+            root.select_remote_item(RemoteItem::Tab("old-tab-2".into()), cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let active_split_bounds =
+        bounds_of(&mut visual, "ACTIVE_TITLE old-split").expect("Active split row rendered");
+    visual.simulate_click(active_split_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "old-split"
+            ));
+            assert_eq!(
+                root.remote_client
+                    .tab_layout("old-split")
+                    .and_then(|l| l.focused_session_id()),
+                Some("old-s2"),
+                "clicking split row in single-host remote Active must preserve focused pane old-s2"
+            );
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_remote_item(RemoteItem::Tab("old-tab-2".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab1);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "old-split"
+            ));
+            assert_eq!(
+                root.remote_client
+                    .tab_layout("old-split")
+                    .and_then(|l| l.focused_session_id()),
+                Some("old-s2"),
+                "SelectTab1 on single-host remote Active must activate focused pane old-s2"
+            );
+        })
+        .unwrap();
+
+    // 4. Switch to single-host remote Projects view on the older peer (`overview.sidebar == None`):
+    // verify single projection/index build, pinned split + linked mission + project chat order,
+    // and real click vs SelectTab1 parity preserving focused pane `old-s2`.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    let (_, m_old_projects) = measure(|| {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    });
+    assert_eq!(
+        m_old_projects.workspace_projection_builds, 1,
+        "{m_old_projects:?}"
+    );
+    assert_eq!(m_old_projects.index_builds, 1, "{m_old_projects:?}");
+    assert_eq!(m_old_projects.linear_helper_scans, 0, "{m_old_projects:?}");
+    window
+        .update(&mut visual, |root, _, cx| {
+            let rs = root.remote_client.sidebar().expect("remote sidebar");
+            let rows = rs.read(cx).test_numbered_shortcut_rows();
+            let ids: Vec<&str> = rows.iter().map(|r| r.node_id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["old-split", "old-mission", "old-tab-2"],
+                "older peer remote Projects must preserve pinned split, linked mission, and project chat"
+            );
+            assert_eq!(
+                rows[0].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::Tab {
+                    tab_id: "old-split".into(),
+                    session_id: "old-s2".into(),
+                }
+            );
+            root.select_remote_item(RemoteItem::Tab("old-tab-2".into()), cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let proj_split_bounds = bounds_of(&mut visual, "SIDEBAR_ITEM_TITLE:Legacy Split")
+        .expect("remote Projects split row rendered");
+    visual.simulate_click(proj_split_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "old-split"
+            ));
+            assert_eq!(
+                root.remote_client
+                    .tab_layout("old-split")
+                    .and_then(|l| l.focused_session_id()),
+                Some("old-s2"),
+                "clicking split row in single-host remote Projects must preserve focused pane old-s2"
+            );
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_remote_item(RemoteItem::Tab("old-tab-2".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab1);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "old-split"
+            ));
+            assert_eq!(
+                root.remote_client
+                    .tab_layout("old-split")
+                    .and_then(|l| l.focused_session_id()),
+                Some("old-s2"),
+                "SelectTab1 in single-host remote Projects must preserve focused pane old-s2"
+            );
+        })
+        .unwrap();
+}
+
 /// Regression for QA R1 finding on All Hosts remote mission Feed:
 /// Opening a remote (or local) mission from All Hosts must transfer focus from the unmounted
 /// chat pane onto the mounted `MissionWorkspace` (`focus_active_mission_terminal` / `root_focus`)

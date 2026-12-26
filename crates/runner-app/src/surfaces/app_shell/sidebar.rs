@@ -456,9 +456,10 @@ impl NativeRoot {
         let team_kind = TeamSidebarKind::from_selection(selection).filter(|_| {
             !self.remote_client.is_active() || self.front_page_client(cx).supports(&["catalog"])
         });
-        // Expanded All Hosts derives shortcut indexes from the single projection it paints;
-        // team views do not mount Sidebar so keep their shortcut rows synced here.
-        if !self.all_hosts_mode || team_kind.is_some() {
+        // Expanded All Hosts, Active, and Projects derive shortcut indexes from
+        // the single projection they paint; team views do not mount Sidebar so
+        // keep their shortcut rows synced here.
+        if team_kind.is_some() {
             self.sync_sidebar_shortcut_rows(cx);
         }
         let update = crate::surfaces::update_ui::visible_update_state(global_updater(cx).read(cx));

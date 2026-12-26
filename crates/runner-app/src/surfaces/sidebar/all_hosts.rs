@@ -8,22 +8,21 @@ use gpui::{
 };
 use runner_app::ui::agent_status::StatusRollup;
 use runner_app::ui::{IconButton, IconButtonSize};
-use runner_core::companion::{MissionState, Overview, SidebarNodeKind, Status};
-use runner_core::protocol::model::Runtime;
-use runner_core::protocol::project::ProjectRow;
-use runner_core::protocol::status::{AgentStatus, Lifecycle};
+use runner_core::companion::{Overview, SidebarNodeKind};
 use runner_core::remote::Computer;
 
 use super::elements::{
-    sidebar_row_label, sidebar_row_shell, sidebar_row_trailing_slot, tab_shortcut_pill,
+    resolve_tab_activation_session, sidebar_row_label, sidebar_row_shell,
+    sidebar_row_trailing_slot, tab_shortcut_pill,
 };
 use super::location::{
     resolve_row_location_with_resolver, LocationMode, PaneLocationInput, RowLocation,
 };
+use super::projection_index::{for_each_remote_leaf_node, ProjectIndex};
 use super::rows_render::GroupHead;
 use super::*;
 use crate::app_settings::{PresetKind, SidebarView};
-use crate::surfaces::front_page::model::{reconcile_tab, MissionFields};
+use crate::surfaces::front_page::model::reconcile_tab;
 use crate::surfaces::remote_client::computer_glyph;
 use crate::surfaces::remote_client::model::{agent_status, ClientState, Connection, LinkQuality};
 use crate::surfaces::remote_client::RemoteItem;
@@ -180,18 +179,10 @@ impl AllHostsRow {
                     members,
                     ..
                 },
-            ) => {
-                let mut session_id = super::elements::sidebar_tab_target(layout, members)
-                    .map(|target| target.session_id.clone())
-                    .unwrap_or_default();
-                if let Some(target) = self.rollup.target() {
-                    session_id = target.to_owned();
-                }
-                SidebarActivationTarget::Tab {
-                    tab_id: node.id.clone(),
-                    session_id,
-                }
-            }
+            ) => SidebarActivationTarget::Tab {
+                tab_id: node.id.clone(),
+                session_id: resolve_tab_activation_session(layout, members, Some(&self.rollup)),
+            },
             (AllHostsKey::Local, SidebarRow::Mission { summary, .. }) => {
                 SidebarActivationTarget::Mission {
                     mission_id: summary.mission.id.clone(),
@@ -206,19 +197,11 @@ impl AllHostsRow {
                     members,
                     ..
                 },
-            ) => {
-                let mut session_id = super::elements::sidebar_tab_target(layout, members)
-                    .map(|target| target.session_id.clone())
-                    .unwrap_or_default();
-                if let Some(target) = self.rollup.target() {
-                    session_id = target.to_owned();
-                }
-                SidebarActivationTarget::RemoteTab {
-                    computer_id: computer_id.clone(),
-                    tab_id: node.id.clone(),
-                    session_id,
-                }
-            }
+            ) => SidebarActivationTarget::RemoteTab {
+                computer_id: computer_id.clone(),
+                tab_id: node.id.clone(),
+                session_id: resolve_tab_activation_session(layout, members, Some(&self.rollup)),
+            },
             (AllHostsKey::Remote(computer_id), SidebarRow::Mission { summary, .. }) => {
                 SidebarActivationTarget::RemoteMission {
                     computer_id: computer_id.clone(),
@@ -385,73 +368,14 @@ fn partition_host_candidates(
     candidates: Vec<(bool, AllHostsRow)>,
     pinned_section: bool,
 ) -> (Vec<AllHostsGroupItem>, Vec<AllHostsGroupItem>) {
-    let groups = super::link::LinkGroups::of_rows(candidates.iter().map(|(_, row)| &row.source));
-    let mut pinned_ids = HashSet::new();
-    if pinned_section {
-        for (_, row) in &candidates {
-            if row.source.node().pinned_position.is_some() {
-                let id = row.source.node().id.as_str();
-                let head = groups.head(id).unwrap_or(id);
-                pinned_ids.insert(head.to_owned());
-            }
-        }
-        let pinned_heads: Vec<String> = pinned_ids.iter().cloned().collect();
-        for head in pinned_heads {
-            for mission_id in groups.missions(&head) {
-                pinned_ids.insert(mission_id.clone());
-            }
-        }
-    }
-    let mut shown: HashSet<String> = candidates
-        .iter()
-        .filter(|(matched, row)| *matched && !pinned_ids.contains(&row.source.node().id))
-        .map(|(_, row)| row.source.node().id.clone())
-        .collect();
-    let heads: Vec<String> = shown
-        .iter()
-        .filter_map(|id| groups.head(id).map(str::to_owned))
-        .filter(|head| !pinned_ids.contains(head))
-        .collect();
-    shown.extend(heads);
-    for (_, row) in &candidates {
-        let id = &row.source.node().id;
-        if !pinned_ids.contains(id) && groups.head(id).is_some_and(|head| shown.contains(head)) {
-            shown.insert(id.clone());
-        }
-    }
-    let mut pinned_rows = Vec::new();
-    let mut section_rows = Vec::new();
-    for (_, row) in candidates {
-        let id = &row.source.node().id;
-        if pinned_ids.contains(id) {
-            pinned_rows.push(row);
-        } else if shown.contains(id) {
-            section_rows.push(row);
-        }
-    }
-    pinned_rows.sort_by_cached_key(|row| {
-        let node = row.source.node();
-        (
-            node.pinned_position.unwrap_or(i64::MAX),
-            node.position,
-            node.id.clone(),
-        )
-    });
+    let (pinned_rows, mut section_rows) = super::link::partition_linked_candidates(
+        candidates,
+        pinned_section,
+        |_| false,
+        |row| &row.source,
+    );
     sort_all_hosts_rows(&mut section_rows);
     (group_host_rows(pinned_rows), group_host_rows(section_rows))
-}
-
-fn session_status_for_local(session: &SessionDisplay, status: Option<&AgentStatus>) -> AgentStatus {
-    let mut status = status.cloned().unwrap_or(AgentStatus {
-        lifecycle: Lifecycle::Running,
-        ..Default::default()
-    });
-    match session.status {
-        SessionStatus::Running => {}
-        SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
-        SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
-    }
-    status
 }
 
 #[derive(Clone, Default)]
@@ -699,14 +623,14 @@ impl Sidebar {
         cx: &App,
     ) -> Vec<(bool, AllHostsRow)> {
         let store = self.app_store.read(cx);
-        let all_rows = self.resolved_sidebar_rows_for_tabs(tabs, cx);
+        let all_rows = self.resolved_sidebar_rows_for_tabs_inner(tabs, false, cx);
         let mission_members: HashSet<&str> = store
             .missions
             .iter()
             .flat_map(|summary| summary.session_statuses.iter().map(|(id, _)| id.as_str()))
             .collect();
         let mut candidates = Vec::new();
-        for source in all_rows {
+        for mut source in all_rows {
             let (
                 rollup,
                 live,
@@ -716,8 +640,13 @@ impl Sidebar {
                 is_mission,
                 location,
                 project_id,
-            ) = match &source {
-                SidebarRow::Tab { node, members, .. } => {
+            ) = match &mut source {
+                SidebarRow::Tab {
+                    node,
+                    members,
+                    attention,
+                    ..
+                } => {
                     let filtered: Vec<&SessionDisplay> = members
                         .iter()
                         .filter(|s| {
@@ -728,50 +657,21 @@ impl Sidebar {
                     if filtered.is_empty() {
                         continue;
                     }
-                    let mandatory = self.tab_has_mandatory_attention(filtered.iter().copied(), cx);
-                    #[cfg(test)]
-                    super::projection_index::metrics::record_tab_status_scan();
-                    let is_shell = |s: &SessionDisplay| {
-                        Runtime::parse(&s.identity.runtime).is_some_and(Runtime::is_shell)
-                    };
-                    let all_shells = filtered.iter().all(|s| is_shell(s));
-                    let entries = filtered
-                        .iter()
-                        .filter_map(|session| {
-                            let mut status = session_status_for_local(
-                                session,
-                                store.session_statuses.get(&session.session_id),
-                            );
-                            let archiving = self.archiving_sessions.contains(&session.session_id);
-                            if is_shell(session) {
-                                if !archiving
-                                    && !super::rows::status_has_mandatory_attention(
-                                        session, &status,
-                                    )
-                                {
-                                    return None;
-                                }
-                                status = super::rows::shell_rollup_status(status);
-                            }
-                            if archiving {
-                                super::rows::mark_archiving_status(&mut status);
-                            }
-                            Some((session.session_id.clone(), status))
-                        })
-                        .collect();
-                    let archiving = filtered
-                        .iter()
-                        .any(|s| self.archiving_sessions.contains(&s.session_id));
-                    let live = filtered.iter().any(|s| s.status == SessionStatus::Running);
+                    let summary = super::rows::summarize_tab_members(
+                        filtered,
+                        &self.archiving_sessions,
+                        |session| store.session_statuses.get(&session.session_id).cloned(),
+                    );
+                    *attention = summary.attention();
                     let location =
                         self.tab_location_with_live_title_in(node, members, &live_title, index, cx);
                     let project_id = index.node_project_id(node).map(str::to_owned);
                     (
-                        StatusRollup { entries },
-                        live,
-                        archiving,
-                        mandatory,
-                        all_shells,
+                        summary.rollup,
+                        summary.live,
+                        summary.archiving,
+                        summary.mandatory,
+                        summary.all_shells,
                         false,
                         location,
                         project_id,
@@ -849,24 +749,17 @@ impl Sidebar {
         let active_layouts = active_remote.map(|r| &r.layouts);
         let project_paths = active_remote.map(|r| &r.project_paths);
 
-        let layouts: HashMap<String, PaneLayout> = overview
-            .tabs
-            .iter()
-            .map(|tab| {
-                let layout = active_layouts
-                    .and_then(|l| l.get(&tab.id).cloned())
-                    .unwrap_or_else(|| reconcile_tab(tab, None, None));
-                (tab.id.clone(), layout)
-            })
-            .collect();
-
-        let pinned_sessions: HashSet<String> = overview
-            .tabs
-            .iter()
-            .filter(|tab| tab.pinned)
-            .filter_map(|tab| layouts.get(&tab.id))
-            .flat_map(|layout| layout.session_ids())
-            .collect();
+        let mut layouts: HashMap<String, PaneLayout> = HashMap::with_capacity(overview.tabs.len());
+        let mut pinned_sessions: HashSet<String> = HashSet::new();
+        for tab in &overview.tabs {
+            let layout = active_layouts
+                .and_then(|l| l.get(&tab.id).cloned())
+                .unwrap_or_else(|| reconcile_tab(tab, None, None));
+            if tab.pinned {
+                pinned_sessions.extend(layout.session_ids());
+            }
+            layouts.insert(tab.id.clone(), layout);
+        }
 
         let sessions: HashMap<String, SessionDisplay> = overview
             .sessions
@@ -879,69 +772,27 @@ impl Sidebar {
             })
             .collect();
 
-        let projects_by_id: HashMap<&str, ProjectRow> = overview
-            .projects
-            .iter()
-            .map(|project| {
-                let cwd = project_paths
-                    .and_then(|paths| paths.get(&project.id))
-                    .cloned()
-                    .flatten();
-                (
-                    project.id.as_str(),
-                    ProjectRow {
-                        id: project.id.clone(),
-                        name: project.name.clone(),
-                        cwd,
-                        position: 0,
-                        created_at: String::new(),
-                    },
-                )
-            })
-            .collect();
+        let remote_projects = ProjectIndex::from_remote_overview(overview, project_paths);
 
-        #[cfg(test)]
-        if overview.sidebar.is_some() {
-            super::projection_index::metrics::record_remote_sidebar_nodes_copy();
+        let mut missions_by_id: HashMap<&str, &runner_core::companion::Mission> =
+            HashMap::with_capacity(overview.missions.len());
+        let mut mission_members: HashSet<&str> = HashSet::new();
+        for mission in &overview.missions {
+            missions_by_id.insert(mission.id.as_str(), mission);
+            for member in &mission.members {
+                mission_members.insert(member.session.as_str());
+            }
         }
-        let raw_nodes = crate::surfaces::remote_client::sidebar_nodes(overview);
-        #[cfg(test)]
-        super::projection_index::metrics::record_lookup_visits(raw_nodes.len());
-        let project_nodes: HashMap<&str, &str> = raw_nodes
-            .iter()
-            .filter(|node| node.kind.effective() == SidebarNodeKind::Project)
-            .map(|node| (node.id.as_str(), node.id.as_str()))
-            .collect();
-
-        let missions_by_id: HashMap<&str, &runner_core::companion::Mission> = overview
-            .missions
-            .iter()
-            .map(|m| (m.id.as_str(), m))
-            .collect();
-        let mission_members: HashSet<&str> = overview
-            .missions
-            .iter()
-            .flat_map(|m| m.members.iter().map(|member| member.session.as_str()))
-            .collect();
 
         let host_key = AllHostsKey::Remote(computer.id.clone());
         let mut candidates = Vec::new();
 
-        for raw_node in &raw_nodes {
-            let kind = raw_node.kind.effective();
-            if kind == SidebarNodeKind::Project {
-                continue;
-            }
-            let node = NodeRow::from(raw_node.clone());
-            let parent_project_id = node
-                .parent_id
-                .as_deref()
-                .and_then(|pid| project_nodes.get(pid).copied());
-
-            match kind {
-                SidebarNodeKind::Tab => {
+        for_each_remote_leaf_node(overview, |node| {
+            let parent_project_id = remote_projects.parent_project_id(node.parent_id.as_deref());
+            match node.node_type {
+                NodeType::Tab => {
                     let Some(layout) = layouts.get(&node.id).cloned() else {
-                        continue;
+                        return;
                     };
                     let members: Vec<SessionDisplay> = layout
                         .session_ids()
@@ -953,76 +804,31 @@ impl Sidebar {
                         })
                         .collect();
                     if members.is_empty() {
-                        continue;
+                        return;
                     }
-                    let is_shell = |s: &SessionDisplay| {
-                        Runtime::parse(&s.identity.runtime).is_some_and(Runtime::is_shell)
-                    };
-                    let all_shells = members.iter().all(is_shell);
-                    #[cfg(test)]
-                    super::projection_index::metrics::record_tab_status_scan();
-                    let mut mandatory = false;
-                    let entries: Vec<(String, AgentStatus)> = members
-                        .iter()
-                        .filter_map(|member| {
-                            let mut status = overview
+                    let summary = super::rows::summarize_tab_members(
+                        members.iter(),
+                        archiving_sessions,
+                        |member| {
+                            overview
                                 .sessions
                                 .get(&member.session_id)
                                 .map(|s| agent_status(&s.status))
-                                .unwrap_or(AgentStatus {
-                                    lifecycle: Lifecycle::Running,
-                                    ..Default::default()
-                                });
-                            match member.status {
-                                SessionStatus::Running => {}
-                                SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
-                                SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
-                            }
-                            if super::rows::status_has_mandatory_attention(member, &status) {
-                                mandatory = true;
-                            }
-                            let archiving = archiving_sessions.contains(&member.session_id);
-                            if is_shell(member) {
-                                if !archiving
-                                    && !super::rows::status_has_mandatory_attention(member, &status)
-                                {
-                                    return None;
-                                }
-                                status = super::rows::shell_rollup_status(status);
-                            }
-                            if archiving {
-                                super::rows::mark_archiving_status(&mut status);
-                            }
-                            Some((member.session_id.clone(), status))
-                        })
-                        .collect();
-                    let rollup = StatusRollup { entries };
-                    let archiving = members
-                        .iter()
-                        .any(|m| archiving_sessions.contains(&m.session_id));
-                    let live = members.iter().any(|m| m.status == SessionStatus::Running);
-                    let attention =
-                        super::rows::status_attention(rollup.priority_value()).max(if archiving {
-                            AttentionState::Working
-                        } else {
-                            AttentionState::None
-                        });
-                    let interrupted = attention == AttentionState::Interrupted
-                        || rollup
-                            .entries
-                            .iter()
-                            .any(|(_, s)| s.interrupted_since.is_some());
-                    let matched = mandatory
+                        },
+                    );
+                    let attention = summary.attention();
+                    let interrupted = summary.interrupted(attention);
+                    let matched = summary.mandatory
                         || super::logic::row_matches_status(
-                            live,
+                            summary.live,
                             attention,
                             interrupted,
-                            archiving,
+                            summary.archiving,
                             view.statuses,
                         );
                     let fallback_project = members.iter().find_map(|m| m.project_id.as_deref());
                     let project_id = parent_project_id.or(fallback_project);
-                    let project = project_id.and_then(|id| projects_by_id.get(id));
+                    let project = project_id.and_then(|id| remote_projects.project_row(id));
                     let pane_labels: Vec<String> = members
                         .iter()
                         .map(|m| {
@@ -1064,6 +870,7 @@ impl Sidebar {
                         layout,
                         members,
                         attention,
+                        rollup: StatusRollup::default(),
                     };
                     candidates.push((
                         matched,
@@ -1072,73 +879,19 @@ impl Sidebar {
                             host_name: computer.name.clone(),
                             row_key,
                             source,
-                            rollup,
+                            rollup: summary.rollup,
                             location,
-                            is_shell_tab: all_shells,
+                            is_shell_tab: summary.all_shells,
                             is_mission: false,
                             project_id,
                         },
                     ));
                 }
-                SidebarNodeKind::Mission => {
+                NodeType::Mission => {
                     let Some(mission) = missions_by_id.get(node.id.as_str()).copied() else {
-                        continue;
+                        return;
                     };
-                    let mut statuses: Vec<(String, AgentStatus)> = mission
-                        .members
-                        .iter()
-                        .filter_map(|member| {
-                            overview
-                                .sessions
-                                .get(&member.session)
-                                .filter(|s| s.kind != runner_core::companion::SessionKind::Shell)
-                                .map(|s| (member.session.clone(), agent_status(&s.status)))
-                        })
-                        .collect();
-                    let any_live = mission.members.iter().any(|member| {
-                        overview.sessions.get(&member.session).is_some_and(|s| {
-                            !matches!(s.status.status.effective(), Status::Stopped | Status::Error)
-                        })
-                    });
-                    if mission.state == MissionState::Running && !any_live {
-                        for (_, status) in &mut statuses {
-                            status.unread_since = None;
-                        }
-                    }
-                    if !mission.asks.is_empty() {
-                        statuses.push((
-                            String::new(),
-                            agent_status(&runner_core::companion::SessionStatus {
-                                startup_error: None,
-                                status: Status::NeedsYou,
-                                reason: Some(runner_core::companion::NeedsYouReason::Answer),
-                                unread: false,
-                                error_acknowledged: false,
-                                interrupted_since: None,
-                            }),
-                        ));
-                    }
-                    let summary = MissionSummary {
-                        mission: MissionFields {
-                            id: mission.id.clone(),
-                            title: mission.title.clone(),
-                            running: mission.state == MissionState::Running,
-                            project_id: mission.project.clone(),
-                            cwd: mission.cwd.clone(),
-                            archived_at: None,
-                            linked_chat: mission.linked_chat.clone().map(|chat| {
-                                runner_core::protocol::LinkedChat {
-                                    session_id: chat.session_id,
-                                    title: chat.title,
-                                    archived: chat.archived,
-                                    reports: chat.reports,
-                                }
-                            }),
-                        },
-                        any_session_live: any_live,
-                        session_statuses: statuses,
-                        phase: mission.phase.as_ref().and_then(|phase| phase.protocol()),
-                    };
+                    let summary = super::model::remote_mission_summary(mission, &overview.sessions);
                     let archiving = archiving_missions.contains(&mission.id);
                     let rollup =
                         super::rows::mission_status_rollup_with_archiving(&summary, archiving);
@@ -1159,7 +912,7 @@ impl Sidebar {
                         view.statuses,
                     );
                     let project_id = parent_project_id.or(summary.mission.project_id.as_deref());
-                    let project = project_id.and_then(|id| projects_by_id.get(id));
+                    let project = project_id.and_then(|id| remote_projects.project_row(id));
                     let checkout = clients
                         .remote_mission_checkout(
                             &computer.id,
@@ -1201,9 +954,9 @@ impl Sidebar {
                         },
                     ));
                 }
-                _ => {}
+                NodeType::Project => {}
             }
-        }
+        });
         candidates
     }
 
@@ -1213,11 +966,7 @@ impl Sidebar {
         cx: &App,
     ) {
         let numbered_shortcut_rows = Self::numbered_all_hosts_rows(projection, self.settings(cx));
-        self.tab_index_by_node = numbered_shortcut_rows
-            .iter()
-            .map(|row| (row.node_id.clone(), row.index))
-            .collect();
-        self.numbered_shortcut_rows = numbered_shortcut_rows;
+        self.set_numbered_shortcut_rows(numbered_shortcut_rows);
     }
 
     fn numbered_all_hosts_rows(

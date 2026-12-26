@@ -227,6 +227,7 @@ impl Sidebar {
                 ),
                 None => self.resolved_workspace_projection_with_index(&session_view, &index, cx),
             };
+            self.apply_workspace_shortcut_rows(&projection, &index, Some(9), cx);
             self.drop_hint = if self.dragged_id.is_some() && self.drop_target.is_some() {
                 let groups = super::link::LinkGroups::of(&projection.all_rows);
                 self.drop_hint_with_index(&projection.all_rows, &groups, &index, cx)
@@ -578,6 +579,7 @@ impl Sidebar {
                 ),
                 None => self.resolved_active_projection_with_index(&session_view, &index, cx),
             };
+            self.apply_active_shortcut_rows(&projection, &index, Some(9), cx);
             self.ensure_role_action_focus(
                 projection
                     .roles
@@ -728,11 +730,13 @@ impl Sidebar {
                 layout,
                 members,
                 attention,
+                rollup,
             } => self.render_tab_row(
                 node,
                 layout,
                 members,
                 attention,
+                rollup,
                 shortcut_index,
                 drop_kind,
                 parent_id,

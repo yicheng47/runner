@@ -34,7 +34,7 @@ impl Sidebar {
                 saved.apply_to(self.remote_settings.as_mut().unwrap());
                 self.remote_sidebar_seed_pending = false;
             }
-            if self.remote_sidebar_seed_pending && self.remote_overview(cx).is_some() {
+            if self.remote_sidebar_seed_pending && self.has_remote_overview(cx) {
                 let nodes = self.source_nodes(cx);
                 let collapsed_projects = self
                     .source_projects(cx)
@@ -81,12 +81,12 @@ impl Sidebar {
                 layouts.get(id).and_then(|layout| layout.parent_id.clone())
             }
             Some(crate::surfaces::remote_client::RemoteItem::Mission(id)) => {
-                self.remote_overview(cx).and_then(|overview| {
+                self.remote_overview_ref(cx).and_then(|overview| {
                     overview
                         .missions
-                        .into_iter()
+                        .iter()
                         .find(|mission| &mission.id == id)
-                        .and_then(|mission| mission.project)
+                        .and_then(|mission| mission.project.clone())
                 })
             }
             _ => None,
@@ -265,13 +265,6 @@ impl Sidebar {
             .get(computer)
     }
 
-    pub(super) fn remote_overview(&self, cx: &App) -> Option<runner_core::companion::Overview> {
-        let overview = self.remote_overview_ref(cx)?;
-        #[cfg(test)]
-        super::projection_index::metrics::record_remote_overview_clone();
-        Some(overview.clone())
-    }
-
     pub(crate) fn source_nodes(&self, cx: &App) -> Vec<NodeRow> {
         #[cfg(test)]
         super::projection_index::metrics::record_source_nodes_copy();
@@ -331,6 +324,14 @@ impl Sidebar {
     }
 
     pub(super) fn remote_rows(&self, cx: &App) -> Vec<SidebarRow> {
+        self.remote_rows_inner(true, cx)
+    }
+
+    pub(super) fn remote_rows_inner(
+        &self,
+        compute_tab_attention: bool,
+        cx: &App,
+    ) -> Vec<SidebarRow> {
         #[cfg(test)]
         crate::render_counts::count_render("project:remote", cx);
         let Some(overview) = self.remote_overview_ref(cx) else {
@@ -341,159 +342,61 @@ impl Sidebar {
             .iter()
             .map(|mission| (mission.id.as_str(), mission))
             .collect();
-        let build_row = |node: NodeRow| -> Option<SidebarRow> {
-            match node.node_type {
+        let mut rows = Vec::new();
+        super::projection_index::for_each_remote_leaf_node(overview, |node| {
+            let row = match node.node_type {
                 NodeType::Tab => {
-                    let layout = self.remote_layouts.get(&node.id)?.clone();
+                    let Some(layout) = self.remote_layouts.get(&node.id).cloned() else {
+                        return;
+                    };
                     let members = layout
                         .session_ids()
                         .iter()
                         .filter_map(|id| self.remote_sessions.get(id).cloned())
                         .collect::<Vec<_>>();
                     if members.is_empty() {
-                        return None;
+                        return;
                     }
-                    let rollup = self.tab_status_rollup(&members, cx);
-                    let attention = super::rows::status_attention(rollup.priority_value()).max(
-                        if members
-                            .iter()
-                            .any(|member| self.archiving_sessions.contains(&member.session_id))
-                        {
-                            AttentionState::Working
-                        } else {
-                            AttentionState::None
-                        },
-                    );
-                    Some(SidebarRow::Tab {
+                    let (attention, rollup) = if compute_tab_attention {
+                        let summary = super::rows::summarize_tab_members(
+                            members.iter(),
+                            &self.archiving_sessions,
+                            |member| self.session_status(&member.session_id, cx),
+                        );
+                        (summary.attention(), summary.rollup)
+                    } else {
+                        (
+                            AttentionState::None,
+                            runner_app::ui::agent_status::StatusRollup::default(),
+                        )
+                    };
+                    SidebarRow::Tab {
                         node,
                         layout,
                         members,
                         attention,
-                    })
+                        rollup,
+                    }
                 }
                 NodeType::Mission => {
                     #[cfg(test)]
                     super::projection_index::metrics::record_lookup_visit();
-                    let mission = missions_by_id.get(node.id.as_str()).copied()?;
-                    let mut statuses = mission
-                        .members
-                        .iter()
-                        .filter_map(|member| {
-                            overview
-                                .sessions
-                                .get(&member.session)
-                                .filter(|session| {
-                                    session.kind != runner_core::companion::SessionKind::Shell
-                                })
-                                .map(|session| {
-                                    (
-                                        member.session.clone(),
-                                        crate::surfaces::remote_client::model::agent_status(
-                                            &session.status,
-                                        ),
-                                    )
-                                })
-                        })
-                        .collect::<Vec<_>>();
-                    let live = mission.members.iter().any(|member| {
-                        overview
-                            .sessions
-                            .get(&member.session)
-                            .is_some_and(|session| {
-                                !matches!(
-                                    session.status.status.effective(),
-                                    Status::Stopped | Status::Error
-                                )
-                            })
-                    });
-                    if mission.state == MissionState::Running && !live {
-                        for (_, status) in &mut statuses {
-                            status.unread_since = None;
-                        }
-                    }
-                    if !mission.asks.is_empty() {
-                        statuses.push((
-                            String::new(),
-                            crate::surfaces::remote_client::model::agent_status(
-                                &runner_core::companion::SessionStatus {
-                                    startup_error: None,
-                                    status: Status::NeedsYou,
-                                    reason: Some(runner_core::companion::NeedsYouReason::Answer),
-                                    unread: false,
-                                    error_acknowledged: false,
-                                    interrupted_since: None,
-                                },
-                            ),
-                        ));
-                    }
-                    let summary = MissionSummary {
-                        mission: MissionFields {
-                            id: mission.id.clone(),
-                            title: mission.title.clone(),
-                            running: mission.state == MissionState::Running,
-                            project_id: mission.project.clone(),
-                            cwd: mission.cwd.clone(),
-                            archived_at: None,
-                            linked_chat: mission.linked_chat.clone().map(|chat| {
-                                runner_core::protocol::LinkedChat {
-                                    session_id: chat.session_id,
-                                    title: chat.title,
-                                    archived: chat.archived,
-                                    reports: chat.reports,
-                                }
-                            }),
-                        },
-                        any_session_live: live,
-                        session_statuses: statuses,
-                        phase: mission.phase.as_ref().and_then(|phase| phase.protocol()),
+                    let Some(mission) = missions_by_id.get(node.id.as_str()).copied() else {
+                        return;
                     };
+                    let summary = remote_mission_summary(mission, &overview.sessions);
                     let attention = self.mission_attention(&summary);
-                    Some(SidebarRow::Mission {
+                    SidebarRow::Mission {
                         node,
                         summary,
                         attention,
-                    })
+                    }
                 }
-                NodeType::Project => None,
-            }
-        };
-        if let Some(nodes) = &overview.sidebar {
-            nodes
-                .iter()
-                .filter(|node| {
-                    node.kind.effective() != runner_core::companion::SidebarNodeKind::Project
-                })
-                .filter_map(|node| build_row(NodeRow::from(node.clone())))
-                .collect()
-        } else {
-            let mut rows = Vec::with_capacity(overview.tabs.len() + overview.missions.len());
-            for (position, tab) in overview.tabs.iter().enumerate() {
-                let node = NodeRow::from(runner_core::companion::SidebarNode {
-                    kind: runner_core::companion::SidebarNodeKind::Tab,
-                    id: tab.id.clone(),
-                    parent: tab.project.clone(),
-                    position: position as i64,
-                    pinned_position: tab.pinned.then_some(position as i64),
-                });
-                if let Some(row) = build_row(node) {
-                    rows.push(row);
-                }
-            }
-            for (position, mission) in overview.missions.iter().enumerate() {
-                let position = (overview.tabs.len() + position) as i64;
-                let node = NodeRow::from(runner_core::companion::SidebarNode {
-                    kind: runner_core::companion::SidebarNodeKind::Mission,
-                    id: mission.id.clone(),
-                    parent: mission.project.clone(),
-                    position,
-                    pinned_position: mission.pinned.then_some(position),
-                });
-                if let Some(row) = build_row(node) {
-                    rows.push(row);
-                }
-            }
-            rows
-        }
+                NodeType::Project => return,
+            };
+            rows.push(row);
+        });
+        rows
     }
 
     #[cfg(test)]
@@ -598,5 +501,75 @@ impl Sidebar {
             return matches!(&self.remote_selection, Some(crate::surfaces::remote_client::RemoteItem::Mission(id)) if id == mission);
         }
         self.shell.upgrade().is_some_and(|shell| { let shell = shell.read(cx); if shell.remote_client.is_active() { matches!(shell.remote_client.active_item(), Some(crate::surfaces::remote_client::RemoteItem::Mission(id)) if id == mission) } else { matches!(&shell.route, AppRoute::Mission(id) if id == mission) } })
+    }
+}
+
+pub(super) fn remote_mission_summary(
+    mission: &runner_core::companion::Mission,
+    sessions: &std::collections::BTreeMap<String, runner_core::companion::Session>,
+) -> MissionSummary {
+    let mut statuses = mission
+        .members
+        .iter()
+        .filter_map(|member| {
+            sessions
+                .get(&member.session)
+                .filter(|session| session.kind != runner_core::companion::SessionKind::Shell)
+                .map(|session| {
+                    (
+                        member.session.clone(),
+                        crate::surfaces::remote_client::model::agent_status(&session.status),
+                    )
+                })
+        })
+        .collect::<Vec<_>>();
+    let any_live = mission.members.iter().any(|member| {
+        sessions.get(&member.session).is_some_and(|session| {
+            !matches!(
+                session.status.status.effective(),
+                Status::Stopped | Status::Error
+            )
+        })
+    });
+    if mission.state == MissionState::Running && !any_live {
+        for (_, status) in &mut statuses {
+            status.unread_since = None;
+        }
+    }
+    if !mission.asks.is_empty() {
+        statuses.push((
+            String::new(),
+            crate::surfaces::remote_client::model::agent_status(
+                &runner_core::companion::SessionStatus {
+                    startup_error: None,
+                    status: Status::NeedsYou,
+                    reason: Some(runner_core::companion::NeedsYouReason::Answer),
+                    unread: false,
+                    error_acknowledged: false,
+                    interrupted_since: None,
+                },
+            ),
+        ));
+    }
+    MissionSummary {
+        mission: MissionFields {
+            id: mission.id.clone(),
+            title: mission.title.clone(),
+            running: mission.state == MissionState::Running,
+            project_id: mission.project.clone(),
+            cwd: mission.cwd.clone(),
+            archived_at: None,
+            linked_chat: mission.linked_chat.clone().map(|chat| {
+                runner_core::protocol::LinkedChat {
+                    session_id: chat.session_id,
+                    title: chat.title,
+                    archived: chat.archived,
+                    reports: chat.reports,
+                }
+            }),
+        },
+        any_session_live: any_live,
+        session_statuses: statuses,
+        phase: mission.phase.as_ref().and_then(|phase| phase.protocol()),
     }
 }

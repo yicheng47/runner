@@ -294,7 +294,7 @@ impl Sidebar {
         cx: &App,
     ) -> Option<runner_core::protocol::LinkedChat> {
         if self.front_page.is_remote() {
-            let overview = self.remote_overview(cx)?;
+            let overview = self.remote_overview_ref(cx)?;
             let has_mission_node = match &overview.sidebar {
                 Some(nodes) => nodes.iter().any(|node| {
                     node.id == node_id
