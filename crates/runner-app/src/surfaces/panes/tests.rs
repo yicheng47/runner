@@ -7192,6 +7192,7 @@ fn cold_show_changes_in_chat_honors_later_sidebar_actions_and_root_change_genera
         let origin = store.entity_id();
         files::hub(&client, cx).update(cx, |_, cx| {
             cx.emit(FilesEvent::RootChanged {
+                target: files::FilesTarget::Local,
                 subject: subject.clone(),
                 origin,
             });

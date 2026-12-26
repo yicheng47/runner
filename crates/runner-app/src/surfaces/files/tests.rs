@@ -3331,7 +3331,7 @@ fn an_unchanged_change_event_during_markdown_drag_preserves_selection_and_copy()
     let emit_changed = |h: &mut Harness| {
         view.update(&mut h.visual, |view, cx| {
             view.receive(
-                FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+                FilesEvent::local_changed(runner_core::protocol::files::FilesChanged {
                     root: root.clone(),
                     folders: vec![String::new()],
                     paths: vec!["DRAG.md".into()],
@@ -3416,7 +3416,7 @@ fn a_link_target_or_formatting_edit_updates_page_while_preserving_selection() {
     let emit_changed = |h: &mut Harness| {
         view.update(&mut h.visual, |view, cx| {
             view.receive(
-                FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+                FilesEvent::local_changed(runner_core::protocol::files::FilesChanged {
                     root: root.clone(),
                     folders: vec![String::new()],
                     paths: vec!["EDIT.md".into()],
@@ -4725,7 +4725,7 @@ fn a_rescan_lists_every_loaded_folder_again() {
     // Naming only what changed lists only that.
     view.update(&mut h.visual, |view, cx| {
         view.receive(
-            FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+            FilesEvent::local_changed(runner_core::protocol::files::FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
@@ -4741,7 +4741,7 @@ fn a_rescan_lists_every_loaded_folder_again() {
 
     view.update(&mut h.visual, |view, cx| {
         view.receive(
-            FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+            FilesEvent::local_changed(runner_core::protocol::files::FilesChanged {
                 root,
                 folders: vec![String::new()],
                 paths: vec![],
@@ -4767,13 +4767,13 @@ fn receive_status(h: &mut Harness, status: runner_core::protocol::files::GitStat
     let view = h.view();
     let root = h.read(|view| view.root().unwrap().path.clone());
     h.wait("the status to hold", |h| {
-        let update = FilesEvent::Status {
-            root: root.clone(),
-            status: PreparedStatus::new(status.clone()),
-            watch_id: 0,
-            flush_seq: None,
-            initial: false,
-        };
+        let update = FilesEvent::local_status(
+            root.clone(),
+            PreparedStatus::new(status.clone()),
+            0,
+            None,
+            false,
+        );
         view.update(&mut h.visual, |view, cx| view.receive(update, cx));
         h.settle();
         h.read(|view| view.git_status().as_ref() == Some(&status))
@@ -5093,7 +5093,7 @@ fn a_hidden_view_does_no_work_for_its_root_and_catches_up_when_shown() {
     // Delivered to it directly, too, with no timing to depend on.
     hidden.update(&mut h.visual, |view, cx| {
         view.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: Vec::new(),
@@ -5104,13 +5104,13 @@ fn a_hidden_view_does_no_work_for_its_root_and_catches_up_when_shown() {
             cx,
         );
         view.receive(
-            FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(GitStatus::new(Vec::new(), vec!["a.txt".into()])),
-                watch_id: 0,
-                flush_seq: None,
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(GitStatus::new(Vec::new(), vec!["a.txt".into()])),
+                0,
+                None,
+                false,
+            ),
             cx,
         );
     });
@@ -5144,13 +5144,13 @@ fn a_status_that_arrives_clears_the_error_of_one_that_failed() {
     // Another root's status says nothing about this one.
     view.update(&mut h.visual, |view, cx| {
         view.receive(
-            FilesEvent::Status {
-                root: root.join("src"),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 0,
-                flush_seq: None,
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.join("src"),
+                PreparedStatus::new(GitStatus::default()),
+                0,
+                None,
+                false,
+            ),
             cx,
         )
     });
@@ -7576,13 +7576,13 @@ fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_a
     );
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(marker.clone()),
-                watch_id: 44,
-                flush_seq: None,
-                initial: false,
-            },
+            &FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(marker.clone()),
+                44,
+                None,
+                false,
+            ),
             cx,
         );
     });
@@ -7649,7 +7649,7 @@ fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orde
     std::fs::write(h.repo.join("a.txt"), "a\nv2_changed_first\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
@@ -7670,13 +7670,13 @@ fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orde
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 91,
-                flush_seq: Some(1),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                91,
+                Some(1),
+                false,
+            ),
             cx,
         );
     });
@@ -7700,13 +7700,13 @@ fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orde
     std::fs::write(h.repo.join("a.txt"), "a\nv3_status_first\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 91,
-                flush_seq: Some(2),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                91,
+                Some(2),
+                false,
+            ),
             cx,
         );
     });
@@ -7720,7 +7720,7 @@ fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orde
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
@@ -7769,7 +7769,7 @@ fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orde
     std::fs::write(h.repo.join("crlf_code.txt"), b"one\nv4_lf\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["crlf_code.txt".into()],
@@ -7786,7 +7786,7 @@ fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orde
     std::fs::write(h.repo.join("crlf_code.txt"), b"one\r\nv4_lf\r\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["crlf_code.txt".into()],
@@ -7849,7 +7849,7 @@ fn files_rail_paired_changed_and_status_reloads_staged_open_untracked_diff() {
     let list_before = viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches());
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
@@ -7867,13 +7867,13 @@ fn files_rail_paired_changed_and_status_reloads_staged_open_untracked_diff() {
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 95,
-                flush_seq: Some(1),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                95,
+                Some(1),
+                false,
+            ),
             cx,
         );
     });
@@ -8023,7 +8023,7 @@ fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_or
     viewer.update(&mut h.visual, |v, _| v.set_hold_uncommitted_lists(true));
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
@@ -8046,13 +8046,13 @@ fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_or
     // Deliver paired Status BEFORE releasing the held uncommitted list.
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 96,
-                flush_seq: Some(10),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                96,
+                Some(10),
+                false,
+            ),
             cx,
         );
     });
@@ -8102,13 +8102,13 @@ fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_or
     std::fs::write(h.repo.join("a.txt"), "a\nv3_code_status_first\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 96,
-                flush_seq: Some(11),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                96,
+                Some(11),
+                false,
+            ),
             cx,
         );
     });
@@ -8121,7 +8121,7 @@ fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_or
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
@@ -8179,13 +8179,13 @@ fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_or
     std::fs::write(h.repo.join("a.txt"), "a\nv4_interleaved\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: root.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 96,
-                flush_seq: Some(12),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                root.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                96,
+                Some(12),
+                false,
+            ),
             cx,
         );
     });
@@ -8194,7 +8194,7 @@ fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_or
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["a.txt".into()],
@@ -8255,7 +8255,7 @@ fn same_root_resolve_restarts_orphaned_in_flight_code_hunk_load() {
     std::fs::write(h.repo.join("multi.rs"), &two_hunks).unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: root.clone(),
                 folders: vec![String::new()],
                 paths: vec!["multi.rs".into()],
@@ -8460,7 +8460,7 @@ fn source_mode_markdown_never_fetches_remote_images_until_rendered() {
     let view = h.view();
     view.update(&mut h.visual, |view, cx| {
         view.receive(
-            FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+            FilesEvent::local_changed(runner_core::protocol::files::FilesChanged {
                 root,
                 folders: vec![String::new()],
                 paths: vec!["SOURCE_ONLY.md".into()],

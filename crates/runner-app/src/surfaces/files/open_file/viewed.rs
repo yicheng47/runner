@@ -158,21 +158,52 @@ impl UnifiedViewer {
         cx.notify();
     }
 
-    pub(super) fn apply_viewed_event(&mut self, event: &ChangesViewed, cx: &mut Context<Self>) {
+    pub(super) fn apply_viewed_event(
+        &mut self,
+        checkout_top_key: &LogicalRootKey,
+        checkout_top_normalized: Option<&Path>,
+        event: &ChangesViewed,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root_path) = self.root_path() else {
             return;
         };
-        let event_top = runner_core::app_paths::normalize_checkout_path(&event.checkout_top);
-        let root_norm = runner_core::app_paths::normalize_checkout_path(root_path);
-        let event_abs = absolute(&event_top, &event.path);
+        let identity = self.root_identity.as_ref();
+        if let Some(identity) = identity
+            && !identity.matches_checkout_top(checkout_top_key)
+        {
+            return;
+        }
+        let local_paths = if self.target.is_local() {
+            let event_top = checkout_top_normalized
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    runner_core::app_paths::normalize_checkout_path_lexical(&event.checkout_top)
+                });
+            let root_norm = identity
+                .and_then(|id| id.watch_normalized.clone())
+                .unwrap_or_else(|| {
+                    runner_core::app_paths::normalize_checkout_path_lexical(root_path)
+                });
+            Some((absolute(&event_top, &event.path), root_norm))
+        } else {
+            None
+        };
+        let opaque_prefix = identity.and_then(|id| id.opaque_watch_prefix.clone());
+        let event_opaque_rel = event.path.trim_start_matches('/');
         self.viewed_revision += 1;
         let rev = self.viewed_revision;
         let mut updated = false;
         let mut refresh_uncommitted = false;
         let mut refresh_branch = false;
         for (key, doc) in &mut self.docs {
-            let doc_abs = absolute(&root_norm, &key.path);
-            if !runner_core::app_paths::same_normalized_checkout_path(&doc_abs, &event_abs) {
+            let path_matches = if let Some((event_abs, root_norm)) = &local_paths {
+                let doc_abs = absolute(root_norm, &key.path);
+                runner_core::app_paths::same_normalized_checkout_path(&doc_abs, event_abs)
+            } else {
+                join_opaque_relative(opaque_prefix.as_deref(), &key.path) == event_opaque_rel
+            };
+            if !path_matches {
                 continue;
             }
             let changed = if event.viewed {

@@ -7,9 +7,7 @@ use gpui::Hsla;
 use runner_core::protocol::changes::{
     ChangedFile, ChangesBranches, ChangesCommits, ChangesTarget, CommitSummary, ModeChange,
 };
-use runner_core::protocol::files::{
-    FileStatus, FilesRoot, FilesRootSource, WorktreeEntry, WorktreeKind,
-};
+use runner_core::protocol::files::{FileStatus, WorktreeEntry, WorktreeKind};
 
 pub(crate) use crate::surfaces::files::picker::CheckoutSessionLabel;
 use crate::surfaces::files::picker::{same_checkout_path, shorten_checkout_path};
@@ -191,17 +189,6 @@ pub(crate) fn branch_header_label(commits: &ChangesCommits) -> String {
         crate::i18n::tf("changes.detached_at", &[("sha", short.clone())])
     } else {
         crate::i18n::text("ui.detached").to_owned()
-    }
-}
-
-pub(crate) fn is_viewing_other_checkout(root: &FilesRoot) -> bool {
-    if root.source != FilesRootSource::Saved {
-        return false;
-    }
-    match (&root.git, &root.own_checkout_top) {
-        (Some(git), Some(own_top)) => !same_checkout_path(&git.top, own_top),
-        (Some(_), None) => true,
-        _ => false,
     }
 }
 

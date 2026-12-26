@@ -34,6 +34,8 @@ Each local connection admits eight active requests and up to 64 queued requests.
 
 The [app’s worktree scheduler](../../crates/runner-app/src/app_store/worktrees.rs) caps concurrent checkout, base and watch requests at four, with one at a time per storage domain. This leaves room for foreground requests on the shared connection. When the app can identify the underlying volume, projects on that volume share the same scheduling limit. The [daemon’s file service](../../crates/runner-daemon/src/files/mod.rs) owns the filesystem watches, status cache and worktree locks.
 
+File-watch consumers (`FilesView`, `UnifiedViewer`, `ChangesView`, `CheckoutBadgeService`, `DirtyTracker` and the worktree scheduler) key subscriptions and `FilesEvent` routing by `(FilesTarget, backend root key)` through [logical root identity](../../crates/runner-app/src/surfaces/files/identity.rs) and pinned [watch registrations](../../crates/runner-app/src/surfaces/files/watch.rs). Connection generation scopes only physical registration ownership on a connection, while requested subfolder, watched directory and Git checkout top stay separate and non-local keys remain opaque. Watch consumers drop stale watcher generations, out-of-order flushes and late initial status snapshots; lag refreshes without re-registering, and reconnect re-registers remaining demand once without foreground filesystem probes or waking dormant WSL distributions.
+
 The CLI uses a current-thread runtime, runs typed `DaemonClient` calls in the blocking pool, and receives pushed feed events when following a mission. Inside a mission, messages and signals append directly to `events.ndjson`; the daemon’s watcher and router continue consuming those writes while the app is closed.
 
 ## Threads inside runnerd

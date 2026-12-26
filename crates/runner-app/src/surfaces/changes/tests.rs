@@ -936,7 +936,7 @@ fn viewed_marks_toggle_at_end_of_diff_sync_across_clients_and_turn_amber_on_edit
     let root = h.worktree.clone();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            crate::surfaces::files::FilesEvent::Changed(
+            crate::surfaces::files::FilesEvent::local_changed(
                 runner_core::protocol::files::FilesChanged {
                     root,
                     paths: vec!["tracked.rs".into()],
@@ -1712,7 +1712,7 @@ fn removing_multiple_changed_files_advances_selection_to_surviving_neighbor() {
     let root = h.worktree.clone();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            crate::surfaces::files::FilesEvent::Changed(
+            crate::surfaces::files::FilesEvent::local_changed(
                 runner_core::protocol::files::FilesChanged {
                     root,
                     paths: vec!["binary.bin".into(), "long.txt".into()],
@@ -3732,10 +3732,7 @@ fn viewed_marks_refresh_for_unchanged_blobs_after_hidden_interval_and_resync() {
     );
 
     viewer.update(&mut h.visual, |v, cx| {
-        v.on_files_event(
-            &crate::surfaces::files::FilesEvent::Resync { rewatch: true },
-            cx,
-        );
+        v.on_files_event(&crate::surfaces::files::FilesEvent::local_resync(true), cx);
     });
     h.wait(
         "Resync refreshes active Uncommitted diff viewed mark to false on unchanged blobs",
@@ -3837,10 +3834,7 @@ fn stale_non_uncommitted_refresh_does_not_overwrite_newer_base_selection() {
         v.set_hold_non_uncommitted_refreshes(true);
     });
     viewer.update(&mut h.visual, |v, cx| {
-        v.on_files_event(
-            &crate::surfaces::files::FilesEvent::Resync { rewatch: false },
-            cx,
-        );
+        v.on_files_event(&crate::surfaces::files::FilesEvent::local_resync(false), cx);
     });
     h.wait("slow refresh A held in flight with Auto · main", |h| {
         viewer.read_with(&h.visual, |v, _| {
@@ -4314,13 +4308,13 @@ fn opening_changes_sequences_one_snapshot_across_held_watch_hide_show_resync_and
     let launches_counter = view.read_with(&h.visual, |v, _| v.snapshot_launches_counter());
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 1,
-                flush_seq: None,
-                initial: true,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                1,
+                None,
+                true,
+            ),
             cx,
         );
     });
@@ -4362,7 +4356,7 @@ fn opening_changes_sequences_one_snapshot_across_held_watch_hide_show_resync_and
 
     // 3. `Resync { rewatch: true }` resets opening_snapshot_started and sequences exactly one snapshot.
     view.update(&mut h.visual, |v, cx| {
-        v.receive(FilesEvent::Resync { rewatch: true }, cx);
+        v.receive(FilesEvent::local_resync(true), cx);
     });
     h.wait("resync rewatch snapshot completes", |h| {
         h.read(|v| v.snapshot_launches() == 3 && v.in_flight_snapshot_seq().is_none())
@@ -4379,13 +4373,13 @@ fn opening_changes_sequences_one_snapshot_across_held_watch_hide_show_resync_and
         };
         v.watched_wsl_stopped = true;
         v.on_files_event(
-            &FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 2,
-                flush_seq: None,
-                initial: true,
-            },
+            &FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                2,
+                None,
+                true,
+            ),
             cx,
         );
     });
@@ -4590,7 +4584,7 @@ fn single_flight_safety_and_burst_coalescing_cover_resolve_hide_base_switch_targ
         v.set_hold_snapshots(true);
         for seq in 10..=14u64 {
             v.on_files_event(
-                &FilesEvent::Changed(FilesChanged {
+                &FilesEvent::local_changed(FilesChanged {
                     root: worktree.clone(),
                     folders: vec![String::new()],
                     paths: vec!["tracked.txt".into()],
@@ -4601,13 +4595,13 @@ fn single_flight_safety_and_burst_coalescing_cover_resolve_hide_base_switch_targ
                 cx,
             );
             v.on_files_event(
-                &FilesEvent::Status {
-                    root: worktree.clone(),
-                    status: PreparedStatus::new(GitStatus::default()),
-                    watch_id: 55,
-                    flush_seq: Some(seq),
-                    initial: false,
-                },
+                &FilesEvent::local_status(
+                    worktree.clone(),
+                    PreparedStatus::new(GitStatus::default()),
+                    55,
+                    Some(seq),
+                    false,
+                ),
                 cx,
             );
         }
@@ -4674,7 +4668,7 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     std::fs::write(worktree.join("src/lib.rs"), "fn v2_changed_first() {}\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec!["src".into()],
                 paths: vec!["src/lib.rs".into()],
@@ -4691,13 +4685,13 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 77,
-                flush_seq: Some(1),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                77,
+                Some(1),
+                false,
+            ),
             cx,
         );
     });
@@ -4715,13 +4709,13 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     std::fs::write(worktree.join("src/lib.rs"), "fn v3_status_first() {}\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 77,
-                flush_seq: Some(2),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                77,
+                Some(2),
+                false,
+            ),
             cx,
         );
     });
@@ -4731,7 +4725,7 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec!["src".into()],
                 paths: vec!["src/lib.rs".into()],
@@ -4753,13 +4747,13 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     let snap_before = h.read(|v| v.snapshot_launches());
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 77,
-                flush_seq: None,
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                77,
+                None,
+                false,
+            ),
             cx,
         );
     });
@@ -4771,7 +4765,7 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     let snap_before = h.read(|v| v.snapshot_launches());
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec![String::new()],
                 paths: vec!["src/lib.rs".into()],
@@ -4787,13 +4781,13 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 0,
-                flush_seq: Some(99),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                0,
+                Some(99),
+                false,
+            ),
             cx,
         );
     });
@@ -4803,7 +4797,7 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
 
     // 5. `Resync { rewatch: true }` resets last_flush_token so reused (77, Some(2)) refreshes.
     view.update(&mut h.visual, |v, cx| {
-        v.receive(FilesEvent::Resync { rewatch: true }, cx);
+        v.receive(FilesEvent::local_resync(true), cx);
     });
     h.wait("resync completes", |h| {
         h.read(|v| v.in_flight_snapshot_seq().is_none())
@@ -4811,13 +4805,13 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     let snap_before = h.read(|v| v.snapshot_launches());
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 77,
-                flush_seq: Some(2),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                77,
+                Some(2),
+                false,
+            ),
             cx,
         );
     });
@@ -4866,13 +4860,13 @@ fn staging_open_untracked_preview_and_later_crlf_edit_supersede_in_flight_diff_r
     git(&worktree, &["add", "brand_new.rs"]);
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 81,
-                flush_seq: None,
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                81,
+                None,
+                false,
+            ),
             cx,
         );
     });
@@ -4924,7 +4918,7 @@ fn staging_open_untracked_preview_and_later_crlf_edit_supersede_in_flight_diff_r
     std::fs::write(worktree.join("crlf.txt"), b"one\nchanged_v2\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec![String::new()],
                 paths: vec!["crlf.txt".into()],
@@ -4942,7 +4936,7 @@ fn staging_open_untracked_preview_and_later_crlf_edit_supersede_in_flight_diff_r
     std::fs::write(worktree.join("crlf.txt"), b"one\r\nchanged_v2\r\n").unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec![String::new()],
                 paths: vec!["crlf.txt".into()],
@@ -5035,25 +5029,25 @@ fn changes_to_files_handoff_catches_up_interrupted_snapshot_when_status_already_
     view.update(&mut h.visual, |v, cx| {
         v.set_hold_snapshots(true);
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(mod_status.clone()),
-                watch_id: 90,
-                flush_seq: None,
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(mod_status.clone()),
+                90,
+                None,
+                false,
+            ),
             cx,
         );
     });
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(mod_status),
-                watch_id: 90,
-                flush_seq: None,
-                initial: false,
-            },
+            &FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(mod_status),
+                90,
+                None,
+                false,
+            ),
             cx,
         );
     });
@@ -5197,7 +5191,7 @@ fn branch_diff_reverted_before_held_read_completes_keeps_loaded_version_and_chan
     .unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec!["src".into()],
                 paths: vec!["src/lib.rs".into()],
@@ -5213,13 +5207,13 @@ fn branch_diff_reverted_before_held_read_completes_keeps_loaded_version_and_chan
     });
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 79,
-                flush_seq: Some(21),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                79,
+                Some(21),
+                false,
+            ),
             cx,
         );
     });
@@ -5243,13 +5237,13 @@ fn branch_diff_reverted_before_held_read_completes_keeps_loaded_version_and_chan
     .unwrap();
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 79,
-                flush_seq: Some(22),
-                initial: false,
-            },
+            FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                79,
+                Some(22),
+                false,
+            ),
             cx,
         );
     });
@@ -5266,7 +5260,7 @@ fn branch_diff_reverted_before_held_read_completes_keeps_loaded_version_and_chan
     );
     view.update(&mut h.visual, |v, cx| {
         v.receive(
-            FilesEvent::Changed(FilesChanged {
+            FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec!["src".into()],
                 paths: vec!["src/lib.rs".into()],
@@ -5377,13 +5371,13 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     git(&worktree, &["checkout", "-q", "other-b"]);
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 82,
-                flush_seq: Some(1),
-                initial: false,
-            },
+            &FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                82,
+                Some(1),
+                false,
+            ),
             cx,
         );
     });
@@ -5402,7 +5396,7 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     });
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Changed(FilesChanged {
+            &FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec!["src".into()],
                 paths: vec!["src/lib.rs".into()],
@@ -5427,7 +5421,7 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     viewer.update(&mut h.visual, |v, _| v.set_hold_diffs(true));
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Changed(FilesChanged {
+            &FilesEvent::local_changed(FilesChanged {
                 root: worktree.clone(),
                 folders: vec!["src".into()],
                 paths: vec!["src/lib.rs".into()],
@@ -5443,13 +5437,13 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     });
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 82,
-                flush_seq: Some(2),
-                initial: false,
-            },
+            &FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                82,
+                Some(2),
+                false,
+            ),
             cx,
         );
     });
@@ -5523,13 +5517,13 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     viewer.update(&mut h.visual, |v, _| v.set_hold_hunks(true));
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 82,
-                flush_seq: None,
-                initial: false,
-            },
+            &FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                82,
+                None,
+                false,
+            ),
             cx,
         );
     });
@@ -5542,13 +5536,13 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     git(&worktree, &["branch", "-D", "alt-base"]);
     viewer.update(&mut h.visual, |v, cx| {
         v.on_files_event(
-            &FilesEvent::Status {
-                root: worktree.clone(),
-                status: PreparedStatus::new(GitStatus::default()),
-                watch_id: 82,
-                flush_seq: None,
-                initial: false,
-            },
+            &FilesEvent::local_status(
+                worktree.clone(),
+                PreparedStatus::new(GitStatus::default()),
+                82,
+                None,
+                false,
+            ),
             cx,
         );
     });

@@ -12,13 +12,15 @@
 //! longer run.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use futures::channel::oneshot;
 use gpui::BackgroundExecutor;
 use runner_core::protocol::{ClientError, DaemonClient};
+
+use super::identity::{LogicalRootKey, WatchTargetRoot};
 
 #[derive(Clone)]
 pub(crate) struct WatchConnection {
@@ -67,50 +69,46 @@ impl WatchConnection {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PathMatch {
-    Exact,
-    SameNormalized,
-}
-
-impl PathMatch {
-    fn matches(self, a: &Path, b: &Path) -> bool {
-        match self {
-            Self::Exact => a == b,
-            Self::SameNormalized => runner_core::app_paths::same_normalized_checkout_path(a, b),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) enum WatchOutcome {
-    Acquired { root: PathBuf, client: DaemonClient },
-    Failed { root: PathBuf, error: ClientError },
+    Acquired {
+        target_root: WatchTargetRoot,
+        client: DaemonClient,
+    },
+    Failed {
+        target_root: WatchTargetRoot,
+        error: ClientError,
+    },
     Cancelled,
     Superseded,
 }
 
 pub(crate) enum WatchSync {
     Idle,
-    Confirmed { root: PathBuf, client: DaemonClient },
-    Failed { root: PathBuf },
+    Confirmed {
+        target_root: WatchTargetRoot,
+        client: DaemonClient,
+    },
+    Failed {
+        target_root: WatchTargetRoot,
+    },
     Pending(oneshot::Receiver<WatchOutcome>),
 }
 
 #[derive(Clone)]
 struct ConfirmedWatch {
-    root: PathBuf,
+    target_root: WatchTargetRoot,
     conn_gen: u64,
     client: DaemonClient,
 }
 
 struct FailedWatch {
-    root: PathBuf,
+    target_root: WatchTargetRoot,
     conn_gen: u64,
 }
 
 struct InFlightWatch {
-    root: PathBuf,
+    target_root: WatchTargetRoot,
     conn_gen: u64,
     op_id: u64,
     waiters: Vec<oneshot::Sender<WatchOutcome>>,
@@ -120,7 +118,7 @@ struct WatchAttempt {
     op_id: u64,
     conn_gen: u64,
     client: DaemonClient,
-    root: PathBuf,
+    target_root: WatchTargetRoot,
 }
 
 #[cfg(test)]
@@ -133,26 +131,25 @@ struct SharedRegistration {
 }
 
 struct RegistrationState {
-    desired: Option<PathBuf>,
+    desired: Option<WatchTargetRoot>,
     confirmed: Option<ConfirmedWatch>,
     failed: Option<FailedWatch>,
     in_flight: Option<InFlightWatch>,
     pending_unwatches: VecDeque<ConfirmedWatch>,
-    running_unwatch: Option<(u64, PathBuf)>,
+    running_unwatch: Option<(u64, LogicalRootKey)>,
     unwatch_worker_running: bool,
     released: bool,
     active_watch_workers: usize,
     next_op_id: u64,
-    path_match: PathMatch,
     #[cfg(test)]
     pre_watch_gate: Option<PreWatchGate>,
 }
 
 impl RegistrationState {
-    fn desired_matches(&self, root: &Path) -> bool {
+    fn desired_matches_key(&self, key: &LogicalRootKey) -> bool {
         self.desired
-            .as_deref()
-            .is_some_and(|desired| self.path_match.matches(desired, root))
+            .as_ref()
+            .is_some_and(|desired| &desired.key == key)
     }
 
     fn is_current_op(&self, op_id: u64) -> bool {
@@ -166,16 +163,16 @@ impl RegistrationState {
         self.next_op_id
     }
 
-    fn has_pending_unwatch(&self, conn_gen: u64, root: &Path) -> bool {
+    fn has_pending_unwatch(&self, conn_gen: u64, key: &LogicalRootKey) -> bool {
         self.running_unwatch
             .as_ref()
-            .is_some_and(|(running_gen, path)| {
-                *running_gen == conn_gen && self.path_match.matches(path, root)
+            .is_some_and(|(running_gen, running_key)| {
+                *running_gen == conn_gen && running_key == key
             })
             || self
                 .pending_unwatches
                 .iter()
-                .any(|item| item.conn_gen == conn_gen && self.path_match.matches(&item.root, root))
+                .any(|item| item.conn_gen == conn_gen && &item.target_root.key == key)
     }
 
     fn is_idle(&self) -> bool {
@@ -229,7 +226,7 @@ impl RegistrationState {
         self.running_unwatch = None;
         while let Some(item) = self.pending_unwatches.pop_front() {
             if current_gen == item.conn_gen {
-                self.running_unwatch = Some((item.conn_gen, item.root.clone()));
+                self.running_unwatch = Some((item.conn_gen, item.target_root.key.clone()));
                 return Some(item);
             }
         }
@@ -250,7 +247,7 @@ fn try_repin_or_supersede(
 ) -> RepinOutcome {
     if guard.is_current_op(attempt.op_id)
         && !guard.released
-        && guard.desired_matches(&attempt.root)
+        && guard.desired_matches_key(&attempt.target_root.key)
         && guard.confirmed.is_none()
     {
         let (next_gen, next_client) = connection.pinned();
@@ -264,7 +261,7 @@ fn try_repin_or_supersede(
                 op_id: next_op,
                 conn_gen: next_gen,
                 client: next_client,
-                root: attempt.root.clone(),
+                target_root: attempt.target_root.clone(),
             });
         }
     }
@@ -335,13 +332,13 @@ fn drive_unwatches(shared: Arc<SharedRegistration>) {
         let Some(item) = next else {
             return;
         };
-        let _ = item.client.files_unwatch(&item.root);
+        let _ = item.client.files_unwatch(&item.target_root.path);
     }
 }
 
-fn wait_pending_unwatches(shared: &SharedRegistration, conn_gen: u64, root: &Path) {
+fn wait_pending_unwatches(shared: &SharedRegistration, conn_gen: u64, key: &LogicalRootKey) {
     let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-    while guard.has_pending_unwatch(conn_gen, root) {
+    while guard.has_pending_unwatch(conn_gen, key) {
         guard = shared
             .unwatch_cv
             .wait(guard)
@@ -353,7 +350,7 @@ fn spawn_watch_worker(shared: Arc<SharedRegistration>, attempt: WatchAttempt) {
     let shared_bg = Arc::clone(&shared);
     let fallback_op_id = attempt.op_id;
     let fallback_conn_gen = attempt.conn_gen;
-    let fallback_root = attempt.root.clone();
+    let fallback_target = attempt.target_root.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("files-watch".into())
         .spawn(move || run_watch_worker(shared_bg, attempt))
@@ -370,11 +367,11 @@ fn spawn_watch_worker(shared: Arc<SharedRegistration>, attempt: WatchAttempt) {
             };
             if was_current
                 && !guard.released
-                && guard.desired_matches(&fallback_root)
+                && guard.desired_matches_key(&fallback_target.key)
                 && shared.connection.generation() == fallback_conn_gen
             {
                 guard.failed = Some(FailedWatch {
-                    root: fallback_root.clone(),
+                    target_root: fallback_target.clone(),
                     conn_gen: fallback_conn_gen,
                 });
             }
@@ -383,7 +380,7 @@ fn spawn_watch_worker(shared: Arc<SharedRegistration>, attempt: WatchAttempt) {
         notify_waiters(
             waiters,
             WatchOutcome::Failed {
-                root: fallback_root,
+                target_root: fallback_target,
                 error: ClientError::msg(format!("failed to spawn files-watch worker: {error}")),
             },
         );
@@ -395,7 +392,7 @@ fn run_watch_worker(shared: Arc<SharedRegistration>, mut attempt: WatchAttempt) 
         shared: Arc::clone(&shared),
     };
     loop {
-        wait_pending_unwatches(&shared, attempt.conn_gen, &attempt.root);
+        wait_pending_unwatches(&shared, attempt.conn_gen, &attempt.target_root.key);
 
         #[cfg(test)]
         let pre_gate = shared.state.lock().unwrap().pre_watch_gate.take();
@@ -421,7 +418,9 @@ fn run_watch_worker(shared: Arc<SharedRegistration>, mut attempt: WatchAttempt) 
                     RepinOutcome::Repinned(next) => Ok(Some(next)),
                     RepinOutcome::Superseded(waiters) => Err((waiters, WatchOutcome::Superseded)),
                 }
-            } else if !guard.is_current_op(attempt.op_id) || !guard.desired_matches(&attempt.root) {
+            } else if !guard.is_current_op(attempt.op_id)
+                || !guard.desired_matches_key(&attempt.target_root.key)
+            {
                 let waiters = if guard.is_current_op(attempt.op_id) {
                     guard.in_flight.take().unwrap().waiters
                 } else {
@@ -445,7 +444,7 @@ fn run_watch_worker(shared: Arc<SharedRegistration>, mut attempt: WatchAttempt) 
             }
         }
 
-        let result = attempt.client.files_watch(&attempt.root);
+        let result = attempt.client.files_watch(&attempt.target_root.path);
 
         enum PostAction {
             Reattempt(WatchAttempt),
@@ -469,20 +468,20 @@ fn run_watch_worker(shared: Arc<SharedRegistration>, mut attempt: WatchAttempt) 
                     Ok(())
                         if !guard.released
                             && guard.is_current_op(attempt.op_id)
-                            && guard.desired_matches(&attempt.root) =>
+                            && guard.desired_matches_key(&attempt.target_root.key) =>
                     {
                         let flight = guard.in_flight.take().unwrap();
                         debug_assert!(guard.confirmed.is_none());
                         guard.failed = None;
                         guard.confirmed = Some(ConfirmedWatch {
-                            root: attempt.root.clone(),
+                            target_root: attempt.target_root.clone(),
                             conn_gen: attempt.conn_gen,
                             client: attempt.client.clone(),
                         });
                         PostAction::Finish(
                             flight.waiters,
                             WatchOutcome::Acquired {
-                                root: attempt.root.clone(),
+                                target_root: attempt.target_root.clone(),
                                 client: attempt.client.clone(),
                             },
                         )
@@ -497,7 +496,7 @@ fn run_watch_worker(shared: Arc<SharedRegistration>, mut attempt: WatchAttempt) 
                             Vec::new()
                         };
                         let run_unwatches = guard.queue_unwatch(ConfirmedWatch {
-                            root: attempt.root.clone(),
+                            target_root: attempt.target_root.clone(),
                             conn_gen: attempt.conn_gen,
                             client: attempt.client.clone(),
                         });
@@ -511,16 +510,19 @@ fn run_watch_worker(shared: Arc<SharedRegistration>, mut attempt: WatchAttempt) 
                         } else {
                             Vec::new()
                         };
-                        if was_current && !guard.released && guard.desired_matches(&attempt.root) {
+                        if was_current
+                            && !guard.released
+                            && guard.desired_matches_key(&attempt.target_root.key)
+                        {
                             guard.failed = Some(FailedWatch {
-                                root: attempt.root.clone(),
+                                target_root: attempt.target_root.clone(),
                                 conn_gen: attempt.conn_gen,
                             });
                         }
                         PostAction::Finish(
                             waiters,
                             WatchOutcome::Failed {
-                                root: attempt.root.clone(),
+                                target_root: attempt.target_root.clone(),
                                 error,
                             },
                         )
@@ -577,11 +579,7 @@ pub(crate) struct WatchRegistration {
 }
 
 impl WatchRegistration {
-    pub(crate) fn new(
-        connection: WatchConnection,
-        path_match: PathMatch,
-        executor: BackgroundExecutor,
-    ) -> Self {
+    pub(crate) fn new(connection: WatchConnection, executor: BackgroundExecutor) -> Self {
         Self {
             shared: Arc::new(SharedRegistration {
                 state: Mutex::new(RegistrationState {
@@ -595,7 +593,6 @@ impl WatchRegistration {
                     released: false,
                     active_watch_workers: 0,
                     next_op_id: 0,
-                    path_match,
                     #[cfg(test)]
                     pre_watch_gate: None,
                 }),
@@ -615,7 +612,7 @@ impl WatchRegistration {
             .detach();
     }
 
-    pub(crate) fn desired_root(&self) -> Option<PathBuf> {
+    pub(crate) fn desired_root(&self) -> Option<WatchTargetRoot> {
         self.shared
             .state
             .lock()
@@ -624,10 +621,14 @@ impl WatchRegistration {
             .clone()
     }
 
-    pub(crate) fn desired_matches(&self, root: Option<&Path>) -> bool {
+    pub(crate) fn desired_path(&self) -> Option<PathBuf> {
+        self.desired_root().map(|target_root| target_root.path)
+    }
+
+    pub(crate) fn desired_matches_key(&self, key: Option<&LogicalRootKey>) -> bool {
         let guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        match (guard.desired.as_deref(), root) {
-            (Some(a), Some(b)) => guard.path_match.matches(a, b),
+        match (guard.desired.as_ref(), key) {
+            (Some(desired), Some(wanted)) => &desired.key == wanted,
             (None, None) => true,
             _ => false,
         }
@@ -640,7 +641,18 @@ impl WatchRegistration {
             .confirmed
             .as_ref()
             .filter(|confirmed| confirmed.conn_gen == current_gen)
-            .map(|confirmed| confirmed.root.clone())
+            .map(|confirmed| confirmed.target_root.path.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirmed_key(&self) -> Option<LogicalRootKey> {
+        let guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let current_gen = self.shared.connection.generation();
+        guard
+            .confirmed
+            .as_ref()
+            .filter(|confirmed| confirmed.conn_gen == current_gen)
+            .map(|confirmed| confirmed.target_root.key.clone())
     }
 
     pub(crate) fn is_confirmed(&self) -> bool {
@@ -660,17 +672,17 @@ impl WatchRegistration {
         {
             return true;
         }
-        let Some(desired) = guard.desired.as_deref() else {
+        let Some(desired) = guard.desired.as_ref() else {
             return false;
         };
         let has_current_confirmed = guard.confirmed.as_ref().is_some_and(|confirmed| {
-            confirmed.conn_gen == current_gen && guard.path_match.matches(&confirmed.root, desired)
+            confirmed.conn_gen == current_gen && confirmed.target_root.key == desired.key
         });
         let has_current_flight = guard.in_flight.as_ref().is_some_and(|flight| {
-            flight.conn_gen == current_gen && guard.path_match.matches(&flight.root, desired)
+            flight.conn_gen == current_gen && flight.target_root.key == desired.key
         });
         let has_current_failed = guard.failed.as_ref().is_some_and(|failed| {
-            failed.conn_gen == current_gen && guard.path_match.matches(&failed.root, desired)
+            failed.conn_gen == current_gen && failed.target_root.key == desired.key
         });
         !(has_current_confirmed || has_current_flight || has_current_failed)
     }
@@ -683,7 +695,7 @@ impl WatchRegistration {
         guard.failed = None;
     }
 
-    pub(crate) fn set_desired(&self, wanted: Option<PathBuf>) -> WatchSync {
+    pub(crate) fn set_desired(&self, wanted: Option<WatchTargetRoot>) -> WatchSync {
         self.reconcile(Some(wanted), false)
     }
 
@@ -691,7 +703,7 @@ impl WatchRegistration {
         self.reconcile(None, false)
     }
 
-    pub(crate) fn on_reconnect_with_desired(&self, wanted: Option<PathBuf>) -> WatchSync {
+    pub(crate) fn on_reconnect_with_desired(&self, wanted: Option<WatchTargetRoot>) -> WatchSync {
         self.reconcile(Some(wanted), true)
     }
 
@@ -704,95 +716,100 @@ impl WatchRegistration {
         notify_waiters(superseded, WatchOutcome::Superseded);
     }
 
-    fn reconcile(&self, next_desired: Option<Option<PathBuf>>, reconnect: bool) -> WatchSync {
+    fn reconcile(
+        &self,
+        next_desired: Option<Option<WatchTargetRoot>>,
+        reconnect: bool,
+    ) -> WatchSync {
         let superseded_waiters;
         let mut cancelled_waiters = Vec::new();
         let mut start_unwatch_worker = false;
         let mut watch_attempt: Option<WatchAttempt> = None;
 
-        let sync =
-            {
-                let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.released {
-                    return WatchSync::Idle;
-                }
-                if reconnect {
-                    let _ = self.shared.connection.advance_fallback_on_reconnect();
-                }
-                let (conn_gen, pinned_client) = self.shared.connection.pinned();
-                superseded_waiters = guard.prune_stale_generation(conn_gen);
+        let sync = {
+            let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.released {
+                return WatchSync::Idle;
+            }
+            if reconnect {
+                let _ = self.shared.connection.advance_fallback_on_reconnect();
+            }
+            let (conn_gen, pinned_client) = self.shared.connection.pinned();
+            superseded_waiters = guard.prune_stale_generation(conn_gen);
 
-                if let Some(wanted) = next_desired {
-                    guard.desired = wanted;
-                }
+            if let Some(wanted) = next_desired {
+                guard.desired = wanted;
+            }
 
-                match guard.desired.clone() {
-                    None => {
+            match guard.desired.clone() {
+                None => {
+                    guard.failed = None;
+                    if let Some(flight) = guard.in_flight.as_mut() {
+                        cancelled_waiters = std::mem::take(&mut flight.waiters);
+                    }
+                    if let Some(confirmed) = guard.confirmed.take() {
+                        start_unwatch_worker = guard.queue_unwatch(confirmed);
+                    }
+                    WatchSync::Idle
+                }
+                Some(target_root) => {
+                    if guard
+                        .confirmed
+                        .as_ref()
+                        .is_some_and(|confirmed| confirmed.target_root.key != target_root.key)
+                    {
+                        let old = guard.confirmed.take().unwrap();
+                        start_unwatch_worker = guard.queue_unwatch(old);
+                    }
+                    if guard
+                        .failed
+                        .as_ref()
+                        .is_some_and(|failed| failed.target_root.key != target_root.key)
+                    {
                         guard.failed = None;
-                        if let Some(flight) = guard.in_flight.as_mut() {
-                            cancelled_waiters = std::mem::take(&mut flight.waiters);
-                        }
-                        if let Some(confirmed) = guard.confirmed.take() {
-                            start_unwatch_worker = guard.queue_unwatch(confirmed);
-                        }
-                        WatchSync::Idle
                     }
-                    Some(root) => {
-                        if guard.confirmed.as_ref().is_some_and(|confirmed| {
-                            !guard.path_match.matches(&confirmed.root, &root)
-                        }) {
-                            let old = guard.confirmed.take().unwrap();
-                            start_unwatch_worker = guard.queue_unwatch(old);
-                        }
-                        if guard
-                            .failed
-                            .as_ref()
-                            .is_some_and(|failed| !guard.path_match.matches(&failed.root, &root))
-                        {
-                            guard.failed = None;
-                        }
-                        if guard
-                            .in_flight
-                            .as_ref()
-                            .is_some_and(|flight| !guard.path_match.matches(&flight.root, &root))
-                        {
-                            cancelled_waiters = guard.in_flight.take().unwrap().waiters;
-                        }
+                    if guard
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|flight| flight.target_root.key != target_root.key)
+                    {
+                        cancelled_waiters = guard.in_flight.take().unwrap().waiters;
+                    }
 
-                        if let Some(confirmed) = guard.confirmed.as_ref() {
-                            WatchSync::Confirmed {
-                                root: confirmed.root.clone(),
-                                client: confirmed.client.clone(),
-                            }
-                        } else if let Some(flight) = guard.in_flight.as_mut() {
-                            let (tx, rx) = oneshot::channel();
-                            flight.waiters.push(tx);
-                            WatchSync::Pending(rx)
-                        } else if let Some(failed) = guard.failed.as_ref() {
-                            WatchSync::Failed {
-                                root: failed.root.clone(),
-                            }
-                        } else {
-                            let op_id = guard.alloc_op_id();
-                            let (tx, rx) = oneshot::channel();
-                            guard.in_flight = Some(InFlightWatch {
-                                root: root.clone(),
-                                conn_gen,
-                                op_id,
-                                waiters: vec![tx],
-                            });
-                            guard.active_watch_workers += 1;
-                            watch_attempt = Some(WatchAttempt {
-                                op_id,
-                                conn_gen,
-                                client: pinned_client,
-                                root,
-                            });
-                            WatchSync::Pending(rx)
+                    if let Some(confirmed) = guard.confirmed.as_ref() {
+                        WatchSync::Confirmed {
+                            target_root: confirmed.target_root.clone(),
+                            client: confirmed.client.clone(),
                         }
+                    } else if let Some(flight) = guard.in_flight.as_mut() {
+                        let (tx, rx) = oneshot::channel();
+                        flight.waiters.push(tx);
+                        WatchSync::Pending(rx)
+                    } else if let Some(failed) = guard.failed.as_ref() {
+                        WatchSync::Failed {
+                            target_root: failed.target_root.clone(),
+                        }
+                    } else {
+                        let op_id = guard.alloc_op_id();
+                        let (tx, rx) = oneshot::channel();
+                        guard.in_flight = Some(InFlightWatch {
+                            target_root: target_root.clone(),
+                            conn_gen,
+                            op_id,
+                            waiters: vec![tx],
+                        });
+                        guard.active_watch_workers += 1;
+                        watch_attempt = Some(WatchAttempt {
+                            op_id,
+                            conn_gen,
+                            client: pinned_client,
+                            target_root,
+                        });
+                        WatchSync::Pending(rx)
                     }
                 }
-            };
+            }
+        };
 
         notify_waiters(superseded_waiters, WatchOutcome::Superseded);
         notify_waiters(cancelled_waiters, WatchOutcome::Cancelled);
@@ -869,8 +886,8 @@ impl WatchRegistration {
     }
 
     #[cfg(test)]
-    pub(crate) fn seed_desired_for_test(&self, root: PathBuf) {
-        self.shared.state.lock().unwrap().desired = Some(root);
+    pub(crate) fn seed_desired_for_test(&self, target_root: WatchTargetRoot) {
+        self.shared.state.lock().unwrap().desired = Some(target_root);
     }
 }
 
@@ -883,7 +900,9 @@ impl Drop for WatchRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surfaces::files::identity::FilesTarget;
     use runner_core::protocol::{EventSubscription, Request, Response, Transport};
+    use std::path::Path;
 
     struct NoopTransport;
 
@@ -899,7 +918,7 @@ mod tests {
 
     fn confirmed(root: &str, conn_gen: u64) -> ConfirmedWatch {
         ConfirmedWatch {
-            root: PathBuf::from(root),
+            target_root: WatchTargetRoot::local(Path::new(root), None),
             conn_gen,
             client: DaemonClient::new(Arc::new(NoopTransport)),
         }
@@ -918,7 +937,6 @@ mod tests {
             released: false,
             active_watch_workers: 0,
             next_op_id: 0,
-            path_match: PathMatch::Exact,
             pre_watch_gate: None,
         };
 
@@ -928,15 +946,22 @@ mod tests {
         assert!(!state.is_idle());
 
         let first = state.take_next_unwatch(0).expect("claims /repo-a");
-        assert_eq!(first.root, PathBuf::from("/repo-a"));
-        assert_eq!(state.running_unwatch, Some((0, PathBuf::from("/repo-a"))));
+        assert_eq!(first.target_root.path, PathBuf::from("/repo-a"));
+        assert_eq!(
+            state.running_unwatch,
+            Some((0, LogicalRootKey::local_lexical(Path::new("/repo-a"))))
+        );
+
+        // Equal path string on a non-local target must not match the pending local unwatch.
+        let remote_a = LogicalRootKey::opaque(FilesTarget::remote("peer-b"), "/repo-a");
+        assert!(!state.has_pending_unwatch(0, &remote_a));
 
         // Enqueueing B while the runner is active joins the active runner without spawning another.
         assert!(!state.queue_unwatch(confirmed("/repo-b", 0)));
-        assert!(state.has_pending_unwatch(0, Path::new("/repo-b")));
+        assert!(state.has_pending_unwatch(0, &LogicalRootKey::local_lexical(Path::new("/repo-b"))));
 
         let second = state.take_next_unwatch(0).expect("drains /repo-b");
-        assert_eq!(second.root, PathBuf::from("/repo-b"));
+        assert_eq!(second.target_root.path, PathBuf::from("/repo-b"));
 
         // Draining an empty queue transitions `unwatch_worker_running` to false atomically.
         assert!(state.take_next_unwatch(0).is_none());

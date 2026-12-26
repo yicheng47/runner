@@ -34,8 +34,8 @@ use super::diff;
 use super::diff::render_viewed_checkbox;
 use super::model::{
     abbreviate_folder, base_chip_label, branch_header_label, build_commit_rows, display_base_ref,
-    file_name, filter_base_picker_items, filter_checkout_picker_items, is_viewing_other_checkout,
-    live_worktrees, older_commits_hidden, status_letter_and_color, CommitRow, FocusPlace, ListRow,
+    file_name, filter_base_picker_items, filter_checkout_picker_items, live_worktrees,
+    older_commits_hidden, status_letter_and_color, CommitRow, FocusPlace, ListRow,
 };
 use super::{Body, ChangesView, LoadedDiffKind, RootChanges};
 pub(crate) use shared_diff::{

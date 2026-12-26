@@ -29,6 +29,9 @@ use runner_core::protocol::files::{
 };
 use runner_core::protocol::{ClientError, DaemonClient};
 
+use super::identity::{
+    FilesTarget, LogicalRootKey, ResolvedRootIdentity, WatchEventCursor, WatchTargetRoot,
+};
 use super::links::{LinkRoot, Links};
 #[cfg(not(windows))]
 use super::open_file::reveal;
@@ -154,19 +157,21 @@ pub(crate) type PeerFinderReturnCallback = Rc<dyn Fn(FocusHandle, &mut Window, &
 
 #[derive(Clone, Debug)]
 pub(crate) struct SavedFilesState {
-    pub(crate) root: PathBuf,
+    pub(crate) root_key: LogicalRootKey,
     pub(crate) filter: TreeFilter,
 }
 
 pub(crate) struct FilesView {
     context: PanelContext,
     client: DaemonClient,
+    target: FilesTarget,
     pub(crate) viewer: Entity<UnifiedViewer>,
     pub(super) focus: FocusHandle,
     /// The whole view, so focus lost inside it can be told from elsewhere.
     pub(crate) root_focus: FocusHandle,
     _focus_lost: Option<Subscription>,
     body: Body,
+    root_identity: Option<ResolvedRootIdentity>,
     /// Bumped whenever the root changes, so a reply for an earlier root is dropped.
     generation: u64,
     /// Bumped per root change sent, so only the latest one's reply applies.
@@ -178,6 +183,8 @@ pub(crate) struct FilesView {
     /// status so a late baseline `files_watched_status` reply cannot overwrite a
     /// newer status event or manual/lag `files_status` reply.
     watch_status_seq: u64,
+    watch_status_in_flight: Option<u64>,
+    event_cursor: WatchEventCursor,
     /// The last root sent; each waits for the one before, so the daemon saves
     /// the roots in the order they were chosen.
     root_chain: Option<Task<()>>,
@@ -193,6 +200,15 @@ pub(crate) struct FilesView {
     pub(super) hold_watched_status: bool,
     #[cfg(test)]
     pub(super) held_watched_status: Vec<(
+        futures::channel::oneshot::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    #[cfg(test)]
+    pub(super) delivered_fresh_status: Option<Arc<PreparedStatus>>,
+    #[cfg(test)]
+    pub(super) hold_fresh_status: bool,
+    #[cfg(test)]
+    pub(super) held_fresh_status: Vec<(
         futures::channel::oneshot::Sender<()>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     )>,
@@ -292,7 +308,6 @@ impl FilesView {
         };
         let watch = super::watch::WatchRegistration::new(
             super::watch::WatchConnection::new(client.clone(), connection_pin),
-            super::watch::PathMatch::Exact,
             cx.background_executor().clone(),
         );
         let hub = super::hub(&client, cx);
@@ -337,16 +352,20 @@ impl FilesView {
             },
             context,
             client,
+            target: FilesTarget::Local,
             viewer,
             focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             _focus_lost: None,
+            root_identity: None,
             generation: 0,
             root_change: 0,
             shown: false,
             watch,
             watched_wsl_stopped: false,
             watch_status_seq: 0,
+            watch_status_in_flight: None,
+            event_cursor: WatchEventCursor::default(),
             root_chain: None,
             #[cfg(test)]
             root_gate: None,
@@ -358,6 +377,12 @@ impl FilesView {
             hold_watched_status: false,
             #[cfg(test)]
             held_watched_status: Vec::new(),
+            #[cfg(test)]
+            delivered_fresh_status: None,
+            #[cfg(test)]
+            hold_fresh_status: false,
+            #[cfg(test)]
+            held_fresh_status: Vec::new(),
             error: None,
             status_error: None,
             recent: Vec::new(),
@@ -699,7 +724,9 @@ impl FilesView {
                     return None;
                 }
                 Some(SavedFilesState {
-                    root: state.root.path.clone(),
+                    root_key: self.watch_key().unwrap_or_else(|| {
+                        LogicalRootKey::for_target_lexical(self.target.clone(), &state.root.path)
+                    }),
                     filter: self.filter,
                 })
             }
@@ -717,14 +744,8 @@ impl FilesView {
     }
 
     pub(super) fn apply_saved_files(&mut self, saved: SavedFilesState, cx: &mut Context<Self>) {
-        let same_root = matches!(
-            &self.body,
-            Body::Root(state)
-                if runner_core::app_paths::same_normalized_checkout_path(
-                    &state.root.path,
-                    &saved.root,
-                )
-        );
+        let same_root =
+            matches!(&self.body, Body::Root(_)) && self.matches_event_root(&saved.root_key);
         if !same_root {
             cx.notify();
             return;
@@ -751,17 +772,7 @@ impl FilesView {
             self.viewer
                 .update(cx, |viewer, cx| viewer.reload_changed(None, cx));
         }
-        self.request(
-            cx,
-            move |client| client.files_status(&root).map(PreparedStatus::new),
-            |this, result, cx| match result {
-                Ok(status) => this.apply_status(status, 0, None, false, true, cx),
-                Err(error) => {
-                    this.status_error = Some(error.to_string().into());
-                    cx.notify();
-                }
-            },
-        );
+        self.fetch_fresh_status(root, true, cx);
     }
 
     /// Runs `call` against the daemon off the UI thread and hands its result
@@ -827,6 +838,29 @@ impl FilesView {
     pub(crate) fn release_held_watched_status(&mut self) -> usize {
         let mut released = 0;
         for (tx, _) in self.held_watched_status.drain(..) {
+            let _ = tx.send(());
+            released += 1;
+        }
+        released
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hold_fresh_status(&mut self, hold: bool) {
+        self.hold_fresh_status = hold;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_fresh_status_ready_len(&self) -> usize {
+        self.held_fresh_status
+            .iter()
+            .filter(|(_, ready)| ready.load(std::sync::atomic::Ordering::Acquire))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_held_fresh_status(&mut self) -> usize {
+        let mut released = 0;
+        for (tx, _) in self.held_fresh_status.drain(..) {
             let _ = tx.send(());
             released += 1;
         }

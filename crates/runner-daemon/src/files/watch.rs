@@ -138,7 +138,7 @@ enum Message {
 /// Keeps a root's watcher thread running; dropping it stops the thread.
 pub struct RootWatch {
     tx: Sender<Message>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     status_runs: Arc<AtomicUsize>,
 }
 
@@ -205,7 +205,7 @@ impl RootWatch {
         Ok(Self { tx, status_runs })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn status_runs(&self) -> usize {
         self.status_runs.load(Ordering::SeqCst)
     }

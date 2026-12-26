@@ -9,6 +9,7 @@ pub(crate) mod document;
 mod finder;
 pub(crate) mod highlight;
 mod hub;
+pub(crate) mod identity;
 pub(crate) mod image;
 mod links;
 pub(crate) mod open_file;
@@ -37,13 +38,14 @@ use gpui::{
 };
 use runner_app::ui::resize::{resize_strip, resize_strip_inset, ResizeAxis};
 use runner_core::protocol::changes::ChangesViewed;
-use runner_core::protocol::files::{FilesChanged, FilesRootOutcome};
+use runner_core::protocol::files::FilesChanged;
 
 use crate::surfaces::changes::{ChangesView, SavedChangesState};
 use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelViewId, Widened};
 use crate::theme;
 use dirty::DirtyTracker;
 pub(crate) use hub::{hub, FilesHub};
+pub(crate) use identity::{FilesTarget, LogicalRootKey};
 pub(crate) use links::{relative_in, relative_in_canonical, ShowPreview};
 #[cfg(not(windows))]
 pub(crate) use open_file::reveal;
@@ -61,19 +63,6 @@ pub(crate) use panel_view::{
     SavedFilesState,
 };
 use tree::PreparedStatus;
-
-/// Normalizes a daemon `FilesRootOutcome`'s path off the GPUI foreground thread.
-pub(crate) fn normalize_root_outcome(outcome: &FilesRootOutcome) -> Option<PathBuf> {
-    match outcome {
-        FilesRootOutcome::Root(root) => {
-            Some(runner_core::app_paths::normalize_checkout_path(&root.path))
-        }
-        FilesRootOutcome::WslStopped { path, .. } => {
-            Some(runner_core::app_paths::normalize_checkout_path(path))
-        }
-        FilesRootOutcome::ChooseFolder | FilesRootOutcome::Missing { .. } => None,
-    }
-}
 
 /// The app's settings; `None` in a test that runs without a store.
 pub(crate) fn settings(cx: &App) -> Option<&crate::app_settings::AppSettings> {
@@ -112,24 +101,127 @@ const KEPT_VIEWS: usize = 12;
 
 #[derive(Clone, Debug)]
 pub(crate) enum FilesEvent {
-    Changed(FilesChanged),
+    Changed {
+        target: FilesTarget,
+        root_key: LogicalRootKey,
+        changed: FilesChanged,
+    },
     Status {
+        target: FilesTarget,
+        root_key: LogicalRootKey,
         root: PathBuf,
         status: Arc<PreparedStatus>,
         watch_id: u64,
         flush_seq: Option<u64>,
         initial: bool,
     },
-    Viewed(ChangesViewed),
+    Viewed {
+        target: FilesTarget,
+        checkout_top_key: LogicalRootKey,
+        checkout_top_normalized: Option<PathBuf>,
+        viewed: ChangesViewed,
+    },
     RootChanged {
+        target: FilesTarget,
         subject: PanelSubject,
         origin: EntityId,
     },
-    /// Events may have been missed; with `rewatch` the daemon restarted and
-    /// forgot every watch.
-    Resync {
-        rewatch: bool,
-    },
+    /// Events may have been missed on `target`; with `rewatch` the backend
+    /// restarted and forgot every watch on that target.
+    Resync { target: FilesTarget, rewatch: bool },
+}
+
+impl FilesEvent {
+    pub(crate) fn local_changed(changed: FilesChanged) -> Self {
+        let root_key = LogicalRootKey::local_lexical(&changed.root);
+        Self::Changed {
+            target: FilesTarget::Local,
+            root_key,
+            changed,
+        }
+    }
+
+    pub(crate) fn local_status(
+        root: PathBuf,
+        status: Arc<PreparedStatus>,
+        watch_id: u64,
+        flush_seq: Option<u64>,
+        initial: bool,
+    ) -> Self {
+        let root_key = LogicalRootKey::local_lexical(&root);
+        Self::Status {
+            target: FilesTarget::Local,
+            root_key,
+            root,
+            status,
+            watch_id,
+            flush_seq,
+            initial,
+        }
+    }
+
+    pub(crate) fn local_viewed(viewed: ChangesViewed) -> Self {
+        let checkout_top_key = LogicalRootKey::local_lexical(&viewed.checkout_top);
+        let checkout_top_normalized = Some(
+            runner_core::app_paths::normalize_checkout_path_lexical(&viewed.checkout_top),
+        );
+        Self::Viewed {
+            target: FilesTarget::Local,
+            checkout_top_key,
+            checkout_top_normalized,
+            viewed,
+        }
+    }
+
+    pub(crate) fn local_resync(rewatch: bool) -> Self {
+        Self::Resync {
+            target: FilesTarget::Local,
+            rewatch,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opaque_changed(target: FilesTarget, changed: FilesChanged) -> Self {
+        let root_key = LogicalRootKey::opaque(target.clone(), changed.root.to_string_lossy());
+        Self::Changed {
+            target,
+            root_key,
+            changed,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opaque_status(
+        target: FilesTarget,
+        root: PathBuf,
+        status: Arc<PreparedStatus>,
+        watch_id: u64,
+        flush_seq: Option<u64>,
+        initial: bool,
+    ) -> Self {
+        let root_key = LogicalRootKey::opaque(target.clone(), root.to_string_lossy());
+        Self::Status {
+            target,
+            root_key,
+            root,
+            status,
+            watch_id,
+            flush_seq,
+            initial,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opaque_viewed(target: FilesTarget, viewed: ChangesViewed) -> Self {
+        let checkout_top_key =
+            LogicalRootKey::opaque(target.clone(), viewed.checkout_top.to_string_lossy());
+        Self::Viewed {
+            target,
+            checkout_top_key,
+            checkout_top_normalized: None,
+            viewed,
+        }
+    }
 }
 
 struct SubjectBundle {

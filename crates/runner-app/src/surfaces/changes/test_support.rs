@@ -138,4 +138,65 @@ impl ChangesView {
     pub(crate) fn is_watch_settled(&self) -> bool {
         (!self.shown || !matches!(self.body, Body::Loading)) && self.watch.is_idle()
     }
+
+    pub(crate) fn uncommitted_count(&self) -> Option<usize> {
+        match &self.body {
+            Body::Root(state) => Some(state.uncommitted_count),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn file_viewed_state(&self, path: &str) -> Option<(bool, bool)> {
+        match &self.body {
+            Body::Root(state) => state
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .map(|file| (file.viewed, file.changed_since_viewed)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn file_blobs(&self, path: &str) -> Option<(Option<String>, Option<String>)> {
+        match &self.body {
+            Body::Root(state) => state
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .map(|file| (file.old_blob_id.clone(), file.new_blob_id.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn root_identity(&self) -> Option<&ResolvedRootIdentity> {
+        self.root_identity.as_ref()
+    }
+
+    pub(crate) fn is_wsl_stopped(&self) -> bool {
+        matches!(self.body, Body::WslStopped { .. })
+    }
+
+    pub(crate) fn trigger_wake_wsl_root(&mut self, cx: &mut Context<Self>) {
+        self.wake_wsl_root(cx);
+    }
+
+    pub(crate) fn trigger_recover_from_root_error(
+        &mut self,
+        dir_missing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.recover_from_root_error("simulated root error", dir_missing, cx);
+    }
+
+    pub(crate) fn trigger_recover_not_in_git(&mut self, cx: &mut Context<Self>) {
+        self.recover_from_root_error("not inside a git checkout", false, cx);
+    }
+
+    pub(crate) fn trigger_show_choose_screen(&mut self, cx: &mut Context<Self>) {
+        self.show_choose_screen(cx);
+    }
+
+    pub(crate) fn is_choose(&self) -> bool {
+        matches!(self.body, Body::Choose)
+    }
 }

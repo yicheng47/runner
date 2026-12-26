@@ -1011,6 +1011,15 @@ impl FilesService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_status_runs(&self, root: &Path) -> Option<usize> {
+        self.watches
+            .lock()
+            .unwrap()
+            .get(root)
+            .map(|watched| watched._watch.status_runs())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn watched_roots(&self) -> Vec<PathBuf> {
         self.watches.lock().unwrap().keys().cloned().collect()
     }

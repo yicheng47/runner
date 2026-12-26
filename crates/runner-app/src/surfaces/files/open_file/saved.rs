@@ -14,7 +14,7 @@ pub(crate) struct SavedViewerTab {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SavedViewerState {
-    pub(crate) root: Option<PathBuf>,
+    pub(crate) root_key: Option<LogicalRootKey>,
     pub(crate) tabs: Vec<SavedViewerTab>,
     pub(crate) active: Option<TabKey>,
     pub(crate) tree_hidden: bool,
@@ -50,7 +50,7 @@ impl UnifiedViewer {
             })
             .collect();
         Some(SavedViewerState {
-            root: self.root.as_ref().map(|root| root.path.clone()),
+            root_key: self.watch_key(),
             tabs,
             active: self.tabs.active().map(|t| t.key.clone()),
             tree_hidden: self.tree_hidden,
@@ -66,8 +66,8 @@ impl UnifiedViewer {
     }
 
     pub(super) fn apply_saved_state(&mut self, saved: SavedViewerState, cx: &mut Context<Self>) {
-        let same_root = match (self.root.as_ref(), saved.root.as_ref()) {
-            (Some(r), Some(s)) => runner_core::app_paths::same_checkout_path(&r.path, s),
+        let same_root = match (self.root.as_ref(), saved.root_key.as_ref()) {
+            (Some(_), Some(saved_key)) => self.matches_event_root(saved_key),
             (None, None) => true,
             _ => false,
         };

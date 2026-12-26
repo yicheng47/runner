@@ -37,7 +37,8 @@ impl FilesView {
     }
 
     pub(super) fn watched_root_changed(&mut self, cx: &mut Context<Self>) {
-        if !self.watch.desired_matches(self.watch_path()) {
+        let wanted_key = self.watch_key();
+        if !self.watch.desired_matches_key(wanted_key.as_ref()) {
             self.unwatch();
         }
         self.sync_watch(cx);
@@ -46,6 +47,8 @@ impl FilesView {
     fn unwatch(&mut self) {
         self.watched_wsl_stopped = false;
         self.watch_status_seq += 1;
+        self.watch_status_in_flight = None;
+        self.event_cursor.reset();
         self.watch.set_desired(None);
     }
 
@@ -53,22 +56,20 @@ impl FilesView {
     /// status once watching, since a root someone else already watches emits no
     /// new initial status event.
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
-        let wanted = self
-            .shown
-            .then(|| self.watch_path().map(Path::to_path_buf))
-            .flatten();
+        let wanted = self.shown.then(|| self.watch_target()).flatten();
+        let wanted_key = wanted.as_ref().map(|target_root| &target_root.key);
         let is_wsl_stopped = matches!(self.body, Body::WslStopped { .. });
-        if self.watch.desired_matches(wanted.as_deref())
+        if self.watch.desired_matches_key(wanted_key)
             && self.watched_wsl_stopped == is_wsl_stopped
             && !self.watch.needs_reconcile()
         {
             return;
         }
         let was_wsl_stopped = self.watched_wsl_stopped;
-        if !self.watch.desired_matches(wanted.as_deref()) {
+        if !self.watch.desired_matches_key(wanted_key) {
             self.unwatch();
         }
-        let Some(root) = wanted else {
+        let Some(target_root) = wanted else {
             self.watched_wsl_stopped = false;
             return;
         };
@@ -84,7 +85,7 @@ impl FilesView {
                 self.load(folders, cx);
             }
         }
-        let sync = self.watch.set_desired(Some(root));
+        let sync = self.watch.set_desired(Some(target_root));
         if !is_wsl_stopped {
             self.fetch_watched_status_after(sync, cx);
         }
@@ -93,6 +94,7 @@ impl FilesView {
     fn fetch_watched_status_after(&mut self, sync: WatchSync, cx: &mut Context<Self>) {
         self.watch_status_seq += 1;
         let status_seq = self.watch_status_seq;
+        self.watch_status_in_flight = Some(status_seq);
         #[cfg(test)]
         let mut hold_gate = self.hold_watched_status.then(|| {
             let (tx, rx) = futures::channel::oneshot::channel();
@@ -104,13 +106,33 @@ impl FilesView {
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let acquired = match sync {
-                WatchSync::Confirmed { root, client } => Ok((root, client)),
+                WatchSync::Confirmed {
+                    target_root,
+                    client,
+                } => Ok((target_root.path, client)),
                 WatchSync::Pending(ready) => match ready.await {
-                    Ok(WatchOutcome::Acquired { root, client }) => Ok((root, client)),
+                    Ok(WatchOutcome::Acquired {
+                        target_root,
+                        client,
+                    }) => Ok((target_root.path, client)),
                     Ok(WatchOutcome::Failed { error, .. }) => Err(error),
-                    _ => return,
+                    _ => {
+                        let _ = this.update(cx, |this, _| {
+                            if this.watch_status_in_flight == Some(status_seq) {
+                                this.watch_status_in_flight = None;
+                            }
+                        });
+                        return;
+                    }
                 },
-                WatchSync::Failed { .. } | WatchSync::Idle => return,
+                WatchSync::Failed { .. } | WatchSync::Idle => {
+                    let _ = this.update(cx, |this, _| {
+                        if this.watch_status_in_flight == Some(status_seq) {
+                            this.watch_status_in_flight = None;
+                        }
+                    });
+                    return;
+                }
             };
             let result = match acquired {
                 Ok((root, client)) => {
@@ -132,11 +154,14 @@ impl FilesView {
                     this.delivered_watched_status =
                         Some(result.as_ref().expect("held FilesView baseline").clone());
                 }
+                if this.watch_status_in_flight == Some(status_seq) {
+                    this.watch_status_in_flight = None;
+                }
                 if this.generation != generation || this.watch_status_seq != status_seq {
                     return;
                 }
                 match result {
-                    Ok(status) => this.apply_status(status, 0, None, true, true, cx),
+                    Ok(status) => this.apply_status(status, 0, None, true, true, true, cx),
                     Err(error) => {
                         this.status_error = Some(error.to_string().into());
                         cx.notify();
@@ -147,35 +172,119 @@ impl FilesView {
         .detach();
     }
 
+    pub(super) fn fetch_fresh_status(
+        &mut self,
+        root: PathBuf,
+        surface_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.watch_status_seq += 1;
+        let status_seq = self.watch_status_seq;
+        self.watch_status_in_flight = Some(status_seq);
+        #[cfg(test)]
+        let mut hold_gate = self.hold_fresh_status.then(|| {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.held_fresh_status
+                .push((tx, std::sync::Arc::clone(&ready)));
+            (rx, ready)
+        });
+        let generation = self.generation;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let task =
+                cx.background_spawn(
+                    async move { client.files_status(&root).map(PreparedStatus::new) },
+                );
+            let result = task.await;
+            #[cfg(test)]
+            if let Some((rx, ready)) = &mut hold_gate {
+                ready.store(true, std::sync::atomic::Ordering::Release);
+                let _ = rx.await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                #[cfg(test)]
+                if hold_gate.is_some()
+                    && let Ok(status) = &result
+                {
+                    this.delivered_fresh_status = Some(status.clone());
+                }
+                if this.watch_status_in_flight == Some(status_seq) {
+                    this.watch_status_in_flight = None;
+                }
+                if this.generation != generation || this.watch_status_seq != status_seq {
+                    return;
+                }
+                match result {
+                    Ok(status) => this.apply_status(status, 0, None, false, true, true, cx),
+                    Err(error) if surface_error => {
+                        this.status_error = Some(error.to_string().into());
+                        cx.notify();
+                    }
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_status(
         &mut self,
         status: Arc<PreparedStatus>,
         watch_id: u64,
         flush_seq: Option<u64>,
         initial: bool,
+        from_rpc: bool,
         sync_viewer: bool,
         cx: &mut Context<Self>,
     ) {
+        let has_fresh = match &self.body {
+            Body::Root(state) => !self.status_stale && state.tree.status().is_some(),
+            _ => false,
+        };
+        if !from_rpc
+            && !self
+                .event_cursor
+                .accept_status(watch_id, flush_seq, initial, has_fresh)
+        {
+            return;
+        }
+        let watch_key = self.watch_key();
         if let Body::Root(state) = &mut self.body {
-            self.watch_status_seq += 1;
+            let was_stale = self.status_stale;
             let unchanged_initial = initial
-                && !self.status_stale
+                && !was_stale
                 && state
                     .tree
                     .status()
                     .is_some_and(|current| current == &status.status);
+            if from_rpc || !initial {
+                self.watch_status_seq += 1;
+                self.watch_status_in_flight = None;
+                self.status_stale = false;
+            } else {
+                // Keep `watch_status_seq` unchanged so an in-flight
+                // `files_watched_status` from a newer watcher is never
+                // cancelled by a delayed `initial: true` event.
+                self.status_stale = self.watch_status_in_flight.is_some();
+            }
+            let became_fresh = was_stale && !self.status_stale;
             self.status_error = None;
-            self.status_stale = false;
-            let root_path = state.root.path.clone();
             if !unchanged_initial {
                 state.tree.set_status(status.clone());
             }
-            if sync_viewer {
+            if sync_viewer && let Some(watch_key) = watch_key {
                 self.viewer.update(cx, |viewer, cx| {
-                    viewer.set_status_snapshot(&root_path, status, watch_id, flush_seq, initial, cx)
+                    viewer.set_status_snapshot_for_key(
+                        &watch_key, status, watch_id, flush_seq, initial, from_rpc, cx,
+                    )
                 });
             }
-            if !unchanged_initial {
+            if became_fresh {
+                self.notify_owner(cx);
+            }
+            if !unchanged_initial || became_fresh {
                 cx.notify();
             }
         }
@@ -184,17 +293,27 @@ impl FilesView {
     pub(super) fn on_files_event(&mut self, event: &FilesEvent, cx: &mut Context<Self>) {
         match event {
             // Hidden, each of these is wasted: showing it reads everything again.
-            FilesEvent::Changed(changed) => {
-                if !self.shown {
+            FilesEvent::Changed {
+                target,
+                root_key,
+                changed,
+            } => {
+                if !self.shown || target != &self.target {
                     return;
                 }
-                if let Body::WslStopped { path, waking, .. } = &self.body {
-                    if !*waking && path.as_path() == changed.root.as_path() {
+                if !self.matches_event_root(root_key) {
+                    return;
+                }
+                if let Body::WslStopped { waking, .. } = &self.body {
+                    if !*waking {
                         self.resolve(cx);
                     }
                     return;
                 }
-                if self.root_path() != Some(changed.root.as_path()) {
+                if !self
+                    .event_cursor
+                    .accept_changed(changed.watch_id, changed.flush_seq)
+                {
                     return;
                 }
                 if changed.root_missing {
@@ -224,31 +343,43 @@ impl FilesView {
                 self.load(folders, cx);
             }
             FilesEvent::Status {
-                root,
+                target,
+                root_key,
                 status,
                 watch_id,
                 flush_seq,
                 initial,
+                ..
             } => {
-                if !self.shown {
+                if !self.shown || target != &self.target {
                     return;
                 }
-                if let Body::WslStopped { path, waking, .. } = &self.body {
-                    if !*waking && path.as_path() == root.as_path() {
+                if !self.matches_event_root(root_key) {
+                    return;
+                }
+                if let Body::WslStopped { waking, .. } = &self.body {
+                    if !*waking {
                         self.resolve(cx);
                     }
                     return;
                 }
-                if self.root_path() == Some(root.as_path()) {
-                    self.apply_status(status.clone(), *watch_id, *flush_seq, *initial, true, cx);
-                }
+                self.apply_status(
+                    status.clone(),
+                    *watch_id,
+                    *flush_seq,
+                    *initial,
+                    false,
+                    true,
+                    cx,
+                );
             }
-            FilesEvent::Resync { rewatch } => {
-                if self.context.remote {
+            FilesEvent::Resync { target, rewatch } => {
+                if self.context.remote || target != &self.target {
                     return;
                 }
                 let Body::Root(state) = &self.body else {
                     if *rewatch {
+                        self.event_cursor.reset();
                         self.watch.note_reconnect_without_rewatch();
                     }
                     self.resolve(cx);
@@ -257,32 +388,33 @@ impl FilesView {
                 // Showing it reads everything again, with a new watch.
                 if !self.shown {
                     if *rewatch {
+                        self.event_cursor.reset();
                         self.watch.note_reconnect_without_rewatch();
                     }
                     return;
                 }
                 let folders = state.tree.loaded_folders();
-                let root = state.root.path.clone();
+                let target_root = self.watch_target();
                 if *rewatch {
                     self.watched_wsl_stopped = false;
-                    let sync = self.watch.on_reconnect_with_desired(Some(root));
+                    self.event_cursor.reset();
+                    let sync = self.watch.on_reconnect_with_desired(target_root);
                     self.fetch_watched_status_after(sync, cx);
-                } else if let Some(root) = self.watch.desired_root() {
-                    self.request(
-                        cx,
-                        move |client| client.files_status(&root).map(PreparedStatus::new),
-                        |this, result, cx| {
-                            if let Ok(status) = result {
-                                this.apply_status(status, 0, None, false, true, cx);
-                            }
-                        },
-                    );
+                } else if let Some(root) = self.watch.desired_path() {
+                    self.fetch_fresh_status(root, false, cx);
                 }
                 self.load(folders, cx);
             }
-            FilesEvent::Viewed(_) => {}
-            FilesEvent::RootChanged { subject, origin } => {
-                if &self.context.subject == subject && cx.entity_id() != *origin {
+            FilesEvent::Viewed { .. } => {}
+            FilesEvent::RootChanged {
+                target,
+                subject,
+                origin,
+            } => {
+                if target == &self.target
+                    && &self.context.subject == subject
+                    && cx.entity_id() != *origin
+                {
                     self.resolve(cx);
                 }
             }

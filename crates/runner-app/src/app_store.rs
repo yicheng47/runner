@@ -439,9 +439,10 @@ pub(crate) struct AppStore {
     pub(crate) worktree_auto_bases: BTreeMap<PathBuf, Option<String>>,
     worktree_base_in_flight: BTreeSet<PathBuf>,
     worktree_base_refresh_needed: BTreeMap<PathBuf, PathBuf>,
-    desired_watch_roots: BTreeMap<PathBuf, PathBuf>,
-    watched_worktree_roots: BTreeMap<PathBuf, worktrees::WatchedWorktreeRoot>,
-    watch_in_flight: BTreeMap<PathBuf, worktrees::WatchInFlight>,
+    desired_watch_roots: BTreeMap<crate::surfaces::files::LogicalRootKey, PathBuf>,
+    watched_worktree_roots:
+        BTreeMap<crate::surfaces::files::LogicalRootKey, worktrees::WatchedWorktreeRoot>,
+    watch_in_flight: BTreeMap<crate::surfaces::files::LogicalRootKey, worktrees::WatchInFlight>,
     watch_op_seq: u64,
     watch_connection_pin: Option<Arc<dyn runner_app::bootstrap::ConnectionPin>>,
     worktree_watch_fallback_gen: Arc<AtomicU64>,
@@ -836,7 +837,11 @@ impl AppStore {
                             (
                                 None,
                                 EntityRefreshKind::None,
-                                Some(DaemonEvent::FilesRootChanged(changed.root)),
+                                Some(DaemonEvent::FilesRootChanged(
+                                    crate::surfaces::files::LogicalRootKey::local_lexical(
+                                        &changed.root,
+                                    ),
+                                )),
                             )
                         })
                     }
@@ -852,7 +857,11 @@ impl AppStore {
                             (
                                 None,
                                 EntityRefreshKind::None,
-                                Some(DaemonEvent::FilesRootChanged(changed.root)),
+                                Some(DaemonEvent::FilesRootChanged(
+                                    crate::surfaces::files::LogicalRootKey::local_lexical(
+                                        &changed.root,
+                                    ),
+                                )),
                             )
                         })
                     }
@@ -972,7 +981,7 @@ impl AppStore {
                             files_roots.sort();
                             files_roots.dedup();
                             for root in files_roots {
-                                this.refresh_worktrees_for_root(&root, cx);
+                                this.refresh_worktrees_for_target_root(&root, cx);
                             }
                         }
                         if notify_for_daemon {
@@ -2649,7 +2658,7 @@ enum DaemonEvent {
     Reconnected { same_daemon: bool },
     Lagged,
     Restarted(usize),
-    FilesRootChanged(PathBuf),
+    FilesRootChanged(crate::surfaces::files::LogicalRootKey),
 }
 
 #[cfg(test)]

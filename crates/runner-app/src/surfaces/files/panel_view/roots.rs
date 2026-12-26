@@ -74,10 +74,36 @@ impl FilesView {
         }
     }
 
+    pub(super) fn watch_target(&self) -> Option<WatchTargetRoot> {
+        if let Some(identity) = &self.root_identity {
+            return Some(identity.watch_target());
+        }
+        self.watch_path()
+            .map(|path| WatchTargetRoot::for_target_lexical(self.target.clone(), path))
+    }
+
+    pub(super) fn watch_key(&self) -> Option<LogicalRootKey> {
+        self.watch_target().map(|target_root| target_root.key)
+    }
+
+    pub(super) fn matches_event_root(&self, event_key: &LogicalRootKey) -> bool {
+        if let Some(identity) = &self.root_identity {
+            return identity.matches_event_root(event_key);
+        }
+        self.watch_key().as_ref() == Some(event_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_identity(&self) -> Option<&ResolvedRootIdentity> {
+        self.root_identity.as_ref()
+    }
+
     pub(super) fn resolve(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        let target = self.target.clone();
         if self.context.remote {
             self.body = Body::Remote;
+            self.root_identity = None;
             self.sync_watch(cx);
             self.settle_links(cx);
             cx.notify();
@@ -92,12 +118,12 @@ impl FilesView {
                 cx,
                 move |client| {
                     let outcome = client.files_root_path(&path, false)?;
-                    let normalized = super::super::normalize_root_outcome(&outcome);
-                    Ok((outcome, normalized))
+                    let identity = ResolvedRootIdentity::from_outcome_off_thread(target, &outcome);
+                    Ok((outcome, identity))
                 },
                 |this, result, cx| match result {
-                    Ok((outcome, normalized)) => {
-                        this.apply_outcome_resolved(Ok(outcome), normalized, cx)
+                    Ok((outcome, identity)) => {
+                        this.apply_outcome_resolved(Ok(outcome), identity, cx)
                     }
                     Err(error) => this.apply_outcome_resolved(Err(error), None, cx),
                 },
@@ -114,16 +140,16 @@ impl FilesView {
             let task = cx.background_spawn(async move {
                 let _ = gate.await;
                 let outcome = client.files_root(&subject)?;
-                let normalized = super::super::normalize_root_outcome(&outcome);
-                Ok::<_, ClientError>((outcome, normalized))
+                let identity = ResolvedRootIdentity::from_outcome_off_thread(target, &outcome);
+                Ok::<_, ClientError>((outcome, identity))
             });
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |this, cx| {
                     if this.generation == generation {
                         match result {
-                            Ok((outcome, normalized)) => {
-                                this.apply_outcome_resolved(Ok(outcome), normalized, cx);
+                            Ok((outcome, identity)) => {
+                                this.apply_outcome_resolved(Ok(outcome), identity, cx);
                             }
                             Err(error) => this.apply_outcome_resolved(Err(error), None, cx),
                         }
@@ -137,13 +163,11 @@ impl FilesView {
             cx,
             move |client| {
                 let outcome = client.files_root(&subject)?;
-                let normalized = super::super::normalize_root_outcome(&outcome);
-                Ok((outcome, normalized))
+                let identity = ResolvedRootIdentity::from_outcome_off_thread(target, &outcome);
+                Ok((outcome, identity))
             },
             |this, result, cx| match result {
-                Ok((outcome, normalized)) => {
-                    this.apply_outcome_resolved(Ok(outcome), normalized, cx)
-                }
+                Ok((outcome, identity)) => this.apply_outcome_resolved(Ok(outcome), identity, cx),
                 Err(error) => this.apply_outcome_resolved(Err(error), None, cx),
             },
         );
@@ -172,6 +196,7 @@ impl FilesView {
             self.root_change += 1;
             let change = self.root_change;
             let client = self.client.clone();
+            let target = self.target.clone();
             let previous = self.root_chain.take();
             #[cfg(test)]
             let gate = self.root_change_gate.take();
@@ -183,10 +208,11 @@ impl FilesView {
                     previous.await;
                 }
                 let res = client.files_root_path(&chosen, true);
-                let resolved_root = res
+                let identity = res
                     .as_ref()
                     .ok()
-                    .and_then(super::super::normalize_root_outcome);
+                    .and_then(|o| ResolvedRootIdentity::from_outcome_off_thread(target, o));
+                let resolved_root = identity.as_ref().and_then(|id| id.watch_normalized.clone());
                 let resolved_batch = peer_req
                     .as_ref()
                     .map(|req| req.batch.clone().resolve())
@@ -198,10 +224,12 @@ impl FilesView {
                         .store(true, std::sync::atomic::Ordering::Release);
                     let _ = gate.rx.await;
                 }
-                let _ = reply.send((res, peer_token, resolved_root, resolved_batch));
+                let _ = reply.send((res, peer_token, resolved_root, identity, resolved_batch));
             }));
             cx.spawn(async move |this, cx| {
-                let Ok((result, peer_token, resolved_root, resolved_batch)) = result.await else {
+                let Ok((result, peer_token, resolved_root, identity, resolved_batch)) =
+                    result.await
+                else {
                     #[cfg(test)]
                     if let Some(done) = gate_completed {
                         done.store(true, std::sync::atomic::Ordering::Release);
@@ -269,11 +297,13 @@ impl FilesView {
                                 FilesRootOutcome::ChooseFolder => {}
                             }
                             let panel_subject = this.context.subject.clone();
+                            let event_target = this.target.clone();
                             let origin = cx.entity_id();
                             let client = this.client.clone();
-                            this.apply_outcome_resolved(Ok(outcome), resolved_root, cx);
+                            this.apply_outcome_resolved(Ok(outcome), identity, cx);
                             crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
                                 cx.emit(FilesEvent::RootChanged {
+                                    target: event_target,
                                     subject: panel_subject,
                                     origin,
                                 });
@@ -300,6 +330,7 @@ impl FilesView {
             return;
         };
         let client = self.client.clone();
+        let target = self.target.clone();
         let previous = self.root_chain.take();
         #[cfg(test)]
         let gate = self.root_gate.take();
@@ -313,14 +344,14 @@ impl FilesView {
                 let _ = gate.await;
             }
             let res = client.files_set_root(&subject, path.as_deref());
-            let normalized = res
+            let identity = res
                 .as_ref()
                 .ok()
-                .and_then(super::super::normalize_root_outcome);
-            let _ = reply.send((res, normalized));
+                .and_then(|o| ResolvedRootIdentity::from_outcome_off_thread(target, o));
+            let _ = reply.send((res, identity));
         }));
         cx.spawn(async move |this, cx| {
-            let Ok((result, normalized)) = result.await else {
+            let Ok((result, identity)) = result.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -330,11 +361,13 @@ impl FilesView {
                 match result {
                     Ok(outcome) => {
                         let panel_subject = this.context.subject.clone();
+                        let event_target = this.target.clone();
                         let origin = cx.entity_id();
                         let client = this.client.clone();
-                        this.apply_outcome_resolved(Ok(outcome), normalized, cx);
+                        this.apply_outcome_resolved(Ok(outcome), identity, cx);
                         crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
                             cx.emit(FilesEvent::RootChanged {
+                                target: event_target,
                                 subject: panel_subject,
                                 origin,
                             });
@@ -354,16 +387,23 @@ impl FilesView {
     fn apply_outcome_resolved(
         &mut self,
         outcome: Result<FilesRootOutcome, ClientError>,
-        normalized_root: Option<PathBuf>,
+        next_identity: Option<ResolvedRootIdentity>,
         cx: &mut Context<Self>,
     ) {
-        let same = matches!(
-            &outcome,
-            Ok(FilesRootOutcome::Root(root)) if self.root_path() == Some(root.path.as_path())
-        );
+        let same = match (&outcome, &self.body, &self.root_identity, &next_identity) {
+            (Ok(FilesRootOutcome::Root(_)), Body::Root(_), Some(cur), Some(next)) => {
+                cur.watch_key == next.watch_key
+            }
+            (Ok(FilesRootOutcome::Root(root)), Body::Root(state), _, _) => {
+                root.path == state.root.path
+            }
+            _ => false,
+        };
         if !same {
             self.generation += 1;
+            self.event_cursor.reset();
         }
+        self.root_identity = next_identity.clone();
         let sync_outcome = outcome.as_ref().ok().cloned();
         self.error = None;
         self.status_error = None;
@@ -449,7 +489,7 @@ impl FilesView {
         }
         if let Some(root_outcome) = sync_outcome {
             self.viewer.update(cx, |viewer, cx| {
-                viewer.sync_root_resolved(root_outcome, normalized_root, cx)
+                viewer.sync_root_identity(root_outcome, next_identity, cx)
             });
         }
         if !self.searchable() {
@@ -493,6 +533,7 @@ impl FilesView {
         }
         let subject = subject(&self.context);
         let panel_subject = self.context.subject.clone();
+        let target = self.target.clone();
         let origin = cx.entity_id();
         self.request(
             cx,
@@ -505,16 +546,17 @@ impl FilesView {
                         None => client.files_root_wake_path(&wake_path)?,
                     }
                 };
-                let resolved_root = super::super::normalize_root_outcome(&outcome);
+                let identity = ResolvedRootIdentity::from_outcome_off_thread(target, &outcome);
+                let resolved_root = identity.as_ref().and_then(|id| id.watch_normalized.clone());
                 let resolved_batch = peer_req
                     .as_ref()
                     .map(|req| req.batch.clone().resolve())
                     .unwrap_or_default();
                 let peer_token = peer_req.map(|req| req.token);
-                Ok((outcome, peer_token, resolved_root, resolved_batch))
+                Ok((outcome, peer_token, resolved_root, identity, resolved_batch))
             },
             move |this, result, cx| match result {
-                Ok((outcome, peer_token, resolved_root, resolved_batch)) => {
+                Ok((outcome, peer_token, resolved_root, identity, resolved_batch)) => {
                     let woke_root = matches!(&outcome, FilesRootOutcome::Root(_));
                     let accepted = (peer_pane && woke_root).then(|| {
                         PeerRootSelectCallback::accept(
@@ -547,10 +589,12 @@ impl FilesView {
                             }
                         }
                         let client = this.client.clone();
-                        this.apply_outcome_resolved(Ok(outcome), resolved_root, cx);
+                        let event_target = this.target.clone();
+                        this.apply_outcome_resolved(Ok(outcome), identity, cx);
                         if woke_root {
                             crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
                                 cx.emit(FilesEvent::RootChanged {
+                                    target: event_target,
                                     subject: panel_subject,
                                     origin,
                                 });

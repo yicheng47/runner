@@ -37,6 +37,10 @@ use runner_core::protocol::files::{FilesRoot, FilesRootOutcome, FilesSubject, Wo
 use runner_core::protocol::{ClientError, DaemonClient};
 
 use crate::surfaces::files::document::Document;
+use crate::surfaces::files::identity::{
+    join_opaque_relative, FilesTarget, LogicalRootKey, ResolvedRootIdentity, WatchEventCursor,
+    WatchTargetRoot,
+};
 use crate::surfaces::files::image::{
     self, DecodeOutcome, DiffCaptionKind, DiffSide, DiffSideState, DiffSides, ImageCanvas,
 };
@@ -54,14 +58,16 @@ use model::{
     build_base_picker_items, build_checkout_picker_items, build_commit_rows, build_flat_rows,
     build_tree_rows, choose_initial_target, default_base_highlight, default_checkout_highlight,
     filter_base_picker_items, filter_checkout_picker_items, has_all_changes, is_crlf_only_change,
-    is_viewing_other_checkout, live_worktrees, reconcile_target, BasePickerItem,
-    CheckoutPickerItem, CommitRow, FocusPlace, ListRow, SelectedTarget,
+    live_worktrees, reconcile_target, BasePickerItem, CheckoutPickerItem, CommitRow, FocusPlace,
+    ListRow, SelectedTarget,
 };
 use pickers::{BasePickerState, CheckoutPickerState};
 pub(crate) use render::{
     render_diff_viewed_footer, render_shared_diff_header, render_shared_diff_placeholder,
     DiffHeaderProps, DiffModeCallback, PlaceholderViewedFooter,
 };
+#[cfg(test)]
+pub(crate) use root::probe_local_dir_missing_off_thread;
 
 fn subject(context: &PanelContext) -> Option<FilesSubject> {
     match &context.subject {
@@ -104,6 +110,7 @@ pub(super) struct PendingSnapshot {
 pub(super) struct RootChanges {
     pub(super) root: FilesRoot,
     pub(super) commits: Option<ChangesCommits>,
+    pub(super) commits_checkout_top_key: Option<LogicalRootKey>,
     pub(super) chosen_base: Option<String>,
     pub(super) missing_base_notice: Option<String>,
     pub(super) selected_target: SelectedTarget,
@@ -132,13 +139,14 @@ pub(super) struct RootChanges {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SavedChangesState {
-    pub(crate) root: PathBuf,
+    pub(crate) root_key: LogicalRootKey,
     pub(crate) selected_target: SelectedTarget,
 }
 
 pub(crate) struct ChangesView {
     pub(super) context: PanelContext,
     client: DaemonClient,
+    pub(super) target: FilesTarget,
     pub(crate) viewer: Entity<UnifiedViewer>,
     pub(crate) root_focus: FocusHandle,
     pub(super) list_focus: FocusHandle,
@@ -148,12 +156,14 @@ pub(crate) struct ChangesView {
     pub(super) focus_place: FocusPlace,
     pub(super) _focus_lost: Option<Subscription>,
     pub(super) body: Body,
+    pub(super) root_identity: Option<ResolvedRootIdentity>,
     generation: u64,
     root_change: u64,
     pub(super) shown: bool,
     pub(super) watch: files::watch::WatchRegistration,
     pub(super) watched_wsl_stopped: bool,
     watch_epoch: u64,
+    pub(super) event_cursor: WatchEventCursor,
     root_chain: Option<Task<()>>,
     pub(super) error: Option<SharedString>,
     pub(super) recent: Vec<PathBuf>,
@@ -200,7 +210,6 @@ impl ChangesView {
         };
         let watch = files::watch::WatchRegistration::new(
             files::watch::WatchConnection::new(client.clone(), connection_pin),
-            files::watch::PathMatch::Exact,
             cx.background_executor().clone(),
         );
         let hub = files::hub(&client, cx);
@@ -244,6 +253,7 @@ impl ChangesView {
             },
             context,
             client,
+            target: FilesTarget::Local,
             viewer,
             root_focus: cx.focus_handle(),
             list_focus: cx.focus_handle().tab_stop(true),
@@ -252,12 +262,14 @@ impl ChangesView {
             base_chip_focus: cx.focus_handle().tab_stop(true),
             focus_place: FocusPlace::Files,
             _focus_lost: None,
+            root_identity: None,
             generation: 0,
             root_change: 0,
             shown: false,
             watch,
             watched_wsl_stopped: false,
             watch_epoch: 0,
+            event_cursor: WatchEventCursor::default(),
             root_chain: None,
             error: None,
             recent: Vec::new(),
@@ -476,7 +488,9 @@ impl ChangesView {
     pub(crate) fn saved_state(&self) -> Option<SavedChangesState> {
         match &self.body {
             Body::Root(state) => Some(SavedChangesState {
-                root: state.root.path.clone(),
+                root_key: self.watch_key().unwrap_or_else(|| {
+                    LogicalRootKey::for_target_lexical(self.target.clone(), &state.root.path)
+                }),
                 selected_target: state.selected_target.clone(),
             }),
             Body::Loading => self.pending_restore.clone(),
@@ -493,10 +507,8 @@ impl ChangesView {
     }
 
     fn apply_saved_changes(&mut self, saved: SavedChangesState, cx: &mut Context<Self>) {
-        let same_root = matches!(
-            &self.body,
-            Body::Root(state) if picker::same_checkout_path(&state.root.path, &saved.root)
-        );
+        let same_root =
+            matches!(&self.body, Body::Root(_)) && self.matches_event_root(&saved.root_key);
         if !same_root {
             return;
         }
@@ -611,6 +623,13 @@ impl ChangesView {
         distro: &str,
         cx: &mut Context<Self>,
     ) {
+        self.root_identity = ResolvedRootIdentity::from_outcome_off_thread(
+            self.target.clone(),
+            &FilesRootOutcome::WslStopped {
+                path: path.clone(),
+                distro: distro.to_owned(),
+            },
+        );
         self.body = Body::WslStopped {
             path,
             distro: distro.to_owned(),
