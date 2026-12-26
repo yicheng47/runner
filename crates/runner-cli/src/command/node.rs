@@ -389,17 +389,22 @@ async fn load_node_inventory(client: &impl Caller) -> Result<NodeInventory, CliE
     Ok(inventory)
 }
 
-fn check_remote_node_access(node: &NodeSummary, context: &BusContext) -> Result<(), CliError> {
+fn check_remote_node_access(
+    node: &NodeSummary,
+    context: &BusContext,
+    writing: bool,
+) -> Result<(), CliError> {
     if matches!(context, BusContext::Mission(_)) {
         return Err(CliError::usage(
             "targeting remote nodes is not allowed inside a mission; ask the person or an external operator",
         ));
     }
     if node.turned_off {
+        let outcome = if writing { ". No write was sent." } else { "" };
         return Err(CliError {
             code: 1,
             message: format!(
-                "remote access to {} is turned off in Settings → Remote access",
+                "remote access to {} is turned off in Settings → Remote access{outcome}",
                 node.name
             ),
         });
@@ -411,6 +416,7 @@ pub(super) async fn resolve_target_node(
     client: &impl Caller,
     raw: &str,
     context: &BusContext,
+    writing: bool,
 ) -> Result<ResolvedTarget, CliError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -423,7 +429,7 @@ pub(super) async fn resolve_target_node(
     match match_node_inventory(&inventory, trimmed)? {
         ResolvedNode::Local(_) => Ok(ResolvedTarget::Local),
         ResolvedNode::Remote(node) => {
-            check_remote_node_access(&node, context)?;
+            check_remote_node_access(&node, context, writing)?;
             Ok(ResolvedTarget::Remote(node))
         }
     }
@@ -683,7 +689,7 @@ async fn run_node_with_stderr(
             let output = match match_node_inventory(&inventory, target)? {
                 ResolvedNode::Local(current) => local_node_show(client, current).await?,
                 ResolvedNode::Remote(remote) => {
-                    check_remote_node_access(&remote, context)?;
+                    check_remote_node_access(&remote, context, false)?;
                     let (catalog, _) = fetch_remote_catalog(client, &remote).await?;
                     catalog_to_show(remote, catalog)
                 }
@@ -879,7 +885,7 @@ mod tests {
         let ResolvedNode::Remote(off_node) = match_node_inventory(&inv, "Off Box").unwrap() else {
             panic!("expected remote node");
         };
-        let off_err = check_remote_node_access(&off_node, &BusContext::OffBus).unwrap_err();
+        let off_err = check_remote_node_access(&off_node, &BusContext::OffBus, false).unwrap_err();
         assert_eq!(off_err.code, 1);
         assert!(off_err.message.contains("turned off"));
     }
@@ -930,7 +936,7 @@ mod tests {
             &self,
             computer: &str,
             _request: ClientMessage,
-        ) -> Result<RemoteResult, CliError> {
+        ) -> Result<RemoteResult, RemoteRequestError> {
             self.remote_requests
                 .lock()
                 .unwrap()
@@ -946,6 +952,49 @@ mod tests {
         ) -> Result<Vec<runner_core::protocol::RuntimeCatalogEntry>, CliError> {
             Ok(vec![])
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_remote_route_reports_unsent_only_for_mutations() {
+        let mut off = sample_computer("dead beef 0000 1111 2222", "Studio", true, false);
+        off.route_override = Some(ComputerRoutePolicy {
+            turned_off: true,
+            ..Default::default()
+        });
+        let caller = FakeNodeCaller {
+            status: RemoteStatus::default(),
+            trust: RemoteTrust::default(),
+            computers: vec![off],
+            computers_error: None,
+            remote_requests: Mutex::new(Vec::new()),
+            catalog_result: None,
+        };
+        for (args, writing) in [
+            (
+                vec!["mission", "start", "--title", "Probe", "--cwd", "/host"],
+                true,
+            ),
+            (vec!["session", "start", "--shell", "--cwd", "/host"], true),
+            (vec!["mission", "list"], false),
+            (vec!["session", "show", "chat"], false),
+        ] {
+            let cli = Cli::try_parse_from(
+                ["runner", "--node", "Studio", "--json"]
+                    .into_iter()
+                    .chain(args),
+            )
+            .unwrap();
+            validate_remote(&cli, &BusContext::OffBus).unwrap();
+            let error = run_connected(&caller, &cli, &BusContext::OffBus, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, 1);
+            assert!(error
+                .message
+                .contains("turned off in Settings → Remote access"));
+            assert_eq!(error.message.contains("No write was sent"), writing);
+        }
+        assert!(caller.remote_requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1095,13 +1144,13 @@ mod tests {
         }
 
         assert_eq!(
-            resolve_target_node(&caller, "local", &BusContext::OffBus)
+            resolve_target_node(&caller, "local", &BusContext::OffBus, false)
                 .await
                 .unwrap(),
             ResolvedTarget::Local
         );
         for target in ["Laptop", "1111", "Studio"] {
-            let err = resolve_target_node(&caller, target, &BusContext::OffBus)
+            let err = resolve_target_node(&caller, target, &BusContext::OffBus, false)
                 .await
                 .unwrap_err();
             assert_eq!(err.code, 1, "target={target}");

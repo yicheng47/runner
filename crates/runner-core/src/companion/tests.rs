@@ -2324,6 +2324,7 @@ fn worktree_actions_optional_fields_and_errors_round_trip_with_legacy_compatibil
             version_gate: None,
             worktree_error: Some(Box::new(wt_err.clone())),
             upload_error: None,
+            remote_dispatch: None,
             wsl_settings_hint: false,
         };
         let encoded_ce = serde_json::to_value(&client_err).unwrap();

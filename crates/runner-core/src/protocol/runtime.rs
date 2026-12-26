@@ -590,6 +590,25 @@ pub struct RuntimeVersionGate {
     pub min_version: String,
 }
 
+impl RuntimeVersionGate {
+    pub fn safe_remote_message(&self) -> String {
+        let valid = |version: &str| {
+            version.len() <= 64
+                && version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if valid(&self.installed_version) && valid(&self.min_version) {
+            self.to_string()
+        } else {
+            format!(
+                "Update {} in Settings → Agents on the remote computer.",
+                self.runtime
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeUpdateState {

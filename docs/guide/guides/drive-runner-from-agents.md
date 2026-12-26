@@ -153,6 +153,15 @@ runner --node "Mac Studio" mission archive "$mission"
 
 Remote `mission start` and `session start` require `--project` or `--cwd` and never inherit your local working directory (`--cwd` is sent verbatim to the remote host, including Windows paths); omitting `--crew` starts a crewless remote mission when the host supports it, and `--worktree <branch> [--base <ref>]` creates or reuses a worktree on the remote host. For remote chats, `--prompt` or `--prompt-file <path|->` reads on the caller and delivers one initial turn on the host without echoing prompt text; `--shell` or `--runtime shell` starts a standalone host terminal tab (close it with `session stop`). Starting a remote chat does not automatically link missions or steal host focus: discover an existing chat with `runner --node <node> session list --kind chat --project <project> --json` (or start one) and link it explicitly with `runner --node <node> mission link "$mission" --chat "$chat"` (`--no-report` is refused because remote linking always enables reports, and `mission unlink` clears the link without stopping the mission). Remote `session show` and mutations require an explicit session ID or unique prefix; remote `list --archived`, `list --tab here`, `--target`, `unarchive`, `capture`, `send`, and `send-key` exit `2`. Unpaired computers stay hidden until paired through Settings or `runner remote pair`. Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is refused with exit `2`.
 
+When a remote change fails, check stderr before sending another command. Runner never repeats the write automatically.
+
+- **No write was sent.** The request stopped before it could reach the host. Correct the reported problem before trying again.
+- **The host refused the request.** Check the reported requirement, such as a missing feature, an invalid worktree, or an outdated runtime.
+- **The result is unknown or the host reported a failure.** Inspect the host with the suggested `session list`, `mission list`, or `show` command. A lost or malformed reply can hide a successful change. Older daemons may lack the information needed to confirm dispatch.
+- **The host acknowledged a link or unlink, but verification failed.** Run `runner --node <node> mission show <id> --json` to check the current link.
+
+With `session archive --with-missions`, the host can archive the chat and only some linked missions before reporting a failure. Check both `runner --node <node> session list --json` and `runner --node <node> mission list --json`. Keep any IDs printed with the error.
+
 ## Find and capture a live session
 
 Start, list, inspect, and capture live local sessions (direct chats, shells, and mission members) from the CLI:

@@ -8,19 +8,13 @@ use runner_core::protocol::WorktreeSpec;
 
 use super::remote_mission::{
     fetch_remote_overview_with_features, format_cli_arg, resolve_remote_mission,
-    resolve_remote_project, resolve_remote_role, resolve_remote_session,
-    sanitize_post_submit_reason, DEFAULT_REMOTE_COLS, DEFAULT_REMOTE_ROWS, HOST_REFUSED_ERROR,
-    HOST_UNSERVED_ERROR, WORKTREE_START_FEATURE,
+    resolve_remote_project, resolve_remote_role, resolve_remote_session, DEFAULT_REMOTE_COLS,
+    DEFAULT_REMOTE_ROWS, WORKTREE_START_FEATURE,
+};
+use super::remote_write::{
+    combined_archive_error, ensure_null_reply, malformed_reply, valid_id, write_error,
 };
 use super::*;
-
-const ACCESSIBLE_FOLDER_ERROR: &str = "Choose an accessible folder on the host.";
-const WORKTREE_UNSUPPORTED_ERROR: &str =
-    "The remote computer no longer supports that worktree action. Refresh and choose again.";
-const START_CHAT_PROMPT_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to start a chat with an initial prompt. Omit --prompt/--prompt-file or update Runner on that computer.";
-const CREATE_TAB_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to create a tab for a remote session launch. Update Runner on that computer.";
 
 fn validate_remote_ref<'a>(
     command: &str,
@@ -734,41 +728,6 @@ fn require_feature(
     }
 }
 
-fn is_worktree_safe_message(message: &str) -> bool {
-    matches!(
-        message,
-        "The worktree's branch no longer exists on the host."
-            | "Multiple local branches match the missing worktree on the host."
-            | "The host could not recreate the missing worktree."
-            | "That worktree checkout exists again on the host; try resuming normally."
-            | "Stop all mission members and wait until they are idle before restoring in the main checkout."
-            | "Choose a valid branch name, base, and Git checkout on the host."
-            | "The worktree is still in use by another chat, terminal, or mission on the host."
-            | "The worktree has uncommitted changes on the host and was not removed."
-            | "The worktree changed, is locked, or is no longer eligible on the host."
-            | "The remote computer refused the worktree request."
-    )
-}
-
-fn is_version_gate_message(message: &str) -> bool {
-    message.contains(" is too old for Runner. Runner needs ")
-        && message.ends_with(" in Settings → Agents.")
-}
-
-fn is_definite_session_host_refusal(error: &CliError) -> bool {
-    error.code == 1
-        && (matches!(
-            error.message.as_str(),
-            HOST_REFUSED_ERROR
-                | HOST_UNSERVED_ERROR
-                | ACCESSIBLE_FOLDER_ERROR
-                | WORKTREE_UNSUPPORTED_ERROR
-                | START_CHAT_PROMPT_UNSUPPORTED_ERROR
-                | CREATE_TAB_UNSUPPORTED_ERROR
-        ) || is_worktree_safe_message(&error.message)
-            || is_version_gate_message(&error.message))
-}
-
 fn remote_session_show_hint(node: &NodeSummary, session_id: &str) -> String {
     format!(
         "runner --node {} session show {} --json",
@@ -791,65 +750,6 @@ fn remote_mission_list_hint(node: &NodeSummary) -> String {
     )
 }
 
-fn map_remote_session_write_error(
-    node: &NodeSummary,
-    action_desc: &str,
-    inspect_hint: &str,
-    error: CliError,
-) -> CliError {
-    if is_definite_session_host_refusal(&error) {
-        return error;
-    }
-    let reason = sanitize_post_submit_reason(&error);
-    CliError {
-        code: 1,
-        message: format!(
-            "{action_desc} on {} failed after submission ({reason}); the change may have succeeded. Inspect with `{inspect_hint}`.",
-            node.name
-        ),
-    }
-}
-
-fn malformed_remote_session_reply(
-    node: &NodeSummary,
-    action_desc: &str,
-    inspect_hint: &str,
-    detail: &str,
-) -> CliError {
-    CliError {
-        code: 1,
-        message: format!(
-            "{} returned an unexpected acknowledgment for {action_desc} ({detail}); the change may have succeeded. Inspect with `{inspect_hint}`.",
-            node.name
-        ),
-    }
-}
-
-fn map_combined_archive_error(node: &NodeSummary, session_id: &str, error: CliError) -> CliError {
-    let sessions_hint = remote_session_list_hint(node);
-    let missions_hint = remote_mission_list_hint(node);
-    if error.code == 1 && error.message == HOST_UNSERVED_ERROR {
-        return error;
-    }
-    if error.code == 1 && error.message == HOST_REFUSED_ERROR {
-        return CliError {
-            code: 1,
-            message: format!(
-                "{HOST_REFUSED_ERROR} Combined archive of chat {session_id} on {} may have partially completed; inspect with `{sessions_hint}` and `{missions_hint}`.",
-                node.name
-            ),
-        };
-    }
-    let reason = sanitize_post_submit_reason(&error);
-    CliError {
-        code: 1,
-        message: format!(
-            "archiving chat {session_id} with linked missions on {} failed after submission ({reason}); the chat or some linked missions may already be archived. Inspect with `{sessions_hint}` and `{missions_hint}`.",
-            node.name
-        ),
-    }
-}
-
 fn parse_nullable_non_empty_field(
     value: &Value,
     key: &str,
@@ -870,10 +770,10 @@ fn parse_create_tab_reply(
     let session_id = reply
         .get("session")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| valid_id(s))
         .map(str::to_owned);
     let Some(session_id) = session_id else {
-        return Err(malformed_remote_session_reply(
+        return Err(malformed_reply(
             node,
             action_desc,
             &remote_session_list_hint(node),
@@ -894,7 +794,7 @@ fn parse_create_tab_reply(
             }
             Some(false) => {}
             None => {
-                return Err(malformed_remote_session_reply(
+                return Err(malformed_reply(
                     node,
                     &format!("{action_desc} (session {session_id})"),
                     &show_hint,
@@ -904,7 +804,7 @@ fn parse_create_tab_reply(
         }
     }
     let tab_id = parse_nullable_non_empty_field(reply, "tabId").map_err(|detail| {
-        malformed_remote_session_reply(
+        malformed_reply(
             node,
             &format!("{action_desc} (session {session_id})"),
             &show_hint,
@@ -912,7 +812,7 @@ fn parse_create_tab_reply(
         )
     })?;
     let pane_id = parse_nullable_non_empty_field(reply, "paneId").map_err(|detail| {
-        malformed_remote_session_reply(
+        malformed_reply(
             node,
             &format!("{action_desc} (session {session_id})"),
             &show_hint,
@@ -931,34 +831,16 @@ fn parse_session_id_reply(
     reply
         .get("session")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| valid_id(s))
         .map(str::to_owned)
         .ok_or_else(|| {
-            malformed_remote_session_reply(
+            malformed_reply(
                 node,
                 action_desc,
                 &remote_session_show_hint(node, target_session_id),
                 "missing session id",
             )
         })
-}
-
-fn ensure_null_reply(
-    node: &NodeSummary,
-    action_desc: &str,
-    inspect_hint: &str,
-    reply: &Value,
-) -> Result<(), CliError> {
-    if reply.is_null() {
-        Ok(())
-    } else {
-        Err(malformed_remote_session_reply(
-            node,
-            action_desc,
-            inspect_hint,
-            "expected null acknowledgment",
-        ))
-    }
 }
 
 fn ensure_direct_chat_for_mutation(
@@ -1205,9 +1087,7 @@ pub(super) async fn run_remote_session_with_stdin(
                         })),
                     )
                     .await
-                    .map_err(|error| {
-                        map_remote_session_write_error(node, action_desc, &list_hint, error)
-                    })?;
+                    .map_err(|error| write_error(node, action_desc, &list_hint, error))?;
 
                 let (session_id, tab_id, pane_id) =
                     parse_create_tab_reply(node, action_desc, &reply.result)?;
@@ -1309,9 +1189,7 @@ pub(super) async fn run_remote_session_with_stdin(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_session_write_error(node, action_desc, &list_hint, error)
-                })?;
+                .map_err(|error| write_error(node, action_desc, &list_hint, error))?;
 
             let (session_id, tab_id, pane_id) =
                 parse_create_tab_reply(node, action_desc, &reply.result)?;
@@ -1375,9 +1253,7 @@ pub(super) async fn run_remote_session_with_stdin(
                             })),
                         )
                         .await
-                        .map_err(|error| {
-                            map_remote_session_write_error(node, &action_desc, &show_hint, error)
-                        })?;
+                        .map_err(|error| write_error(node, &action_desc, &show_hint, error))?;
                     ensure_null_reply(node, &action_desc, &show_hint, &reply.result)?;
                 }
                 companion::SessionKind::Shell => {
@@ -1393,9 +1269,7 @@ pub(super) async fn run_remote_session_with_stdin(
                             })),
                         )
                         .await
-                        .map_err(|error| {
-                            map_remote_session_write_error(node, &action_desc, &list_hint, error)
-                        })?;
+                        .map_err(|error| write_error(node, &action_desc, &list_hint, error))?;
                     ensure_null_reply(node, &action_desc, &list_hint, &reply.result)?;
                 }
                 companion::SessionKind::Unrecognized(kind) => {
@@ -1450,9 +1324,7 @@ pub(super) async fn run_remote_session_with_stdin(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_session_write_error(node, &action_desc, &show_hint, error)
-                })?;
+                .map_err(|error| write_error(node, &action_desc, &show_hint, error))?;
             let acknowledged_id =
                 parse_session_id_reply(node, &action_desc, &target_id, &reply.result)?;
             response(json!({
@@ -1489,9 +1361,7 @@ pub(super) async fn run_remote_session_with_stdin(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_session_write_error(node, &action_desc, &show_hint, error)
-                })?;
+                .map_err(|error| write_error(node, &action_desc, &show_hint, error))?;
             let acknowledged_id =
                 parse_session_id_reply(node, &action_desc, &target_id, &reply.result)?;
             response(json!({
@@ -1521,9 +1391,7 @@ pub(super) async fn run_remote_session_with_stdin(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_session_write_error(node, &action_desc, &show_hint, error)
-                })?;
+                .map_err(|error| write_error(node, &action_desc, &show_hint, error))?;
             ensure_null_reply(node, &action_desc, &show_hint, &reply.result)?;
             response(json!({
                 "node": node.id,
@@ -1569,9 +1437,7 @@ pub(super) async fn run_remote_session_with_stdin(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_session_write_error(node, &action_desc, &show_hint, error)
-                })?;
+                .map_err(|error| write_error(node, &action_desc, &show_hint, error))?;
             ensure_null_reply(node, &action_desc, &show_hint, &reply.result)?;
             response(json!({
                 "node": node.id,
@@ -1609,9 +1475,7 @@ pub(super) async fn run_remote_session_with_stdin(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_session_write_error(node, &action_desc, &list_hint, error)
-                })?;
+                .map_err(|error| write_error(node, &action_desc, &list_hint, error))?;
             let (new_session_id, tab_id, pane_id) =
                 parse_create_tab_reply(node, &action_desc, &reply.result)?;
             response(json!({
@@ -1680,9 +1544,9 @@ pub(super) async fn run_remote_session_with_stdin(
                 .await
                 .map_err(|error| {
                     if *with_missions {
-                        map_combined_archive_error(node, &target_id, error)
+                        combined_archive_error(node, &target_id, error)
                     } else {
-                        map_remote_session_write_error(
+                        write_error(
                             node,
                             &format!("archiving chat {target_id}"),
                             &list_hint,
@@ -1694,31 +1558,32 @@ pub(super) async fn run_remote_session_with_stdin(
             if *with_missions {
                 let sessions_hint = remote_session_list_hint(node);
                 let missions_hint = remote_mission_list_hint(node);
-                let Some(items) = reply
+                let items = reply
                     .result
                     .get("archivedMissions")
-                    .and_then(Value::as_array)
-                else {
+                    .and_then(Value::as_array);
+                let archived_mission_ids: Vec<_> = items
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|id| valid_id(id))
+                    .collect();
+                if items.is_none_or(|items| items.len() != archived_mission_ids.len()) {
+                    let known = if archived_mission_ids.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " Reported mission IDs include {}.",
+                            archived_mission_ids.join(", ")
+                        )
+                    };
                     return Err(CliError {
                         code: 1,
                         message: format!(
-                            "{} returned a missing or invalid receipt while archiving chat {target_id} with linked missions; the chat or some linked missions may already be archived. Inspect with `{sessions_hint}` and `{missions_hint}`.",
+                            "{} returned an invalid receipt while archiving chat {target_id} with linked missions. The chat or some linked missions may already be archived.{known} Inspect with `{sessions_hint}` and `{missions_hint}`.",
                             node.name
                         ),
                     });
-                };
-                let mut archived_mission_ids = Vec::with_capacity(items.len());
-                for item in items {
-                    let Some(id) = item.as_str().filter(|s| !s.trim().is_empty()) else {
-                        return Err(CliError {
-                            code: 1,
-                            message: format!(
-                                "{} returned an invalid archivedMissions receipt while archiving chat {target_id} with linked missions; the chat or some linked missions may already be archived. Inspect with `{sessions_hint}` and `{missions_hint}`.",
-                                node.name
-                            ),
-                        });
-                    };
-                    archived_mission_ids.push(id.to_owned());
                 }
                 response(json!({
                     "node": node.id,
@@ -1749,7 +1614,11 @@ pub(super) async fn run_remote_session_with_stdin(
 
 #[cfg(test)]
 mod tests {
+    use super::super::remote_write::{
+        host_error, ACCESSIBLE_FOLDER_ERROR, HOST_REFUSED_ERROR, HOST_UNSERVED_ERROR,
+    };
     use super::*;
+    use runner_core::companion::ErrorCode;
     use runner_core::companion::{
         CatalogCrew, CatalogProject, CatalogRole, CatalogRuntime, Checkout, CheckoutKind, Member,
         MissionPhase, MissionState, Pane, Project, Session, SessionKind, SessionStatus,
@@ -2173,7 +2042,7 @@ mod tests {
         features: Vec<String>,
         local_session_launch: bool,
         overview_error: Option<CliError>,
-        write_replies: Mutex<VecDeque<Result<Value, CliError>>>,
+        write_replies: Mutex<VecDeque<Result<Value, RemoteRequestError>>>,
         sent_requests: Mutex<Vec<ClientMessage>>,
         local_ops: Mutex<Vec<String>>,
     }
@@ -2193,7 +2062,7 @@ mod tests {
             }
         }
 
-        fn push_write(&self, outcome: Result<Value, CliError>) {
+        fn push_write(&self, outcome: Result<Value, RemoteRequestError>) {
             self.write_replies.lock().unwrap().push_back(outcome);
         }
 
@@ -2479,15 +2348,14 @@ mod tests {
             &self,
             _computer: &str,
             request: ClientMessage,
-        ) -> Result<RemoteResult, CliError> {
+        ) -> Result<RemoteResult, RemoteRequestError> {
             self.sent_requests.lock().unwrap().push(request.clone());
             let result = match request {
                 ClientMessage::Overview(_) => {
                     if let Some(err) = &self.overview_error {
-                        return Err(CliError {
-                            code: err.code,
-                            message: err.message.clone(),
-                        });
+                        return Err(RemoteRequestError::BeforeSubmission(ClientError::Protocol(
+                            err.message.clone(),
+                        )));
                     }
                     serde_json::to_value(&self.overview).unwrap()
                 }
@@ -4071,6 +3939,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_session_write_evidence_overrides_copy_and_keeps_partial_archive_ids() {
+        use runner_core::protocol::{ClientError as DaemonError, RemoteDispatch};
+        let start = [
+            "runner", "--node", "Studio", "session", "start", "coder", "--cwd", "/host",
+        ];
+        let caller = ScriptedSessionCaller::new(all_session_features());
+        let upgrade = runner_core::remote::CREATE_TAB_UNSUPPORTED_ERROR;
+        caller.push_write(Err(RemoteRequestError::Daemon(Box::new(
+            DaemonError::remote_unsent(upgrade),
+        ))));
+        let err = run_argv(&caller, &start, &BusContext::OffBus, None, b"")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(err.message.contains("No write was sent"));
+        assert!(err.message.contains(upgrade));
+        assert_eq!(caller.write_requests().len(), 1);
+
+        for (error, code, expected) in [
+            (
+                RemoteRequestError::BeforeSubmission(ClientError::NotRunning),
+                3,
+                "No write was sent",
+            ),
+            (
+                RemoteRequestError::Daemon(Box::new(DaemonError::remote_unsent(
+                    HOST_REFUSED_ERROR,
+                ))),
+                1,
+                "No write was sent",
+            ),
+            (
+                host_error(ErrorCode::UnknownRequest, "private-host-text"),
+                1,
+                HOST_UNSERVED_ERROR,
+            ),
+            (
+                RemoteRequestError::Daemon(Box::new(DaemonError {
+                    remote_dispatch: Some(Box::new(RemoteDispatch::PossiblyDispatched)),
+                    ..DaemonError::msg(HOST_UNSERVED_ERROR)
+                })),
+                1,
+                "session list --json",
+            ),
+            (
+                RemoteRequestError::Daemon(Box::new(DaemonError::msg(
+                    "private-host-text is too old for Runner. Runner needs x in Settings → Agents.",
+                ))),
+                1,
+                "session list --json",
+            ),
+        ] {
+            let caller = ScriptedSessionCaller::new(all_session_features());
+            caller.push_write(Err(error));
+            let err = run_argv(&caller, &start, &BusContext::OffBus, None, b"")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(err.message.contains(expected), "{err:?}");
+            assert!(!err.message.contains("private-host-text"));
+            assert_eq!(caller.write_requests().len(), 1);
+        }
+
+        let archive = [
+            "runner",
+            "--node",
+            "Studio",
+            "session",
+            "archive",
+            "01S_CHAT_LEFT",
+            "--with-missions",
+        ];
+        for (outcome, expected, inspect) in [
+            (
+                Err(host_error(ErrorCode::Failed, HOST_UNSERVED_ERROR)),
+                "partially completed",
+                true,
+            ),
+            (
+                Err(host_error(ErrorCode::UnknownRequest, HOST_REFUSED_ERROR)),
+                HOST_UNSERVED_ERROR,
+                false,
+            ),
+            (
+                Err(host_error(ErrorCode::BadRequest, "private-host-text")),
+                HOST_REFUSED_ERROR,
+                false,
+            ),
+            (
+                Err(RemoteRequestError::Daemon(Box::new(DaemonError::msg(
+                    HOST_UNSERVED_ERROR,
+                )))),
+                "may already be archived",
+                true,
+            ),
+            (
+                Ok(json!({"archivedMissions":["01M_A", false, "private-host-text\n", "01M_B"]})),
+                "01M_A, 01M_B",
+                true,
+            ),
+        ] {
+            let caller = ScriptedSessionCaller::new(all_session_features());
+            caller.push_write(outcome);
+            let err = run_argv(&caller, &archive, &BusContext::OffBus, None, b"")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(err.message.contains(expected), "{err:?}");
+            assert!(!err.message.contains("private-host-text"));
+            assert_eq!(err.message.contains("session list --json"), inspect);
+            assert_eq!(err.message.contains("mission list --json"), inspect);
+            assert_eq!(caller.write_requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn remote_capability_checks_refusals_and_uncertain_write_recovery_1807() {
         // 1. Independently missing capabilities exit 1 with host upgrade hint and ZERO writes.
         let missing_cases: Vec<(&str, Vec<&str>)> = vec![
@@ -4276,21 +4260,53 @@ mod tests {
         assert_eq!(minimal_archive.write_requests().len(), 1);
 
         // 2. Definite host refusals preserve the message verbatim and exit 1 with 1 write.
-        for refusal in [
-            HOST_REFUSED_ERROR,
-            HOST_UNSERVED_ERROR,
-            ACCESSIBLE_FOLDER_ERROR,
-            "The worktree's branch no longer exists on the host.",
-            "codex 0.1.0 is too old for Runner. Runner needs 0.5.0 or newer. Update codex in Settings → Agents.",
+        use runner_core::protocol::{ClientError as DaemonError, RuntimeVersionGate};
+        let gate = RuntimeVersionGate {
+            runtime: runner_core::protocol::Runtime::Codex,
+            installed_version: "0.1.0".into(),
+            min_version: "0.5.0".into(),
+        };
+        let tree = runner_core::protocol::WorktreeError::branch_gone();
+        for (error, refusal) in [
+            (
+                host_error(ErrorCode::BadRequest, "changed copy"),
+                HOST_REFUSED_ERROR.to_owned(),
+            ),
+            (
+                host_error(ErrorCode::UnknownRequest, "changed copy"),
+                HOST_UNSERVED_ERROR.to_owned(),
+            ),
+            (
+                host_error(ErrorCode::BadRequest, ACCESSIBLE_FOLDER_ERROR),
+                ACCESSIBLE_FOLDER_ERROR.to_owned(),
+            ),
+            (
+                RemoteRequestError::Daemon(Box::new(DaemonError {
+                    worktree_error: Some(Box::new(tree.clone())),
+                    ..DaemonError::msg("legacy copy")
+                })),
+                tree.safe_message(),
+            ),
+            (
+                RemoteRequestError::Daemon(Box::new(DaemonError {
+                    version_gate: Some(gate.clone()),
+                    ..DaemonError::msg("legacy copy")
+                })),
+                gate.to_string(),
+            ),
         ] {
             let caller = ScriptedSessionCaller::new(all_session_features());
-            caller.push_write(Err(CliError {
-                code: 1,
-                message: refusal.into(),
-            }));
+            caller.push_write(Err(error));
             let err = run_argv(
                 &caller,
-                &["runner", "--node", "Studio", "session", "resume", "01S_CHAT_STOPPED"],
+                &[
+                    "runner",
+                    "--node",
+                    "Studio",
+                    "session",
+                    "resume",
+                    "01S_CHAT_STOPPED",
+                ],
                 &BusContext::OffBus,
                 None,
                 b"",
@@ -4319,7 +4335,9 @@ mod tests {
             },
         ] {
             let caller = ScriptedSessionCaller::new(all_session_features());
-            caller.push_write(Err(transport_err));
+            caller.push_write(Err(RemoteRequestError::NoReply(ClientError::Protocol(
+                transport_err.message,
+            ))));
             let err = run_argv(
                 &caller,
                 &[
@@ -4395,14 +4413,13 @@ mod tests {
         for outcome in [
             Ok(Value::Null),
             Ok(json!({"archivedMissions": [""]})),
-            Err(CliError {
-                code: 1,
-                message: "Remote request timed out".into(),
-            }),
-            Err(CliError {
-                code: 1,
-                message: HOST_REFUSED_ERROR.into(),
-            }),
+            Err(RemoteRequestError::NoReply(ClientError::Protocol(
+                "Remote request timed out".into(),
+            ))),
+            Err(RemoteRequestError::Daemon(Box::new(DaemonError::msg(
+                HOST_REFUSED_ERROR,
+            )))),
+            Err(host_error(ErrorCode::Failed, "entirely different message")),
         ] {
             let caller = ScriptedSessionCaller::new(all_session_features());
             caller.push_write(outcome);

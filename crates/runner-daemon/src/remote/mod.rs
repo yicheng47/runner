@@ -16,7 +16,7 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use machine::{Command, Effect, Input, Machine};
 use persistence::Saved;
-use runner_core::remote::{self, RemoteLogout, RemoteStatus, RemoteTrust};
+use runner_core::remote::{self, RemoteLogout, RemoteStatus, RemoteTrust, SLEEPING_ERROR};
 use std::time::Duration;
 use std::{path::PathBuf, sync::Arc};
 #[cfg(test)]
@@ -28,9 +28,6 @@ use tokio_tungstenite::tungstenite::{
     Message,
 };
 use tokio_util::sync::CancellationToken;
-
-pub(in crate::remote) const SLEEPING_ERROR: &str =
-    "Remote access is suspended while this computer is sleeping.";
 
 #[cfg(test)]
 pub(in crate::remote) struct TestGate {
@@ -607,7 +604,10 @@ impl RemoteHandle {
         computer: String,
         request: runner_core::companion::ClientMessage,
     ) -> runner_core::protocol::ClientResult<runner_core::remote::RemoteResult> {
-        self.client()?.request(computer, request).await
+        self.client()
+            .map_err(runner_core::protocol::ClientError::remote_unsent)?
+            .request(computer, request)
+            .await
     }
     pub async fn follow(&self, computer: String, owner: u64, follow: bool) -> Result<(), String> {
         self.client()?.follow(computer, owner, follow).await

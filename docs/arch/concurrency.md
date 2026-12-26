@@ -96,6 +96,8 @@ Terminal frames bypass ordinary request slots. The connection has one worker for
 
 A remote client opens a [companion channel](../../crates/runner-daemon/src/companion/mod.rs) over a direct or relayed connection. The loop answers `Ping` and schedules overview, watch, status, ordinary action, feed and mission-write work separately. Ordinary actions run in order, forks have separate workers, and up to four terminal jobs can run at once across sessions.
 
+One [route loop](../../crates/runner-daemon/src/remote/client/route.rs) owns the ordered companion writer. Ordinary requests keep one absolute deadline from capacity reservation through wake draining and frame selection. Until the first data record, expiry can prevent dispatch. After that boundary, the writer must finish the records while connected. [Reply bookkeeping](../../crates/runner-daemon/src/remote/client/route/replies.rs) retires the request ID on completion, expiry or disconnect. A late reply cannot complete another caller, and reconnect never replays the operation.
+
 ### What a stalled call holds
 
 **A timeout bounds the wait.** A stalled filesystem call can keep a thread, locks and a checked-out SQLite connection after the local request slot is returned. A write already dispatched can still take effect. Check the resulting state before retrying a mutation. The companion channel schedules its own jobs independently of the local request deadline.

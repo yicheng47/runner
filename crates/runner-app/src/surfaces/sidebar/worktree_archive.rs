@@ -2229,6 +2229,7 @@ mod remote_tests {
                     version_gate: None,
                     worktree_error: Some(Box::new(runner_core::protocol::WorktreeError::dirty())),
                     upload_error: None,
+                    remote_dispatch: None,
                     wsl_settings_hint: false,
                 }),
             );

@@ -2754,6 +2754,100 @@ async fn ipc_remote_request(
 }
 
 #[tokio::test]
+async fn remote_request_preserves_dispatch_and_host_details_through_daemon_ipc() {
+    use crate::companion::core::{Failure, FailureDetail};
+    use runner_core::protocol::{RemoteDispatch, Runtime, RuntimeVersionGate, WorktreeError};
+
+    let fixture = Fixture::with_host(Arc::new(MemoryStore::default()), &["fork"]).await;
+    fixture.pair().await;
+    let (_root, _server, ipc) = ipc_fixture(&fixture).await;
+    let fork = |create_tab| {
+        let ipc = ipc.clone();
+        tokio::task::spawn_blocking(move || {
+            ipc.remote_request(
+                "2".into(),
+                c::ClientMessage::Action(Box::new(c::ActionRequest::Fork {
+                    id: 0,
+                    session: "chat".into(),
+                    title: None,
+                    create_tab,
+                    cols: 80,
+                    rows: 24,
+                })),
+            )
+        })
+    };
+
+    let unsent = fork(true).await.unwrap().unwrap_err();
+    assert_eq!(
+        unsent.remote_dispatch.as_deref(),
+        Some(&RemoteDispatch::Unsent)
+    );
+    assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 0);
+
+    let gate = RuntimeVersionGate {
+        runtime: Runtime::Codex,
+        installed_version: "0.1.0".into(),
+        min_version: "0.5.0".into(),
+    };
+    let tree = WorktreeError::branch_gone();
+    for (code, detail) in [
+        (c::ErrorCode::Failed, Some(FailureDetail::VersionGate(gate))),
+        (c::ErrorCode::Failed, Some(FailureDetail::Worktree(tree))),
+        (c::ErrorCode::BadRequest, None),
+        (c::ErrorCode::UnknownRequest, None),
+    ] {
+        let (release, wait) = std::sync::mpsc::channel();
+        fixture
+            .core
+            .scripted_actions
+            .lock()
+            .unwrap()
+            .push_back(ScriptedAction {
+                entered: mpsc::unbounded_channel().0,
+                release: wait,
+                outcome: Err(Failure(code.clone(), "untrusted host copy", detail.clone())),
+            });
+        release.send(()).unwrap();
+        let error = fork(false).await.unwrap().unwrap_err();
+        assert_eq!(
+            error.remote_dispatch.as_deref(),
+            Some(&RemoteDispatch::HostError(code))
+        );
+        assert!(!error.message.contains("untrusted"));
+        match detail {
+            Some(FailureDetail::VersionGate(gate)) => assert_eq!(error.version_gate, Some(gate)),
+            Some(FailureDetail::Worktree(tree)) => assert_eq!(error.worktree_error(), Some(&tree)),
+            None => assert_eq!(error.message, "The remote computer refused the request."),
+        }
+    }
+
+    let (entered, mut seen) = mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    fixture
+        .core
+        .scripted_actions
+        .lock()
+        .unwrap()
+        .push_back(ScriptedAction {
+            entered,
+            release: wait,
+            outcome: Ok(serde_json::json!({"session":"late"})),
+        });
+    let pending = fork(false);
+    seen.recv().await.unwrap();
+    ipc_remote_request(&ipc, serde_json::json!({"type":"catalog","id":1})).await;
+    fixture.drop_route().await;
+    let lost = pending.await.unwrap().unwrap_err();
+    drop(release);
+    assert_eq!(
+        lost.remote_dispatch.as_deref(),
+        Some(&RemoteDispatch::PossiblyDispatched)
+    );
+    assert_eq!(fixture.core.fork_calls.load(Ordering::Relaxed), 5);
+}
+
+#[tokio::test]
 async fn a_pending_fork_does_not_block_unrelated_ipc_requests_or_reconnect_the_route() {
     let fixture = Fixture::new().await;
     fixture.pair().await;

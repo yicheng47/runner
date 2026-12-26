@@ -1,7 +1,10 @@
 use super::*;
+use runner_core::attachments::RemoteUploadError;
+
+pub(super) const PREMATURE_REPLY: &str = "Unexpected remote reply before dispatch";
 
 impl PendingCommit {
-    fn lost(self, error: runner_core::attachments::RemoteUploadError) {
+    fn lost(self, error: RemoteUploadError) {
         if self.commit_state.load(Ordering::Acquire) == COMMIT_DISPATCHED {
             let _ = self.reply.send(CommitReply::PostDispatchLost);
         } else {
@@ -17,17 +20,55 @@ impl PendingCommit {
 }
 
 impl Session {
-    fn take_overview(&mut self, id: u64) -> Option<FollowerOverview> {
+    fn remove_outgoing(&mut self, id: u64) -> bool {
+        let Some(pos) = self.outgoing.iter().position(|frame| match &frame.guard {
+            Some(OutgoingGuard::Request(key, _) | OutgoingGuard::Overview(key)) => *key == id,
+            Some(OutgoingGuard::UploadRequest(guard)) => guard.request_id == id,
+            Some(OutgoingGuard::Commit(guard)) => guard.request_id == id,
+            Some(OutgoingGuard::StreamPriority(_)) | None => false,
+        }) else {
+            return false;
+        };
+        let removed = self.outgoing.remove(pos).unwrap();
+        if let Some(OutgoingGuard::Request(_, dispatch)) = removed.guard {
+            let _ = dispatch.set(Dispatch::Unsent);
+        }
+        self.queued -= removed.bytes.len();
+        self.publish_outgoing_bytes();
+        true
+    }
+
+    fn reply_error(&mut self, id: u64, deadline: Instant, now: Instant) -> Option<&'static str> {
+        let unsent = self.remove_outgoing(id);
+        if now >= deadline {
+            Some("Remote request timed out")
+        } else if unsent {
+            Some(PREMATURE_REPLY)
+        } else {
+            None
+        }
+    }
+
+    fn take_overview(&mut self, id: u64, now: Instant) -> Option<FollowerOverview> {
         let entry = self.overviews.remove(&id)?;
         if self.shareable_overview.as_ref().is_some_and(|s| s.id == id) {
             self.shareable_overview = None;
+        }
+        if let Some(error) = self.reply_error(id, entry.deadline, now) {
+            if let Some(reply) = entry.reply {
+                let _ = reply.send(Err(error.into()));
+            }
+            return None;
         }
         Some(entry)
     }
 
     pub(super) fn overview(&mut self, id: u64, share_owners: HashSet<u64>) -> Result<()> {
         let can_share = !share_owners.is_empty() && !self.has_pending_write();
-        self.queue(c::ClientMessage::Overview(c::OverviewRequest { id }))?;
+        self.queue_guarded(
+            c::ClientMessage::Overview(c::OverviewRequest { id }),
+            Some(OutgoingGuard::Overview(id)),
+        )?;
         self.overviews.insert(
             id,
             FollowerOverview {
@@ -90,7 +131,7 @@ impl Session {
             let _ = pending.reply.send(Err(error.clone().into()));
         }
         for (_, commit) in self.pending_commits.drain() {
-            commit.lost(runner_core::attachments::RemoteUploadError::Disconnected);
+            commit.lost(RemoteUploadError::Disconnected);
         }
         for (_, overview) in self.overviews.drain() {
             if let Some(reply) = overview.reply {
@@ -123,18 +164,7 @@ impl Session {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            if let Some(pos) = self.outgoing.iter().position(|o| match &o.guard {
-                Some(OutgoingGuard::Request(request_id, _)) => *request_id == id,
-                Some(OutgoingGuard::UploadRequest(guard)) => guard.request_id == id,
-                _ => false,
-            }) {
-                let removed = self.outgoing.remove(pos).unwrap();
-                self.queued -= removed.bytes.len();
-                self.publish_outgoing_bytes();
-            }
-            if let Some(pending) = self.pending.remove(&id) {
-                let _ = pending.reply.send(Err("Remote request timed out".into()));
-            }
+            self.take_reply(id, now);
         }
         let expired_commits: Vec<_> = self
             .pending_commits
@@ -143,19 +173,7 @@ impl Session {
             .map(|(id, _)| *id)
             .collect();
         for id in expired_commits {
-            if let Some(pos) = self.outgoing.iter().position(|o| {
-                matches!(
-                    &o.guard,
-                    Some(OutgoingGuard::Commit(guard)) if guard.request_id == id
-                )
-            }) {
-                let removed = self.outgoing.remove(pos).unwrap();
-                self.queued -= removed.bytes.len();
-                self.publish_outgoing_bytes();
-            }
-            if let Some(commit) = self.pending_commits.remove(&id) {
-                commit.lost(runner_core::attachments::RemoteUploadError::TimedOut);
-            }
+            self.take_commit(id, now);
         }
         let expired: Vec<_> = self
             .attachments
@@ -177,26 +195,51 @@ impl Session {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            if let Some(entry) = self.take_overview(id) {
-                if let Some(reply) = entry.reply {
-                    let _ = reply.send(Err("Remote request timed out".into()));
-                }
-            }
+            self.take_overview(id, now);
         }
     }
+
+    fn take_reply(&mut self, id: u64, now: Instant) -> Option<Pending> {
+        let pending = self.pending.remove(&id)?;
+        if let Some(error) = self.reply_error(id, pending.deadline, now) {
+            let _ = pending.reply.send(Err(error.into()));
+            return None;
+        }
+        Some(pending)
+    }
+
+    fn take_commit(&mut self, id: u64, now: Instant) -> Option<PendingCommit> {
+        let commit = self.pending_commits.remove(&id)?;
+        if now < commit.deadline && commit.commit_state.load(Ordering::Acquire) == COMMIT_DISPATCHED
+        {
+            return Some(commit);
+        }
+        self.remove_outgoing(id);
+        let error = if now >= commit.deadline {
+            RemoteUploadError::TimedOut
+        } else {
+            RemoteUploadError::Failed {
+                detail: PREMATURE_REPLY.into(),
+            }
+        };
+        commit.lost(error);
+        None
+    }
+
     pub(super) fn result(
         &mut self,
         result: c::ResultMessage,
         feeds: &mut HashSet<String>,
     ) -> Option<c::Overview> {
+        let now = Instant::now();
         self.attachments.remove(&result.id);
-        if let Some(commit) = self.pending_commits.remove(&result.id) {
+        if let Some(commit) = self.take_commit(result.id, now) {
             let _ = commit
                 .reply
                 .send(CommitReply::HostResult(Ok(result.result)));
             return None;
         }
-        match self.pending.remove(&result.id) {
+        match self.take_reply(result.id, now) {
             Some(pending) => {
                 if let Some((mission, follow)) = pending.subscription {
                     if follow {
@@ -208,7 +251,7 @@ impl Session {
                 let _ = pending.reply.send(Ok(result.result));
             }
             _ => {
-                if let Some(entry) = self.take_overview(result.id) {
+                if let Some(entry) = self.take_overview(result.id, now) {
                     if let Some(reply) = entry.reply {
                         let _ = reply.send(Ok(result.result.clone()));
                     }
@@ -228,9 +271,10 @@ impl Session {
     }
 
     pub(super) fn refused(&mut self, id: u64, error: &c::ErrorMessage) {
+        let now = Instant::now();
         let client_error = || {
             let message = if let Some(gate) = error.version_gate.as_ref() {
-                gate.to_string()
+                gate.safe_remote_message()
             } else if let Some(wt_err) = error.worktree_error.as_ref() {
                 wt_err.safe_message()
             } else {
@@ -241,20 +285,23 @@ impl Session {
                 version_gate: error.version_gate.clone(),
                 worktree_error: error.worktree_error.clone().map(Box::new),
                 upload_error: None,
+                remote_dispatch: Some(Box::new(runner_core::protocol::RemoteDispatch::HostError(
+                    error.code.clone(),
+                ))),
                 wsl_settings_hint: false,
             }
         };
-        if let Some(commit) = self.pending_commits.remove(&id) {
+        if let Some(commit) = self.take_commit(id, now) {
             let _ = commit.reply.send(CommitReply::HostError {
                 code: error.code.clone(),
                 message: request_error(error).into(),
             });
         }
-        if let Some(pending) = self.pending.remove(&id) {
+        if let Some(pending) = self.take_reply(id, now) {
             let _ = pending.reply.send(Err(client_error()));
         }
         self.attachments.remove(&id);
-        if let Some(entry) = self.take_overview(id) {
+        if let Some(entry) = self.take_overview(id, now) {
             if let Some(reply) = entry.reply {
                 let _ = reply.send(Err(client_error()));
             }

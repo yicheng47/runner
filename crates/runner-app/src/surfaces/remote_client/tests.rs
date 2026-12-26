@@ -10884,6 +10884,7 @@ pub(crate) fn update_gate_error() -> ClientError {
         }),
         worktree_error: None,
         upload_error: None,
+        remote_dispatch: None,
         wsl_settings_hint: false,
     }
 }

@@ -3072,6 +3072,7 @@ impl runner_core::protocol::Transport for PromptLaunchFixture {
                             }),
                             worktree_error: None,
                             upload_error: None,
+                            remote_dispatch: None,
                             wsl_settings_hint: false,
                         },
                     )));

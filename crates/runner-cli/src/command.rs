@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-use runner_cli::client::{ClientError, SocketClient, ToolResponse};
+use runner_cli::client::{ClientError, RemoteRequestError, SocketClient, ToolResponse};
 use runner_core::protocol::{ClientEvent, EventError, EventSubscription};
 use serde_json::{json, Value};
 
@@ -25,6 +25,7 @@ mod node;
 mod project;
 mod remote_mission;
 mod remote_session;
+mod remote_write;
 mod role;
 mod session;
 mod shared;
@@ -901,7 +902,11 @@ async fn run_connected_with_stdin_and_host(
         Command::Crew { command } => Ok((run_crew(client, command).await?, None)),
         Command::Mission { command } => {
             if let Some(raw_node) = cli.node.as_deref() {
-                match resolve_target_node(client, raw_node, context).await? {
+                let writing = !matches!(
+                    command,
+                    MissionCommand::List { .. } | MissionCommand::Show { .. }
+                );
+                match resolve_target_node(client, raw_node, context, writing).await? {
                     ResolvedTarget::Local => {
                         Ok((run_mission(client, command, context, session).await?, None))
                     }
@@ -915,7 +920,11 @@ async fn run_connected_with_stdin_and_host(
         }
         Command::Session { command } => {
             if let Some(raw_node) = cli.node.as_deref() {
-                match resolve_target_node(client, raw_node, context).await? {
+                let writing = !matches!(
+                    command,
+                    SessionCommand::List { .. } | SessionCommand::Show { .. }
+                );
+                match resolve_target_node(client, raw_node, context, writing).await? {
                     ResolvedTarget::Local => Ok((
                         run_session_with_stdin(client, command, context, session, stdin).await?,
                         None,

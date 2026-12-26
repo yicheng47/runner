@@ -7,6 +7,7 @@ use runner_core::companion::{
 };
 use runner_core::protocol::WorktreeSpec;
 
+use super::remote_write::{ensure_null_reply, malformed_reply, valid_id, write_error};
 use super::*;
 
 pub(super) const DEFAULT_REMOTE_COLS: u16 = 120;
@@ -14,8 +15,6 @@ pub(super) const DEFAULT_REMOTE_ROWS: u16 = 40;
 pub(super) const WORKTREE_START_FEATURE: &str = "worktreeStart";
 const LINK_MISSION_FEATURE: &str = "linkMission";
 const UNLINK_MISSION_FEATURE: &str = "unlinkMission";
-pub(super) const HOST_REFUSED_ERROR: &str = "The remote computer refused the request.";
-pub(super) const HOST_UNSERVED_ERROR: &str = "The host does not serve that request.";
 
 fn validate_remote_mission_ref<'a>(command: &str, target: &'a str) -> Result<&'a str, CliError> {
     let trimmed = target.trim();
@@ -237,50 +236,44 @@ fn remote_show_hint(node: &NodeSummary, mission_id: &str) -> String {
     )
 }
 
-fn is_exact_host_refusal(error: &CliError) -> bool {
-    error.code == 1
-        && matches!(
-            error.message.as_str(),
-            HOST_REFUSED_ERROR | HOST_UNSERVED_ERROR
-        )
+fn mission_list_hint(node: &NodeSummary) -> String {
+    format!(
+        "runner --node {} mission list --json",
+        format_cli_arg(&node.id)
+    )
 }
 
-pub(super) fn sanitize_post_submit_reason(error: &CliError) -> &'static str {
-    if error.code == 3
-        || error.message == runner_cli::client::NOT_RUNNING_MESSAGE
-        || error.message.contains("Open Runner")
-    {
-        "the local Runner daemon disconnected"
-    } else if error.code == 5 || error.message == runner_cli::client::BLOCKED_MESSAGE {
-        "access to the local Runner daemon was blocked"
-    } else if error.message == runner_cli::client::VERSION_SKEW_MESSAGE {
-        "Runner CLI and daemon use different client protocols"
-    } else if error.message.to_ascii_lowercase().contains("timed out") {
-        "the remote request timed out"
-    } else if error.message.to_ascii_lowercase().contains("closed") {
-        "the remote route closed"
-    } else {
-        "the remote request did not complete cleanly"
-    }
-}
-
-fn map_remote_link_write_error(
+fn role_receipt(
     node: &NodeSummary,
-    action_desc: &str,
-    mission_id: &str,
-    error: CliError,
-) -> CliError {
-    if is_exact_host_refusal(&error) {
-        return error;
-    }
-    let reason = sanitize_post_submit_reason(&error);
-    let show_cmd = remote_show_hint(node, mission_id);
-    CliError {
-        code: 1,
-        message: format!(
-            "{action_desc} on {} failed after submission ({reason}); the change may have succeeded. Inspect with `{show_cmd}`.",
-            node.name
-        ),
+    action: &str,
+    mission: &str,
+    result: &Value,
+) -> Result<ToolResponse, CliError> {
+    let session = result
+        .get("session")
+        .and_then(Value::as_str)
+        .filter(|id| valid_id(id));
+    let handle = result
+        .get("handle")
+        .and_then(Value::as_str)
+        .filter(|h| !h.trim().is_empty());
+    match (
+        result.get("mission").and_then(Value::as_str),
+        handle,
+        session,
+    ) {
+        (Some(id), Some(handle), Some(session)) if id == mission => response(json!({
+            "node": node.id, "mission_id": id, "handle": handle, "session_id": session,
+        })),
+        _ => Err(malformed_reply(
+            node,
+            action,
+            &remote_show_hint(node, mission),
+            &session.map_or_else(
+                || "invalid role receipt".to_owned(),
+                |id| format!("invalid role receipt for session {id}"),
+            ),
+        )),
     }
 }
 
@@ -773,6 +766,8 @@ pub(super) async fn run_remote_mission(
                 None => None,
             };
 
+            let action = "starting a mission";
+            let inspect = mission_list_hint(node);
             let started = client
                 .remote_request(
                     &node.id,
@@ -788,19 +783,14 @@ pub(super) async fn run_remote_mission(
                         rows: DEFAULT_REMOTE_ROWS,
                     })),
                 )
-                .await?;
+                .await
+                .map_err(|error| write_error(node, action, &inspect, error))?;
             let mission_id = started
                 .result
                 .get("mission")
                 .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| CliError {
-                    code: 1,
-                    message: format!(
-                        "remote startMission on {} did not return a mission id",
-                        node.name
-                    ),
-                })?
+                .filter(|id| valid_id(id))
+                .ok_or_else(|| malformed_reply(node, action, &inspect, "missing mission id"))?
                 .to_owned();
 
             let refreshed = client
@@ -863,6 +853,8 @@ pub(super) async fn run_remote_mission(
                 Some(SpeedArg::Standard) => Some("standard".to_owned()),
                 Some(SpeedArg::Fast) => Some("fast".to_owned()),
             };
+            let mission_id = &resolved_mission.id;
+            let action = format!("adding a role to mission {mission_id}");
             let result = client
                 .remote_request(
                     &node.id,
@@ -880,34 +872,18 @@ pub(super) async fn run_remote_mission(
                         rows: DEFAULT_REMOTE_ROWS,
                     })),
                 )
-                .await?;
-            let out_mission = result
-                .result
-                .get("mission")
-                .and_then(Value::as_str)
-                .unwrap_or(resolved_mission.id.as_str());
-            let out_handle = result
-                .result
-                .get("handle")
-                .and_then(Value::as_str)
-                .or(handle.as_deref())
-                .unwrap_or(resolved_role.handle.as_str());
-            let out_session = result
-                .result
-                .get("session")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            response(json!({
-                "node": node.id,
-                "mission_id": out_mission,
-                "handle": out_handle,
-                "session_id": out_session,
-            }))
+                .await
+                .map_err(|error| {
+                    write_error(node, &action, &remote_show_hint(node, mission_id), error)
+                })?;
+            role_receipt(node, &action, mission_id, &result.result)
         }
         MissionCommand::RemoveRole { mission, handle } => {
             let overview = client.remote_overview(&node.id).await?;
             let resolved_mission = resolve_remote_mission(&overview, mission)?;
             let clean_handle = handle.trim_start_matches('@').to_owned();
+            let mission_id = &resolved_mission.id;
+            let action = format!("removing a role from mission {mission_id}");
             let result = client
                 .remote_request(
                     &node.id,
@@ -917,28 +893,11 @@ pub(super) async fn run_remote_mission(
                         handle: clean_handle.clone(),
                     })),
                 )
-                .await?;
-            let out_mission = result
-                .result
-                .get("mission")
-                .and_then(Value::as_str)
-                .unwrap_or(resolved_mission.id.as_str());
-            let out_handle = result
-                .result
-                .get("handle")
-                .and_then(Value::as_str)
-                .unwrap_or(clean_handle.as_str());
-            let out_session = result
-                .result
-                .get("session")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            response(json!({
-                "node": node.id,
-                "mission_id": out_mission,
-                "handle": out_handle,
-                "session_id": out_session,
-            }))
+                .await
+                .map_err(|error| {
+                    write_error(node, &action, &remote_show_hint(node, mission_id), error)
+                })?;
+            role_receipt(node, &action, mission_id, &result.result)
         }
         MissionCommand::Stop { mission } => {
             let target = mission.as_deref().ok_or_else(|| {
@@ -951,7 +910,9 @@ pub(super) async fn run_remote_mission(
                 Some(fut) => fut.await.ok().map(|(cat, _)| cat),
                 None => None,
             };
-            client
+            let action = format!("stopping mission {}", resolved.id);
+            let inspect = remote_show_hint(node, &resolved.id);
+            let reply = client
                 .remote_request(
                     &node.id,
                     ClientMessage::Action(Box::new(ActionRequest::StopMission {
@@ -959,7 +920,9 @@ pub(super) async fn run_remote_mission(
                         mission: resolved.id.clone(),
                     })),
                 )
-                .await?;
+                .await
+                .map_err(|error| write_error(node, &action, &inspect, error))?;
+            ensure_null_reply(node, &action, &inspect, &reply.result)?;
             response(normalize_mission_lifecycle(
                 node,
                 &resolved,
@@ -978,7 +941,9 @@ pub(super) async fn run_remote_mission(
                 Some(fut) => fut.await.ok().map(|(cat, _)| cat),
                 None => None,
             };
-            client
+            let action = format!("resuming mission {}", resolved.id);
+            let inspect = remote_show_hint(node, &resolved.id);
+            let reply = client
                 .remote_request(
                     &node.id,
                     ClientMessage::Action(Box::new(ActionRequest::ResumeMission {
@@ -989,7 +954,22 @@ pub(super) async fn run_remote_mission(
                         restore_in_main: false,
                     })),
                 )
-                .await?;
+                .await
+                .map_err(|error| write_error(node, &action, &inspect, error))?;
+            if reply.result.get("mission").and_then(Value::as_str) != Some(&resolved.id)
+                || !reply
+                    .result
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.iter().all(|id| id.as_str().is_some_and(valid_id)))
+            {
+                return Err(malformed_reply(
+                    node,
+                    &action,
+                    &inspect,
+                    "invalid resume receipt",
+                ));
+            }
             response(normalize_mission_lifecycle(
                 node,
                 &resolved,
@@ -1008,7 +988,9 @@ pub(super) async fn run_remote_mission(
                 Some(fut) => fut.await.ok().map(|(cat, _)| cat),
                 None => None,
             };
-            client
+            let action = format!("archiving mission {}", resolved.id);
+            let inspect = mission_list_hint(node);
+            let reply = client
                 .remote_request(
                     &node.id,
                     ClientMessage::Action(Box::new(ActionRequest::Archive {
@@ -1020,7 +1002,9 @@ pub(super) async fn run_remote_mission(
                         with_missions: false,
                     })),
                 )
-                .await?;
+                .await
+                .map_err(|error| write_error(node, &action, &inspect, error))?;
+            ensure_null_reply(node, &action, &inspect, &reply.result)?;
             let archived_status = match resolved.state.effective() {
                 MissionState::Running => "completed",
                 MissionState::Stopped | MissionState::Unrecognized(_) => "stopped",
@@ -1062,7 +1046,8 @@ pub(super) async fn run_remote_mission(
             let mission_id = resolved_mission.id.clone();
             let chat_id = resolved_chat_id.to_owned();
             let action_desc = format!("linking mission {mission_id} to chat {chat_id}");
-            let _ = client
+            let inspect = remote_show_hint(node, &mission_id);
+            let reply = client
                 .remote_request(
                     &node.id,
                     ClientMessage::Action(Box::new(ActionRequest::LinkMission {
@@ -1072,16 +1057,15 @@ pub(super) async fn run_remote_mission(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_link_write_error(node, &action_desc, &mission_id, error)
-                })?;
+                .map_err(|error| write_error(node, &action_desc, &inspect, error))?;
+            ensure_null_reply(node, &action_desc, &inspect, &reply.result)?;
 
-            let refreshed = client.remote_overview(&node.id).await.map_err(|error| {
+            let refreshed = client.remote_overview(&node.id).await.map_err(|_| {
                 remote_link_unconfirmed_error(
                     node,
                     &action_desc,
                     &mission_id,
-                    sanitize_post_submit_reason(&error),
+                    "overview unavailable",
                 )
             })?;
             let Some(confirmed) = refreshed.missions.iter().find(|m| m.id == mission_id) else {
@@ -1108,7 +1092,11 @@ pub(super) async fn run_remote_mission(
                     node,
                     &action_desc,
                     &mission_id,
-                    &format!("mission is linked to {}", linked.session_id),
+                    &if valid_id(&linked.session_id) {
+                        format!("mission is linked to {}", linked.session_id)
+                    } else {
+                        "mission is linked to a different chat".into()
+                    },
                 )),
                 Some(linked) if linked.archived => Err(remote_link_unconfirmed_error(
                     node,
@@ -1137,7 +1125,8 @@ pub(super) async fn run_remote_mission(
             }
             let mission_id = resolve_remote_mission(&overview, mission)?.id.clone();
             let action_desc = format!("unlinking mission {mission_id}");
-            let _ = client
+            let inspect = remote_show_hint(node, &mission_id);
+            let reply = client
                 .remote_request(
                     &node.id,
                     ClientMessage::Action(Box::new(ActionRequest::UnlinkMission {
@@ -1146,16 +1135,15 @@ pub(super) async fn run_remote_mission(
                     })),
                 )
                 .await
-                .map_err(|error| {
-                    map_remote_link_write_error(node, &action_desc, &mission_id, error)
-                })?;
+                .map_err(|error| write_error(node, &action_desc, &inspect, error))?;
+            ensure_null_reply(node, &action_desc, &inspect, &reply.result)?;
 
-            let refreshed = client.remote_overview(&node.id).await.map_err(|error| {
+            let refreshed = client.remote_overview(&node.id).await.map_err(|_| {
                 remote_link_unconfirmed_error(
                     node,
                     &action_desc,
                     &mission_id,
-                    sanitize_post_submit_reason(&error),
+                    "overview unavailable",
                 )
             })?;
             let Some(confirmed) = refreshed.missions.iter().find(|m| m.id == mission_id) else {
@@ -1171,7 +1159,11 @@ pub(super) async fn run_remote_mission(
                     node,
                     &action_desc,
                     &mission_id,
-                    &format!("mission is still linked to {}", linked.session_id),
+                    &if valid_id(&linked.session_id) {
+                        format!("mission is still linked to {}", linked.session_id)
+                    } else {
+                        "mission is still linked to a chat".into()
+                    },
                 ));
             }
             response(normalize_mission_link(node, confirmed))
@@ -1182,7 +1174,9 @@ pub(super) async fn run_remote_mission(
 
 #[cfg(test)]
 mod tests {
+    use super::super::remote_write::{host_error, HOST_REFUSED_ERROR, HOST_UNSERVED_ERROR};
     use super::*;
+    use runner_core::companion::ErrorCode;
     use runner_core::companion::{
         Ask, CatalogSlot, LinkedChat, Member, Session, SessionKind, SessionStatus, Status,
     };
@@ -1376,6 +1370,7 @@ mod tests {
     }
 
     struct FakeRemoteMissionCaller {
+        write: Mutex<Option<Result<Value, RemoteRequestError>>>,
         overview: Overview,
         catalog: Catalog,
         features: Vec<String>,
@@ -1386,6 +1381,7 @@ mod tests {
     impl FakeRemoteMissionCaller {
         fn new(features: Vec<&str>, include_crews: bool) -> Self {
             Self {
+                write: Mutex::new(None),
                 overview: sample_overview(),
                 catalog: sample_catalog(include_crews),
                 features: features.into_iter().map(str::to_owned).collect(),
@@ -1426,11 +1422,16 @@ mod tests {
             &self,
             _computer: &str,
             request: ClientMessage,
-        ) -> Result<RemoteResult, CliError> {
+        ) -> Result<RemoteResult, RemoteRequestError> {
             self.sent.lock().unwrap().push(request.clone());
             let result = match request {
                 ClientMessage::Action(action) => match *action {
                     ActionRequest::Catalog { .. } => serde_json::to_value(&self.catalog).unwrap(),
+                    ActionRequest::StartMission { .. } | ActionRequest::AddMissionRole { .. }
+                        if self.write.lock().unwrap().is_some() =>
+                    {
+                        self.write.lock().unwrap().take().unwrap()?
+                    }
                     ActionRequest::StartMission { .. } => {
                         json!({"mission": "01M30000000000000000000003"})
                     }
@@ -1452,9 +1453,7 @@ mod tests {
                     ActionRequest::ResumeMission { mission, .. } => {
                         json!({"mission": mission, "sessions": ["s-stopped"]})
                     }
-                    ActionRequest::Archive { .. } => {
-                        json!({"archivedMissions": ["01M10000000000000000000001"], "archivedSessions": []})
-                    }
+                    ActionRequest::Archive { .. } => Value::Null,
                     other => panic!("unexpected action {other:?}"),
                 },
                 ClientMessage::Feed(_) => serde_json::to_value(FeedPage {
@@ -1859,6 +1858,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_start_and_add_role_report_each_write_once_with_inspection_hints() {
+        use runner_core::protocol::{ClientError as DaemonError, RemoteDispatch};
+        let node = studio_node();
+        let start = MissionCommand::Start {
+            crew: None,
+            goal: Some("private-goal".into()),
+            goal_file: None,
+            title: "test".into(),
+            project: None,
+            cwd: Some("/host".into()),
+            worktree: None,
+            base: None,
+            no_report: false,
+        };
+        let add = MissionCommand::AddRole {
+            mission: "01M1".into(),
+            role: "@reviewer".into(),
+            handle: None,
+            runtime: None,
+            model: None,
+            effort: None,
+            speed: None,
+            task: Some("private-task".into()),
+            task_file: None,
+            target: None,
+        };
+        for (command, hint) in [
+            (&start, "mission list --json"),
+            (&add, "mission show 01M10000000000000000000001 --json"),
+        ] {
+            for (outcome, expected) in [
+                (
+                    Err(RemoteRequestError::Daemon(Box::new(
+                        DaemonError::remote_unsent("Remote request timed out"),
+                    ))),
+                    "No write was sent",
+                ),
+                (
+                    Err(host_error(
+                        ErrorCode::BadRequest,
+                        "Remote request timed out",
+                    )),
+                    HOST_REFUSED_ERROR,
+                ),
+                (
+                    Err(RemoteRequestError::Daemon(Box::new(DaemonError {
+                        remote_dispatch: Some(Box::new(RemoteDispatch::PossiblyDispatched)),
+                        ..DaemonError::msg(HOST_REFUSED_ERROR)
+                    }))),
+                    hint,
+                ),
+                (
+                    Err(RemoteRequestError::Daemon(Box::new(DaemonError::msg(
+                        HOST_REFUSED_ERROR,
+                    )))),
+                    hint,
+                ),
+                (
+                    Err(RemoteRequestError::NoReply(ClientError::NotRunning)),
+                    hint,
+                ),
+                (
+                    Ok(json!({"session": "01S_PARTIAL", "mission": "private-text\n"})),
+                    hint,
+                ),
+            ] {
+                let caller =
+                    FakeRemoteMissionCaller::new(vec![CREWLESS_MISSION_START_FEATURE], true);
+                let partial = outcome.is_ok() && matches!(command, MissionCommand::AddRole { .. });
+                *caller.write.lock().unwrap() = Some(outcome);
+                let err = run_remote_mission(&caller, &node, command)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, 1);
+                assert!(err.message.contains(expected), "{err:?}");
+                assert!(!err.message.contains("private-"), "{err:?}");
+                if partial {
+                    assert!(err.message.contains("01S_PARTIAL"));
+                }
+                let sent = caller.sent.lock().unwrap();
+                assert_eq!(sent.iter().filter(|msg| matches!(msg, ClientMessage::Action(action) if !matches!(action.as_ref(), ActionRequest::Catalog { .. }))).count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn role_and_lifecycle_verbs_normalize_output_and_send_expected_actions() {
         let caller = FakeRemoteMissionCaller::new(vec!["startMission"], true);
         let node = studio_node();
@@ -2103,8 +2188,8 @@ mod tests {
     }
 
     struct ScriptedLinkCaller {
-        lookup: Mutex<Option<Result<RemoteResult, CliError>>>,
-        write: Mutex<Option<Result<RemoteResult, CliError>>>,
+        lookup: Mutex<Option<Result<RemoteResult, RemoteRequestError>>>,
+        write: Mutex<Option<Result<RemoteResult, RemoteRequestError>>>,
         readback: Mutex<Option<Result<Overview, CliError>>>,
         sent_requests: Mutex<Vec<ClientMessage>>,
         write_count: Mutex<usize>,
@@ -2114,14 +2199,22 @@ mod tests {
     impl ScriptedLinkCaller {
         fn new(
             lookup: Result<(Overview, Vec<&str>), CliError>,
-            write: Option<Result<Value, CliError>>,
+            write: Option<Result<Value, RemoteRequestError>>,
             readback: Option<Result<Overview, CliError>>,
         ) -> Self {
-            let lookup = lookup.map(|(ov, features)| RemoteResult {
-                result: serde_json::to_value(ov).unwrap(),
-                features: features.into_iter().map(str::to_owned).collect(),
-                supports_remote_session_launch: true,
-            });
+            let lookup = lookup
+                .map_err(|error| {
+                    RemoteRequestError::BeforeSubmission(match error.code {
+                        3 => ClientError::NotRunning,
+                        5 => ClientError::Blocked,
+                        _ => ClientError::Protocol(error.message),
+                    })
+                })
+                .map(|(ov, features)| RemoteResult {
+                    result: serde_json::to_value(ov).unwrap(),
+                    features: features.into_iter().map(str::to_owned).collect(),
+                    supports_remote_session_launch: true,
+                });
             let write = write.map(|res| {
                 res.map(|result| RemoteResult {
                     result,
@@ -2168,7 +2261,7 @@ mod tests {
             &self,
             _computer: &str,
             request: ClientMessage,
-        ) -> Result<RemoteResult, CliError> {
+        ) -> Result<RemoteResult, RemoteRequestError> {
             self.sent_requests.lock().unwrap().push(request.clone());
             match request {
                 ClientMessage::Overview(_) => self
@@ -2812,7 +2905,10 @@ mod tests {
         }
 
         // 2. Both exact sanitized host refusals preserve the refusal verbatim on exit 1, zero replays.
-        for refusal in [HOST_REFUSED_ERROR, HOST_UNSERVED_ERROR] {
+        for (code, refusal) in [
+            (ErrorCode::BadRequest, HOST_REFUSED_ERROR),
+            (ErrorCode::UnknownRequest, HOST_UNSERVED_ERROR),
+        ] {
             for cmd in [
                 MissionCommand::Link {
                     mission: "01M1".into(),
@@ -2828,10 +2924,7 @@ mod tests {
                         link_overview(),
                         vec![LINK_MISSION_FEATURE, UNLINK_MISSION_FEATURE],
                     )),
-                    Some(Err(CliError {
-                        code: 1,
-                        message: refusal.into(),
-                    })),
+                    Some(Err(host_error(code.clone(), "different host copy"))),
                     None,
                 );
                 let err = run_remote_mission(&caller, &node, &cmd).await.unwrap_err();
@@ -2888,10 +2981,11 @@ mod tests {
                         link_overview(),
                         vec![LINK_MISSION_FEATURE, UNLINK_MISSION_FEATURE],
                     )),
-                    Some(Err(CliError {
-                        code: write_err.code,
-                        message: write_err.message.clone(),
-                    })),
+                    Some(Err(RemoteRequestError::NoReply(if write_err.code == 3 {
+                        ClientError::NotRunning
+                    } else {
+                        ClientError::Protocol(write_err.message.clone())
+                    }))),
                     None,
                 );
                 let err = run_remote_mission(&caller, &node, &cmd).await.unwrap_err();
@@ -2924,6 +3018,28 @@ mod tests {
                 assert_eq!(caller.readbacks(), 0);
             }
         }
+
+        let malformed = ScriptedLinkCaller::new(
+            Ok((link_overview(), vec![LINK_MISSION_FEATURE])),
+            Some(Ok(json!({"private": "untrusted"}))),
+            None,
+        );
+        let error = run_remote_mission(
+            &malformed,
+            &node,
+            &MissionCommand::Link {
+                mission: "01M1".into(),
+                chat: Some("01C1".into()),
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains(&expected_show));
+        assert!(error.message.contains("may have succeeded"));
+        assert!(!error.message.contains("untrusted"));
+        assert_eq!(malformed.writes(), 1);
+        assert_eq!(malformed.readbacks(), 0);
 
         // 4. Acknowledged write + failed readback (timeout, route loss, reconnect/rate-limit retry-advice
         //    errors, local disconnect code 3) -> exit 1, says acknowledged but could not be confirmed,

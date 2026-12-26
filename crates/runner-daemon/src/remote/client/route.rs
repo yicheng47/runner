@@ -4,6 +4,10 @@ use futures_util::{SinkExt, StreamExt};
 use runner_core::companion::channel::{
     self, BrowserConnect, BrowserPair, NoiseKeys, Records, Reject,
 };
+pub(super) use runner_core::remote::{
+    CREATE_TAB_UNSUPPORTED_ERROR, CREWLESS_MISSION_UNSUPPORTED_ERROR,
+    START_CHAT_PROMPT_UNSUPPORTED_ERROR, WORKTREE_UNSUPPORTED_ERROR,
+};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -106,6 +110,7 @@ struct StreamPriorityGuard {
 
 enum OutgoingGuard {
     Request(u64, Arc<OnceLock<Dispatch>>),
+    Overview(u64),
     UploadRequest(UploadRequestGuard),
     Commit(CommitDispatchGuard),
     StreamPriority(StreamPriorityGuard),
@@ -828,7 +833,19 @@ impl Handle {
             Err(_) => Err("Remote request timed out".into()),
         };
         // A timeout racing first dispatch must also prevent that dispatch if it wins.
-        result.map_err(|error| (*dispatch.get_or_init(|| Dispatch::Unsent), error))
+        let dispatch = *dispatch.get_or_init(|| Dispatch::Unsent);
+        if dispatch == Dispatch::Unsent
+            && (result.is_ok()
+                || result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.remote_dispatch.as_deref(),
+                        Some(runner_core::protocol::RemoteDispatch::HostError(_))
+                    )
+                }))
+        {
+            return Err((dispatch, replies::PREMATURE_REPLY.into()));
+        }
+        result.map_err(|error| (dispatch, error))
     }
     pub async fn overview(
         &self,
@@ -1167,11 +1184,8 @@ async fn send(
 }
 pub(super) fn request_error(error: &c::ErrorMessage) -> &'static str {
     let message = error.message.as_str();
-    if let Some(rejection) = crate::error::RoleRejection::ALL
-        .into_iter()
-        .find(|rejection| rejection.companion_message() == message)
-    {
-        return rejection.companion_message();
+    if let Some(reason) = crate::error::RoleRejection::safe_companion_message(message) {
+        return reason;
     }
     match message {
         "The project has running chats or missions." => {
@@ -2665,14 +2679,6 @@ fn required_feature_error(
     }
     None
 }
-pub(super) const WORKTREE_UNSUPPORTED_ERROR: &str =
-    "The remote computer no longer supports that worktree action. Refresh and choose again.";
-pub(super) const CREWLESS_MISSION_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to start a mission without a crew. Pass --crew <name> or update Runner on that computer.";
-pub(super) const START_CHAT_PROMPT_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to start a chat with an initial prompt. Omit --prompt/--prompt-file or update Runner on that computer.";
-pub(super) const CREATE_TAB_UNSUPPORTED_ERROR: &str =
-    "The remote computer requires a newer Runner version to create a tab for a remote session launch. Update Runner on that computer.";
 pub(super) const UPLOAD_UNSUPPORTED_ERROR: &str =
     "Update Runner on the remote computer to paste images or files.";
 pub(super) struct Session {
@@ -2957,12 +2963,12 @@ impl Session {
                         continue;
                     }
                 }
-                Some(OutgoingGuard::StreamPriority(_))
+                Some(OutgoingGuard::StreamPriority(_) | OutgoingGuard::Overview(_))
                     if !self.records.can_emit_data_frame(front.bytes.len()) =>
                 {
                     return Ok(None);
                 }
-                Some(OutgoingGuard::StreamPriority(_)) | None => {}
+                Some(OutgoingGuard::StreamPriority(_) | OutgoingGuard::Overview(_)) | None => {}
             }
             let outgoing = self.outgoing.pop_front().unwrap();
             self.queued -= outgoing.bytes.len();
@@ -6707,6 +6713,8 @@ mod tests {
                 .is_none());
         }
         session.overview(3, HashSet::new()).unwrap();
+        assert!(session.frame().unwrap().is_some());
+        assert!(session.frame().unwrap().is_some());
         assert!(session
             .result(
                 c::ResultMessage {
@@ -9144,6 +9152,8 @@ mod tests {
             })),
             reply1,
         ));
+        assert!(session.frame().unwrap().is_some());
+        assert!(session.frame().unwrap().is_some());
         drop(rx1);
         assert!(session.has_pending_write());
 

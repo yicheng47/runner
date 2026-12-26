@@ -153,6 +153,15 @@ runner --node "Mac Studio" mission archive "$mission"
 
 远程 `mission start` 与 `session start` 都必须指定 `--project` 或 `--cwd`，绝不会继承本机当前工作目录（`--cwd` 会原样传给远程主机，包括 Windows 路径）；在支持该功能的主机上省略 `--crew` 可启动空任务，配合 `--worktree <branch> [--base <ref>]` 可在远程主机上创建或复用工作树。启动远程聊天时，`--prompt` 或 `--prompt-file <path|->` 在调用端读取并在主机上送达一次首轮提示（结果与日志绝不回显提示正文）；`--shell` 或 `--runtime shell` 会打开独立主机终端标签页（可用 `session stop` 关闭）。启动远程聊天不会自动关联任务或抢占主机焦点：先用 `runner --node <node> session list --kind chat --project <project> --json` 发现已有直接聊天（或先启动一个），再显式执行 `runner --node <node> mission link "$mission" --chat "$chat"`（由于远程关联始终启用汇报，因此拒绝 `--no-report`，而 `mission unlink` 会在不停止任务的情况下解除关联）。远程 `session show` 与所有修改命令都要求显式提供会话 ID 或唯一前缀；远程 `list --archived`、`list --tab here`、`--target`、`unarchive`、`capture`、`send` 与 `send-key` 会以退出码 `2` 被拒绝。未配对的电脑在通过设置或 `runner remote pair` 配对前不会出现在节点列表中。在任务成员会话内部，使用 `--node` 指向远程节点或运行 `runner node show <remote>` 会以退出码 `2` 被拒绝。
 
+远程修改失败时，请先查看标准错误输出，再决定下一步。Runner 不会自动重发写入请求。
+
+- **未发送写入请求。** 请求在到达主机前就已停止。请先解决提示的问题再重试。
+- **主机拒绝了请求。** 请检查提示中列出的条件，例如主机是否支持该功能、工作树是否有效、运行时版本是否过旧。
+- **结果未知或主机报告失败。** 按提示运行 `session list`、`mission list` 或 `show`，检查主机上的实际状态。即使回复丢失或格式有误，修改也可能已生效。旧版守护进程可能无法确认请求是否已发出。
+- **主机已确认关联或解除关联，但验证失败。** 运行 `runner --node <node> mission show <id> --json` 检查当前关联。
+
+执行 `session archive --with-missions` 时，主机可能已归档聊天和部分关联任务，随后才报告失败。请同时运行 `runner --node <node> session list --json` 和 `runner --node <node> mission list --json`，并保留错误信息中列出的 ID。
+
 ## 查找并抓取活动会话
 
 通过 CLI 启动、列出、查看并抓取本机实时会话（直接聊天、Shell 与任务成员）：

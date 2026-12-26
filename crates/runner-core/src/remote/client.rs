@@ -86,6 +86,15 @@ pub struct DirectRouteDiagnostic {
     pub manual_or_explicit: bool,
 }
 
+pub const SLEEPING_ERROR: &str = "Remote access is suspended while this computer is sleeping.";
+pub const WORKTREE_UNSUPPORTED_ERROR: &str =
+    "The remote computer no longer supports that worktree action. Refresh and choose again.";
+pub const CREWLESS_MISSION_UNSUPPORTED_ERROR: &str =
+    "The remote computer requires a newer Runner version to start a mission without a crew. Pass --crew <name> or update Runner on that computer.";
+pub const START_CHAT_PROMPT_UNSUPPORTED_ERROR: &str =
+    "The remote computer requires a newer Runner version to start a chat with an initial prompt. Omit --prompt/--prompt-file or update Runner on that computer.";
+pub const CREATE_TAB_UNSUPPORTED_ERROR: &str =
+    "The remote computer requires a newer Runner version to create a tab for a remote session launch. Update Runner on that computer.";
 pub const OUTGOING_TURNED_OFF_ERROR: &str =
     "Outgoing connections to this computer are turned off. Turn on a route in Remote access settings to reconnect.";
 

@@ -52,6 +52,17 @@ impl From<ClientError> for CliError {
     }
 }
 
+impl From<RemoteRequestError> for CliError {
+    fn from(error: RemoteRequestError) -> Self {
+        match error {
+            RemoteRequestError::BeforeSubmission(error) | RemoteRequestError::NoReply(error) => {
+                error.into()
+            }
+            RemoteRequestError::Daemon(error) => ClientError::Refused(error.message).into(),
+        }
+    }
+}
+
 pub(super) trait Caller {
     fn subscribe(&self) -> Box<dyn EventSubscription> {
         Box::new(ClosedSubscription)
@@ -250,11 +261,10 @@ pub(super) trait Caller {
         &self,
         _computer: &str,
         _request: runner_core::companion::ClientMessage,
-    ) -> Result<runner_core::remote::RemoteResult, CliError> {
-        Err(CliError {
-            code: 1,
-            message: "remote_request is not implemented for this caller".into(),
-        })
+    ) -> Result<runner_core::remote::RemoteResult, RemoteRequestError> {
+        Err(RemoteRequestError::BeforeSubmission(ClientError::Protocol(
+            "remote_request is not implemented for this caller".into(),
+        )))
     }
     async fn runtime_catalog(
         &self,
@@ -475,10 +485,8 @@ impl Caller for SocketClient {
         &self,
         computer: &str,
         request: runner_core::companion::ClientMessage,
-    ) -> Result<runner_core::remote::RemoteResult, CliError> {
-        SocketClient::remote_request(self, computer.to_owned(), request)
-            .await
-            .map_err(CliError::from)
+    ) -> Result<runner_core::remote::RemoteResult, RemoteRequestError> {
+        SocketClient::remote_request(self, computer.to_owned(), request).await
     }
     async fn runtime_catalog(
         &self,
