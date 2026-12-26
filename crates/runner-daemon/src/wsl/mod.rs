@@ -1303,6 +1303,8 @@ pub struct WslService {
     #[cfg(test)]
     test_running: Mutex<Option<std::collections::HashSet<String>>>,
     #[cfg(test)]
+    test_wake_env: Mutex<Option<WslSessionEnv>>,
+    #[cfg(test)]
     test_command_probe: Mutex<Option<Arc<TestCommandProbeFn>>>,
 }
 
@@ -1483,6 +1485,11 @@ impl WslService {
         if let Ok(mut guard) = self.test_running.lock() {
             *guard = distros.map(|list| list.iter().map(|s| (*s).to_owned()).collect());
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_wake_env(&self, env: WslSessionEnv) {
+        *self.test_wake_env.lock().unwrap() = Some(env);
     }
 
     #[cfg(test)]
@@ -1728,6 +1735,12 @@ impl WslService {
         pinned_user: Option<&str>,
         pool: Option<&DbPool>,
     ) -> Result<(WslSessionEnv, bool)> {
+        #[cfg(test)]
+        if let Some(env) = self.test_wake_env.lock().unwrap().take() {
+            assert_eq!(distro, env.distro);
+            self.set_test_running_distros(Some(&[distro]));
+            return Ok((env, false));
+        }
         self.ensure_distro_ready_impl(
             distro,
             pinned_user,

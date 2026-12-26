@@ -2481,40 +2481,58 @@ fn explicit_path_resolution_dormant_wsl_wake_and_shared_checkout_watch() {
     assert!(matches!(recorded, FilesRootOutcome::Root(_)));
     assert_eq!(super::recent_folders(&core).unwrap(), vec![sub]);
 
-    // 2. Dormant WSL explicit-path resolution reports WslStopped without waking.
+    // 2. test_core disables distro discovery, so even on Windows readiness fails before boot.
     core.wsl.set_test_running_distros(Some(&[]));
-    let wsl_path = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
-    let dormant = super::root_path(&core, &wsl_path, false).unwrap();
-    assert!(
-        matches!(
+    let share = Path::new(r"\\wsl.localhost\Ubuntu");
+    let wsl_path = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+    let gate = core.files.path_lookup();
+    let before = gate.spawn_count();
+    runner_core::app_paths::test_hooks::assert_no_fs_syscalls_under(share, || {
+        let err = super::root_wake_path(&core, wsl_path).unwrap_err();
+        assert!(matches!(err, crate::error::Error::Wsl(_)), "{err:?}");
+
+        // Only an explicit readiness call can consume the simulated boot and mark Ubuntu running.
+        core.wsl.set_test_wake_env(crate::wsl::WslSessionEnv {
+            distro: "Ubuntu".into(),
+            user: "alice".into(),
+            linux_home: "/home/alice".into(),
+            shell: "/bin/sh".into(),
+            automount_root: "/mnt".into(),
+            env: Default::default(),
+        });
+        let dormant = runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
+            super::root_path(&core, wsl_path, false).unwrap()
+        });
+        assert_eq!(
             dormant,
-            FilesRootOutcome::WslStopped { ref distro, .. } if distro == "Ubuntu"
-        ),
-        "expected WslStopped, got {dormant:?}"
-    );
+            FilesRootOutcome::WslStopped {
+                path: wsl_path.to_owned(),
+                distro: "Ubuntu".into(),
+            }
+        );
+        assert!(!core.wsl.is_distro_running("Ubuntu"));
+        assert_eq!(gate.spawn_count(), before);
 
-    // Explicit wake routes through WSL readiness (on non-Windows it reports the
-    // platform WSL guard rather than silently returning WslStopped; once running,
-    // `root_path` leaves WslStopped and resolves normally).
-    let wake_res = super::root_wake_path(&core, &wsl_path);
-    #[cfg(not(windows))]
-    assert!(
-        wake_res.is_err(),
-        "explicit wake on non-Windows invokes ensure_distro_ready_reporting: {wake_res:?}"
-    );
-    #[cfg(windows)]
-    assert!(
-        !matches!(wake_res, Ok(FilesRootOutcome::WslStopped { .. })),
-        "explicit wake on Windows leaves WslStopped: {wake_res:?}"
-    );
-    core.wsl.set_test_running_distros(Some(&["Ubuntu"]));
-    let after_running = super::root_path(&core, &wsl_path, false).unwrap();
-    assert!(
-        !matches!(after_running, FilesRootOutcome::WslStopped { .. }),
-        "running distro must leave WslStopped, got {after_running:?}"
-    );
+        // Fake only the directory probe on this lookup worker. Opening a real UNC can wake WSL.
+        let (probe, probed) = std::sync::mpsc::channel();
+        gate.add_hook(wsl_path, move || {
+            super::root::MISSING_DIR_PROBE.set(Some(probe))
+        });
+        let awake = super::root_wake_path(&core, wsl_path).unwrap();
+        assert!(core.wsl.is_distro_running("Ubuntu"));
+        let selected = probed
+            .try_recv()
+            .expect("wake must reach the directory probe");
+        assert_eq!(selected, wsl_path);
+        assert_eq!(
+            awake,
+            FilesRootOutcome::Missing {
+                path: wsl_path.to_owned()
+            }
+        );
+    });
 
-    // 3. Two subscribers watching the same checkout share one underlying watch & status run.
+    // 3. The second subscriber reuses the same checkout watch and its initial status.
     let (files, _rx) = service();
     let prep1 = files.prepare_watch(fixture.path()).unwrap();
     let r1 = files
@@ -2523,12 +2541,15 @@ fn explicit_path_resolution_dormant_wsl_wake_and_shared_checkout_watch() {
     r1.wait_watches_installed();
     let _ = files.watched_status(fixture.path()).unwrap();
     let runs_after_first = files.status_runs(fixture.path());
+    let expected_initial_status_runs = if cfg!(target_os = "linux") { 2 } else { 1 };
+    assert_eq!(runs_after_first, expected_initial_status_runs);
 
     let prep2 = files.prepare_watch(fixture.path()).unwrap();
     let r2 = files
         .subscribe(102, fixture.path().to_path_buf(), prep2)
         .unwrap();
     r2.wait_watches_installed();
+    assert!(Arc::ptr_eq(&r1, &r2));
     let _ = files.watched_status(fixture.path()).unwrap();
     assert_eq!(
         files.status_runs(fixture.path()),
@@ -2536,9 +2557,12 @@ fn explicit_path_resolution_dormant_wsl_wake_and_shared_checkout_watch() {
         "second subscriber to same checkout must share existing watch without rerunning status"
     );
     files.unwatch(101, fixture.path());
+    assert_eq!(files.watch_subscriber_count(101, fixture.path()), 0);
+    assert_eq!(files.watch_subscriber_count(102, fixture.path()), 1);
     assert!(
         files.watched_status(fixture.path()).is_ok(),
         "watch stays alive while second subscriber remains"
     );
     files.unwatch(102, fixture.path());
+    assert!(files.watched_roots().is_empty());
 }
