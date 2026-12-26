@@ -212,7 +212,8 @@ fn peer_files_routing_source_vs_focus_aliases_worktrees_and_outside_tree_filter(
     visual.simulate_resize(size(px(1800.), px(1000.)));
     visual.run_until_parked();
 
-    // 1. Source vs focus: pane_b is focused, but clicking p1's dirty chip opens repo_a on Changes!
+    // 1. Source vs focus: pane_b is focused, p1 shows no header dirty chip even with nonzero
+    // uncommitted changes, and activating p1's Split menu -> Changes opens repo_a on Changes!
     assert_eq!(
         host.read_with(&visual, |root, _| root
             .tabs
@@ -225,10 +226,59 @@ fn peer_files_routing_source_vs_focus_aliases_worktrees_and_outside_tree_filter(
     );
     wait_until(
         &mut visual,
-        "p1 dirty chip appears while pane_b focused",
-        |v| v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some(),
+        "p1 checkout badge reports nonzero dirty count while pane_b focused",
+        |v| {
+            host.update(v, |root, window, cx| {
+                let layout = root.tabs.active().unwrap();
+                root.pane_review_count(layout, "p1", window, cx)
+                    .is_some_and(|count| count > 0)
+            })
+            .unwrap()
+        },
     );
-    click(&mut visual, "PANE_DIRTY_CHIP:p1");
+    assert!(
+        visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none(),
+        "live session header must not render a dirty chip"
+    );
+    host.update(&mut visual, |root, _, cx| {
+        root.update_app_settings(cx, false, |s| {
+            s.files_view = false;
+            s.changes_view = true;
+            true
+        });
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let p1_split_menu = host
+        .update(&mut visual, |root, window, cx| {
+            root.split_menu(
+                crate::surfaces::panes::SplitMenuSurface::Pane,
+                &tab_id,
+                "p1",
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    let changes_label = crate::i18n::text("ui.changes");
+    assert_eq!(
+        p1_split_menu.read_with(&visual, |menu, _| {
+            menu.badge_for_label(changes_label).map(str::to_owned)
+        }),
+        Some("1".to_owned()),
+        "p1 Split menu Changes item must show repo_a's dirty count"
+    );
+    visual.update(|window, cx| {
+        assert!(
+            p1_split_menu.update(cx, |menu, cx| menu.activate_label(
+                changes_label,
+                window,
+                cx
+            )),
+            "p1 Split menu must activate Changes while pane_b stays focused"
+        );
+    });
     wait_until(
         &mut visual,
         "repo_a peer Files pane opens on Changes",
@@ -245,6 +295,16 @@ fn peer_files_routing_source_vs_focus_aliases_worktrees_and_outside_tree_filter(
             .unwrap()
         },
     );
+    host.update(&mut visual, |root, _, cx| {
+        root.update_app_settings(cx, false, |s| {
+            s.files_view = true;
+            s.changes_view = true;
+            true
+        });
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
     let files_a_pane = host
         .read_with(&visual, |root, _| {
             root.tabs
@@ -1887,16 +1947,29 @@ fn peer_files_routing_passive_mirror_never_mutates_source_tab() {
         "second window viewing the same running session must be passive"
     );
 
-    // 1. Chip click from passive window routes to standalone fallback tab; source tab untouched!
+    // 1. Opening Changes from a passive window routes to a standalone fallback tab without
+    // mutating the source tab, and no header dirty chip renders on the passive session pane.
     wait_until(
         &mut visual_passive,
-        "passive window shows dirty chip",
-        |v| v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some(),
+        "passive window checkout badge reports nonzero dirty count",
+        |v| {
+            passive_win
+                .update(v, |root, window, cx| {
+                    let layout = root.tabs.active().unwrap();
+                    root.pane_review_count(layout, "p1", window, cx)
+                        .is_some_and(|count| count > 0)
+                })
+                .unwrap()
+        },
     );
-    click(&mut visual_passive, "PANE_DIRTY_CHIP:p1");
+    assert!(
+        visual_passive.debug_bounds("PANE_DIRTY_CHIP:p1").is_none(),
+        "passive session header must not render a dirty chip"
+    );
+    visual_passive.dispatch_action(crate::ShowChanges);
     wait_until(
         &mut visual_passive,
-        "passive chip opens fallback tab",
+        "passive ShowChanges opens fallback tab",
         |v| {
             passive_win
                 .read_with(v, |root, _| {
@@ -2943,13 +3016,12 @@ fn peer_files_lifecycle_watch_release_and_narrow_split_diff_maximize() {
     .unwrap();
     visual1.run_until_parked();
 
-    // Paint-path zero-FS-I/O check: sync_window_badge_consumers, session_pane_dirty_chip,
+    // Paint-path zero-FS-I/O check: sync_window_badge_consumers,
     // pane_review_count, and existing_peer_link_root perform ZERO filesystem syscalls!
     win1.update(&mut visual1, |root, window, cx| {
         runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
             root.sync_window_badge_consumers(window, cx);
             let layout = root.tabs.active().unwrap();
-            let _ = root.session_pane_dirty_chip(layout, "p1", window, cx);
             let _ = root.pane_review_count(layout, "p1", window, cx);
             let _ = root.existing_peer_link_root("s1", cx);
         });
@@ -3167,6 +3239,7 @@ fn peer_files_lifecycle_watch_release_and_narrow_split_diff_maximize() {
         root.save_workspace_layout(draft, false, cx).unwrap();
         root.reload_tabs(cx).unwrap();
         root.set_sidebar_collapsed(true, false, cx);
+        root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(false);
         root.focus_pane(&files_pane, cx);
         let _ = window;
     })
@@ -3191,6 +3264,7 @@ fn peer_files_lifecycle_watch_release_and_narrow_split_diff_maximize() {
     }
     win1.update(&mut visual1, |root, _, cx| {
         root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(true);
         let mut draft = root.tabs.active().unwrap().clone();
         draft.move_to(&files_pane, "p1", DropSide::Right).unwrap();
         root.save_workspace_layout(draft, false, cx).unwrap();
@@ -3766,8 +3840,6 @@ fn peer_files_discovery_launcher_ranking_keys_short_card_and_translations() {
         "settings.file_link_editor_description",
         "settings.file_link_files_off",
         "settings.file_link_files_disabled",
-        "format.dirty_chip_changed",
-        "format.open_changes_uncommitted",
         "format.open_in_files_pane",
         "format.open_in_files_pane_at_line",
         "keymap.section.files",
@@ -4407,7 +4479,8 @@ fn peer_files_review_picker_missing_duplicate_focus_split_location_and_project()
 }
 
 #[test]
-fn peer_files_review_availability_plain_folder_disabled_tree_hidden_focus_and_dirty_chip_copy() {
+fn peer_files_review_availability_plain_folder_disabled_tree_hidden_focus_and_no_header_dirty_chip()
+{
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let plain = temp.path().join("plain");
@@ -4645,8 +4718,8 @@ fn peer_files_review_availability_plain_folder_disabled_tree_hidden_focus_and_di
         "unknown Git state must not render Changes tile"
     );
 
-    // 4. Finding 8: verify rendered dirty chip label (`format.dirty_chip_changed`) and tooltip
-    //    (`format.open_changes_uncommitted`) in BOTH English and Simplified Chinese!
+    // 4. Verify live session headers omit the dirty chip in both English and Simplified Chinese
+    //    while CheckoutBadgeService still drives the Split menu review badge and ShowChanges.
     host.update(&mut visual, |root, _, cx| {
         root.update_app_settings(cx, false, |s| {
             s.files_view = true;
@@ -4661,49 +4734,63 @@ fn peer_files_review_availability_plain_folder_disabled_tree_hidden_focus_and_di
     .unwrap();
     wait_until(
         &mut visual,
-        "English rendered dirty chip uses format.dirty_chip_changed and format.open_changes_uncommitted",
+        "git_tab checkout badge reports nonzero uncommitted count",
         |v| {
-            v.debug_bounds("PANE_DIRTY_CHIP_TEXT:p1:1 changed").is_some()
-                && v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some()
+            host.update(v, |root, window, cx| {
+                let layout = root.tabs.active().unwrap();
+                root.pane_review_count(layout, "p1", window, cx) == Some(1)
+            })
+            .unwrap()
         },
     );
-    let en_tip: &'static str = Box::leak(
-        format!(
-            "PANE_DIRTY_CHIP_TIP:p1:Open Changes · 1 uncommitted · {}",
-            crate::keymap::format_combo(
-                &crate::keymap::effective_binding("show-changes", &Default::default()).unwrap()
-            )
-        )
-        .into_boxed_str(),
+    for locale in [
+        crate::i18n::Locale::English,
+        crate::i18n::Locale::SimplifiedChinese,
+    ] {
+        crate::i18n::testing::with_locale(locale, || {
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+            assert!(
+                visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none(),
+                "{locale:?}: pane header must not render a dirty chip"
+            );
+            let split_menu = host
+                .update(&mut visual, |root, window, cx| {
+                    root.split_menu(
+                        crate::surfaces::panes::SplitMenuSurface::Pane,
+                        &git_tab,
+                        "p1",
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            let files_label = crate::i18n::text("ui.files");
+            let files_badge = split_menu.read_with(&visual, |menu, _| {
+                menu.badge_for_label(files_label).map(str::to_owned)
+            });
+            assert_eq!(
+                files_badge.as_deref(),
+                Some("1"),
+                "{locale:?}: Split menu Files item must keep the uncommitted count badge"
+            );
+        });
+    }
+    host.update(&mut visual, |root, window, cx| {
+        window.focus(&root.root_focus, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ShowChanges);
+    wait_until(
+        &mut visual,
+        "ShowChanges opens peer Files pane directly on Changes",
+        |v| {
+            v.debug_bounds("PEER_FILES_TAB_CHANGES active").is_some()
+                && v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+                && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
+        },
     );
-    assert!(
-        visual.debug_bounds(en_tip).is_some(),
-        "missing expected English dirty chip tooltip selector `{en_tip}`"
-    );
-
-    crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
-        visual.update(|window, _| window.refresh());
-        visual.run_until_parked();
-        assert!(
-            visual
-                .debug_bounds("PANE_DIRTY_CHIP_TEXT:p1:1 处更改")
-                .is_some(),
-            "zh-Hans dirty chip must render `1 处更改`"
-        );
-        let zh_tip: &'static str = Box::leak(
-            format!(
-                "PANE_DIRTY_CHIP_TIP:p1:打开更改 · 1 项未提交 · {}",
-                crate::keymap::format_combo(
-                    &crate::keymap::effective_binding("show-changes", &Default::default()).unwrap()
-                )
-            )
-            .into_boxed_str(),
-        );
-        assert!(
-            visual.debug_bounds(zh_tip).is_some(),
-            "missing expected zh-Hans dirty chip tooltip selector `{zh_tip}`"
-        );
-    });
 
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();

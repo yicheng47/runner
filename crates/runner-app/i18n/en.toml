@@ -2748,8 +2748,6 @@
 "markdown.image_remote_host_local" = "Workspace image is on the remote computer"
 "ui.toggle_files_pane" = "Toggle Files pane"
 "ui.remote_mixed_tab_layout_locked" = "Layout changes require the host while this tab has a local Files pane."
-"format.dirty_chip_changed" = "{count} changed"
-"format.open_changes_uncommitted" = "Open Changes · {count} uncommitted"
 "format.open_in_files_pane" = "Open in Files pane · {name}"
 "format.open_in_files_pane_at_line" = "Open in Files pane · {name}:{line}"
 "ui.files_pane_destination" = "Files pane"

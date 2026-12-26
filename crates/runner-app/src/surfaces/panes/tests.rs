@@ -4780,16 +4780,30 @@ fn per_tab_isolation_dirty_dot_narrow_sheet_split_auto_sheet_and_following_badge
         }
     };
 
-    // 1. Wide live chat tab shows header dirty chip (`PANE_DIRTY_CHIP:p1`) without any
-    // docked right sidebar; clicking the chip opens a peer Files pane directly on Changes!
+    // 1. Wide live chat tab has no docked right sidebar and no header dirty chip even once the
+    // checkout badge service reports uncommitted changes; ShowChanges opens the peer Files pane
+    // directly on Changes with its dirty dot!
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
     assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
     wait(
         &mut visual,
-        "header dirty chip appears for dirty repo",
-        &|v| v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some(),
+        "checkout badge service reports nonzero count for dirty repo",
+        &|v| {
+            host.update(v, |root, window, cx| {
+                let layout = root.tabs.active().unwrap();
+                root.pane_review_count(layout, "p1", window, cx)
+                    .is_some_and(|count| count > 0)
+            })
+            .unwrap()
+        },
     );
-    click_selector(&mut visual, "PANE_DIRTY_CHIP:p1");
+    assert!(visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none());
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_active_terminal(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ShowChanges);
     wait(
         &mut visual,
         "peer Files pane opens on Changes with dirty dot",
@@ -4800,8 +4814,9 @@ fn per_tab_isolation_dirty_dot_narrow_sheet_split_auto_sheet_and_following_badge
         },
     );
 
-    // 1b. Establish real watcher readiness, clean the checkout, and verify the dirty chip and
-    // peer Changes dot clear via live watcher delivery, then reappear on re-edit.
+    // 1b. Establish real watcher readiness, clean the checkout, and verify the peer Changes dot
+    // clears via live watcher delivery, then reappears on re-edit while the session header stays
+    // free of any dirty chip when the peer Files pane is open or hidden.
     prove_watcher_live(&mut visual, "Changes watching dirty_repo", true);
     assert!(Command::new("git")
         .current_dir(&dirty_repo)
@@ -4814,7 +4829,7 @@ fn per_tab_isolation_dirty_dot_narrow_sheet_split_auto_sheet_and_following_badge
         .success());
     wait(
         &mut visual,
-        "dirty chip and dot clear after cleaning checkout",
+        "peer Changes dot clears after cleaning checkout",
         &|v| {
             v.debug_bounds("PANE_DIRTY_CHIP:p1").is_none()
                 && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_none()
@@ -4831,26 +4846,32 @@ fn per_tab_isolation_dirty_dot_narrow_sheet_split_auto_sheet_and_following_badge
         },
     );
     std::fs::write(dirty_repo.join("lib.rs"), "pub fn run() { let _ = 1; }\n").unwrap();
-    // While the peer Files pane is open for dirty_repo, the dirty dot returns inside
-    // the pane while the header chip remains hidden (no duplicate indicator for open review).
     wait(&mut visual, "dirty dot returns after re-editing", &|v| {
         v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
     });
     assert!(visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none());
-    // Hiding the peer Files pane makes the header chip eligible again, and restoring hides it.
+    // Hiding the peer Files pane keeps the checkout badge service tracking the dirty count
+    // without rendering a header dirty chip; restoring shows the peer Changes dot again.
     visual.dispatch_action(crate::ToggleRightSidebar);
     wait(
         &mut visual,
-        "header dirty chip returns after hiding review",
+        "hiding peer Files keeps session header free of dirty chip",
         &|v| {
-            v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some()
-                && v.debug_bounds("PEER_FILES_SWITCH").is_none()
+            v.debug_bounds("PEER_FILES_SWITCH").is_none()
+                && v.debug_bounds("PANE_DIRTY_CHIP:p1").is_none()
+                && host
+                    .update(v, |root, window, cx| {
+                        let layout = root.tabs.active().unwrap();
+                        root.pane_review_count(layout, "p1", window, cx)
+                            .is_some_and(|count| count > 0)
+                    })
+                    .unwrap()
         },
     );
     visual.dispatch_action(crate::ToggleRightSidebar);
     wait(
         &mut visual,
-        "restoring peer Files hides header chip again",
+        "restoring peer Files shows Changes dot without header chip",
         &|v| {
             v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
                 && v.debug_bounds("PANE_DIRTY_CHIP:p1").is_none()
@@ -9994,6 +10015,478 @@ fn live_chat_and_terminal_header_actions_use_4pt_gaps_and_preserve_targets_acros
             );
         }
     }
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn live_session_pane_headers_omit_dirty_badge_and_preserve_space_and_changes_entries() {
+    use gpui::{point, px, size, Modifiers, TestAppContext, VisualTestContext};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dirty_repo = temp.path().join("dirty-repo");
+    let clean_repo = temp.path().join("clean-repo");
+    let init_repo = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), "pub fn run() {}\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "# Notes\n").unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed in {dir:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+    };
+    init_repo(&dirty_repo);
+    init_repo(&clean_repo);
+    // Two uncommitted edits so the checkout badge count is unambiguously > 0.
+    std::fs::write(dirty_repo.join("lib.rs"), "pub fn run() { let _ = 1; }\n").unwrap();
+    std::fs::write(dirty_repo.join("notes.md"), "# Updated notes\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (single_chat_tab, single_shell_tab, split_tab, clean_chat_tab, split_shell_pane) =
+        store.update(&mut cx, |store, cx| {
+            let conn = store.test_core.db.get().unwrap();
+            let accounts = serde_json::json!({
+                "accounts": [
+                    {"id": "native", "name": "Personal", "folder": "/tmp/native", "native": true},
+                    {"id": "work", "name": "Work", "folder": "/tmp/work", "native": false}
+                ],
+                "main_id": "native",
+                "active_id": "work"
+            });
+            conn.execute(
+                "INSERT INTO _app_state(key,value) VALUES('claude_accounts',?1)",
+                [accounts.to_string()],
+            )
+            .unwrap();
+            for (id, title, runtime, cmd, dir) in [
+                (
+                    "dirty-chat",
+                    "Session Title",
+                    "claude-code",
+                    "claude",
+                    &dirty_repo,
+                ),
+                ("dirty-shell", "Dirty Shell", "shell", "zsh", &dirty_repo),
+                (
+                    "split-chat",
+                    "Session Title",
+                    "claude-code",
+                    "claude",
+                    &dirty_repo,
+                ),
+                ("split-shell", "Split Shell", "shell", "zsh", &dirty_repo),
+                (
+                    "clean-chat",
+                    "Session Title",
+                    "claude-code",
+                    "claude",
+                    &clean_repo,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                     VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?5)",
+                    [id, title, runtime, cmd, dir.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            }
+
+            let single_chat_layout =
+                PaneLayout::single(Some("dirty-chat"), &["dirty-chat".into()]);
+            let single_chat_tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                0,
+                &single_chat_layout.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let single_shell_layout =
+                PaneLayout::single(Some("dirty-shell"), &["dirty-shell".into()]);
+            let single_shell_tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                1,
+                &single_shell_layout.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let mut split_layout = PaneLayout::single(Some("split-chat"), &["split-chat".into()]);
+            let split_shell_pane = split_layout.split("p1", SplitOrientation::Row).unwrap();
+            split_layout
+                .assign_session(&split_shell_pane, "split-shell")
+                .unwrap();
+            split_layout.focus_pane("p1");
+            let split_tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                2,
+                &split_layout.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let clean_chat_layout = PaneLayout::single(Some("clean-chat"), &["clean-chat".into()]);
+            let clean_chat_tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                3,
+                &clean_chat_layout.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            (
+                single_chat_tab,
+                single_shell_tab,
+                split_tab,
+                clean_chat_tab,
+                split_shell_pane,
+            )
+        });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "dirty-badge-removal".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = crate::AppRoute::Chat;
+        root.tabs.activate(&single_chat_tab);
+        root.sync_active_chat_detail(cx);
+        root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(true);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let wait = |visual: &mut VisualTestContext,
+                what: &str,
+                pred: &dyn Fn(&mut VisualTestContext) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pred(visual) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+
+    // Measure clean chat header geometry at wide and narrow widths first so switching away never
+    // drops the dirty checkout's badge consumer before the dirty-header assertions run.
+    let mut clean_geometry = std::collections::HashMap::new();
+    host.update(&mut visual, |root, _, cx| {
+        assert!(root.tabs.activate(&clean_chat_tab));
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    for width in [1440., 640., 500.] {
+        visual.simulate_resize(size(px(width), px(900.)));
+        visual.run_until_parked();
+        let title = visual.debug_bounds("PANE_TITLE:Session Title").unwrap();
+        let account = visual.debug_bounds("CHAT_ACCOUNT_CHIP");
+        clean_geometry.insert(width as u32, (title, account));
+    }
+
+    // 1. Single live chat on nonzero dirty checkout (wide and narrow): wait for CheckoutBadgeService
+    //    to report count == 2 after activating single_chat_tab, then verify no dirty chip, no
+    //    reserved gap, exact clean-checkout geometry, and no invisible click target.
+    host.update(&mut visual, |root, _, cx| {
+        assert!(root.tabs.activate(&single_chat_tab));
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait(&mut visual, "dirty chat pane review count == 2", &|v| {
+        host.update(v, |root, window, cx| {
+            let layout = root.tabs.active().unwrap();
+            root.pane_review_count(layout, "p1", window, cx) == Some(2)
+        })
+        .unwrap()
+    });
+    for width in [1440., 640., 500.] {
+        visual.simulate_resize(size(px(width), px(900.)));
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none(),
+            "single chat width={width}: must not render dirty chip"
+        );
+        assert!(visual
+            .debug_bounds("PANE_DIRTY_CHIP_TEXT:p1:2 changed")
+            .is_none());
+        assert!(visual.debug_bounds("PANE_DIRTY_CHIP_TEXT:p1:2").is_none());
+        let title = visual.debug_bounds("PANE_TITLE:Session Title").unwrap();
+        let account = visual.debug_bounds("CHAT_ACCOUNT_CHIP");
+        if width >= 640. {
+            assert!(
+                account.is_some(),
+                "single chat width={width}: unrelated account chip must stay visible"
+            );
+        }
+        if let Some(account) = account {
+            assert!(
+                (account.left() - title.right() - px(8.)).abs() < px(1.),
+                "single chat width={width}: unexpected gap between title {title:?} and account chip {account:?}"
+            );
+        }
+        let (clean_title, clean_account) = clean_geometry[&(width as u32)];
+        assert_eq!(
+            title, clean_title,
+            "single chat width={width}: dirty checkout must not steal title width"
+        );
+        assert_eq!(
+            account, clean_account,
+            "single chat width={width}: dirty checkout must not shift or shrink account chip"
+        );
+        // Clicking the header area immediately right of the title/account must not dispatch open_peer_files.
+        let open_seq_before = host
+            .read_with(&visual, |root, _| root.peer_files.open_seq)
+            .unwrap();
+        let click_x = account.map_or(title.right(), |chip| chip.right()) + px(12.);
+        visual.simulate_click(point(click_x, title.center().y), Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            host.read_with(&visual, |root, _| root.peer_files.open_seq)
+                .unwrap(),
+            open_seq_before,
+            "single chat width={width}: invisible click target dispatched open_peer_files"
+        );
+        assert!(
+            visual.debug_bounds("PEER_FILES_SWITCH").is_none(),
+            "single chat width={width}: invisible click target opened peer Files/Changes"
+        );
+    }
+
+    // 2. Single live shell on nonzero dirty checkout (wide and narrow): no dirty chip or click target,
+    //    while CheckoutBadgeService & Split menu keep the count (`2`).
+    host.update(&mut visual, |root, _, cx| {
+        assert!(root.tabs.activate(&single_shell_tab));
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait(&mut visual, "dirty shell pane review count == 2", &|v| {
+        host.update(v, |root, window, cx| {
+            let layout = root.tabs.active().unwrap();
+            root.pane_review_count(layout, "p1", window, cx) == Some(2)
+        })
+        .unwrap()
+    });
+    for width in [1440., 640., 500.] {
+        visual.simulate_resize(size(px(width), px(900.)));
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none(),
+            "single shell width={width}: must not render dirty chip"
+        );
+        let title = visual.debug_bounds("PANE_TITLE:Dirty Shell").unwrap();
+        let open_seq_before = host
+            .read_with(&visual, |root, _| root.peer_files.open_seq)
+            .unwrap();
+        visual.simulate_click(
+            point(title.right() + px(12.), title.center().y),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            host.read_with(&visual, |root, _| root.peer_files.open_seq)
+                .unwrap(),
+            open_seq_before,
+            "single shell width={width}: invisible click target dispatched open_peer_files"
+        );
+        assert!(
+            visual.debug_bounds("PEER_FILES_SWITCH").is_none(),
+            "single shell width={width}: invisible click target opened peer Files/Changes"
+        );
+    }
+
+    // 3. Split live chat + live shell on nonzero dirty checkout (wide and narrow): neither header
+    //    renders a dirty chip (full or count-only) or steals space from the account chip.
+    host.update(&mut visual, |root, _, cx| {
+        assert!(root.tabs.activate(&split_tab));
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait(
+        &mut visual,
+        "split chat and shell panes both report review count == 2",
+        &|v| {
+            host.update(v, |root, window, cx| {
+                let layout = root.tabs.active().unwrap();
+                root.pane_review_count(layout, "p1", window, cx) == Some(2)
+                    && root.pane_review_count(layout, &split_shell_pane, window, cx) == Some(2)
+            })
+            .unwrap()
+        },
+    );
+    let shell_chip_sel: &'static str =
+        Box::leak(format!("PANE_DIRTY_CHIP:{split_shell_pane}").into_boxed_str());
+    for width in [1440., 760.] {
+        visual.simulate_resize(size(px(width), px(900.)));
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none(),
+            "split chat width={width}: must not render dirty chip"
+        );
+        assert!(
+            visual.debug_bounds(shell_chip_sel).is_none(),
+            "split shell width={width}: must not render dirty chip"
+        );
+        let chat_title = visual.debug_bounds("PANE_TITLE:Session Title").unwrap();
+        if let Some(account) = visual.debug_bounds("CHAT_ACCOUNT_CHIP") {
+            assert!(
+                (account.left() - chat_title.right() - px(8.)).abs() < px(1.),
+                "split chat width={width}: unexpected gap between title {chat_title:?} and account {account:?}"
+            );
+        }
+        let shell_title = visual.debug_bounds("PANE_TITLE:Split Shell").unwrap();
+        let open_seq_before = host
+            .read_with(&visual, |root, _| root.peer_files.open_seq)
+            .unwrap();
+        visual.simulate_click(
+            point(shell_title.right() + px(12.), shell_title.center().y),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            host.read_with(&visual, |root, _| root.peer_files.open_seq)
+                .unwrap(),
+            open_seq_before,
+            "split shell width={width}: invisible click target dispatched open_peer_files"
+        );
+        assert!(
+            visual.debug_bounds("PEER_FILES_SWITCH").is_none(),
+            "split shell width={width}: invisible click target opened peer Files/Changes"
+        );
+    }
+
+    // 4. Preserved Changes entry points: reactivating single_chat_tab recreates its badge consumer,
+    //    so wait for pane_review_count == Some(2) before verifying Split menu badges (`2`) for both
+    //    Files and Changes-only settings, then open Changes via ShowChanges.
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    host.update(&mut visual, |root, _, cx| {
+        assert!(root.tabs.activate(&single_chat_tab));
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait(
+        &mut visual,
+        "reactivated dirty chat pane review count == 2",
+        &|v| {
+            host.update(v, |root, window, cx| {
+                let layout = root.tabs.active().unwrap();
+                root.pane_review_count(layout, "p1", window, cx) == Some(2)
+            })
+            .unwrap()
+        },
+    );
+
+    let files_badge = host
+        .update(&mut visual, |root, window, cx| {
+            let menu = root.split_menu(
+                super::SplitMenuSurface::Pane,
+                &single_chat_tab,
+                "p1",
+                window,
+                cx,
+            );
+            let label = crate::i18n::text("ui.files");
+            menu.read(cx).badge_for_label(label).map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(
+        files_badge.as_deref(),
+        Some("2"),
+        "Split menu Files item must preserve the dirty checkout badge count"
+    );
+
+    host.update(&mut visual, |root, _, cx| {
+        root.update_app_settings(cx, false, |s| {
+            s.files_view = false;
+            s.changes_view = true;
+            true
+        });
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let changes_badge = host
+        .update(&mut visual, |root, window, cx| {
+            let menu = root.split_menu(
+                super::SplitMenuSurface::Pane,
+                &single_chat_tab,
+                "p1",
+                window,
+                cx,
+            );
+            let label = crate::i18n::text("ui.changes");
+            menu.read(cx).badge_for_label(label).map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(
+        changes_badge.as_deref(),
+        Some("2"),
+        "Split menu Changes item must preserve the dirty checkout badge count"
+    );
+
+    host.update(&mut visual, |root, window, cx| {
+        root.update_app_settings(cx, false, |s| {
+            s.files_view = true;
+            s.changes_view = true;
+            true
+        });
+        root.focus_active_terminal(window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ShowChanges);
+    wait(
+        &mut visual,
+        "ShowChanges opens dirty checkout with both modified files",
+        &|v| {
+            v.debug_bounds("PEER_FILES_TAB_CHANGES active").is_some()
+                && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
+                && v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+                && v.debug_bounds("CHANGES_ROW notes.md").is_some()
+        },
+    );
 
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
