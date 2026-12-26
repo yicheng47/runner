@@ -65,13 +65,28 @@ pub fn resolve(git: Option<&Git>, saved: Option<&Path>, own: Option<&Path>) -> R
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MISSING_DIR_PROBE: std::cell::Cell<Option<std::sync::mpsc::Sender<PathBuf>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Resolves an explicit selected folder without a session or mission subject.
 /// Inside Git, `FilesRoot.path` is always the normalized checkout top, with
 /// `cwd` carrying any subfolder relative to it. Outside Git, `FilesRoot.path`
 /// is the normalized folder itself. Missing folders report `Missing` without
 /// falling back to any other checkout.
 pub fn resolve_path(git: Option<&Git>, selected: &Path) -> Result<FilesRootOutcome> {
-    match runner_core::app_paths::check_existing_dir(selected) {
+    use runner_core::app_paths::check_existing_dir;
+    #[cfg(test)]
+    let check_existing_dir = |path: &Path| match MISSING_DIR_PROBE.take() {
+        Some(probe) => {
+            probe.send(path.to_path_buf()).unwrap();
+            Ok(false)
+        }
+        None => check_existing_dir(path),
+    };
+    match check_existing_dir(selected) {
         Ok(true) => Ok(FilesRootOutcome::Root(describe_explicit(git, selected))),
         Ok(false) => Ok(FilesRootOutcome::Missing {
             path: selected.to_path_buf(),
