@@ -289,9 +289,16 @@ impl NativeRoot {
         let usage_root = cx.entity();
         let mouse_root = cx.entity();
 
+        let root_context =
+            if self.active_mission_workspace().is_some() || self.showing_chat_panel_route() {
+                "Root RightSidebar"
+            } else {
+                "Root"
+            };
+
         div()
             .relative()
-            .key_context("Root")
+            .key_context(root_context)
             .size_full()
             .overflow_hidden()
             .track_focus(&self.root_focus)

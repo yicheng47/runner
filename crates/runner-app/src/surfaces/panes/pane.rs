@@ -651,7 +651,7 @@ impl NativeRoot {
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .gap_2()
+                                .gap_1()
                                 .when(cfg!(test), |actions| {
                                     actions.debug_selector(|| "PANE_HEADER_ACTIONS".into())
                                 })

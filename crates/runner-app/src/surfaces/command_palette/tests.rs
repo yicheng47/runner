@@ -531,12 +531,44 @@ fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() 
                 "query `right` should list {id}: {right_chat_ids:?}"
             );
             let item = chat_items.iter().find(|item| item.id == id).unwrap();
-            assert!(item.shortcut.is_some(), "{id} should carry its shortcut");
+            if id == "toggle-right-sidebar" {
+                assert_eq!(item.label, "Toggle Files pane");
+                assert_eq!(
+                    item.shortcut, None,
+                    "live Toggle Files pane must omit shortcut hint"
+                );
+            } else {
+                assert!(item.shortcut.is_some(), "{id} should carry its shortcut");
+            }
         }
         assert!(
             !chat_items.iter().any(|item| item.id == "show-sessions"),
             "Show Sessions must be omitted outside missions"
         );
+
+        // Even with a custom override on toggle-right-sidebar, live tabs omit the shortcut hint
+        // while missions and archived chats display the effective override.
+        let mut custom_settings = settings.clone();
+        let custom_combo = crate::keymap::KeyCombo {
+            meta: false,
+            ctrl: false,
+            alt: true,
+            shift: true,
+            code: "KeyR".into(),
+            label: None,
+            shift_optional: false,
+        };
+        let custom_label = crate::keymap::format_combo(&custom_combo);
+        custom_settings
+            .keymap_overrides
+            .insert("toggle-right-sidebar".into(), Some(custom_combo));
+        let custom_chat_items = make_root(&custom_settings, false, full_chat, Some(false));
+        let custom_chat_toggle = custom_chat_items
+            .iter()
+            .find(|item| item.id == "toggle-right-sidebar")
+            .unwrap();
+        assert_eq!(custom_chat_toggle.label, "Toggle Files pane");
+        assert_eq!(custom_chat_toggle.shortcut, None);
 
         let full_mission = crate::surfaces::side_panel::RightSidebarAvailability {
             toggle: true,
@@ -547,6 +579,43 @@ fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() 
             search_files: true,
         };
         let mission_items = make_root(&settings, true, full_mission, Some(true));
+        let mission_toggle = mission_items
+            .iter()
+            .find(|item| item.id == "toggle-right-sidebar")
+            .unwrap();
+        assert_eq!(mission_toggle.label, "Toggle right sidebar");
+        assert_eq!(
+            mission_toggle.shortcut,
+            crate::keymap::shortcut_hint("toggle-right-sidebar", &settings.keymap_overrides)
+        );
+        let custom_mission_items = make_root(&custom_settings, true, full_mission, Some(true));
+        let custom_mission_toggle = custom_mission_items
+            .iter()
+            .find(|item| item.id == "toggle-right-sidebar")
+            .unwrap();
+        assert_eq!(custom_mission_toggle.label, "Toggle right sidebar");
+        assert_eq!(
+            custom_mission_toggle.shortcut.as_deref(),
+            Some(custom_label.as_str())
+        );
+        let archived_chat = crate::surfaces::side_panel::RightSidebarAvailability {
+            toggle: true,
+            toggle_is_files_pane: false,
+            show_files: true,
+            show_changes: true,
+            show_sessions: false,
+            search_files: true,
+        };
+        let archived_items = make_root(&custom_settings, false, archived_chat, None);
+        let archived_toggle = archived_items
+            .iter()
+            .find(|item| item.id == "toggle-right-sidebar")
+            .unwrap();
+        assert_eq!(archived_toggle.label, "Toggle right sidebar");
+        assert_eq!(
+            archived_toggle.shortcut.as_deref(),
+            Some(custom_label.as_str())
+        );
         let right_mission = build_visible_palette(&mission_items, "right", &[]);
         assert!(flat_ids(&right_mission).contains(&"show-sessions"));
 

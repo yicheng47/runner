@@ -1566,6 +1566,7 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
                 item.search_text =
                     format!("{} {label} {en_label}", item.search_text).to_lowercase();
                 item.label = label;
+                item.shortcut = None;
             }
             items.push(item);
         }

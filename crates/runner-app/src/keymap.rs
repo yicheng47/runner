@@ -1244,11 +1244,10 @@ fn binding_context(entry: &KeymapEntry, combo: &KeyCombo) -> Option<&'static str
         "pin-tab" => Some("!TextInput && !Settings && !CommandPalette"),
         // ⇧⌘G stays Previous match while a find bar has focus.
         "show-changes" => Some("!TerminalFind && !FileFind && !Settings && !CommandPalette"),
-        "toggle-right-sidebar"
-        | "show-files"
-        | "switch-computer"
-        | "return-to-this-computer"
-        | "reconnect-computer" => Some("!Settings && !CommandPalette"),
+        "toggle-right-sidebar" => Some("RightSidebar && !Settings && !CommandPalette"),
+        "show-files" | "switch-computer" | "return-to-this-computer" | "reconnect-computer" => {
+            Some("!Settings && !CommandPalette")
+        }
         "show-sessions" => Some("Mission && !CommandPalette"),
         // The open find bar sits beside the terminal, outside its context.
         "find-in-terminal" => Some("Terminal || TerminalFind"),

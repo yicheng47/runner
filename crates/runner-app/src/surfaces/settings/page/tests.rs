@@ -57,7 +57,7 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
             [
                 "Navigation and creation",
                 "Panes and sessions",
-                "Right sidebar",
+                "Files",
                 "Missions",
                 "Terminal",
                 "Remote access",
@@ -97,14 +97,10 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                     "stop-session",
                     "resume-session",
                 ],
+                &["show-files", "show-changes", "search-files"],
                 &[
                     "toggle-right-sidebar",
-                    "show-files",
-                    "show-changes",
                     "show-sessions",
-                    "search-files",
-                ],
-                &[
                     "toggle-terminal-drawer",
                     "mission-tab-previous",
                     "mission-tab-next",
@@ -123,6 +119,28 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
                     "system-toggle-fullscreen",
                 ],
             ]
+        );
+        let toggle_desc = keymap::entry("toggle-right-sidebar").unwrap().description();
+        assert!(
+            toggle_desc.contains("missions")
+                && toggle_desc.contains("archived chats")
+                && !toggle_desc.contains("Files pane"),
+            "unexpected EN toggle-right-sidebar description: {toggle_desc}"
+        );
+        let archived_match = shortcut_sections("archived", &overrides, false);
+        assert_eq!(archived_match.len(), 1);
+        assert_eq!(archived_match[0].0, ShortcutSection::Missions);
+        assert_eq!(archived_match[0].1[0].id(), "toggle-right-sidebar");
+        let files_pane_match = shortcut_sections("files pane", &overrides, false);
+        assert_eq!(files_pane_match.len(), 1);
+        assert_eq!(files_pane_match[0].0, ShortcutSection::Files);
+        assert_eq!(
+            files_pane_match[0]
+                .1
+                .iter()
+                .map(|row| row.id())
+                .collect::<Vec<_>>(),
+            ["show-files", "show-changes", "search-files"]
         );
         assert_eq!(
             ids.iter().map(Vec::len).sum::<usize>(),
@@ -165,6 +183,52 @@ fn shortcut_sections_follow_the_guide_and_hide_sections_without_a_match() {
         assert_eq!(setting[0].0, ShortcutSection::Terminal);
         assert!(setting[0].1.is_empty());
         assert!(shortcut_sections("ctrl keys", &overrides, false).is_empty());
+    });
+
+    crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        let overrides = keymap::KeymapOverrides::new();
+        let sections = shortcut_sections("", &overrides, false);
+        assert_eq!(
+            sections
+                .iter()
+                .map(|(section, _)| section.title())
+                .collect::<Vec<_>>(),
+            [
+                "导航与新建",
+                "窗格与会话",
+                "文件",
+                "任务",
+                "终端",
+                "远程访问",
+                "缩放与窗口",
+            ]
+        );
+        let toggle_desc = keymap::entry("toggle-right-sidebar").unwrap().description();
+        assert!(
+            toggle_desc.contains("任务")
+                && toggle_desc.contains("已归档")
+                && !toggle_desc.contains("文件窗格")
+                && !toggle_desc.contains("文件面板"),
+            "unexpected zh-Hans toggle-right-sidebar description: {toggle_desc}"
+        );
+        for id in ["show-files", "show-changes", "search-files"] {
+            let desc = keymap::entry(id).unwrap().description();
+            assert!(
+                desc.contains("文件窗格") && !desc.contains("文件面板"),
+                "{id} must use 文件窗格 in zh-Hans: {desc}"
+            );
+        }
+        let zh_files = shortcut_sections("文件窗格", &overrides, false);
+        assert_eq!(zh_files.len(), 1);
+        assert_eq!(zh_files[0].0, ShortcutSection::Files);
+        assert_eq!(
+            zh_files[0].1.iter().map(|row| row.id()).collect::<Vec<_>>(),
+            ["show-files", "show-changes", "search-files"]
+        );
+        let zh_archived = shortcut_sections("已归档", &overrides, false);
+        assert_eq!(zh_archived.len(), 1);
+        assert_eq!(zh_archived[0].0, ShortcutSection::Missions);
+        assert_eq!(zh_archived[0].1[0].id(), "toggle-right-sidebar");
     });
 }
 
@@ -375,20 +439,21 @@ fn shortcuts_page_renders_sections_setting_row_and_tags() {
         for selector in [
             "SHORTCUT_SECTION_navigation",
             "SHORTCUT_SECTION_panes",
+            "SHORTCUT_SECTION_files",
             "SHORTCUT_SECTION_missions",
             "SHORTCUT_SECTION_terminal",
             "SHORTCUT_SECTION_zoom-and-window",
         ] {
             assert!(visual.debug_bounds(selector).is_some(), "{selector}");
         }
+        assert!(visual
+            .debug_bounds("SHORTCUT_SECTION_right-sidebar")
+            .is_none());
+        let files = visual.debug_bounds("SHORTCUT_SECTION_files").unwrap();
+        let missions = visual.debug_bounds("SHORTCUT_SECTION_missions").unwrap();
+        assert!(files.bottom() < missions.top());
         let terminal = visual.debug_bounds("SHORTCUT_SECTION_terminal").unwrap();
-        assert!(
-            visual
-                .debug_bounds("SHORTCUT_SECTION_missions")
-                .unwrap()
-                .bottom()
-                < terminal.top()
-        );
+        assert!(missions.bottom() < terminal.top());
         assert!(
             terminal.bottom()
                 < visual
