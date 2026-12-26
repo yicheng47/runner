@@ -9,11 +9,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task, WindowId};
+use gpui::{
+    App, AppContext as _, BackgroundExecutor, Context, Entity, EntityId, Global, Subscription,
+    WindowId,
+};
 use runner_core::protocol::files::FilesRootOutcome;
 use runner_core::protocol::DaemonClient;
 
+use super::watch::{PathMatch, WatchConnection, WatchOutcome, WatchRegistration, WatchSync};
 use super::{hub, FilesEvent, FilesHub};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -80,13 +85,12 @@ pub(crate) fn try_checkout_badges(cx: &App) -> Option<Entity<CheckoutBadgeServic
 
 pub(crate) struct CheckoutBadgeService {
     client: DaemonClient,
+    connection_pin: Option<Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+    executor: BackgroundExecutor,
     consumers: HashMap<BadgeConsumerKey, ConsumerEntry>,
     resolved_paths: HashMap<PathBuf, PathResolution>,
     watches: HashMap<PathBuf, CheckoutWatchEntry>,
-    /// Per-checkout sequential watch/unwatch chain so an unwatch never
-    /// overtakes the watch it undoes, and a rapid resubscribe waits for the
-    /// prior unwatch.
-    watch_chains: HashMap<PathBuf, Task<()>>,
+    registrations: HashMap<PathBuf, WatchRegistration>,
     /// Monotonically increasing status sequence across all watches and
     /// remove/re-add cycles so stale watched-status replies can never match a
     /// newly recreated watch entry.
@@ -108,16 +112,27 @@ pub(crate) struct CheckoutBadgeService {
 
 impl CheckoutBadgeService {
     fn new(client: DaemonClient, cx: &mut Context<Self>) -> Self {
+        let connection_pin = cx
+            .try_global::<crate::app_store::GlobalAppStore>()
+            .and_then(|store| store.0.read(cx).watch_connection_pin());
         let hub = hub(&client, cx);
         let _hub = cx.subscribe(&hub, |this, _: Entity<FilesHub>, event, cx| {
             this.on_files_event(event, cx);
         });
+        cx.on_release(|this: &mut Self, _| {
+            for registration in this.registrations.values() {
+                registration.release();
+            }
+        })
+        .detach();
         Self {
             client,
+            connection_pin,
+            executor: cx.background_executor().clone(),
             consumers: HashMap::new(),
             resolved_paths: HashMap::new(),
             watches: HashMap::new(),
-            watch_chains: HashMap::new(),
+            registrations: HashMap::new(),
             next_watch_status_seq: 0,
             _hub,
             #[cfg(test)]
@@ -129,6 +144,19 @@ impl CheckoutBadgeService {
             #[cfg(test)]
             released_watched_status_done: Vec::new(),
         }
+    }
+
+    fn registration_for(&mut self, checkout_top: &Path) -> &WatchRegistration {
+        if !self.registrations.contains_key(checkout_top) {
+            let connection = WatchConnection::new(self.client.clone(), self.connection_pin.clone());
+            self.registrations.insert(
+                checkout_top.to_path_buf(),
+                WatchRegistration::new(connection, PathMatch::Exact, self.executor.clone()),
+            );
+        }
+        self.registrations
+            .get(checkout_top)
+            .expect("registration inserted")
     }
 
     fn allocate_status_seq(&mut self) -> u64 {
@@ -371,14 +399,14 @@ impl CheckoutBadgeService {
                 watch_status_seq,
             },
         );
-        self.subscribe_and_fetch_watched_status(checkout_top, watch_status_seq, cx);
+        self.subscribe_and_fetch_watched_status(checkout_top, watch_status_seq, false, cx);
     }
 
     fn detach_consumer_from_checkout(
         &mut self,
         key: &BadgeConsumerKey,
         checkout_top: &Path,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         let should_unwatch = if let Some(watch) = self.watches.get_mut(checkout_top) {
             watch.consumers.remove(key);
@@ -388,17 +416,11 @@ impl CheckoutBadgeService {
         };
         if should_unwatch {
             self.watches.remove(checkout_top);
-            let root = checkout_top.to_path_buf();
-            let previous = self.watch_chains.remove(&root);
-            let client = self.client.clone();
-            let root_for_task = root.clone();
-            let task = cx.background_spawn(async move {
-                if let Some(previous) = previous {
-                    previous.await;
-                }
-                let _ = client.files_unwatch(&root_for_task);
-            });
-            self.watch_chains.insert(root, task);
+            if let Some(registration) = self.registrations.get(checkout_top) {
+                registration.set_desired(None);
+            }
+            self.registrations
+                .retain(|root, reg| self.watches.contains_key(root) || !reg.is_idle());
         }
     }
 
@@ -406,12 +428,9 @@ impl CheckoutBadgeService {
         &mut self,
         checkout_top: PathBuf,
         status_seq: u64,
+        reconnect: bool,
         cx: &mut Context<Self>,
     ) {
-        let previous = self.watch_chains.remove(&checkout_top);
-        let client = self.client.clone();
-        let root_for_watch = checkout_top.clone();
-        let (status_tx, status_rx) = futures::channel::oneshot::channel();
         #[cfg(test)]
         let hold_gate = if self.hold_watched_status {
             let (gate_tx, gate_rx) = futures::channel::oneshot::channel();
@@ -426,35 +445,60 @@ impl CheckoutBadgeService {
         } else {
             None
         };
-        // Run `files_watch` and its initial `files_watched_status` sequentially
-        // on the per-root watch chain (matching `FilesView::sync_watch`), so a
-        // later unwatch/rewatch never races ahead of this watch's read.
-        let watch_task = cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
+        let sync = {
+            let registration = self.registration_for(&checkout_top);
+            if reconnect {
+                registration.on_reconnect_with_desired(Some(checkout_top.clone()))
+            } else {
+                registration.set_desired(Some(checkout_top.clone()))
             }
-            let result = client
-                .files_watch(&root_for_watch)
-                .and_then(|()| client.files_watched_status(&root_for_watch));
-            let _ = status_tx.send(result.ok());
-        });
-        self.watch_chains.insert(checkout_top.clone(), watch_task);
+        };
 
         cx.spawn(async move |this, cx| {
-            let Ok(status) = status_rx.await else {
-                #[cfg(test)]
-                if let Some((_, _, done)) = hold_gate {
-                    done.store(true, std::sync::atomic::Ordering::Release);
+            enum SyncOutcome {
+                FetchStatus(PathBuf, DaemonClient),
+                Error,
+                Ignore,
+            }
+            let outcome = match sync {
+                WatchSync::Confirmed { root, client } => SyncOutcome::FetchStatus(root, client),
+                WatchSync::Pending(ready) => match ready.await {
+                    Ok(WatchOutcome::Acquired { root, client }) => {
+                        SyncOutcome::FetchStatus(root, client)
+                    }
+                    Ok(WatchOutcome::Failed { .. }) => SyncOutcome::Error,
+                    Ok(WatchOutcome::Cancelled | WatchOutcome::Superseded) | Err(_) => {
+                        SyncOutcome::Ignore
+                    }
+                },
+                WatchSync::Failed { .. } => SyncOutcome::Error,
+                WatchSync::Idle => SyncOutcome::Ignore,
+            };
+            let status_result = match outcome {
+                SyncOutcome::FetchStatus(root_for_status, client) => {
+                    let status_task = cx.background_spawn(async move {
+                        client.files_watched_status(&root_for_status)
+                    });
+                    Some(status_task.await.ok())
                 }
-                return;
+                SyncOutcome::Error => Some(None),
+                SyncOutcome::Ignore => None,
             };
             #[cfg(test)]
             let done_flag = if let Some((gate, ready, done)) = hold_gate {
-                ready.store(true, std::sync::atomic::Ordering::Release);
-                let _ = gate.await;
-                Some(done)
+                if status_result.is_some() {
+                    ready.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = gate.await;
+                    Some(done)
+                } else {
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                    None
+                }
             } else {
                 None
+            };
+            let Some(status) = status_result else {
+                return;
             };
             let _ = this.update(cx, |this, cx| {
                 let Some(entry) = this.watches.get_mut(&checkout_top) else {
@@ -463,7 +507,9 @@ impl CheckoutBadgeService {
                 if entry.watch_status_seq != status_seq {
                     return;
                 }
-                entry.has_status = true;
+                if status.is_some() {
+                    entry.has_status = true;
+                }
                 let next_count = status.and_then(|s| s.review_count);
                 if entry.review_count != next_count {
                     entry.review_count = next_count;
@@ -560,9 +606,18 @@ impl CheckoutBadgeService {
                         active.push((root, seq));
                     }
                 }
+                if *rewatch {
+                    for (root, reg) in &self.registrations {
+                        if !self.watches.contains_key(root) {
+                            reg.note_reconnect_without_rewatch();
+                        }
+                    }
+                    self.registrations
+                        .retain(|root, reg| self.watches.contains_key(root) || !reg.is_idle());
+                }
                 for (root, seq) in active {
                     if *rewatch {
-                        self.subscribe_and_fetch_watched_status(root, seq, cx);
+                        self.subscribe_and_fetch_watched_status(root, seq, true, cx);
                     } else {
                         self.refresh_status_without_rewatch(root, seq, cx);
                     }
@@ -620,7 +675,25 @@ impl CheckoutBadgeService {
 
     #[cfg(test)]
     pub(crate) fn watched_roots(&self) -> Vec<PathBuf> {
-        self.watches.keys().cloned().collect()
+        self.watches
+            .keys()
+            .filter(|root| {
+                self.registrations
+                    .get(*root)
+                    .is_some_and(|reg| reg.is_confirmed())
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_registration(&self, checkout_top: &Path) -> Option<&WatchRegistration> {
+        self.registrations.get(checkout_top)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_registrations_idle(&self) -> bool {
+        self.registrations.values().all(|reg| reg.is_idle())
     }
 
     #[cfg(test)]

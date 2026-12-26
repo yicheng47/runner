@@ -17,9 +17,12 @@ pub(crate) mod picker;
 pub(crate) mod syntax;
 pub(crate) mod tabs;
 pub(crate) mod tree;
+pub(crate) mod watch;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod watch_tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1641,7 +1644,10 @@ impl FilesPanel {
     pub(crate) fn dirty_tracker_active(&self, cx: &App) -> bool {
         self.dirty_tracker.borrow().as_ref().is_some_and(|tracker| {
             let t = tracker.read(cx);
-            t.active || t.watched.is_some() || t.hub.is_some()
+            t.active
+                || t.watch.desired_root().is_some()
+                || t.watch.confirmed_root().is_some()
+                || t.hub.is_some()
         })
     }
 
@@ -1651,6 +1657,25 @@ impl FilesPanel {
         let (files_tx, files_rx) = futures::channel::oneshot::channel();
         *self.next_resolve_gate.borrow_mut() = Some((Some(viewer_rx), Some(files_rx)));
         RootResolveGate(viewer_tx, files_tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_watches_settled(&self, cx: &App) -> bool {
+        let subjects_settled = self.subjects.borrow().iter().all(|b| {
+            b.viewer.read(cx).watch_registration().is_idle()
+                && b.files
+                    .as_ref()
+                    .is_none_or(|f| f.read(cx).is_watch_settled())
+                && b.changes
+                    .as_ref()
+                    .is_none_or(|c| c.read(cx).is_watch_settled())
+        });
+        let dirty_settled = self
+            .dirty_tracker
+            .borrow()
+            .as_ref()
+            .is_none_or(|t| t.read(cx).watch.is_idle());
+        subjects_settled && dirty_settled
     }
 
     #[cfg(test)]

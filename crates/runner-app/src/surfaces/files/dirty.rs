@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, EntityId, Subscription, Task};
+use gpui::{Context, Entity, EntityId, Subscription};
 use runner_core::protocol::files::{FilesRootOutcome, FilesSubject};
 use runner_core::protocol::DaemonClient;
 
+use super::watch::{PathMatch, WatchConnection, WatchOutcome, WatchRegistration, WatchSync};
 use super::{hub, FilesEvent, FilesHub};
 use crate::surfaces::side_panel::{PanelContext, PanelSubject};
 
@@ -20,9 +21,8 @@ pub(super) struct DirtyTracker {
     pub(super) active: bool,
     key: Option<(PanelSubject, Option<String>, Option<String>)>,
     pub(super) synced_subject: Option<PanelSubject>,
-    pub(super) watched: Option<PathBuf>,
+    pub(super) watch: WatchRegistration,
     watched_wsl_stopped: bool,
-    watch_chain: Option<Task<()>>,
     watch_status_seq: u64,
     has_status: bool,
     dirty: bool,
@@ -51,18 +51,26 @@ pub(super) struct DirtyTracker {
 
 impl DirtyTracker {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
-        let client = crate::app_store::global_app_store(cx)
-            .read(cx)
-            .client
-            .clone();
+        let (client, connection_pin) = {
+            let store = crate::app_store::global_app_store(cx).read(cx);
+            (store.client.clone(), store.watch_connection_pin())
+        };
+        let watch = WatchRegistration::new(
+            WatchConnection::new(client.clone(), connection_pin),
+            PathMatch::SameNormalized,
+            cx.background_executor().clone(),
+        );
+        cx.on_release(|this: &mut Self, _| {
+            this.watch.release();
+        })
+        .detach();
         Self {
             client,
             active: false,
             key: None,
             synced_subject: None,
-            watched: None,
+            watch,
             watched_wsl_stopped: false,
-            watch_chain: None,
             watch_status_seq: 0,
             has_status: false,
             dirty: false,
@@ -118,30 +126,11 @@ impl DirtyTracker {
         }
     }
 
-    fn chain_watch(
-        &mut self,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(&DaemonClient) + Send + 'static,
-    ) {
-        let previous = self.watch_chain.take();
-        let client = self.client.clone();
-        self.watch_chain = Some(cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            call(&client);
-        }));
-    }
-
-    fn unwatch(&mut self, cx: &mut Context<Self>) {
+    fn unwatch(&mut self) {
         self.watched_wsl_stopped = false;
         self.watch_status_seq += 1;
         self.has_status = false;
-        if let Some(root) = self.watched.take() {
-            self.chain_watch(cx, move |client| {
-                let _ = client.files_unwatch(&root);
-            });
-        }
+        self.watch.set_desired(None);
     }
 
     pub(super) fn deactivate(&mut self, cx: &mut Context<Self>) {
@@ -152,15 +141,18 @@ impl DirtyTracker {
         if self.availability_key.is_some() {
             self.ensure_probe_hub(cx);
         }
-        self.unwatch(cx);
+        self.unwatch();
     }
 
-    pub(super) fn release(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn release(&mut self, _cx: &mut Context<Self>) {
         self.active = false;
         self.hub = None;
         self.key = None;
         self.generation += 1;
-        self.unwatch(cx);
+        self.watched_wsl_stopped = false;
+        self.watch_status_seq += 1;
+        self.has_status = false;
+        self.watch.release();
         self.probe_hub = None;
         self.availability_key = None;
         self.synced_subject = None;
@@ -168,9 +160,6 @@ impl DirtyTracker {
         self.probing_generation = None;
         self.availability_generation += 1;
         self.owners.clear();
-        if let Some(task) = self.watch_chain.take() {
-            task.detach();
-        }
     }
 
     pub(super) fn availability_is_git_for(&self, context: &PanelContext) -> Option<bool> {
@@ -496,13 +485,11 @@ impl DirtyTracker {
         let next_is_git = Some(root.is_some());
         let git_changed = self.is_git != next_is_git;
         self.is_git = next_is_git;
-        let same_watched = match (self.watched.as_deref(), root.as_ref()) {
-            (Some(a), Some((b, _))) => runner_core::app_paths::same_normalized_checkout_path(a, b),
-            (None, None) => true,
-            _ => false,
-        };
+        let was_wsl_stopped = self.watched_wsl_stopped;
+        let next_path = root.as_ref().map(|(path, _)| path.as_path());
+        let same_watched = self.watch.desired_matches(next_path);
         if !same_watched {
-            self.unwatch(cx);
+            self.unwatch();
         }
         let Some((root, is_wsl_stopped)) = root else {
             let dirty_changed = std::mem::replace(&mut self.dirty, false);
@@ -511,18 +498,13 @@ impl DirtyTracker {
             }
             return;
         };
-        self.watched_wsl_stopped = is_wsl_stopped;
-        let need_watch = !same_watched;
-        if need_watch {
-            self.watched = Some(root.clone());
+        if same_watched && was_wsl_stopped != is_wsl_stopped {
+            self.watch.clear_failed();
         }
+        self.watched_wsl_stopped = is_wsl_stopped;
+        let sync = self.watch.set_desired(Some(root));
         if is_wsl_stopped {
             let dirty_changed = std::mem::replace(&mut self.dirty, false);
-            if need_watch {
-                self.chain_watch(cx, move |client| {
-                    let _ = client.files_watch(&root);
-                });
-            }
             if dirty_changed || git_changed {
                 self.notify_owner(cx);
             }
@@ -546,25 +528,32 @@ impl DirtyTracker {
                 .push((tx, std::sync::Arc::clone(&ready)));
             (rx, ready)
         });
-        let (status_tx, status_rx) = futures::channel::oneshot::channel();
-        self.chain_watch(cx, move |client| {
-            let result = if need_watch {
-                client.files_watch(&root).and_then(|()| {
-                    if use_watched_status {
-                        client.files_watched_status(&root)
-                    } else {
-                        client.files_status(&root)
-                    }
-                })
-            } else if use_watched_status {
-                client.files_watched_status(&root)
-            } else {
-                client.files_status(&root)
-            };
-            let _ = status_tx.send(result.ok().map(|status| status.changed > 0));
-        });
+        let fallback_client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let Ok(Some(dirty)) = status_rx.await else {
+            let target = match sync {
+                WatchSync::Confirmed { root, client } => Some((root, client)),
+                WatchSync::Pending(ready) => match ready.await {
+                    Ok(WatchOutcome::Acquired { root, client }) => Some((root, client)),
+                    Ok(WatchOutcome::Failed { root, .. }) if force_fresh_status => {
+                        Some((root, fallback_client))
+                    }
+                    _ => None,
+                },
+                WatchSync::Failed { root } if force_fresh_status => Some((root, fallback_client)),
+                _ => None,
+            };
+            let Some((root, client)) = target else {
+                return;
+            };
+            let status_task = cx.background_spawn(async move {
+                let result = if use_watched_status {
+                    client.files_watched_status(&root)
+                } else {
+                    client.files_status(&root)
+                };
+                result.ok().map(|status| status.changed > 0)
+            });
+            let Some(dirty) = status_task.await else {
                 return;
             };
             #[cfg(test)]
@@ -603,11 +592,7 @@ impl DirtyTracker {
                 initial,
                 ..
             } => {
-                if self
-                    .watched
-                    .as_deref()
-                    .is_some_and(|w| runner_core::app_paths::same_normalized_checkout_path(w, root))
-                {
+                if self.watch.desired_matches(Some(root.as_path())) {
                     if self.watched_wsl_stopped {
                         if let Some((subject, _, _)) = self.key.clone() {
                             self.generation += 1;
@@ -628,9 +613,7 @@ impl DirtyTracker {
                 }
             }
             FilesEvent::Changed(changed) => {
-                if self.watched.as_deref().is_some_and(|w| {
-                    runner_core::app_paths::same_normalized_checkout_path(w, &changed.root)
-                }) {
+                if self.watch.desired_matches(Some(changed.root.as_path())) {
                     let is_wsl_root =
                         runner_core::wsl_paths::parse_wsl_unc(&changed.root.to_string_lossy())
                             .is_some();
@@ -654,10 +637,10 @@ impl DirtyTracker {
             FilesEvent::Resync { rewatch } => {
                 if let Some((subject, _, _)) = self.key.clone() {
                     if *rewatch {
-                        self.watched = None;
                         self.watched_wsl_stopped = false;
                         self.watch_status_seq += 1;
                         self.has_status = false;
+                        self.watch.note_reconnect_without_rewatch();
                     }
                     self.generation += 1;
                     self.start_watch(subject, !*rewatch, cx);
@@ -689,7 +672,7 @@ mod tests {
         let tracker = cx.new(DirtyTracker::new);
         tracker.update(&mut cx, |tracker, cx| {
             tracker.active = true;
-            tracker.watched = Some(root_a.clone());
+            tracker.watch.seed_desired_for_test(root_a.clone());
 
             runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
                 // Status event for a different native root must compare purely lexically.
@@ -740,7 +723,10 @@ mod tests {
                 // Switching the watched root between two native roots must not touch disk on GPUI thread.
                 tracker.set_watched_root(Some((root_b.clone(), false)), 0, false, cx);
             });
-            assert_eq!(tracker.watched.as_deref(), Some(root_b.as_path()));
+            assert_eq!(
+                tracker.watch.desired_root().as_deref(),
+                Some(root_b.as_path())
+            );
         });
     }
 
@@ -801,7 +787,9 @@ mod tests {
             t.sync(&ctx, None, false, None, None, cx);
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while tracker.read_with(&cx, |t, _| t.held_watched_status_ready_len() == 0) {
+        while tracker.read_with(&cx, |t, _| {
+            t.held_watched_status_ready_len() == 0 || !t.watch.is_idle()
+        }) {
             cx.run_until_parked();
             assert!(
                 std::time::Instant::now() < deadline,
@@ -810,7 +798,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         let watched = tracker
-            .read_with(&cx, |t, _| t.watched.clone())
+            .read_with(&cx, |t, _| t.watch.confirmed_root())
             .expect("watched root set");
         // Stop the real watcher and drain any initial FILES_STATUS_EVENT already queued
         // in FilesHub before injecting our synthetic newer Status event.
@@ -849,7 +837,9 @@ mod tests {
             t.set_watched_root(Some((watched.clone(), false)), generation, false, cx);
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while tracker.read_with(&cx, |t, _| t.held_watched_status_ready_len() == 0) {
+        while tracker.read_with(&cx, |t, _| {
+            t.held_watched_status_ready_len() == 0 || !t.watch.is_idle()
+        }) {
             cx.run_until_parked();
             assert!(
                 std::time::Instant::now() < deadline,

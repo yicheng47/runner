@@ -760,8 +760,7 @@ pub(crate) struct UnifiedViewer {
     rail_watches: bool,
     changes_rail_shown: bool,
     changes_refresh_interrupted: bool,
-    watched: Option<PathBuf>,
-    watch_chain: Option<Task<()>>,
+    watch: super::watch::WatchRegistration,
     watch_status_seq: u64,
     watch_status_in_flight: Option<u64>,
     last_uncommitted_flush_token: Option<(u64, u64)>,
@@ -865,10 +864,15 @@ impl UnifiedViewer {
         #[cfg(test)] resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let client = crate::app_store::global_app_store(cx)
-            .read(cx)
-            .client
-            .clone();
+        let (client, connection_pin) = {
+            let store = crate::app_store::global_app_store(cx).read(cx);
+            (store.client.clone(), store.watch_connection_pin())
+        };
+        let watch = super::watch::WatchRegistration::new(
+            super::watch::WatchConnection::new(client.clone(), connection_pin),
+            super::watch::PathMatch::SameCheckout,
+            cx.background_executor().clone(),
+        );
         let hub = super::hub(&client, cx);
         let hub_subscription = cx.subscribe(&hub, |this, _: Entity<FilesHub>, event, cx| {
             this.on_files_event(event, cx)
@@ -887,8 +891,7 @@ impl UnifiedViewer {
             rail_watches: false,
             changes_rail_shown: false,
             changes_refresh_interrupted: false,
-            watched: None,
-            watch_chain: None,
+            watch,
             watch_status_seq: 0,
             watch_status_in_flight: None,
             last_uncommitted_flush_token: None,
@@ -966,18 +969,7 @@ impl UnifiedViewer {
             for doc in this.docs.values() {
                 doc.drop_image_textures(None, cx);
             }
-            let previous = this.watch_chain.take();
-            let root = this.watched.take();
-            let client = this.client.clone();
-            cx.background_spawn(async move {
-                if let Some(previous) = previous {
-                    previous.await;
-                }
-                if let Some(root) = root {
-                    let _ = client.files_unwatch(&root);
-                }
-            })
-            .detach();
+            this.watch.release();
         })
         .detach();
         viewer
@@ -1100,7 +1092,7 @@ impl UnifiedViewer {
     /// Authoritative live dirty flag while `UnifiedViewer` itself owns the watch
     /// (e.g., mission on Sessions or rail hidden while viewing a document).
     pub(crate) fn fresh_dirty_changes(&self) -> Option<bool> {
-        if !self.shown || self.rail_watches || self.status_stale || self.watched.is_none() {
+        if !self.shown || self.rail_watches || self.status_stale || !self.watch.is_confirmed() {
             return None;
         }
         match &self.root {

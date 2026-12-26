@@ -425,6 +425,18 @@ impl Harness {
         self.visual.run_until_parked();
     }
 
+    fn stop_real_watches(&mut self) {
+        self.wait("all watches settled before client_gone", |h| {
+            h.host
+                .read_with(&h.visual, |host, cx| host.panel.all_watches_settled(cx))
+                .unwrap()
+        });
+        self.store.read_with(&self.visual, |store, _| {
+            store.test_core.files.client_gone(0)
+        });
+        self.settle();
+    }
+
     /// Runs the app until `ready`, for replies that come from git or the
     /// watcher's own threads.
     fn wait(&mut self, what: &str, mut ready: impl FnMut(&mut Self) -> bool) {
@@ -977,7 +989,7 @@ fn a_remote_subject_never_asks_the_daemon() {
     }));
     assert!(h.has("FILES_REMOTE"));
     assert_eq!(h.read(|view| view.state()), "remote");
-    assert_eq!(h.read(|view| view.watched().map(Path::to_path_buf)), None);
+    assert_eq!(h.read(|view| view.watched()), None);
 }
 
 #[test]
@@ -998,32 +1010,36 @@ fn a_plain_folder_has_no_status() {
 #[test]
 fn the_watch_follows_the_shown_view_and_its_root() {
     let mut h = build_harness(Some(chat("in-project")), true);
-    h.wait("the root", |h| h.has("FILES_ROW a.txt"));
+    h.wait("the root and confirmed watch", |h| {
+        h.has("FILES_ROW a.txt") && h.read(|view| view.watched().is_some())
+    });
     let repo = h.repo.clone();
-    assert_same(h.read(|view| view.watched().map(Path::to_path_buf)), &repo);
+    assert_same(h.read(|view| view.watched()), &repo);
 
     let view = h.view();
     h.show(None);
-    assert_eq!(
-        view.read_with(&h.visual, |view, _| view.watched().map(Path::to_path_buf)),
-        None
-    );
+    assert_eq!(view.read_with(&h.visual, |view, _| view.watched()), None);
 
     h.show(Some(chat("in-project")));
-    assert_same(h.read(|view| view.watched().map(Path::to_path_buf)), &repo);
+    h.wait("the re-shown watch", |h| {
+        h.read(|view| view.watched().is_some())
+    });
+    assert_same(h.read(|view| view.watched()), &repo);
     let src = repo.join("src");
     view.update(&mut h.visual, |view, cx| {
         view.set_root(Some(src.clone()), cx)
     });
-    h.wait("the new root", |h| h.has("FILES_ROW deep"));
-    assert_same(h.read(|view| view.watched().map(Path::to_path_buf)), &src);
+    h.wait("the new root and watch", |h| {
+        h.has("FILES_ROW deep")
+            && h.read(|view| {
+                view.watched().and_then(|p| p.canonicalize().ok()) == src.canonicalize().ok()
+            })
+    });
+    assert_same(h.read(|view| view.watched()), &src);
 
     // Another subject's view takes the watch over.
     h.show(Some(mission("on-worktree")));
-    assert_eq!(
-        view.read_with(&h.visual, |view, _| view.watched().map(Path::to_path_buf)),
-        None
-    );
+    assert_eq!(view.read_with(&h.visual, |view, _| view.watched()), None);
 }
 
 #[test]
@@ -3817,10 +3833,7 @@ fn a_terminal_link_waits_for_a_root_still_resolving() {
     });
     assert_eq!(shown.get(), 1);
     // Not shown, so not watching.
-    assert_eq!(
-        view.read_with(&h.visual, |view, _| view.watched().map(Path::to_path_buf)),
-        None
-    );
+    assert_eq!(view.read_with(&h.visual, |view, _| view.watched()), None);
 }
 
 #[test]
@@ -5054,9 +5067,9 @@ fn a_hidden_view_does_no_work_for_its_root_and_catches_up_when_shown() {
 
     h.show(Some(other.clone()));
     h.wait("the second status", |h| {
-        h.status_read() && h.has("FILES_ROW a.txt")
+        h.status_read() && h.has("FILES_ROW a.txt") && h.read(|view| view.watched().is_some())
     });
-    assert_same(h.read(|view| view.watched().map(Path::to_path_buf)), &root);
+    assert_same(h.read(|view| view.watched()), &root);
     let snapshot = |h: &mut Harness| {
         hidden.read_with(&h.visual, |view, _| {
             let tree = view.tree_ref().unwrap();
@@ -7282,8 +7295,7 @@ fn opening_modified_file_from_files_runs_one_hunk_load_and_reconciles_intervenin
     });
     let viewer = h.read(|v| v.viewer.clone());
     // Stop real OS watches once startup settled so later writes don't race exact counts.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.stop_real_watches();
 
     // 1. Opening the very first modified file (`uncommitted_files == None`):
     //    `open_pinned_file` fetches `uncommitted_files` once, then `reconcile_diff_tabs`
@@ -7520,25 +7532,25 @@ fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_a
     // Part B: UnifiedViewer owning its own watch (`rail_watches = false`) holds baseline
     // `files_watched_status`; a newer FilesEvent::Status arrives; releasing baseline keeps newer.
     // Drop Part A's real watches first so no background FSEvents race Part B's synthetic marker.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
     let viewer = h.read(|v| v.viewer.clone());
     h.open("a.txt");
     h.wait("tab open in viewer", |h| h.has("FILE_CODE"));
-    viewer.update(&mut h.visual, |v, cx| {
-        v.set_shown(false, false, false, cx);
-        v.set_hold_watched_status(true);
-        v.set_shown(true, false, false, cx);
-    });
+    // Collapse the Files tree rail (`tree_fits = false`) so UnifiedViewer genuinely owns its
+    // own watch (`rail_watches = false`) through FilesPanel without fighting Host::render.
+    viewer.update(&mut h.visual, |v, _| v.set_hold_watched_status(true));
+    h.host
+        .update(&mut h.visual, |host, _, cx| {
+            host.tree_fits = false;
+            cx.notify();
+        })
+        .unwrap();
     h.wait(
         "UnifiedViewer baseline watched_status ready and held",
         |h| viewer.read_with(&h.visual, |v, _| v.held_watched_status_ready_len() == 1),
     );
     // Stop the live watch UnifiedViewer just installed before injecting synthetic marker.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
     let marker = GitStatus::new(
         vec![StatusEntry {
             path: "marker_newer.txt".into(),
@@ -7603,9 +7615,7 @@ fn files_rail_changed_and_status_coalesce_uncommitted_list_and_diff_in_both_orde
     let root = h.read(|v| v.root().unwrap().path.clone());
     // Drop all real watches held by the in-process client so FSEvents cannot interleave
     // with our synthetic paired Changed <-> Status assertions.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Order 1: Changed(91, Some(1)) -> delayed Status(91, Some(1)): 1 uncommitted list + 1 diff read.
     let list_before = viewer.read_with(&h.visual, |v, _| v.uncommitted_list_launches());
@@ -7808,9 +7818,7 @@ fn files_rail_paired_changed_and_status_reloads_staged_open_untracked_diff() {
     });
     let view = h.view();
     let root = h.read(|v| v.root().unwrap().path.clone());
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Stage u.rs (keeps (None, same SHA) while status changes Untracked -> Added) AND edit
     // unrelated a.txt in the same paired flush (Changed lists only a.txt).
@@ -7872,9 +7880,7 @@ fn hidden_changes_owned_viewer_invalidates_in_flight_watched_status_baseline() {
     let viewer = h.read(|v| v.viewer.clone());
     h.open("a.txt");
     h.wait("a.txt opened", |h| h.has("FILE_CODE"));
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Put viewer in Changes-owned mode (`watched == None`, `changes_rail_shown == true`),
     // reserve a baseline seq, then hide the viewer (`watched` and `wanted` both `None`).
@@ -7921,9 +7927,7 @@ fn files_rail_dedups_rapid_mode_toggles_and_code_tab_with_loaded_diff_in_both_or
     let view = h.view();
     let viewer = h.read(|v| v.viewer.clone());
     let root = h.read(|v| v.root().unwrap().path.clone());
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // 1. Rapid Diff -> Code -> Diff while diff load is still in flight launches only 1 diff read.
     let diff_before = viewer.read_with(&h.visual, |v, _| v.diff_read_launches());
@@ -8219,9 +8223,7 @@ fn same_root_resolve_restarts_orphaned_in_flight_code_hunk_load() {
     h.wait("initial 1 hunk loaded for multi.rs", |h| {
         viewer.read_with(&h.visual, |v, _| v.active_hunk_lines().len() == 1)
     });
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Hold hunk read for 2-hunk edit, then call `viewer.resolve(cx)` which bumps `generation`
     // and drops the held hunk completion. `read_again_after_resolve` must clear `hunk_reading`
@@ -8424,9 +8426,7 @@ fn source_mode_markdown_never_fetches_remote_images_until_rendered() {
 
     // Stop the real in-process watcher before modifying disk and injecting a synthetic
     // Changed event so FSEvents cannot interleave a duplicate delivery (AGENTS.md).
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Live-reloading while still in Source mode must also trigger zero fetches.
     std::fs::write(

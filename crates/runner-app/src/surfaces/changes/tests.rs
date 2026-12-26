@@ -442,6 +442,18 @@ impl Harness {
             .unwrap();
         self.settle();
     }
+
+    fn stop_real_watches(&mut self) {
+        self.wait("all watches settled before client_gone", |h| {
+            h.host
+                .read_with(&h.visual, |host, cx| host.panel.all_watches_settled(cx))
+                .unwrap()
+        });
+        self.store.read_with(&self.visual, |store, _| {
+            store.test_core.files.client_gone(0)
+        });
+        self.settle();
+    }
 }
 
 fn sample_file(path: &str) -> ChangedFile {
@@ -4365,7 +4377,6 @@ fn opening_changes_sequences_one_snapshot_across_held_watch_hide_show_resync_and
             waking: false,
             error: None,
         };
-        v.watched = Some(worktree.clone());
         v.watched_wsl_stopped = true;
         v.on_files_event(
             &FilesEvent::Status {
@@ -4540,8 +4551,7 @@ fn single_flight_safety_and_burst_coalescing_cover_resolve_hide_base_switch_targ
     let viewer = view.read_with(&h.visual, |v, _| v.viewer());
     // Pin tracked.txt so it stays open while switching to tip commit target.
     // Drop all real OS watches held by client 0 before Part (d)/(e) so synthetic bursts never race FSEvents.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.stop_real_watches();
     viewer.update(&mut h.visual, |v, cx| v.pin_tab(0, cx));
     std::fs::write(worktree.join("extra_uncommitted.txt"), "extra\n").unwrap();
     view.update(&mut h.visual, |v, _| v.set_hold_snapshots(true));
@@ -4655,8 +4665,7 @@ fn correlated_changed_and_status_events_coalesce_in_both_orders_and_handle_metad
     let viewer = view.read_with(&h.visual, |v, _| v.viewer());
 
     // Stop all real OS watches held by client 0 before injecting synthetic correlated events.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.stop_real_watches();
 
     // 1. Order A: Changed(77, Some(1)) -> delayed Status(77, Some(1)): 1 snapshot + 1 diff read.
     let snap_before = h.read(|v| v.snapshot_launches());
@@ -4844,8 +4853,7 @@ fn staging_open_untracked_preview_and_later_crlf_edit_supersede_in_flight_diff_r
 
     // Hold diffs and launch a reload while still Untracked (read #1 holds Untracked).
     // Stop all real OS watches held by client 0 so synthetic test events have deterministic counts.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
+    h.stop_real_watches();
     viewer.update(&mut h.visual, |v, _| v.set_hold_diffs(true));
     view.update(&mut h.visual, |v, cx| {
         v.reload_diff_for_test("brand_new.rs", cx);
@@ -5010,9 +5018,7 @@ fn changes_to_files_handoff_catches_up_interrupted_snapshot_when_status_already_
 
     // Drop real watches so we can precisely stage an in-flight Changes snapshot alongside an
     // already-updated UnifiedViewer status.
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     std::fs::write(
         worktree.join("src/sub/util.rs"),
@@ -5118,9 +5124,7 @@ fn branch_diff_reverted_before_held_read_completes_keeps_loaded_version_and_chan
     .trim()
     .to_owned();
 
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Part A: Branch diff A -> B (held in flight while Loaded(A) stays displayed) -> A:
     // the second snapshot matches Loaded(A) and must invalidate the held B read so releasing B
@@ -5361,9 +5365,7 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     h.wait("Files rail active with pinned Branch diff", |h| {
         h.has("CHANGES_DIFF_COLUMN") && viewer.read_with(&h.visual, |v, _| !v.is_diff_loading())
     });
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Part A (Order 1): Status(82, Some(1)) -> Changed(82, Some(1)) on pinned Branch diff
     // in Files rail executes only 1 total diff read.
@@ -5510,9 +5512,7 @@ fn files_rail_pinned_branch_diff_coalesces_paired_events_and_base_change_superse
     h.wait("Files rail active with Branch Code tab", |h| {
         h.has("FILE_CODE")
     });
-    h.store
-        .read_with(&h.visual, |store, _| store.test_core.files.client_gone(0));
-    h.settle();
+    h.stop_real_watches();
 
     // Commit a 2-hunk change to `src/lib.rs` while holding hunk loads so read #1 runs with
     // `requested_base = Some("refs/heads/alt-base")` and stays held in flight.
