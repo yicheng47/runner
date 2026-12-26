@@ -59,6 +59,8 @@ impl NativeRoot {
             })
             .or_insert_with(|| {
                 let id = SharedString::from(format!("split-menu-{}-{pane_id}", surface.key()));
+                let open_root = cx.weak_entity();
+                let bounds_root = cx.weak_entity();
                 cx.new(move |menu_cx| {
                     let menu = PopoverMenu::new(
                         id,
@@ -69,7 +71,19 @@ impl NativeRoot {
                     )
                     .min_width(px(196.))
                     .trigger_icon("columns-2.svg")
-                    .without_trigger_tooltip();
+                    .without_trigger_tooltip()
+                    .on_open_changed(move |open, cx| {
+                        let _ = open_root.update(cx, |this, cx| {
+                            this.note_first_time_tip_menu_open_changed(open, cx);
+                        });
+                    })
+                    .on_anchor_bounds_changed(move |cx| {
+                        let _ = bounds_root.update(cx, |this, cx| {
+                            if this.first_time_tip_needs_anchor_update(cx) {
+                                cx.notify();
+                            }
+                        });
+                    });
                     match surface {
                         SplitMenuSurface::Pane => menu.trigger_size(IconButtonSize::Sm),
                     }
@@ -128,7 +142,10 @@ impl NativeRoot {
         let root = cx.entity();
         let target_tab = tab_id.to_owned();
         let target_pane = pane_id.to_owned();
+        let highlighted = surface == SplitMenuSurface::Pane
+            && self.split_button_highlighted_for_tip(tab_id, pane_id);
         menu.update(cx, |menu, menu_cx| {
+            menu.set_trigger_highlighted(highlighted, menu_cx);
             menu.set_items_and_handler(
                 items,
                 Rc::new(move |index, window, cx| {
@@ -1082,6 +1099,7 @@ impl NativeRoot {
             .entry(session_id.to_owned())
             .or_insert_with(|| {
                 let root = cx.entity();
+                let open_root = cx.weak_entity();
                 let target = session_id.to_owned();
                 cx.new(move |menu_cx| {
                     let action_root = root.clone();
@@ -1100,6 +1118,11 @@ impl NativeRoot {
                     )
                     .min_width(px(if is_chat { 320. } else { 196. }))
                     .single_line_labels()
+                    .on_open_changed(move |open, cx| {
+                        let _ = open_root.update(cx, |this, cx| {
+                            this.note_first_time_tip_menu_open_changed(open, cx);
+                        });
+                    })
                     .on_trigger_press({
                         let root = root.clone();
                         let target = target.clone();

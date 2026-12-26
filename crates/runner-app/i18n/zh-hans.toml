@@ -2763,3 +2763,5 @@
 "ui.files_pane_disabled_body" = "可在 设置 → 窗格 → 文件 中开启“文件”，或关闭此窗格。"
 "ui.files_pane_file_tree_disabled_body" = "可在 设置 → 窗格 → 文件 中开启“文件树”，或关闭此窗格。"
 "ui.show_whole_checkout" = "显示整个检出"
+"ui.split" = "拆分"
+"tip.split_files.title" = "在右侧打开文件窗格"

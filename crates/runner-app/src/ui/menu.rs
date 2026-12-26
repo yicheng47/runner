@@ -17,6 +17,8 @@ pub type MenuHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Opens an item's submenu beside the item's row, whose bounds it is given.
 pub type SubmenuHandler = Rc<dyn Fn(usize, Bounds<Pixels>, &mut Window, &mut App)>;
 pub type DismissHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type OpenChangedHandler = Rc<dyn Fn(bool, &mut App)>;
+pub type AnchorBoundsHandler = Rc<dyn Fn(&mut App)>;
 pub type HeaderRenderer = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 
 /// Text shown in place of a popover's icon trigger, followed by a chevron.
@@ -399,9 +401,12 @@ pub struct PopoverMenu {
     trigger_icon: SharedString,
     trigger_tooltip: Option<crate::i18n::Text>,
     trigger_label: Option<MenuTriggerLabel>,
+    trigger_highlighted: bool,
     header_renderer: Option<HeaderRenderer>,
     on_trigger_press: Option<DismissHandler>,
     on_trigger_double_click: Option<DismissHandler>,
+    on_open_changed: Option<OpenChangedHandler>,
+    on_anchor_bounds_changed: Option<AnchorBoundsHandler>,
     return_focus: Option<FocusHandle>,
     menu_scroll: ScrollHandle,
     menu_scrollbar: Entity<Scrollbar>,
@@ -433,9 +438,12 @@ impl PopoverMenu {
             trigger_icon: "more-horizontal.svg".into(),
             trigger_tooltip: Some(crate::i18n::message("ui.more_actions")),
             trigger_label: None,
+            trigger_highlighted: false,
             header_renderer: None,
             on_trigger_press: None,
             on_trigger_double_click: None,
+            on_open_changed: None,
+            on_anchor_bounds_changed: None,
             return_focus: None,
             menu_scroll,
             menu_scrollbar,
@@ -467,15 +475,50 @@ impl PopoverMenu {
     ) {
         let had = self.header_renderer.is_some();
         let has = renderer.is_some();
+        let was_open = self.state.open;
         self.header_renderer = renderer;
         if self.items.is_empty() && !has {
             self.state.close();
         }
+        self.notify_open_changed_if_needed(was_open, cx);
         // Parents install the header while rendering. Replacing the same open
         // header must not invalidate its parent again on the next frame.
         if had != has {
             cx.notify();
         }
+    }
+
+    fn notify_open_changed_if_needed(&self, was_open: bool, cx: &mut Context<Self>) {
+        if self.state.open != was_open
+            && let Some(on_open_changed) = self.on_open_changed.clone()
+        {
+            let open = self.state.open;
+            cx.defer(move |cx| {
+                on_open_changed(open, cx);
+            });
+        }
+    }
+
+    pub fn on_open_changed(mut self, handler: impl Fn(bool, &mut App) + 'static) -> Self {
+        self.on_open_changed = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_anchor_bounds_changed(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
+        self.on_anchor_bounds_changed = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn set_trigger_highlighted(&mut self, highlighted: bool, cx: &mut Context<Self>) {
+        if self.trigger_highlighted != highlighted {
+            self.trigger_highlighted = highlighted;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_trigger_highlighted(&self) -> bool {
+        self.trigger_highlighted && !self.state.open
     }
 
     pub fn is_open(&self) -> bool {
@@ -493,9 +536,11 @@ impl PopoverMenu {
         if self.state.open {
             self.dismiss(window, cx);
         } else {
+            let was_open = self.state.open;
             self.return_focus = window.focused(cx);
             self.state.open(&self.items, 0);
             self.focus_handle.focus(window, cx);
+            self.notify_open_changed_if_needed(was_open, cx);
             cx.notify();
         }
     }
@@ -568,17 +613,21 @@ impl PopoverMenu {
         if self.items == items {
             return;
         }
+        let was_open = self.state.open;
         self.items = items;
         if self.items.is_empty() && self.header_renderer.is_none() {
             self.state.close();
         } else if !self.items.is_empty() {
             self.state.highlighted = self.state.highlighted.min(self.items.len() - 1);
         }
+        self.notify_open_changed_if_needed(was_open, cx);
         cx.notify();
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.state.open;
         self.state.close();
+        self.notify_open_changed_if_needed(was_open, cx);
         cx.notify();
     }
 
@@ -615,7 +664,9 @@ impl PopoverMenu {
         else {
             return false;
         };
+        let was_open = self.state.open;
         self.state.close();
+        self.notify_open_changed_if_needed(was_open, cx);
         self.restore_focus(window, cx);
         (self.on_activate)(index, window, cx);
         cx.notify();
@@ -639,12 +690,14 @@ impl PopoverMenu {
         if self.items.is_empty() && self.header_renderer.is_none() {
             return;
         }
+        let was_open = self.state.open;
         if self.state.open {
             self.restore_focus(window, cx);
             self.state.close();
         } else {
             self.state.open(&self.items, 0);
         }
+        self.notify_open_changed_if_needed(was_open, cx);
         cx.notify();
     }
 
@@ -660,6 +713,7 @@ impl PopoverMenu {
         };
         let Some(key) = key else { return };
         cx.stop_propagation();
+        let was_open = self.state.open;
         match self.state.handle_key(key, &self.items) {
             MenuAction::Activate(index) => {
                 self.restore_focus(window, cx);
@@ -668,6 +722,7 @@ impl PopoverMenu {
             MenuAction::Close => self.restore_focus(window, cx),
             MenuAction::None => {}
         }
+        self.notify_open_changed_if_needed(was_open, cx);
         cx.notify();
     }
     fn menu_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -835,7 +890,9 @@ impl PopoverMenu {
                     .when(!item.disabled, |row| {
                         row.on_click(move |_, window, cx| {
                             let _ = click_entity.update(cx, |menu, cx| {
+                                let was_open = menu.state.open;
                                 menu.state.close();
+                                menu.notify_open_changed_if_needed(was_open, cx);
                                 menu.restore_focus(window, cx);
                                 (menu.on_activate)(index, window, cx);
                                 cx.notify();
@@ -993,6 +1050,7 @@ impl Render for PopoverMenu {
         } else {
             let trigger = IconButton::new("popover-trigger", self.trigger_icon.clone())
                 .size(self.trigger_size)
+                .highlighted(self.trigger_highlighted && !self.state.open)
                 .focus_handle(self.focus_handle.clone())
                 .keyboard_activation(false)
                 .on_press(move |window, cx| {
@@ -1039,10 +1097,23 @@ impl Render for PopoverMenu {
                     |_, _, _| {},
                     move |bounds, _, _, cx| {
                         entity.update(cx, |menu, cx| {
-                            let was_missing = menu.anchor_bounds.is_none();
+                            let prev = menu.anchor_bounds;
+                            let was_missing = prev.is_none();
+                            let moved = prev.is_some_and(|prev| {
+                                (f32::from(prev.origin.x - bounds.origin.x)).abs() >= 0.5
+                                    || (f32::from(prev.origin.y - bounds.origin.y)).abs() >= 0.5
+                                    || (f32::from(prev.size.width - bounds.size.width)).abs() >= 0.5
+                                    || (f32::from(prev.size.height - bounds.size.height)).abs()
+                                        >= 0.5
+                            });
                             menu.anchor_bounds = Some(bounds);
                             if was_missing && menu.state.open {
                                 cx.notify();
+                            }
+                            if (was_missing || (menu.trigger_highlighted && moved))
+                                && let Some(on_bounds) = menu.on_anchor_bounds_changed.clone()
+                            {
+                                cx.defer(move |cx| on_bounds(cx));
                             }
                         });
                     },

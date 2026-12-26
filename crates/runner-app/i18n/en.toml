@@ -2763,3 +2763,5 @@
 "ui.files_pane_disabled_body" = "Turn on Files in Settings → Panes → Files, or close this pane."
 "ui.files_pane_file_tree_disabled_body" = "Turn on File tree in Settings → Panes → Files, or close this pane."
 "ui.show_whole_checkout" = "Show whole checkout"
+"ui.split" = "Split"
+"tip.split_files.title" = "Open files beside your work"

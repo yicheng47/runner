@@ -37,6 +37,7 @@ mod catalog_golden;
 mod chat_icon;
 mod file_icons;
 mod file_links;
+mod first_time_tips;
 mod keymap;
 mod list_controls;
 // The controller's callers are the app entry point and its unix-only tests,

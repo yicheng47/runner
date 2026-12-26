@@ -192,6 +192,10 @@ impl TerminalFind {
             .map_or(0, |interaction| interaction.read(cx).active_selection_id())
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Opens the bar with any terminal selection as its query, or with the
     /// bar already open selects the query.
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {

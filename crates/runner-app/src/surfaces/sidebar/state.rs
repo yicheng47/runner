@@ -76,6 +76,14 @@ impl Sidebar {
         }
     }
 
+    pub(crate) fn has_open_transient(&self) -> bool {
+        self.context_menu.is_some()
+            || self.rename.is_some()
+            || self.project_editor.is_some()
+            || self.link_picker.is_some()
+            || self.dragged_id.is_some()
+    }
+
     pub(crate) fn ensure_single_host_view_ready(&mut self, cx: &mut Context<Self>) {
         if self.remote_settings.is_some() {
             self.update_app_settings(cx, false, |settings| {

@@ -2495,6 +2495,7 @@ impl NativeRoot {
         let Some(state) = layout.leaf(pane_id).and_then(PaneLeaf::files_app).cloned() else {
             return;
         };
+        self.retire_first_time_tip(crate::first_time_tips::TipId::SplitFiles, cx);
         let project_id = self.tab_project_id(&layout, cx);
         let context = self.peer_files_context(tab_id, pane_id, project_id, &state);
         let key = PaneKey::new(tab_id, pane_id);
@@ -2561,17 +2562,18 @@ impl NativeRoot {
             PeerFilesIntent::OpenLink { target, canonical } => {
                 let _ = bundle.ensure_files(&context, cx);
                 bundle.narrow_show_navigator = false;
-                if let Some(relative) = relative_in(&state.root, canonical) {
-                    bundle.viewer.update(cx, |v, cx| {
+                let hide_explorer = !bundle.viewer.read(cx).has_tabs();
+                bundle.viewer.update(cx, |v, cx| {
+                    if hide_explorer {
+                        v.tree_hidden = true;
+                    }
+                    if let Some(relative) = relative_in(&state.root, canonical) {
                         v.open_pinned_file(relative, target.line, cx);
-                        v.focus_active(window, cx);
-                    });
-                } else {
-                    bundle.viewer.update(cx, |v, cx| {
+                    } else {
                         v.open_pinned_outside(canonical.clone(), target.line, cx);
-                        v.focus_active(window, cx);
-                    });
-                }
+                    }
+                    v.focus_active(window, cx);
+                });
             }
         }
     }

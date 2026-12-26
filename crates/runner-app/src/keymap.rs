@@ -1469,6 +1469,16 @@ pub(crate) fn is_settings_find_keystroke(keystroke: &Keystroke) -> bool {
     key && matches_mods
 }
 
+pub(crate) fn is_zoom_keystroke(keystroke: &Keystroke, overrides: &KeymapOverrides) -> bool {
+    let Some(combo) = combo_from_keystroke(keystroke) else {
+        return false;
+    };
+    ["zoom-in", "zoom-out", "zoom-reset"]
+        .into_iter()
+        .filter_map(|id| effective_binding(id, overrides))
+        .any(|binding| combos_collide(&combo, &binding))
+}
+
 fn install_modal_bindings(cx: &mut App) {
     // Double negation checks the whole context stack at the focused control's depth; loading last wins ties with user bindings.
     cx.bind_keys([load_binding(

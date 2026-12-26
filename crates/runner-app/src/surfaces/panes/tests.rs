@@ -1888,15 +1888,18 @@ fn a_file_link_opens_in_the_panel_preview_of_a_chat_or_a_terminal_tab() {
         wait(&mut visual, &|_| launched() == 1);
         assert!(active_peer_tab(&mut visual).is_none(), "{session}");
 
-        // A local text file outside the root opens a peer Files pane as an outside tab.
+        // A local text file outside the root opens a peer Files pane viewer-only as an outside tab.
         click(&mut visual, outside.clone());
         wait(&mut visual, &|visual| {
             active_peer_tab(visual) == Some(outside_tab.clone())
         });
         assert_eq!(launched(), 0, "{session}");
-        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
+        assert!(visual.debug_bounds("FILE_VIEWER").is_some());
+        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES").is_some());
+        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_none());
 
-        // Hide the peer Files pane, then click an in-root file link: restores/opens the peer Files pane.
+        // Hide the peer Files pane, then click an in-root file link: restores/opens the peer Files
+        // pane while preserving its hidden-explorer viewer-only state.
         visual.dispatch_action(crate::ToggleRightSidebar);
         visual.run_until_parked();
         click(&mut visual, root.join("lib.rs"));
@@ -1904,7 +1907,9 @@ fn a_file_link_opens_in_the_panel_preview_of_a_chat_or_a_terminal_tab() {
             active_peer_tab(visual) == Some("lib.rs".into())
         });
         assert_eq!(launched(), 0, "{session}");
-        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
+        assert!(visual.debug_bounds("FILE_VIEWER").is_some());
+        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES").is_some());
+        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_none());
 
         // Turning off Files view or switching file_link_open_in to Editor opens externally instead.
         for off in [
@@ -2292,12 +2297,16 @@ fn chat_tabs_restore_their_surfaces_open_state_and_file_after_a_delayed_link() {
         v.debug_bounds("PEER_FILES_SWITCH").is_none()
     });
 
-    // Returning to direct-agent restores its open lib.rs peer Files pane.
+    // Returning to direct-agent restores its open lib.rs peer Files pane (viewer-only from link).
     switch("direct-agent", &mut visual);
-    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_none());
     assert!(visual.debug_bounds("FILE_CODE").is_some());
 
-    // Turning off Files in Settings falls back to Changes on the live peer Files pane.
+    // Reveal the explorer, then turn off Files in Settings: live peer Files pane falls back to
+    // an active Changes navigator.
+    click_selector(&mut visual, "FILE_TREE_TOGGLE");
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
     host.update(&mut visual, |root, _, cx| {
         root.update_app_settings(cx, false, |settings| {
             settings.files_view = false;

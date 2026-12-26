@@ -253,6 +253,7 @@ pub(crate) struct NativeRoot {
     pub(crate) archived_title_menu: Option<(String, Entity<PopoverMenu>)>,
     pub(crate) panes: surfaces::panes::PaneState,
     pub(crate) peer_files: surfaces::panes::PeerFilesManager,
+    pub(crate) first_time_tips: crate::first_time_tips::FirstTimeTipState,
     pub(crate) pending_remote_archive_previews: HashMap<String, u64>,
     pub(crate) remote_archive_preview_seq: u64,
     #[cfg(test)]

@@ -534,6 +534,9 @@ impl NativeRoot {
             window_state_save_generation: 0,
             toasts: ToastHost::default(),
             toast_timer: None,
+            first_time_tips: crate::first_time_tips::FirstTimeTipState::new(
+                window.window_handle().window_id(),
+            ),
             role_surfaces,
             crew_surfaces,
             mission_workspace,
@@ -676,16 +679,28 @@ impl NativeRoot {
                     return;
                 }
                 let _ = shortcut_root.update(cx, |this, cx| {
+                    if !keymap::is_zoom_keystroke(
+                        &event.keystroke,
+                        &this.settings(cx).keymap_overrides,
+                    ) {
+                        this.note_first_time_tip_user_typing(cx);
+                    }
                     let sidebar = this.front_page_sidebar();
                     sidebar.update(cx, |sidebar, sidebar_cx| {
                         sidebar.handle_shortcut_interaction(sidebar_cx);
                     });
                 });
             }));
+        let visibility_root = cx.weak_entity();
         root._visibility_subscription =
-            Some(window.observe_window_visibility(|visibility, _, cx| {
+            Some(window.observe_window_visibility(move |visibility, _, cx| {
                 if visibility == gpui::WindowVisibility::Visible {
                     crate::notifications::view_changed(cx);
+                    let _ = visibility_root.update(cx, |_, cx| cx.notify());
+                } else {
+                    let _ = visibility_root.update(cx, |this, cx| {
+                        this.dismiss_first_time_tip(cx);
+                    });
                 }
             }));
         platform_ui::sync_system_reduce_motion(cx);
@@ -728,6 +743,7 @@ impl NativeRoot {
         }
         let release_window_id = window.window_handle().window_id();
         cx.on_release(move |this: &mut Self, cx| {
+            this.release_first_time_tip(release_window_id, cx);
             this.peer_files.release_all(release_window_id, cx);
         })
         .detach();

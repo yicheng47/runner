@@ -758,6 +758,7 @@ pub struct IconButton {
     icon_color: Option<gpui::Hsla>,
     disabled: bool,
     loading: bool,
+    highlighted: bool,
     keyboard_activation: bool,
     stop_click_propagation: bool,
     reveal_on_group_hover: Option<SharedString>,
@@ -778,6 +779,7 @@ impl IconButton {
             icon_color: None,
             disabled: false,
             loading: false,
+            highlighted: false,
             keyboard_activation: true,
             stop_click_propagation: false,
             reveal_on_group_hover: None,
@@ -811,6 +813,11 @@ impl IconButton {
 
     pub fn loading(mut self, loading: bool) -> Self {
         self.loading = loading;
+        self
+    }
+
+    pub fn highlighted(mut self, highlighted: bool) -> Self {
+        self.highlighted = highlighted;
         self
     }
 
@@ -867,21 +874,31 @@ impl RenderOnce for IconButton {
         let stop_click_propagation = self.stop_click_propagation;
         let reveal_on_group_hover = self.reveal_on_group_hover;
         let spinner_id = (self.id.clone(), "loading");
-        let foreground = match self.variant {
-            ButtonVariant::Danger => theme::danger(),
-            ButtonVariant::Primary => theme::accent_ink(),
-            ButtonVariant::Warning => theme::bg(),
-            ButtonVariant::Secondary | ButtonVariant::Outline => theme::text(),
-            ButtonVariant::Tinted => theme::accent(),
-            ButtonVariant::Ghost => theme::faint(),
+        let highlighted = self.highlighted && !inactive;
+        let light = theme::active_variant().is_light();
+        let foreground = if highlighted {
+            theme::accent()
+        } else {
+            match self.variant {
+                ButtonVariant::Danger => theme::danger(),
+                ButtonVariant::Primary => theme::accent_ink(),
+                ButtonVariant::Warning => theme::bg(),
+                ButtonVariant::Secondary | ButtonVariant::Outline => theme::text(),
+                ButtonVariant::Tinted => theme::accent(),
+                ButtonVariant::Ghost => theme::faint(),
+            }
         };
-        let background = match self.variant {
-            ButtonVariant::Primary => theme::accent(),
-            ButtonVariant::Warning => theme::warning(),
-            ButtonVariant::Secondary => theme::raised(),
-            ButtonVariant::Tinted => theme::with_alpha(theme::accent(), 0.1),
-            ButtonVariant::Ghost | ButtonVariant::Outline | ButtonVariant::Danger => {
-                gpui::transparent_black()
+        let background = if highlighted {
+            theme::with_alpha(theme::accent(), if light { 0.10 } else { 0.12 })
+        } else {
+            match self.variant {
+                ButtonVariant::Primary => theme::accent(),
+                ButtonVariant::Warning => theme::warning(),
+                ButtonVariant::Secondary => theme::raised(),
+                ButtonVariant::Tinted => theme::with_alpha(theme::accent(), 0.1),
+                ButtonVariant::Ghost | ButtonVariant::Outline | ButtonVariant::Danger => {
+                    gpui::transparent_black()
+                }
             }
         };
         let mut button = div()
@@ -898,12 +915,28 @@ impl RenderOnce for IconButton {
             .items_center()
             .justify_center()
             .size(rems(button_size / 16.))
-            .rounded(rems(4. / 16.))
+            .rounded(rems(if highlighted { 5. / 16. } else { 4. / 16. }))
+            .when(highlighted, |button| {
+                button
+                    .border_1()
+                    .border_color(theme::with_alpha(theme::accent(), 0.33))
+            })
             .when(self.size == IconButtonSize::Compact, |button| {
                 button.rounded_full()
             })
             .bg(background)
             .text_color(foreground)
+            .when(cfg!(test) && highlighted, |button| {
+                #[cfg(test)]
+                {
+                    crate::theme_snapshot::note_border(
+                        "HIGHLIGHTED_ICON_BUTTON",
+                        crate::theme_snapshot::record_fill("HIGHLIGHTED_ICON_BUTTON", button),
+                    )
+                }
+                #[cfg(not(test))]
+                button
+            })
             .opacity(if reveal_on_group_hover.is_some() {
                 0.
             } else if inactive {
@@ -940,12 +973,23 @@ impl RenderOnce for IconButton {
                 }))
             });
         if !inactive {
-            button = button.hover(move |style| match self.variant {
-                ButtonVariant::Danger => style
-                    .bg(theme::with_alpha(theme::danger(), 0.1))
-                    .text_color(theme::danger()),
-                ButtonVariant::Warning => style.opacity(0.9),
-                _ => style.bg(theme::raised()).text_color(theme::text()),
+            button = button.hover(move |style| {
+                if highlighted {
+                    style
+                        .bg(theme::with_alpha(
+                            theme::accent(),
+                            if light { 0.16 } else { 0.18 },
+                        ))
+                        .text_color(theme::accent())
+                } else {
+                    match self.variant {
+                        ButtonVariant::Danger => style
+                            .bg(theme::with_alpha(theme::danger(), 0.1))
+                            .text_color(theme::danger()),
+                        ButtonVariant::Warning => style.opacity(0.9),
+                        _ => style.bg(theme::raised()).text_color(theme::text()),
+                    }
+                }
             });
             if let Some(on_press) = self.on_press {
                 let click = Rc::clone(&on_press);
