@@ -494,6 +494,22 @@ pub(crate) struct PreparedAppStore {
 }
 
 impl AppStore {
+    pub(crate) fn watch_connection_pin(
+        &self,
+    ) -> Option<Arc<dyn runner_app::bootstrap::ConnectionPin>> {
+        self.watch_connection_pin.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_watch_connection_for_test(
+        &mut self,
+        client: DaemonClient,
+        pin: Option<Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+    ) {
+        self.client = client;
+        self.watch_connection_pin = pin;
+    }
+
     pub(crate) fn remote_signed_in(&self) -> bool {
         self.remote_status
             .as_ref()

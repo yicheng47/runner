@@ -499,78 +499,73 @@ impl ChangesView {
         refresh_if_already_watching: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.watched.as_deref() != self.watched_git_root() {
-            self.unwatch(cx);
+        if !self.watch.desired_matches(self.watched_git_root()) {
+            self.unwatch();
         }
         self.sync_watch_inner(refresh_if_already_watching, cx);
     }
 
-    fn chain_watch(
+    fn schedule_opening_snapshot(
         &mut self,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(&DaemonClient) + Send + 'static,
-    ) {
-        let previous = self.watch_chain.take();
-        let client = self.client.clone();
-        self.watch_chain = Some(cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            call(&client);
-        }));
-    }
-
-    fn after_watch_chain(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> futures::channel::oneshot::Receiver<()> {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        let previous = self.watch_chain.take();
-        self.watch_chain = Some(cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let _ = tx.send(());
-        }));
-        rx
-    }
-
-    fn schedule_snapshot_after_watch_chain(
-        &mut self,
+        sync: files::watch::WatchSync,
         reload_same_diff: bool,
         clear_error: bool,
         allow_preview_replace: bool,
         cx: &mut Context<Self>,
     ) {
-        let ready = self.after_watch_chain(cx);
-        let generation = self.generation;
-        let watch_epoch = self.watch_epoch;
-        cx.spawn(async move |this, cx| {
-            if ready.await.is_err() {
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                if this.generation == generation && this.watch_epoch == watch_epoch && this.shown {
-                    this.load_snapshot_inner(
+        match sync {
+            files::watch::WatchSync::Confirmed { .. } | files::watch::WatchSync::Failed { .. } => {
+                if self.shown {
+                    self.load_snapshot_inner(
                         reload_same_diff,
                         clear_error,
                         allow_preview_replace,
                         cx,
                     );
                 }
-            });
-        })
-        .detach();
+            }
+            files::watch::WatchSync::Pending(ready) => {
+                let generation = self.generation;
+                let watch_epoch = self.watch_epoch;
+                cx.spawn(async move |this, cx| {
+                    let Ok(outcome) = ready.await else {
+                        return;
+                    };
+                    if !matches!(
+                        outcome,
+                        files::watch::WatchOutcome::Acquired { .. }
+                            | files::watch::WatchOutcome::Failed { .. }
+                    ) {
+                        return;
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        if this.generation == generation
+                            && this.watch_epoch == watch_epoch
+                            && this.shown
+                        {
+                            this.load_snapshot_inner(
+                                reload_same_diff,
+                                clear_error,
+                                allow_preview_replace,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
+            }
+            files::watch::WatchSync::Idle => {}
+        }
     }
 
     /// Sequences a watch-backed status fetch for the shared `UnifiedViewer`
-    /// strictly after `ChangesView`'s `watch_chain` finishes `files_watch`,
-    /// avoiding a race against `RootWatch`'s initial `git status`.
+    /// strictly after `ChangesView`'s `files_watch` attempt settles, avoiding a
+    /// race against `RootWatch`'s initial `git status`.
     pub(crate) fn sync_viewer_watch_status(&mut self, cx: &mut Context<Self>) {
         if !self.shown || self.watched_wsl_stopped {
             return;
         }
-        let Some(root) = self.watched.clone() else {
+        let Some(root) = self.watch.desired_root() else {
             return;
         };
         let Some(watch_status_seq) = self
@@ -579,17 +574,36 @@ impl ChangesView {
         else {
             return;
         };
-        let ready = self.after_watch_chain(cx);
-        let client = self.client.clone();
-        let req_root = root.clone();
-        let task = cx.background_spawn(async move {
-            let _ = ready.await;
-            client
-                .files_watched_status(&req_root)
-                .map(super::files::tree::PreparedStatus::new)
-        });
+        let sync = self.watch.wait_current();
+        let fallback_client = self.client.clone();
         let viewer = self.viewer.clone();
         cx.spawn(async move |_, cx| {
+            let client = match sync {
+                files::watch::WatchSync::Confirmed { client, .. } => client,
+                files::watch::WatchSync::Failed { .. } => fallback_client,
+                files::watch::WatchSync::Pending(ready) => match ready.await {
+                    Ok(files::watch::WatchOutcome::Acquired { client, .. }) => client,
+                    Ok(files::watch::WatchOutcome::Failed { .. }) => fallback_client,
+                    _ => {
+                        viewer.update(cx, |viewer, _| {
+                            viewer.finish_watch_status_request(watch_status_seq);
+                        });
+                        return;
+                    }
+                },
+                files::watch::WatchSync::Idle => {
+                    viewer.update(cx, |viewer, _| {
+                        viewer.finish_watch_status_request(watch_status_seq);
+                    });
+                    return;
+                }
+            };
+            let req_root = root.clone();
+            let task = cx.background_spawn(async move {
+                client
+                    .files_watched_status(&req_root)
+                    .map(super::files::tree::PreparedStatus::new)
+            });
             let result = task.await;
             viewer.update(cx, |viewer, cx| match result {
                 Ok(status) => {
@@ -603,18 +617,14 @@ impl ChangesView {
         .detach();
     }
 
-    fn unwatch(&mut self, cx: &mut Context<Self>) {
+    fn unwatch(&mut self) {
         self.watched_wsl_stopped = false;
         self.watch_epoch += 1;
         if let Body::Root(state) = &mut self.body {
             state.opening_snapshot_started = false;
             state.last_flush_token = None;
         }
-        if let Some(root) = self.watched.take() {
-            self.chain_watch(cx, move |client| {
-                let _ = client.files_unwatch(&root);
-            });
-        }
+        self.watch.set_desired(None);
     }
 
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
@@ -632,33 +642,32 @@ impl ChangesView {
             && runner_core::wsl_paths::parse_wsl_unc(&root.to_string_lossy()).is_none()
             && !runner_core::app_paths::is_existing_dir(root)
         {
-            self.unwatch(cx);
+            self.unwatch();
             self.resolve(cx);
             return;
         }
-        let watch_matches = self.watched == wanted && self.watched_wsl_stopped == is_wsl_stopped;
+        let watch_matches = self.watch.desired_matches(wanted.as_deref())
+            && self.watched_wsl_stopped == is_wsl_stopped
+            && !self.watch.needs_reconcile();
         if !watch_matches {
-            if self.watched != wanted {
-                self.unwatch(cx);
+            let was_wsl_stopped = self.watched_wsl_stopped;
+            if !self.watch.desired_matches(wanted.as_deref()) {
+                self.unwatch();
             }
             let Some(root) = wanted else {
                 self.watched_wsl_stopped = false;
                 return;
             };
-            let need_subscribe = self.watched.as_deref() != Some(root.as_path());
-            self.watched = Some(root.clone());
-            self.watched_wsl_stopped = is_wsl_stopped;
-            if need_subscribe {
-                let subscribe_root = root.clone();
-                self.chain_watch(cx, move |client| {
-                    let _ = client.files_watch(&subscribe_root);
-                });
+            if was_wsl_stopped != is_wsl_stopped {
+                self.watch.clear_failed();
             }
+            self.watched_wsl_stopped = is_wsl_stopped;
+            let sync = self.watch.set_desired(Some(root));
             if let Body::Root(state) = &mut self.body
                 && !state.opening_snapshot_started
             {
                 state.opening_snapshot_started = true;
-                self.schedule_snapshot_after_watch_chain(true, true, false, cx);
+                self.schedule_opening_snapshot(sync, true, true, false, cx);
             }
             if !is_wsl_stopped {
                 self.sync_viewer_watch_status(cx);
@@ -678,7 +687,8 @@ impl ChangesView {
             false
         };
         if started_opening || refresh_if_already_watching {
-            self.schedule_snapshot_after_watch_chain(true, true, false, cx);
+            let sync = self.watch.wait_current();
+            self.schedule_opening_snapshot(sync, true, true, false, cx);
         }
         self.sync_viewer_watch_status(cx);
     }
@@ -765,21 +775,29 @@ impl ChangesView {
                     return;
                 }
                 if !matches!(self.body, Body::Root(_)) {
+                    if *rewatch {
+                        self.watch.note_reconnect_without_rewatch();
+                    }
                     self.resolve(cx);
                     return;
                 }
                 if !self.shown {
+                    if *rewatch {
+                        self.watch.note_reconnect_without_rewatch();
+                    }
                     return;
                 }
                 if *rewatch {
-                    self.watched = None;
                     self.watched_wsl_stopped = false;
                     self.watch_epoch += 1;
+                    let wanted = self.watched_git_root().map(Path::to_path_buf);
+                    let sync = self.watch.on_reconnect_with_desired(wanted);
                     if let Body::Root(state) = &mut self.body {
-                        state.opening_snapshot_started = false;
+                        state.opening_snapshot_started = true;
                         state.last_flush_token = None;
                     }
-                    self.sync_watch(cx);
+                    self.schedule_opening_snapshot(sync, true, true, false, cx);
+                    self.sync_viewer_watch_status(cx);
                 } else {
                     self.load_snapshot(cx);
                 }
@@ -799,7 +817,7 @@ impl ChangesView {
         ) || msg.contains("is not an existing folder")
             || msg.contains("is stopped");
         if root_missing {
-            self.unwatch(cx);
+            self.unwatch();
             self.resolve(cx);
             return true;
         }

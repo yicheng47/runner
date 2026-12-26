@@ -131,15 +131,12 @@ pub(crate) struct FilesView {
     /// Bumped per root change sent, so only the latest one's reply applies.
     root_change: u64,
     pub(super) shown: bool,
-    watched: Option<PathBuf>,
+    pub(super) watch: super::watch::WatchRegistration,
     watched_wsl_stopped: bool,
     /// Monotonic counter bumped on watch subscription/unwatch and every applied
     /// status so a late baseline `files_watched_status` reply cannot overwrite a
     /// newer status event or manual/lag `files_status` reply.
     watch_status_seq: u64,
-    /// The last watch or unwatch sent; each waits for the one before, so an
-    /// unwatch never overtakes the watch it undoes.
-    watch_chain: Option<Task<()>>,
     /// The last root sent; each waits for the one before, so the daemon saves
     /// the roots in the order they were chosen.
     root_chain: Option<Task<()>>,
@@ -246,10 +243,15 @@ impl FilesView {
         #[cfg(test)] resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let client = crate::app_store::global_app_store(cx)
-            .read(cx)
-            .client
-            .clone();
+        let (client, connection_pin) = {
+            let store = crate::app_store::global_app_store(cx).read(cx);
+            (store.client.clone(), store.watch_connection_pin())
+        };
+        let watch = super::watch::WatchRegistration::new(
+            super::watch::WatchConnection::new(client.clone(), connection_pin),
+            super::watch::PathMatch::Exact,
+            cx.background_executor().clone(),
+        );
         let hub = super::hub(&client, cx);
         let hub_subscription = cx.subscribe(&hub, |this, _: Entity<FilesHub>, event, cx| {
             this.on_files_event(event, cx)
@@ -299,10 +301,9 @@ impl FilesView {
             generation: 0,
             root_change: 0,
             shown: false,
-            watched: None,
+            watch,
             watched_wsl_stopped: false,
             watch_status_seq: 0,
-            watch_chain: None,
             root_chain: None,
             #[cfg(test)]
             root_gate: None,
@@ -343,22 +344,11 @@ impl FilesView {
             _settings: settings_subscription,
         };
         view.resolve(cx);
-        cx.on_release(|this: &mut Self, cx| {
+        cx.on_release(|this: &mut Self, _| {
             if let Some(chain) = this.root_chain.take() {
                 chain.detach();
             }
-            let previous = this.watch_chain.take();
-            let root = this.watched.take();
-            let client = this.client.clone();
-            cx.background_spawn(async move {
-                if let Some(previous) = previous {
-                    previous.await;
-                }
-                if let Some(root) = root {
-                    let _ = client.files_unwatch(&root);
-                }
-            })
-            .detach();
+            this.watch.release();
         })
         .detach();
         view
@@ -760,8 +750,16 @@ impl FilesView {
         self.tree_ref()?.status().cloned()
     }
 
-    pub(crate) fn watched(&self) -> Option<&Path> {
-        self.watched.as_deref()
+    pub(crate) fn watched(&self) -> Option<PathBuf> {
+        self.watch.confirmed_root()
+    }
+
+    pub(crate) fn watch_registration(&self) -> &super::watch::WatchRegistration {
+        &self.watch
+    }
+
+    pub(crate) fn is_watch_settled(&self) -> bool {
+        (!self.shown || !matches!(self.body, Body::Loading)) && self.watch.is_idle()
     }
 
     pub(crate) fn set_hold_watched_status(&mut self, hold: bool) {

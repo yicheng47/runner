@@ -151,10 +151,9 @@ pub(crate) struct ChangesView {
     generation: u64,
     root_change: u64,
     pub(super) shown: bool,
-    watched: Option<PathBuf>,
-    watched_wsl_stopped: bool,
+    pub(super) watch: files::watch::WatchRegistration,
+    pub(super) watched_wsl_stopped: bool,
     watch_epoch: u64,
-    watch_chain: Option<Task<()>>,
     root_chain: Option<Task<()>>,
     pub(super) error: Option<SharedString>,
     pub(super) recent: Vec<PathBuf>,
@@ -193,10 +192,15 @@ impl ChangesView {
         viewer: Entity<UnifiedViewer>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let client = crate::app_store::global_app_store(cx)
-            .read(cx)
-            .client
-            .clone();
+        let (client, connection_pin) = {
+            let store = crate::app_store::global_app_store(cx).read(cx);
+            (store.client.clone(), store.watch_connection_pin())
+        };
+        let watch = files::watch::WatchRegistration::new(
+            files::watch::WatchConnection::new(client.clone(), connection_pin),
+            files::watch::PathMatch::Exact,
+            cx.background_executor().clone(),
+        );
         let hub = files::hub(&client, cx);
         let hub_subscription = cx.subscribe(&hub, |this, _: Entity<FilesHub>, event, cx| {
             this.on_files_event(event, cx)
@@ -249,10 +253,9 @@ impl ChangesView {
             generation: 0,
             root_change: 0,
             shown: false,
-            watched: None,
+            watch,
             watched_wsl_stopped: false,
             watch_epoch: 0,
-            watch_chain: None,
             root_chain: None,
             error: None,
             recent: Vec::new(),
@@ -285,22 +288,11 @@ impl ChangesView {
             _settings: settings_subscription,
         };
         view.resolve(cx);
-        cx.on_release(|this: &mut Self, cx| {
+        cx.on_release(|this: &mut Self, _| {
             if let Some(chain) = this.root_chain.take() {
                 chain.detach();
             }
-            let previous = this.watch_chain.take();
-            let root = this.watched.take();
-            let client = this.client.clone();
-            cx.background_spawn(async move {
-                if let Some(previous) = previous {
-                    previous.await;
-                }
-                if let Some(root) = root {
-                    let _ = client.files_unwatch(&root);
-                }
-            })
-            .detach();
+            this.watch.release();
         })
         .detach();
         view

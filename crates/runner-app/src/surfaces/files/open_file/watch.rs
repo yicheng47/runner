@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::files::watch::{WatchOutcome, WatchSync};
 
 impl UnifiedViewer {
     // ── Root & Watch Management ────────────────────────────────────────
@@ -432,60 +433,37 @@ impl UnifiedViewer {
     }
 
     fn watched_root_changed(&mut self, cx: &mut Context<Self>) {
-        let same = match (self.watched.as_deref(), self.root_path()) {
-            (Some(a), Some(b)) => runner_core::app_paths::same_checkout_path(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            self.unwatch(cx);
+        if !self.watch.desired_matches(self.root_path()) {
+            self.unwatch();
         }
         self.sync_watch(cx);
     }
 
-    fn chain_watch(
-        &mut self,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(&DaemonClient) + Send + 'static,
-    ) {
-        let previous = self.watch_chain.take();
-        let client = self.client.clone();
-        self.watch_chain = Some(cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            call(&client);
-        }));
-    }
-
-    fn unwatch(&mut self, cx: &mut Context<Self>) {
+    fn unwatch(&mut self) {
         self.watch_status_seq += 1;
         self.watch_status_in_flight = None;
         self.clear_flush_tokens();
-        if let Some(root) = self.watched.take() {
-            self.chain_watch(cx, move |client| {
-                let _ = client.files_unwatch(&root);
-            });
-        }
+        self.watch.set_desired(None);
     }
 
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let wanted = (self.shown && self.has_tabs() && !self.rail_watches)
             .then(|| self.root_path().map(Path::to_path_buf))
             .flatten();
-        let same = match (self.watched.as_deref(), wanted.as_deref()) {
-            (Some(a), Some(b)) => runner_core::app_paths::same_checkout_path(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
+        if self.watch.desired_matches(wanted.as_deref()) && !self.watch.needs_reconcile() {
             return;
         }
-        self.unwatch(cx);
+        if !self.watch.desired_matches(wanted.as_deref()) {
+            self.unwatch();
+        }
         let Some(root) = wanted else {
             return;
         };
-        self.watched = Some(root.clone());
+        let sync = self.watch.set_desired(Some(root));
+        self.fetch_watched_status_after(sync, cx);
+    }
+
+    fn fetch_watched_status_after(&mut self, sync: WatchSync, cx: &mut Context<Self>) {
         self.watch_status_seq += 1;
         let status_seq = self.watch_status_seq;
         self.watch_status_in_flight = Some(status_seq);
@@ -497,18 +475,26 @@ impl UnifiedViewer {
                 .push((tx, std::sync::Arc::clone(&ready)));
             (rx, ready)
         });
-        let (status_tx, status_rx) = futures::channel::oneshot::channel();
-        self.chain_watch(cx, move |client| {
-            let _ = status_tx.send(
-                client
-                    .files_watch(&root)
-                    .and_then(|()| client.files_watched_status(&root))
-                    .map(PreparedStatus::new),
-            );
-        });
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(status)) = status_rx.await else {
+            let acquired = match sync {
+                WatchSync::Confirmed { root, client } => Some((root, client)),
+                WatchSync::Pending(ready) => match ready.await {
+                    Ok(WatchOutcome::Acquired { root, client }) => Some((root, client)),
+                    _ => None,
+                },
+                WatchSync::Failed { .. } | WatchSync::Idle => None,
+            };
+            let Some((root, client)) = acquired else {
+                let _ = this.update(cx, |this, _| {
+                    this.finish_watch_status_request(status_seq);
+                });
+                return;
+            };
+            let task = cx.background_spawn(async move {
+                client.files_watched_status(&root).map(PreparedStatus::new)
+            });
+            let Ok(status) = task.await else {
                 let _ = this.update(cx, |this, _| {
                     this.finish_watch_status_request(status_seq);
                 });
@@ -522,7 +508,7 @@ impl UnifiedViewer {
             let _ = this.update(cx, |this, cx| {
                 this.finish_watch_status_request(status_seq);
                 if this.generation == generation
-                    && this.watched.is_some()
+                    && this.watch.is_confirmed()
                     && this.watch_status_seq == status_seq
                 {
                     this.apply_status(status, 0, None, true, cx);
@@ -651,7 +637,7 @@ impl UnifiedViewer {
                     return;
                 }
                 self.apply_status(status.clone(), *watch_id, *flush_seq, *initial, cx);
-                if self.watched.is_some() {
+                if self.watch.desired_root().is_some() {
                     self.notify_owner(cx);
                 }
             }
@@ -674,6 +660,9 @@ impl UnifiedViewer {
                     self.clear_flush_tokens();
                 }
                 if self.root.is_none() {
+                    if *rewatch {
+                        self.watch.note_reconnect_without_rewatch();
+                    }
                     self.resolve(cx);
                     if self.shown && self.has_tabs() {
                         self.reload_changed(None, cx);
@@ -684,14 +673,23 @@ impl UnifiedViewer {
                     doc.viewed_stale = true;
                 }
                 if !self.shown {
+                    if *rewatch {
+                        self.watch.note_reconnect_without_rewatch();
+                    }
                     return;
                 }
                 if *rewatch {
-                    self.watched = None;
-                    self.watch_status_seq += 1;
-                    self.watch_status_in_flight = None;
-                    self.sync_watch(cx);
-                } else if let Some(root) = self.watched.clone() {
+                    let wanted = (self.shown && self.has_tabs() && !self.rail_watches)
+                        .then(|| self.root_path().map(Path::to_path_buf))
+                        .flatten();
+                    let sync = self.watch.on_reconnect_with_desired(wanted);
+                    if !matches!(sync, WatchSync::Idle) {
+                        self.fetch_watched_status_after(sync, cx);
+                    } else {
+                        self.watch_status_seq += 1;
+                        self.watch_status_in_flight = None;
+                    }
+                } else if let Some(root) = self.watch.desired_root() {
                     self.request(
                         cx,
                         move |client| client.files_status(&root).map(PreparedStatus::new),

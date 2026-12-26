@@ -347,7 +347,11 @@ impl UnifiedViewer {
         ))
     }
 
-    pub(crate) fn watched(&self) -> Option<&Path> {
-        self.watched.as_deref()
+    pub(crate) fn watched(&self) -> Option<PathBuf> {
+        self.watch.confirmed_root()
+    }
+
+    pub(crate) fn watch_registration(&self) -> &crate::surfaces::files::watch::WatchRegistration {
+        &self.watch
     }
 }

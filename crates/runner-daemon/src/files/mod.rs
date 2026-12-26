@@ -1014,6 +1014,16 @@ impl FilesService {
     pub fn watched_roots(&self) -> Vec<PathBuf> {
         self.watches.lock().unwrap().keys().cloned().collect()
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_subscriber_count(&self, client: u64, root: &Path) -> usize {
+        self.watches
+            .lock()
+            .unwrap()
+            .get(root)
+            .and_then(|watched| watched.subscribers.get(&client).copied())
+            .unwrap_or(0)
+    }
 }
 
 /// The subject's saved root and its own working directory (`None` for a

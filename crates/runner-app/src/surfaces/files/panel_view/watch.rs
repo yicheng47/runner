@@ -1,6 +1,7 @@
 //! Watch lifetime, daemon file events and git-status updates.
 
 use super::*;
+use crate::surfaces::files::watch::{WatchOutcome, WatchSync};
 
 impl FilesView {
     pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
@@ -36,35 +37,16 @@ impl FilesView {
     }
 
     pub(super) fn watched_root_changed(&mut self, cx: &mut Context<Self>) {
-        if self.watched.as_deref() != self.watch_path() {
-            self.unwatch(cx);
+        if !self.watch.desired_matches(self.watch_path()) {
+            self.unwatch();
         }
         self.sync_watch(cx);
     }
 
-    fn chain_watch(
-        &mut self,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(&DaemonClient) + Send + 'static,
-    ) {
-        let previous = self.watch_chain.take();
-        let client = self.client.clone();
-        self.watch_chain = Some(cx.background_spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            call(&client);
-        }));
-    }
-
-    fn unwatch(&mut self, cx: &mut Context<Self>) {
+    fn unwatch(&mut self) {
         self.watched_wsl_stopped = false;
         self.watch_status_seq += 1;
-        if let Some(root) = self.watched.take() {
-            self.chain_watch(cx, move |client| {
-                let _ = client.files_unwatch(&root);
-            });
-        }
+        self.watch.set_desired(None);
     }
 
     /// Watches the root while the view is shown, and reads its watch-backed
@@ -76,27 +58,39 @@ impl FilesView {
             .then(|| self.watch_path().map(Path::to_path_buf))
             .flatten();
         let is_wsl_stopped = matches!(self.body, Body::WslStopped { .. });
-        if self.watched == wanted && self.watched_wsl_stopped == is_wsl_stopped {
+        if self.watch.desired_matches(wanted.as_deref())
+            && self.watched_wsl_stopped == is_wsl_stopped
+            && !self.watch.needs_reconcile()
+        {
             return;
         }
-        self.unwatch(cx);
+        let was_wsl_stopped = self.watched_wsl_stopped;
+        if !self.watch.desired_matches(wanted.as_deref()) {
+            self.unwatch();
+        }
         let Some(root) = wanted else {
+            self.watched_wsl_stopped = false;
             return;
         };
-        self.watched = Some(root.clone());
+        if was_wsl_stopped != is_wsl_stopped {
+            self.watch.clear_failed();
+        }
         self.watched_wsl_stopped = is_wsl_stopped;
-        if is_wsl_stopped {
-            self.chain_watch(cx, move |client| {
-                let _ = client.files_watch(&root);
-            });
-            return;
+        if !is_wsl_stopped {
+            // Changes made while unwatched never arrived, so list loaded folders again.
+            // Open tabs reload via `UnifiedViewer::set_shown` only when `hidden_stale`.
+            if let Some(tree) = self.tree_ref() {
+                let folders = tree.loaded_folders();
+                self.load(folders, cx);
+            }
         }
-        // Changes made while unwatched never arrived, so list loaded folders again.
-        // Open tabs reload via `UnifiedViewer::set_shown` only when `hidden_stale`.
-        if let Some(tree) = self.tree_ref() {
-            let folders = tree.loaded_folders();
-            self.load(folders, cx);
+        let sync = self.watch.set_desired(Some(root));
+        if !is_wsl_stopped {
+            self.fetch_watched_status_after(sync, cx);
         }
+    }
+
+    fn fetch_watched_status_after(&mut self, sync: WatchSync, cx: &mut Context<Self>) {
         self.watch_status_seq += 1;
         let status_seq = self.watch_status_seq;
         #[cfg(test)]
@@ -107,18 +101,26 @@ impl FilesView {
                 .push((tx, std::sync::Arc::clone(&ready)));
             (rx, ready)
         });
-        let (status_tx, status_rx) = futures::channel::oneshot::channel();
-        self.chain_watch(cx, move |client| {
-            let _ = status_tx.send(
-                client
-                    .files_watch(&root)
-                    .and_then(|()| client.files_watched_status(&root))
-                    .map(PreparedStatus::new),
-            );
-        });
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let Ok(result) = status_rx.await else { return };
+            let acquired = match sync {
+                WatchSync::Confirmed { root, client } => Ok((root, client)),
+                WatchSync::Pending(ready) => match ready.await {
+                    Ok(WatchOutcome::Acquired { root, client }) => Ok((root, client)),
+                    Ok(WatchOutcome::Failed { error, .. }) => Err(error),
+                    _ => return,
+                },
+                WatchSync::Failed { .. } | WatchSync::Idle => return,
+            };
+            let result = match acquired {
+                Ok((root, client)) => {
+                    let task = cx.background_spawn(async move {
+                        client.files_watched_status(&root).map(PreparedStatus::new)
+                    });
+                    task.await
+                }
+                Err(error) => Err(error),
+            };
             #[cfg(test)]
             if let Some((rx, ready)) = hold_gate {
                 ready.store(true, std::sync::atomic::Ordering::Release);
@@ -241,21 +243,26 @@ impl FilesView {
                     return;
                 }
                 let Body::Root(state) = &self.body else {
+                    if *rewatch {
+                        self.watch.note_reconnect_without_rewatch();
+                    }
                     self.resolve(cx);
                     return;
                 };
                 // Showing it reads everything again, with a new watch.
                 if !self.shown {
+                    if *rewatch {
+                        self.watch.note_reconnect_without_rewatch();
+                    }
                     return;
                 }
                 let folders = state.tree.loaded_folders();
+                let root = state.root.path.clone();
                 if *rewatch {
-                    // The daemon forgot its watches; nothing to release.
-                    self.watched = None;
                     self.watched_wsl_stopped = false;
-                    self.watch_status_seq += 1;
-                    self.sync_watch(cx);
-                } else if let Some(root) = self.watched.clone() {
+                    let sync = self.watch.on_reconnect_with_desired(Some(root));
+                    self.fetch_watched_status_after(sync, cx);
+                } else if let Some(root) = self.watch.desired_root() {
                     self.request(
                         cx,
                         move |client| client.files_status(&root).map(PreparedStatus::new),

@@ -826,6 +826,139 @@ fn a_watch_preparing_when_its_connection_closes_never_starts() {
 }
 
 #[test]
+fn disconnect_cleanup_reaps_unconfirmed_watch_count_after_post_subscribe_timeout() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let core = crate::test_support::test_core();
+        let root_shared = tempfile::tempdir().unwrap();
+        let root_sole = tempfile::tempdir().unwrap();
+        let owners = Arc::new(Mutex::default());
+        let first = Arc::new(ConnectionWindows {
+            core: core.clone(),
+            owners: Arc::clone(&owners),
+            id: 1,
+            closed: CancellationToken::new(),
+        });
+        let second = Arc::new(ConnectionWindows {
+            core: core.clone(),
+            owners: Arc::clone(&owners),
+            id: 2,
+            closed: CancellationToken::new(),
+        });
+
+        // Connection 2 holds a confirmed watch on `root_shared`.
+        assert!(matches!(
+            second.dispatch(Request::files_watch {
+                root: root_shared.path().to_path_buf(),
+            }),
+            Some(Response::files_watch(Ok(())))
+        ));
+        assert_eq!(core.files.watch_subscriber_count(2, root_shared.path()), 1);
+
+        // Helper: submit `files_watch` on `first`, let `subscribe()` complete inside the blocking
+        // worker, then fire the injected timer at `DispatchStage::Finished` while pausing the
+        // worker until the timeout reply is delivered so `spawn_connection_request_with_timer`
+        // deterministically returns a timeout error after `subscribe()` already ran.
+        let run_timeout_after_subscribe = |id: u64, path: std::path::PathBuf| {
+            let core = core.clone();
+            let windows = Arc::clone(&first);
+            async move {
+                let (timer_tx, timer_rx) = tokio::sync::oneshot::channel::<()>();
+                let (worker_release_tx, worker_release_rx) = std::sync::mpsc::channel::<()>();
+                let (worker_done_tx, worker_done_rx) = tokio::sync::oneshot::channel::<()>();
+                let timer_tx = Mutex::new(Some(timer_tx));
+                let worker_release_rx = Mutex::new(Some(worker_release_rx));
+                let worker_done_tx = Mutex::new(Some(worker_done_tx));
+                let observer: DispatchObserver = Arc::new(move |_req_id, stage| {
+                    if stage == DispatchStage::Finished {
+                        if let Some(tx) = timer_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = worker_release_rx.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                        if let Some(tx) = worker_done_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                });
+                let sem = Arc::new(Semaphore::new(1));
+                let permit = sem.clone().acquire_owned().await.unwrap();
+                let (tx, mut rx) = mpsc::channel(4);
+                let reply_slot = tx.clone().reserve_owned().await.unwrap();
+                let timeout = Duration::from_secs(30);
+                let deadline = tokio::time::Instant::now() + timeout;
+                let queued = QueuedCall {
+                    input_barrier: None,
+                    call: wire::Call {
+                        id,
+                        request: Request::files_watch { root: path.clone() },
+                    },
+                    arrived: tokio::time::Instant::now(),
+                    timeout: Some(timeout),
+                    deadline: Some(deadline),
+                };
+                spawn_connection_request_with_timer(
+                    queued,
+                    permit,
+                    reply_slot,
+                    windows,
+                    CancellationToken::new(),
+                    Some(observer),
+                    async move {
+                        let _ = timer_rx.await;
+                    },
+                );
+
+                let frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("timed-out reply frame delivered")
+                    .expect("channel open");
+                let _ = worker_release_tx.send(());
+                tokio::time::timeout(Duration::from_secs(10), worker_done_rx)
+                    .await
+                    .expect("blocking dispatch worker exited cleanly")
+                    .unwrap();
+
+                assert_eq!(frame.kind, wire::REQUEST_ERROR);
+                let err: wire::RequestError = frame.decode().unwrap();
+                assert_eq!(err.id, id);
+                assert!(err.message.contains("timed out"), "{}", err.message);
+                assert_eq!(
+                    core.files.watch_subscriber_count(1, &path),
+                    1,
+                    "daemon subscribed connection 1 before caller observed timeout"
+                );
+            }
+        };
+
+        run_timeout_after_subscribe(101, root_shared.path().to_path_buf()).await;
+        run_timeout_after_subscribe(102, root_sole.path().to_path_buf()).await;
+        assert_eq!(core.files.watch_subscriber_count(2, root_shared.path()), 1);
+
+        // Disconnecting connection 1 reaps both unconfirmed counts without disturbing connection 2.
+        first.closed.cancel();
+        first.remove();
+        assert_eq!(core.files.watch_subscriber_count(1, root_shared.path()), 0);
+        assert_eq!(core.files.watch_subscriber_count(1, root_sole.path()), 0);
+        assert_eq!(core.files.watch_subscriber_count(2, root_shared.path()), 1);
+        assert_eq!(
+            core.files.watched_roots(),
+            [root_shared.path().to_path_buf()]
+        );
+
+        // Disconnecting connection 2 removes the final watch.
+        second.closed.cancel();
+        second.remove();
+        assert!(core.files.watched_roots().is_empty());
+    });
+}
+
+#[test]
 fn queued_window_requests_cannot_recreate_a_disconnected_window() {
     let core = crate::test_support::test_core();
     let windows = Arc::new(ConnectionWindows {

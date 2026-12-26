@@ -5600,6 +5600,7 @@ fn b2_split_footer_drops_shortcut_hints_before_labels_truncate_on_narrow_panes()
             .split_source_cwd
             .insert(PaneKey::new(&tab_id, &split_pane_id), repo.clone());
         root.set_sidebar_collapsed(true, false, cx);
+        root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(false);
         root.sync_active_chat_detail(cx);
         root
     });
@@ -5740,6 +5741,7 @@ fn peer_files_wide_empty_viewer_breakpoint_custom_width_and_divider_drag() {
         root.route = AppRoute::Chat;
         root.tabs.activate(&tab_id);
         root.set_sidebar_collapsed(true, false, cx);
+        root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(false);
         root.sync_active_chat_detail(cx);
         root
     });
@@ -6167,6 +6169,7 @@ fn peer_files_wide_empty_viewer_stable_open_hidden_nav_last_close_and_narrow_fal
         root.route = AppRoute::Chat;
         root.tabs.activate(&tab_id);
         root.set_sidebar_collapsed(true, false, cx);
+        root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(false);
         root.sync_active_chat_detail(cx);
         root
     });
@@ -6613,6 +6616,7 @@ fn peer_files_open_link_viewer_only_first_doc_preserves_visibility_and_restores_
         root.route = AppRoute::Chat;
         root.tabs.activate(&wide_tab_id);
         root.set_sidebar_collapsed(true, false, cx);
+        root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(false);
         root.sync_active_chat_detail(cx);
         root
     });
