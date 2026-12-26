@@ -21,3 +21,19 @@ An early foreground retry started a second copy of the wrapper with the normal d
 The owned chat was archived, the four scratch shells stopped, and both private CLIs reported zero live sessions. The wrapper and private daemons exited, the private UI settings backups were restored byte-for-byte, the wrapper was unregistered, and the QA lock was released. Evidence and the scratch profiles were retained.
 
 **NO REMAINING MUST-FIX QA ISSUES** on the reviewed candidate. All selected macOS live checks passed.
+
+## 2026-12-26 · Viewer-only file-link follow-up on `40c8103008028f93422f635626a1bf814c04825f`
+
+Built the clean, reviewed follow-up from `feat/1843-first-time-tips` with `env -u CARGO_TARGET_DIR cargo build --locked -p runner-cli -p runner-app`. macOS 26.6.2 (25G83), arm64, Runner and CLI 0.22.3. Under the QA lock, used a byte-identical app wrapper with SHA-256 `370986557f69e6e47e8dde90f9bc432b4820d4d38b053811cf478b759726be3e`. Started the isolated development daemon before launching the wrapper. Verified the private endpoint before each launch and before every group of native actions, and verified the running wrapper's private home before input. Used one scratch shell and no model turns. Screenshots, build log, hashes, CLI endpoint checks, and settings readbacks are under `/private/tmp/f1843.aKNtNs/ev`.
+
+| Follow-up case | Result | Native evidence |
+| --- | --- | --- |
+| WS-FILES-13 and WS-FILES-16 · first link, line, focus, and tip retirement | Passed | With `seenTips` unset and Runner Preview enabled, the first ⌘-click opened `one.txt` at line 2 in a roughly 590-point peer Files pane with only the document visible. ⌘F opened document search without clicking the viewer first. The settings recorded `["split-files"]` and kept File tree enabled. After the peer closed, the focused shell remained tip-free. `03-unseen-before-first-link.json`, `04-before-first-link.png`, `05-first-link-viewer-only.png`, `05-after-first-link.json`, `06-viewer-focus.png` and `19-peer-closed-tip-stays-retired.png`. |
+| WS-FILES-13 · explorer choices across links | Passed | The existing tree toggle revealed the explorer. ⌘-clicking `two.txt:3` selected line 3 and kept the explorer visible. After using the toggle to hide it again, ⌘-clicking `three.txt:4` selected line 4 and kept it hidden. `07-explorer-revealed.png`–`10-third-link-keeps-explorer-hidden.png`. |
+| WS-FILES-13 · last document close and tree navigation | Passed | ⌘W closed each document from the viewer. The explorer stayed hidden while other documents remained. Closing the last tab returned the empty viewer and file tree. Clicking `two.txt` in that tree opened a preview with the tree still visible. `11-document-close-keeps-hidden.png`–`14-tree-open-keeps-explorer.png`. |
+| Affected WS-FILES-01 · direct Files and first link into an empty peer | Passed | After closing the peer, **Split → Files** opened the normal browse view with the explorer visible. A terminal link into that empty peer reused it and showed only `one.txt` at line 2. `16-direct-split-menu.png`–`18-first-link-reuses-empty-peer.png`. |
+| Other file-link variants | Skipped | Narrow recovery, restoring a hidden pane with documents, outside-root links, and standalone fallback were assigned to automated coverage. The original tip matrix carries forward from the previous run. |
+
+The owned shell stopped and the private CLI reported zero live sessions. The wrapper and private daemon exited, the private settings backup was restored byte-for-byte, and the wrapper was unregistered. The QA lock was released.
+
+**NO REMAINING MUST-FIX QA ISSUES** on the reviewed follow-up. All selected macOS live checks passed.

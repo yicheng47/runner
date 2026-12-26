@@ -3490,6 +3490,14 @@ fn peer_files_discovery_settings_matrix_chat_vs_mission_and_find_precedence() {
         |v| v.debug_bounds("FILE_CODE").is_some(),
     );
     assert!(LAUNCHED.with(|l| l.borrow().is_empty()));
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_none());
+
+    // Reveal the explorer before verifying navigator transitions across the settings matrix.
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_until(&mut visual, "explorer reveals for settings matrix", |v| {
+        v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+    });
 
     // 2. Settings matrix (files_view x changes_view):
     //    (true, false): Files stays open without Changes tab or dirty dot.
@@ -6504,5 +6512,607 @@ fn peer_files_wide_empty_viewer_stable_open_hidden_nav_last_close_and_narrow_fal
         visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
             && visual.debug_bounds("FILES_PANE_DISABLED").is_some(),
         "disabled Files pane must stay full-pane without empty viewer prompt"
+    );
+}
+
+#[test]
+fn peer_files_open_link_viewer_only_first_doc_preserves_visibility_and_restores_on_last_close() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(
+        &repo,
+        &[
+            ("first.rs", "line 1\nline 2 target\nline 3\n"),
+            ("second.rs", "alpha\nbeta target\ngamma\n"),
+            ("third.rs", "one\ntwo\nthree target\n"),
+        ],
+    );
+    let outside = temp.path().join("outside-note.txt");
+    std::fs::write(&outside, "out 1\nout 2 target\nout 3\n").unwrap();
+    let outside_tab = canon_norm(&outside).to_string_lossy().into_owned();
+
+    fn wait_yield(
+        visual: &mut VisualTestContext,
+        what: &str,
+        mut pred: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pred(visual) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            visual.run_until_parked();
+            visual.update(|w, _| w.refresh());
+            visual.run_until_parked();
+            std::thread::yield_now();
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (wide_tab_id, direct_tab_id, narrow_tab_id) = store.update(&mut cx, |store, cx| {
+        let repo_str = repo.to_string_lossy().to_string();
+        let proj = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "LinkViewer".into(),
+            Some(repo_str.clone()),
+        )
+        .unwrap();
+        let conn = store.test_core.db.get().unwrap();
+        let proj_node_id = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+            .unwrap()
+            .id;
+        for sid in ["link-shell", "direct-shell", "narrow-shell"] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root, project_id)
+                 VALUES (?1, ?1, 'running', 'shell', '/bin/sh', ?2, ?2, ?3)",
+                (sid, &repo_str, proj.id.as_str()),
+            )
+            .unwrap();
+        }
+        let mk_tab = |sid: &str, name: &str, idx: i64| {
+            let layout = PaneLayout::single(Some(sid), &[sid.to_owned()]);
+            runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_node_id),
+                name,
+                idx,
+                &layout.serialize().unwrap(),
+            )
+            .unwrap()
+            .id
+        };
+        let wide_tab = mk_tab("link-shell", "WideLinkShell", 0);
+        let direct_tab = mk_tab("direct-shell", "DirectFilesShell", 1);
+        let narrow_tab = mk_tab("narrow-shell", "NarrowLinkShell", 2);
+        drop(conn);
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&store.test_core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (wide_tab, direct_tab, narrow_tab)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "link-viewer-only".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&wide_tab_id);
+        root.set_sidebar_collapsed(true, false, cx);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    let resize_and_settle = |visual: &mut VisualTestContext, win_w: f32| {
+        visual.simulate_resize(size(px(win_w), px(720.)));
+        visual.run_until_parked();
+        visual.update(|w, _| w.refresh());
+        visual.run_until_parked();
+    };
+    resize_and_settle(&mut visual, 1400.);
+
+    let open_link =
+        |visual: &mut VisualTestContext, session: &str, path: PathBuf, line: Option<u32>| {
+            LAUNCHED.with(|l| l.borrow_mut().clear());
+            let route = host
+                .update(visual, |root, _, cx| root.file_link_route(session, cx))
+                .unwrap();
+            visual.update(|_, cx| {
+                route.open(
+                    FileLinkTarget {
+                        path,
+                        line,
+                        column: None,
+                    },
+                    cx,
+                );
+            });
+            visual.run_until_parked();
+        };
+    let active_files_pane_id = |visual: &mut VisualTestContext| {
+        host.read_with(visual, |root, _| {
+            let tab = root.tabs.active()?;
+            tab.root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .map(|l| (tab.id.clone(), l.id.clone()))
+        })
+        .unwrap()
+    };
+
+    // 1. Wide first terminal file link with :line opens viewer-only (explorer hidden even when
+    //    wide), jumps to line 2, focuses viewer, and retires the #1843 Split -> Files tip.
+    assert!(
+        !store.read_with(&visual, |s, _| s.settings.is_tip_seen("split-files")),
+        "tip must start unseen before first file-link open"
+    );
+    open_link(&mut visual, "link-shell", repo.join("first.rs"), Some(2));
+    wait_yield(
+        &mut visual,
+        "wide first link opens viewer-only at line 2",
+        |v| {
+            let Some((tid, pid)) = active_files_pane_id(v) else {
+                return false;
+            };
+            host.read_with(v, |root, cx| {
+                let Some(bundle) = root.peer_files.bundles.get(&PaneKey::new(&tid, &pid)) else {
+                    return false;
+                };
+                let viewer = bundle.viewer.read(cx);
+                viewer.active_tab().as_deref() == Some("first.rs")
+                    && viewer
+                        .code_view()
+                        .and_then(|c| c.read(cx).selected_text())
+                        .as_deref()
+                        == Some("line 2 target")
+            })
+            .unwrap()
+        },
+    );
+    let (tid, files_pane_id) = active_files_pane_id(&mut visual).unwrap();
+    assert_eq!(tid, wide_tab_id);
+    let key = PaneKey::new(&wide_tab_id, &files_pane_id);
+    let nav_sel: &'static str =
+        Box::leak(format!("PEER_FILES_NAV_COLUMN:{files_pane_id}").into_boxed_str());
+    let (tree_hidden, viewer_focused, tip_retired) = host
+        .update(&mut visual, |root, window, cx| {
+            let viewer = root.peer_files.bundles.get(&key).unwrap().viewer.clone();
+            (
+                viewer.read(cx).tree_hidden,
+                viewer.read(cx).contains_focus(window, cx),
+                root.settings(cx).is_tip_seen("split-files"),
+            )
+        })
+        .unwrap();
+    assert!(
+        tree_hidden
+            && viewer_focused
+            && tip_retired
+            && visual.debug_bounds(nav_sel).is_none()
+            && visual.debug_bounds("FILE_VIEWER").is_some()
+            && visual.debug_bounds("FILE_TREE_TOGGLE").is_some(),
+        "wide first file link must hide explorer, focus viewer, expose tree toggle, and retire tip: hidden={tree_hidden} focus={viewer_focused} retired={tip_retired}"
+    );
+    assert!(LAUNCHED.with(|l| l.borrow().is_empty()));
+
+    // 2. Manual reveal via FILE_TREE_TOGGLE shows the explorer; subsequent links (in-root and
+    //    outside-root) while documents are open preserve the revealed explorer and navigate :line.
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_yield(&mut visual, "explorer reveals on toggle", |v| {
+        v.debug_bounds(nav_sel).is_some() && v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+    });
+    open_link(&mut visual, "link-shell", repo.join("second.rs"), Some(2));
+    wait_yield(
+        &mut visual,
+        "second in-root link opens keeping explorer",
+        |v| {
+            host.read_with(v, |root, cx| {
+                let viewer = root.peer_files.bundles.get(&key).unwrap().viewer.read(cx);
+                viewer.active_tab().as_deref() == Some("second.rs")
+                    && viewer
+                        .code_view()
+                        .and_then(|c| c.read(cx).selected_text())
+                        .as_deref()
+                        == Some("beta target")
+            })
+            .unwrap()
+        },
+    );
+    assert!(
+        visual.debug_bounds(nav_sel).is_some()
+            && !host
+                .read_with(&visual, |r, cx| {
+                    r.peer_files
+                        .bundles
+                        .get(&key)
+                        .unwrap()
+                        .viewer
+                        .read(cx)
+                        .tree_hidden
+                })
+                .unwrap(),
+        "subsequent in-root link while docs are open must preserve manually revealed explorer"
+    );
+    open_link(&mut visual, "link-shell", outside.clone(), Some(2));
+    wait_yield(
+        &mut visual,
+        "outside-root link opens keeping explorer",
+        |v| {
+            host.read_with(v, |root, cx| {
+                let viewer = root.peer_files.bundles.get(&key).unwrap().viewer.read(cx);
+                viewer.active_tab().as_deref() == Some(outside_tab.as_str())
+                    && viewer
+                        .code_view()
+                        .and_then(|c| c.read(cx).selected_text())
+                        .as_deref()
+                        == Some("out 2 target")
+            })
+            .unwrap()
+        },
+    );
+    assert!(
+        visual.debug_bounds(nav_sel).is_some(),
+        "subsequent outside-root link while docs are open must preserve manually revealed explorer"
+    );
+
+    // 3. Hide peer Files pane with open docs while explorer is visible -> restoring via link
+    //    preserves explorer visibility (`tree_hidden == false`).
+    host.update(&mut visual, |root, window, cx| {
+        root.hide_peer_files_pane(&wide_tab_id, &files_pane_id, false, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    open_link(&mut visual, "link-shell", repo.join("third.rs"), Some(3));
+    wait_yield(
+        &mut visual,
+        "restored hidden pane keeps visible explorer",
+        |v| {
+            let Some((tid, pid)) = active_files_pane_id(v) else {
+                return false;
+            };
+            host.read_with(v, |root, cx| {
+                let Some(b) = root.peer_files.bundles.get(&PaneKey::new(&tid, &pid)) else {
+                    return false;
+                };
+                b.viewer.read(cx).active_tab().as_deref() == Some("third.rs")
+            })
+            .unwrap()
+        },
+    );
+    let (_, restored_pid_1) = active_files_pane_id(&mut visual).unwrap();
+    let restored_key_1 = PaneKey::new(&wide_tab_id, &restored_pid_1);
+    let restored_nav_1: &'static str =
+        Box::leak(format!("PEER_FILES_NAV_COLUMN:{restored_pid_1}").into_boxed_str());
+    assert!(
+        visual.debug_bounds(restored_nav_1).is_some()
+            && !host
+                .read_with(&visual, |r, cx| {
+                    r.peer_files
+                        .bundles
+                        .get(&restored_key_1)
+                        .unwrap()
+                        .viewer
+                        .read(cx)
+                        .tree_hidden
+                })
+                .unwrap(),
+        "restoring a hidden pane with open docs must preserve visible explorer choice"
+    );
+
+    // 4. Manually hide explorer again -> subsequent link AND hide/restore keep it hidden.
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_yield(&mut visual, "explorer hides again", |v| {
+        v.debug_bounds(restored_nav_1).is_none()
+    });
+    open_link(&mut visual, "link-shell", repo.join("first.rs"), Some(2));
+    wait_yield(
+        &mut visual,
+        "link switches back to first.rs while hidden",
+        |v| {
+            host.read_with(v, |root, cx| {
+                root.peer_files
+                    .bundles
+                    .get(&restored_key_1)
+                    .unwrap()
+                    .viewer
+                    .read(cx)
+                    .active_tab()
+                    .as_deref()
+                    == Some("first.rs")
+            })
+            .unwrap()
+        },
+    );
+    assert!(
+        visual.debug_bounds(restored_nav_1).is_none()
+            && host
+                .read_with(&visual, |r, cx| {
+                    r.peer_files
+                        .bundles
+                        .get(&restored_key_1)
+                        .unwrap()
+                        .viewer
+                        .read(cx)
+                        .tree_hidden
+                })
+                .unwrap(),
+        "subsequent link after manual hide must keep explorer hidden"
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.hide_peer_files_pane(&wide_tab_id, &restored_pid_1, false, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    open_link(&mut visual, "link-shell", repo.join("second.rs"), Some(2));
+    wait_yield(
+        &mut visual,
+        "restored hidden pane keeps hidden explorer",
+        |v| {
+            let Some((tid, pid)) = active_files_pane_id(v) else {
+                return false;
+            };
+            host.read_with(v, |root, cx| {
+                let Some(b) = root.peer_files.bundles.get(&PaneKey::new(&tid, &pid)) else {
+                    return false;
+                };
+                b.viewer.read(cx).active_tab().as_deref() == Some("second.rs")
+            })
+            .unwrap()
+        },
+    );
+    let (_, restored_pid_2) = active_files_pane_id(&mut visual).unwrap();
+    let restored_key_2 = PaneKey::new(&wide_tab_id, &restored_pid_2);
+    let restored_nav_2: &'static str =
+        Box::leak(format!("PEER_FILES_NAV_COLUMN:{restored_pid_2}").into_boxed_str());
+    assert!(
+        visual.debug_bounds(restored_nav_2).is_none()
+            && host
+                .read_with(&visual, |r, cx| {
+                    r.peer_files
+                        .bundles
+                        .get(&restored_key_2)
+                        .unwrap()
+                        .viewer
+                        .read(cx)
+                        .tree_hidden
+                })
+                .unwrap(),
+        "restoring a hidden pane with open docs must preserve hidden explorer choice"
+    );
+
+    // 5. Narrow recovery: shrink narrow while hidden, reveal via Files pill, then widen back ->
+    //    explorer remains visible beside the open document.
+    resize_and_settle(&mut visual, 800.);
+    click(&mut visual, "PEER_FILES_TAB_FILES");
+    wait_yield(&mut visual, "narrow reveals Files navigator", |v| {
+        v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+            && v.debug_bounds("FILE_VIEWER").is_none()
+    });
+    resize_and_settle(&mut visual, 1400.);
+    assert!(
+        visual.debug_bounds(restored_nav_2).is_some()
+            && visual.debug_bounds("FILE_VIEWER").is_some()
+            && !host
+                .read_with(&visual, |r, cx| {
+                    r.peer_files
+                        .bundles
+                        .get(&restored_key_2)
+                        .unwrap()
+                        .viewer
+                        .read(cx)
+                        .tree_hidden
+                })
+                .unwrap(),
+        "widening after revealing Files navigator in narrow mode must keep explorer visible"
+    );
+
+    // 6. Hide explorer again, then close all open document tabs -> closing the last document
+    //    clears tree_hidden and restores the wide explorer + empty viewer + tree focus.
+    //    Re-opening a link when 0 documents are open hides the explorer again.
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_yield(&mut visual, "explorer hidden before closing docs", |v| {
+        v.debug_bounds(restored_nav_2).is_none()
+    });
+    let initial_open_count = host
+        .read_with(&visual, |r, cx| {
+            r.peer_files
+                .bundles
+                .get(&restored_key_2)
+                .unwrap()
+                .viewer
+                .read(cx)
+                .open_tabs()
+                .len()
+        })
+        .unwrap();
+    assert!(
+        initial_open_count > 0,
+        "expected open document tabs before testing last-document close"
+    );
+    for _ in 0..initial_open_count {
+        host.update(&mut visual, |root, window, cx| {
+            crate::surfaces::windowing::close_tab(root, window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.update(|w, _| w.refresh());
+        visual.run_until_parked();
+    }
+    let remaining_open_count = host
+        .read_with(&visual, |r, cx| {
+            r.peer_files
+                .bundles
+                .get(&restored_key_2)
+                .unwrap()
+                .viewer
+                .read(cx)
+                .open_tabs()
+                .len()
+        })
+        .unwrap();
+    assert_eq!(
+        remaining_open_count, 0,
+        "closing {initial_open_count} tabs must empty the viewer without a no-op close"
+    );
+    wait_yield(
+        &mut visual,
+        "closing last doc restores explorer and empty viewer",
+        |v| {
+            v.debug_bounds(restored_nav_2).is_some()
+                && v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+                && v.debug_bounds("FILE_VIEWER").is_none()
+        },
+    );
+    let (cleared_hidden, tree_focused) = host
+        .update(&mut visual, |root, window, cx| {
+            let b = root.peer_files.bundles.get(&restored_key_2).unwrap();
+            (
+                !b.viewer.read(cx).tree_hidden,
+                b.files
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .contains_focus(window, cx),
+            )
+        })
+        .unwrap();
+    assert!(
+        cleared_hidden && tree_focused,
+        "closing last doc must clear tree_hidden and focus Files tree: cleared={cleared_hidden} focused={tree_focused}"
+    );
+    open_link(&mut visual, "link-shell", repo.join("first.rs"), Some(2));
+    wait_yield(
+        &mut visual,
+        "link into empty open Files pane hides explorer again",
+        |v| v.debug_bounds(restored_nav_2).is_none() && v.debug_bounds("FILE_VIEWER").is_some(),
+    );
+
+    // 7. Direct Split -> Files (ShowFiles) still opens with explorer visible and empty viewer.
+    host.update(&mut visual, |root, window, cx| {
+        root.tabs.activate(&direct_tab_id);
+        root.sync_active_chat_detail(cx);
+        let source_pane_id = root.tabs.active().unwrap().focused_pane_id.clone();
+        root.open_peer_files(
+            PeerFilesOrigin::TabPane {
+                tab_id: direct_tab_id.clone(),
+                source_pane_id,
+                from_click: true,
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_yield(
+        &mut visual,
+        "direct ShowFiles opens explorer + empty viewer",
+        |v| {
+            let Some((tid, pid)) = active_files_pane_id(v) else {
+                return false;
+            };
+            tid == direct_tab_id
+                && v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+                && v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+                && host
+                    .read_with(v, |r, cx| {
+                        r.peer_files
+                            .bundles
+                            .get(&PaneKey::new(&tid, &pid))
+                            .is_some_and(|b| !b.viewer.read(cx).tree_hidden)
+                    })
+                    .unwrap()
+        },
+    );
+
+    // 8. Standalone fallback tab (narrow source pane) opens first outside-root link viewer-only,
+    //    preserves manual reveal across repeat links, and restores explorer on last close.
+    host.update(&mut visual, |root, _, cx| {
+        root.tabs.activate(&narrow_tab_id);
+        root.sync_active_chat_detail(cx);
+    })
+    .unwrap();
+    resize_and_settle(&mut visual, 460.);
+    open_link(&mut visual, "narrow-shell", outside.clone(), Some(2));
+    wait_yield(
+        &mut visual,
+        "standalone fallback opens outside-root link viewer-only",
+        |v| {
+            let Some((tid, pid)) = active_files_pane_id(v) else {
+                return false;
+            };
+            tid != narrow_tab_id
+                && host
+                    .read_with(v, |r, cx| {
+                        r.peer_files
+                            .bundles
+                            .get(&PaneKey::new(&tid, &pid))
+                            .is_some_and(|b| {
+                                let viewer = b.viewer.read(cx);
+                                viewer.tree_hidden
+                                    && viewer.active_tab().as_deref() == Some(outside_tab.as_str())
+                            })
+                    })
+                    .unwrap()
+        },
+    );
+    let (fallback_tid, fallback_pid) = active_files_pane_id(&mut visual).unwrap();
+    let fallback_key = PaneKey::new(&fallback_tid, &fallback_pid);
+    let fallback_nav: &'static str =
+        Box::leak(format!("PEER_FILES_NAV_COLUMN:{fallback_pid}").into_boxed_str());
+    // Widen the standalone fallback tab -> stays viewer-only because first link hid explorer.
+    resize_and_settle(&mut visual, 1200.);
+    assert!(
+        visual.debug_bounds(fallback_nav).is_none()
+            && visual.debug_bounds("FILE_VIEWER").is_some()
+            && visual.debug_bounds("FILE_TREE_TOGGLE").is_some(),
+        "standalone fallback tab widened after first link must stay viewer-only until toggled"
+    );
+    // Reveal explorer on standalone fallback, switch back to narrow source, open second link ->
+    // reuses fallback tab and preserves revealed explorer!
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_yield(&mut visual, "standalone fallback reveals explorer", |v| {
+        v.debug_bounds(fallback_nav).is_some()
+    });
+    host.update(&mut visual, |root, _, cx| {
+        root.tabs.activate(&narrow_tab_id);
+        root.sync_active_chat_detail(cx);
+    })
+    .unwrap();
+    resize_and_settle(&mut visual, 460.);
+    open_link(&mut visual, "narrow-shell", repo.join("first.rs"), Some(2));
+    wait_yield(
+        &mut visual,
+        "second link reuses fallback tab preserving visible explorer",
+        |v| {
+            host.read_with(v, |r, cx| {
+                r.tabs.active().is_some_and(|t| t.id == fallback_tid)
+                    && r.peer_files.bundles.get(&fallback_key).is_some_and(|b| {
+                        let viewer = b.viewer.read(cx);
+                        !viewer.tree_hidden && viewer.active_tab().as_deref() == Some("first.rs")
+                    })
+            })
+            .unwrap()
+        },
+    );
+    resize_and_settle(&mut visual, 1200.);
+    assert!(
+        visual.debug_bounds(fallback_nav).is_some(),
+        "reused standalone fallback tab must keep manually revealed explorer visible"
     );
 }

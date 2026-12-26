@@ -29,9 +29,15 @@ Highlight the actual Split button and point the small callout at its center. Use
 
 Keep the work in the desktop app and follow existing profile persistence, pane and overlay patterns. Use the same eligibility and file-open paths that govern the real UI. Avoid filesystem access during paint and repeated writes on render. Update both locales, [Chats, tabs and windows](../guide/guides/chats-and-windows.md), its [Simplified Chinese translation](../guide/zh-CN/guides/chats-and-windows.md) and the relevant [workspace regression cases](../tests/regression/workspace.md).
 
+## Scoped follow-up: viewer-only terminal file-link previews
+
+When a successful local terminal file-link preview (`⌘`-click / `Ctrl`-click in a live local chat or shell) opens a document in a peer Files pane—including in-root links, outside-root links and standalone fallback tabs—and that pane has no open documents yet, hide the explorer column by default via the existing `tree_hidden` viewer state even when the pane is wide. Reuse the existing viewer-only layout and show/hide tree toggle without adding any preference or new UI.
+
+Subsequent file links opened while documents are already open keep the current explorer visibility, preserving whether the user manually revealed or hid the explorer, and restoring a hidden peer Files pane with open documents keeps that choice as well. Preserve all existing path and `:line` navigation and viewer focus. Closing the last document clears `tree_hidden` and returns the usual explorer and empty viewer. Explicit `Split → Files`, tree clicks, `Changes`, mission and archive docked rails, failed probes, external fallback and first-time tip eligibility or retirement remain unchanged.
+
 ## Verification
 
-Automate eligibility, delayed revalidation, single ownership across windows, persistence on display and prior successful use, the distinction between deferral and consumption, hover pause and dismissal with normal event delivery. Exercise both language strings and the native Split menu. Use deterministic time where possible.
+Automate eligibility, delayed revalidation, single ownership across windows, persistence on display and prior successful use, the distinction between deferral and consumption, hover pause and dismissal with normal event delivery. Exercise both language strings and the native Split menu. Use deterministic time where possible. Also automate first terminal file-link preview opening viewer-only in a wide pane and standalone fallback, reveal/hide preservation on repeat links and hidden-pane restore, explorer recovery on closing the last document, and preserved direct `Split → Files` and link-retirement behavior.
 
 Use isolated development profiles or restored test state for independent first appearances. Record the candidate, dispositions and screenshots in `docs/tests/runs/1843-first-time-tips-mac.md`. Select only the affected behavior from WS-PANE-01, WS-FILES-01 and WS-FILES-13 alongside these cases.
 
@@ -39,3 +45,4 @@ Use isolated development profiles or restored test state for independent first a
 2. Exercise ×, outside click, typing, hover and timeout. Verify the original input reaches its target exactly once, the terminal retains focus, and Split opens the ordinary menu and Files beside the source.
 3. Check suppression while typing, selecting and using menus, disabled views, a narrow pane then widening, tab or window changes and two eligible windows. Confirm a deferred opportunity survives and a visible one never repeats after restart or project change.
 4. Open Files another way before the tip can appear. Confirm it stays retired on relaunch. Cover remote, passive and other excluded targets with focused automated checks, with no changes to their UI.
+5. In a wide local shell, `⌘`-click a file link with `:line` and verify the first document opens in viewer-only mode at that line with the explorer hidden and the tip retired. Toggle the explorer open and closed across subsequent links to verify visibility persists, close the last tab to restore browsing, and verify direct `Split → Files` still opens with the explorer visible.

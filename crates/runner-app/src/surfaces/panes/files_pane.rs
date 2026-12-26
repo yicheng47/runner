@@ -2562,17 +2562,18 @@ impl NativeRoot {
             PeerFilesIntent::OpenLink { target, canonical } => {
                 let _ = bundle.ensure_files(&context, cx);
                 bundle.narrow_show_navigator = false;
-                if let Some(relative) = relative_in(&state.root, canonical) {
-                    bundle.viewer.update(cx, |v, cx| {
+                let hide_explorer = !bundle.viewer.read(cx).has_tabs();
+                bundle.viewer.update(cx, |v, cx| {
+                    if hide_explorer {
+                        v.tree_hidden = true;
+                    }
+                    if let Some(relative) = relative_in(&state.root, canonical) {
                         v.open_pinned_file(relative, target.line, cx);
-                        v.focus_active(window, cx);
-                    });
-                } else {
-                    bundle.viewer.update(cx, |v, cx| {
+                    } else {
                         v.open_pinned_outside(canonical.clone(), target.line, cx);
-                        v.focus_active(window, cx);
-                    });
-                }
+                    }
+                    v.focus_active(window, cx);
+                });
             }
         }
     }
