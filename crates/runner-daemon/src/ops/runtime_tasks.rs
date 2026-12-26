@@ -255,6 +255,55 @@ pub fn dismiss(core: &AppCore, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn probe_install(core: &AppCore, runtime: Runtime) -> Option<String> {
+    #[cfg(windows)]
+    {
+        #[cfg(test)]
+        if crate::runtime_status::is_path_isolated(&core.runtime_shell_env) {
+            return super::runtime::runtime_probe_version(core, runtime);
+        }
+        probe_windows_install(core, runtime, crate::shell_path::resolve_login_shell_env)
+    }
+    #[cfg(not(windows))]
+    super::runtime::runtime_probe_version(core, runtime)
+}
+
+#[cfg(windows)]
+fn probe_windows_install(
+    core: &AppCore,
+    runtime: Runtime,
+    resolve_env: impl FnOnce() -> crate::shell_path::DiscoveryResult,
+) -> Option<String> {
+    use crate::runtime_status::versions;
+
+    // WinGet can add the executable directory to the registry after runnerd started.
+    // Keep the new snapshot local until normal post-install discovery publishes it.
+    let fresh = resolve_env();
+    if !fresh.outcome.is_success() {
+        return super::runtime::runtime_probe_version(core, runtime);
+    }
+    let env = Arc::new(std::sync::RwLock::new(fresh.env));
+    let Some(command) =
+        versions::installed_command(runtime, &core.db, &env, &core.runtime_discovery)
+    else {
+        return super::runtime::runtime_probe_version(core, runtime);
+    };
+    // Copilot extracts its package on first launch, even for --version.
+    let timeout = if runtime == Runtime::Copilot {
+        Duration::from_secs(30)
+    } else {
+        versions::PROBE_TIMEOUT
+    };
+    versions::probe_resolved(
+        runtime,
+        command,
+        &env,
+        &core.runtime_discovery,
+        &core.events,
+        timeout,
+    )
+}
+
 fn finish(core: &AppCore, id: &str, code: Option<i32>, error: Option<String>) {
     let (runtime, kind) = {
         let mut updates = core.sessions.runtime_updates.lock().unwrap();
@@ -287,6 +336,8 @@ fn finish(core: &AppCore, id: &str, code: Option<i32>, error: Option<String>) {
     let clean_exit = code == Some(0) && error.is_none();
     let installed = if install && (stopping_now || !clean_exit) {
         None
+    } else if install {
+        probe_install(core, runtime)
     } else {
         super::runtime::runtime_probe_version(core, runtime)
     };
@@ -779,6 +830,47 @@ SCRIPT
             std::thread::sleep(Duration::from_millis(20));
         }
         core.sessions.drain_terminal_workers();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_probes_a_new_user_path_before_background_discovery() {
+        use crate::shell_path::{DiscoveryOutcome, DiscoveryResult};
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::test_support::test_core_in(dir.path().into());
+        let bin = dir.path().join("new user path");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("copilot.cmd"), "@echo off\r\necho 1.0.125\r\n").unwrap();
+        let runtime = Runtime::Copilot;
+        assert_eq!(
+            super::super::runtime::runtime_probe_version(&core, runtime),
+            None
+        );
+        let fresh = || DiscoveryResult {
+            shell: None,
+            env: crate::test_support::isolated_shell_env(Some(&bin)),
+            duration_ms: 0,
+            outcome: DiscoveryOutcome::WindowsRegistry,
+        };
+        assert_eq!(
+            probe_windows_install(&core, runtime, fresh).as_deref(),
+            Some("1.0.125")
+        );
+        assert!(core.runtime_shell_env.read().unwrap().path.is_none());
+        assert_eq!(
+            probe_windows_install(&core, runtime, || DiscoveryResult {
+                env: crate::test_support::isolated_shell_env(None),
+                ..fresh()
+            }),
+            None
+        );
+        assert_eq!(
+            probe_windows_install(&core, runtime, || DiscoveryResult {
+                outcome: DiscoveryOutcome::WindowsRegistryError,
+                ..fresh()
+            }),
+            None
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::model::Runtime;
 
 use crate::shell_path::LoginShellEnv;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const LATEST_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, Default)]
@@ -583,7 +583,13 @@ pub(crate) fn request_probes(
         let events = events.clone();
         std::thread::spawn(move || {
             run_probe(
-                runtime, generation, command, &shell_env, &discovery, &events,
+                runtime,
+                generation,
+                command,
+                &shell_env,
+                &discovery,
+                &events,
+                PROBE_TIMEOUT,
             );
         });
     }
@@ -599,11 +605,31 @@ pub(crate) fn probe_now(
     events: &EventChannel,
 ) -> Option<String> {
     let command = installed_command(runtime, pool, shell_env, discovery)?;
+    probe_resolved(
+        runtime,
+        command,
+        shell_env,
+        discovery,
+        events,
+        PROBE_TIMEOUT,
+    )
+}
+
+pub(crate) fn probe_resolved(
+    runtime: Runtime,
+    command: String,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: &EventChannel,
+    timeout: Duration,
+) -> Option<String> {
     let generation = discovery
         .write()
         .ok()
         .and_then(|mut state| state.versions.begin_probe(runtime, &command, true))?;
-    run_probe(runtime, generation, command, shell_env, discovery, events)
+    run_probe(
+        runtime, generation, command, shell_env, discovery, events, timeout,
+    )
 }
 
 pub(crate) fn starts_now(
@@ -682,9 +708,10 @@ fn run_probe(
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
     events: &EventChannel,
+    timeout: Duration,
 ) -> Option<String> {
     let env = shell_env.read().map(|env| env.clone()).unwrap_or_default();
-    let version = super::models::command_output(&command, &["--version"], &env, PROBE_TIMEOUT)
+    let version = super::models::command_output(&command, &["--version"], &env, timeout)
         .and_then(|output| parse_version(&output));
     log::info!(
         "runtime version probe: runtime={runtime} version={}",
@@ -1628,6 +1655,7 @@ mod tests {
                 &shell_env,
                 &discovery,
                 &events,
+                PROBE_TIMEOUT,
             )
         };
         write("#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho 'codex-cli 0.153.4'\n");

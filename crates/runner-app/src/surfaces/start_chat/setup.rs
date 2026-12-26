@@ -104,13 +104,19 @@ fn starter_crew_args(settings: &AppSettings) -> CreateStarterCrewArgs {
     }
 }
 
-fn active_setup_install_task(
-    task: Option<&RuntimeUpdateTask>,
-    installed: bool,
-) -> Option<&RuntimeUpdateTask> {
+fn active_setup_install_task<'a>(
+    task: Option<&'a RuntimeUpdateTask>,
+    runtime: &RuntimeExecutableStatus,
+) -> Option<&'a RuntimeUpdateTask> {
     task.filter(|task| {
+        let verified_after_recheck = task.state == RuntimeUpdateState::Failed
+            && task.exit_code == Some(0)
+            && task.installed_version.is_none()
+            && runtime.installed_version.is_some()
+            && !runtime.below_minimum;
         task.kind == RuntimeTaskKind::Install
-            && (!installed || task.state != RuntimeUpdateState::Succeeded)
+            && !(setup_row_installed(runtime)
+                && (task.state == RuntimeUpdateState::Succeeded || verified_after_recheck))
     })
 }
 
@@ -1180,7 +1186,7 @@ impl SetupState {
             windows: wsl.is_some(),
         };
         let uses_wsl = agent_install::runtime_uses_wsl(runtime);
-        let install_task = active_setup_install_task(task.filter(|_| !uses_wsl), installed);
+        let install_task = active_setup_install_task(task.filter(|_| !uses_wsl), runtime);
         let (dot_color, badge_text, badge_color, detail_text, detail_mono, right_actions): (
             Option<gpui::Hsla>,
             Option<String>,

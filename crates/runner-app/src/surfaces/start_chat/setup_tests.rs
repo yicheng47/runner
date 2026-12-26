@@ -110,6 +110,30 @@ fn install_task(runtime: Runtime, state: RuntimeUpdateState) -> RuntimeUpdateTas
     }
 }
 
+#[test]
+fn recheck_only_hides_a_missing_command_failure_after_version_verification() {
+    let mut row = runtime_exec(
+        Runtime::Copilot,
+        "Copilot",
+        RuntimeRowState::Detected,
+        RuntimeSignInStatus::Unknown,
+        None,
+    );
+    let mut task = install_task(Runtime::Copilot, RuntimeUpdateState::Failed);
+    task.exit_code = Some(0);
+    assert!(active_setup_install_task(Some(&task), &row).is_some());
+    row.installed_version = Some("1.0.125".into());
+    assert!(active_setup_install_task(Some(&task), &row).is_none());
+    row.below_minimum = true;
+    assert!(active_setup_install_task(Some(&task), &row).is_some());
+    row.below_minimum = false;
+    task.exit_code = Some(1);
+    assert!(active_setup_install_task(Some(&task), &row).is_some());
+    task.exit_code = Some(0);
+    task.installed_version = Some("0.1.0".into());
+    assert!(active_setup_install_task(Some(&task), &row).is_some());
+}
+
 fn two_slot_proposal() -> StarterCrewProposal {
     StarterCrewProposal {
         name: "Pair coding".into(),
@@ -556,7 +580,7 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
     assert!(visual.debug_bounds("SETUP_GUIDE_pi").is_some());
 
     // Even once the executable appears on PATH (e.g. npm symlink mid-install or leftover after
-    // failure), active/input-needed/failed Install tasks win until Succeeded.
+    // failure), keep active tasks and genuine failures visible.
     handle
         .update(&mut visual, |root, _, cx| {
             let mut detected = make_runtimes();
@@ -598,6 +622,19 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_some());
     assert!(visual.debug_bounds("SETUP_OPEN_TERMINAL_pi").is_none());
+
+    // A clean exit followed by a missing command is resolved by a verified Recheck.
+    handle
+        .update(&mut visual, |root, _, cx| {
+            let mut task = install_task(Runtime::Pi, RuntimeUpdateState::Failed);
+            task.exit_code = Some(0);
+            root.agent_tasks.apply(vec![task]);
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_none());
+    assert!(visual.debug_bounds("SETUP_OPEN_TERMINAL_pi").is_some());
 
     handle
         .update(&mut visual, |root, _, cx| {
