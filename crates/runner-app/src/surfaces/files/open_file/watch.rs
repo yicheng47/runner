@@ -1,6 +1,21 @@
 use super::*;
 use crate::surfaces::files::watch::{WatchOutcome, WatchSync};
 
+fn same_resolved_roots(
+    current_norm: Option<&Path>,
+    current_raw: &Path,
+    next_norm: Option<&Path>,
+    next_raw: &Path,
+) -> bool {
+    match (current_norm, next_norm) {
+        (Some(a), Some(b)) => runner_core::app_paths::same_normalized_checkout_path(a, b),
+        _ => {
+            runner_core::app_paths::checkout_alias_lookup_key(current_raw)
+                == runner_core::app_paths::checkout_alias_lookup_key(next_raw)
+        }
+    }
+}
+
 impl UnifiedViewer {
     // ── Root & Watch Management ────────────────────────────────────────
 
@@ -30,6 +45,7 @@ impl UnifiedViewer {
         self.watch_status_in_flight = None;
         if self.context.remote {
             self.root = None;
+            self.root_normalized = None;
             self.reset_tabs(None, cx);
             self.sync_watch(cx);
             cx.notify();
@@ -37,15 +53,19 @@ impl UnifiedViewer {
         }
         if self.context.is_peer_pane() {
             let Some(path) = self.context.peer_root_path().map(Path::to_path_buf) else {
-                self.apply_root_outcome(FilesRootOutcome::ChooseFolder, cx);
+                self.apply_root_outcome_resolved(FilesRootOutcome::ChooseFolder, None, cx);
                 return;
             };
             self.request(
                 cx,
-                move |client| client.files_root_path(&path, false),
+                move |client| {
+                    let outcome = client.files_root_path(&path, false)?;
+                    let normalized = super::super::normalize_root_outcome(&outcome);
+                    Ok((outcome, normalized))
+                },
                 |this, result, cx| {
-                    if let Ok(outcome) = result {
-                        this.apply_root_outcome(outcome, cx);
+                    if let Ok((outcome, normalized)) = result {
+                        this.apply_root_outcome_resolved(outcome, normalized, cx);
                     }
                 },
             );
@@ -60,15 +80,17 @@ impl UnifiedViewer {
             let generation = self.generation;
             let task = cx.background_spawn(async move {
                 let _ = gate.await;
-                client.files_root(&subject)
+                let outcome = client.files_root(&subject)?;
+                let normalized = super::super::normalize_root_outcome(&outcome);
+                Ok::<_, ClientError>((outcome, normalized))
             });
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |this, cx| {
                     if this.generation == generation
-                        && let Ok(outcome) = result
+                        && let Ok((outcome, normalized)) = result
                     {
-                        this.apply_root_outcome(outcome, cx);
+                        this.apply_root_outcome_resolved(outcome, normalized, cx);
                     }
                 });
             })
@@ -77,20 +99,37 @@ impl UnifiedViewer {
         }
         self.request(
             cx,
-            move |client| client.files_root(&subject),
+            move |client| {
+                let outcome = client.files_root(&subject)?;
+                let normalized = super::super::normalize_root_outcome(&outcome);
+                Ok((outcome, normalized))
+            },
             |this, result, cx| {
-                if let Ok(outcome) = result {
-                    this.apply_root_outcome(outcome, cx);
+                if let Ok((outcome, normalized)) = result {
+                    this.apply_root_outcome_resolved(outcome, normalized, cx);
                 }
             },
         );
     }
 
-    pub(crate) fn sync_root(&mut self, outcome: FilesRootOutcome, cx: &mut Context<Self>) {
+    pub(crate) fn sync_root_resolved(
+        &mut self,
+        outcome: FilesRootOutcome,
+        next_normalized: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         match (&outcome, &self.root) {
             (FilesRootOutcome::Root(next), Some(current))
-                if runner_core::app_paths::same_checkout_path(&current.path, &next.path) =>
+                if same_resolved_roots(
+                    self.root_normalized.as_deref(),
+                    &current.path,
+                    next_normalized.as_deref(),
+                    &next.path,
+                ) =>
             {
+                if self.root_normalized.is_none() && next_normalized.is_some() {
+                    self.root_normalized = next_normalized;
+                }
                 if current != next {
                     self.root = Some(next.clone());
                     cx.notify();
@@ -109,7 +148,7 @@ impl UnifiedViewer {
             }
             _ => {}
         }
-        self.apply_root_outcome(outcome, cx);
+        self.apply_root_outcome_resolved(outcome, next_normalized, cx);
     }
 
     pub(super) fn invalidate_uncommitted_state(&mut self) {
@@ -129,10 +168,22 @@ impl UnifiedViewer {
     }
 
     pub(super) fn apply_root_outcome(&mut self, outcome: FilesRootOutcome, cx: &mut Context<Self>) {
+        self.apply_root_outcome_resolved(outcome, None, cx);
+    }
+
+    pub(super) fn apply_root_outcome_resolved(
+        &mut self,
+        outcome: FilesRootOutcome,
+        next_normalized: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let same = match (&outcome, &self.root) {
-            (FilesRootOutcome::Root(next), Some(current)) => {
-                runner_core::app_paths::same_checkout_path(&current.path, &next.path)
-            }
+            (FilesRootOutcome::Root(next), Some(current)) => same_resolved_roots(
+                self.root_normalized.as_deref(),
+                &current.path,
+                next_normalized.as_deref(),
+                &next.path,
+            ),
             (
                 FilesRootOutcome::ChooseFolder
                 | FilesRootOutcome::Missing { .. }
@@ -151,22 +202,26 @@ impl UnifiedViewer {
         match outcome {
             FilesRootOutcome::Root(next_root) => {
                 let next_root_path = next_root.path.clone();
+                let next_root_norm = next_normalized
+                    .or_else(|| same.then(|| self.root_normalized.clone()).flatten());
                 if same {
                     self.root = Some(next_root);
+                    self.root_normalized = next_root_norm.clone();
                     self.read_again_after_resolve(cx);
                     self.refresh_uncommitted_paths(true, cx);
-                    self.reconcile_outside_tabs_for_root(next_root_path, cx);
+                    self.reconcile_outside_tabs_for_root(next_root_path, next_root_norm, cx);
                 } else {
                     self.reset_root_tabs(None, cx);
                     self.status = None;
                     self.status_stale = true;
                     self.invalidate_uncommitted_state();
                     self.root = Some(next_root);
+                    self.root_normalized = next_root_norm.clone();
                     if let Some(saved) = self.pending_restore.take() {
                         self.apply_saved_state(saved, cx);
                     }
                     self.read_again_after_resolve(cx);
-                    self.reconcile_outside_tabs_for_root(next_root_path, cx);
+                    self.reconcile_outside_tabs_for_root(next_root_path, next_root_norm, cx);
                     self.notify_owner(cx);
                 }
             }
@@ -174,6 +229,7 @@ impl UnifiedViewer {
             | FilesRootOutcome::Missing { .. }
             | FilesRootOutcome::WslStopped { .. } => {
                 self.root = None;
+                self.root_normalized = None;
                 self.status = None;
                 self.invalidate_uncommitted_state();
                 self.reset_root_tabs(None, cx);
@@ -188,7 +244,12 @@ impl UnifiedViewer {
         cx.notify();
     }
 
-    fn reconcile_outside_tabs_for_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+    fn reconcile_outside_tabs_for_root(
+        &mut self,
+        root: PathBuf,
+        root_normalized: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let outside: Vec<(TabKey, PathBuf)> = self
             .tabs
             .tabs()
@@ -205,23 +266,31 @@ impl UnifiedViewer {
         let generation = self.generation;
         let check_root = root.clone();
         let task = cx.background_spawn(async move {
-            outside
+            let resolved_root_norm = root_normalized
+                .unwrap_or_else(|| runner_core::app_paths::normalize_checkout_path(&check_root));
+            let promotions = outside
                 .into_iter()
                 .filter_map(|(key, path)| {
                     super::super::links::relative_in_canonical(&check_root, &path)
                         .map(|relative| (key, relative))
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (resolved_root_norm, promotions)
         });
         cx.spawn(async move |this, cx| {
-            let promotions = task.await;
+            let (resolved_root_norm, promotions) = task.await;
             if promotions.is_empty() {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation
                     || this.root_path().is_none_or(|current| {
-                        !runner_core::app_paths::same_checkout_path(current, &root)
+                        !same_resolved_roots(
+                            this.root_normalized.as_deref(),
+                            current,
+                            Some(&resolved_root_norm),
+                            &root,
+                        )
                     })
                 {
                     return;
@@ -432,8 +501,12 @@ impl UnifiedViewer {
         self.sync_watch(cx);
     }
 
+    fn watch_root(&self) -> Option<&Path> {
+        self.root_normalized.as_deref().or_else(|| self.root_path())
+    }
+
     fn watched_root_changed(&mut self, cx: &mut Context<Self>) {
-        if !self.watch.desired_matches(self.root_path()) {
+        if !self.watch.desired_matches(self.watch_root()) {
             self.unwatch();
         }
         self.sync_watch(cx);
@@ -448,7 +521,7 @@ impl UnifiedViewer {
 
     pub(super) fn sync_watch(&mut self, cx: &mut Context<Self>) {
         let wanted = (self.shown && self.has_tabs() && !self.rail_watches)
-            .then(|| self.root_path().map(Path::to_path_buf))
+            .then(|| self.watch_root().map(Path::to_path_buf))
             .flatten();
         if self.watch.desired_matches(wanted.as_deref()) && !self.watch.needs_reconcile() {
             return;
@@ -680,7 +753,7 @@ impl UnifiedViewer {
                 }
                 if *rewatch {
                     let wanted = (self.shown && self.has_tabs() && !self.rail_watches)
-                        .then(|| self.root_path().map(Path::to_path_buf))
+                        .then(|| self.watch_root().map(Path::to_path_buf))
                         .flatten();
                     let sync = self.watch.on_reconnect_with_desired(wanted);
                     if !matches!(sync, WatchSync::Idle) {

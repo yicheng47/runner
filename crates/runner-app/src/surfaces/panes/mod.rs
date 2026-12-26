@@ -2,6 +2,7 @@
 mod dialogs;
 mod drawer;
 pub(crate) mod files_pane;
+pub(crate) mod files_placement;
 mod header;
 mod pane;
 mod panel;
@@ -16,6 +17,7 @@ mod tree;
 pub(crate) use dialogs::{single_chat_with_missions_confirm_copy, tab_with_missions_confirm_copy};
 pub(crate) use drawer::*;
 pub(crate) use files_pane::{PeerFilesIntent, PeerFilesManager, PeerFilesOrigin};
+pub(crate) use files_placement::{PathResolutionBatch, ResolvedPathBatch};
 use panel::*;
 pub(crate) use panel::{
     ensure_info_branch_row, info_worktree_marker, remote_info_branch_row,

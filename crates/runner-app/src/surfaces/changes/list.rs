@@ -154,9 +154,19 @@ impl ChangesView {
                             .map(|g| (&g.top, g.branch.as_deref()))
                     });
                 if let Some((top, branch)) = top_and_branch {
-                    let next = files::settings(cx)
-                        .and_then(|s| s.changes_base(top, branch))
-                        .map(str::to_owned);
+                    let lookup = || {
+                        files::settings(cx)
+                            .and_then(|s| s.changes_base_normalized(top, branch))
+                            .map(str::to_owned)
+                    };
+                    #[cfg(test)]
+                    let next = if self.assert_no_foreground_canon {
+                        runner_core::app_paths::test_hooks::assert_no_fs_syscalls(lookup)
+                    } else {
+                        lookup()
+                    };
+                    #[cfg(not(test))]
+                    let next = lookup();
                     if next != state.chosen_base {
                         state.snapshot_seq += 1;
                         state.chosen_base = next;

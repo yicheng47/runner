@@ -118,6 +118,34 @@ pub(crate) enum PanelSubject {
 pub(crate) struct PeerRootSpec {
     pub(crate) root: std::path::PathBuf,
     pub(crate) tree_filter: Option<String>,
+    pub(crate) normalized_root: Option<std::path::PathBuf>,
+}
+
+impl PeerRootSpec {
+    pub(crate) fn same_root(&self, other: &Self) -> bool {
+        match (
+            self.normalized_root.as_deref(),
+            other.normalized_root.as_deref(),
+        ) {
+            (Some(a), Some(b)) => runner_core::app_paths::same_normalized_checkout_path(a, b),
+            _ => {
+                runner_core::app_paths::checkout_alias_lookup_key(&self.root)
+                    == runner_core::app_paths::checkout_alias_lookup_key(&other.root)
+            }
+        }
+    }
+
+    pub(crate) fn stamp_normalized_root(
+        &mut self,
+        raw_root: &std::path::Path,
+        normalized_root: &std::path::Path,
+    ) {
+        if runner_core::app_paths::checkout_alias_lookup_key(&self.root)
+            == runner_core::app_paths::checkout_alias_lookup_key(raw_root)
+        {
+            self.normalized_root = Some(normalized_root.to_path_buf());
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
