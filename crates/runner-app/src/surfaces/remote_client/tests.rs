@@ -24433,3 +24433,98 @@ fn remote_mixed_tab_locks_drag_and_gated_fill_and_skips_layout_on_close_and_arch
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn remote_workspace_never_shows_or_consumes_split_files_tip() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let local_workspace = temp.path().join("local-workspace");
+    std::fs::create_dir_all(&local_workspace).unwrap();
+
+    let mut cx = TestAppContext::single();
+    let (store, fake, _clients) = fixture(&mut cx, temp.path());
+    *fake.controller.lock().unwrap() = TerminalController::Desktop;
+
+    // Seed an eligible local running chat tab underneath so the test proves the remote
+    // workspace guard blocks scheduling even when a local tab would otherwise qualify.
+    let local_tab_id = store.update(&mut cx, |store, cx| {
+        let core = store.test_core.clone();
+        let conn = core.db.get().unwrap();
+        let local_cwd = local_workspace.to_string_lossy().into_owned();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root, project_id)
+             VALUES (?1, ?1, 'running', 'codex', 'codex', ?2, ?2, NULL)",
+            ("local-eligible-chat", local_cwd.as_str()),
+        )
+        .unwrap();
+        let layout = PaneLayout::single(
+            Some("local-eligible-chat"),
+            &["local-eligible-chat".to_owned()],
+        );
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Local Chat",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    cx.run_until_parked();
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-tip-check");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.route = AppRoute::Chat;
+            root.tabs.activate(&local_tab_id);
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.remote_client.is_active(),
+                "test must be on an active remote workspace"
+            );
+            assert_eq!(
+                root.front_page_layout().map(|l| l.id.as_str()),
+                Some("remote-tab"),
+                "remote chat tab must be active and rendered"
+            );
+        })
+        .unwrap();
+
+    visual.executor().advance_clock(
+        crate::first_time_tips::QUIET_OPPORTUNITY_DELAY + Duration::from_millis(100),
+    );
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+
+    assert!(
+        visual.debug_bounds("FIRST_TIME_TIP_CARD").is_none(),
+        "remote workspace must never display the local Split -> Files tip"
+    );
+    assert!(
+        !store.read_with(&visual, |s, _| s.settings.is_tip_seen("split-files")),
+        "remote workspace must never consume seenTips"
+    );
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

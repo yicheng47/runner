@@ -1454,6 +1454,9 @@ pub struct AppSettings {
     pub palette_recent_places: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub palette_recent_remote_places: BTreeMap<String, Vec<String>>,
+    /// One-time discovery tips already visibly shown or retired in this local profile.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub seen_tips: BTreeSet<String>,
     #[cfg(any(windows, target_os = "linux"))]
     pub terminal_ctrl_keys: keymap::TerminalCtrlKeys,
 }
@@ -1532,6 +1535,7 @@ impl Default for AppSettings {
             palette_recent_commands: Vec::new(),
             palette_recent_places: Vec::new(),
             palette_recent_remote_places: BTreeMap::new(),
+            seen_tips: BTreeSet::new(),
             #[cfg(any(windows, target_os = "linux"))]
             terminal_ctrl_keys: Default::default(),
         }
@@ -1552,6 +1556,19 @@ impl AppSettings {
 
     pub fn files_pane_enabled(&self) -> bool {
         self.files_view || self.changes_view
+    }
+
+    pub fn is_tip_seen(&self, tip_id: &str) -> bool {
+        let trimmed = tip_id.trim();
+        !trimmed.is_empty() && self.seen_tips.contains(trimmed)
+    }
+
+    pub fn mark_tip_seen(&mut self, tip_id: &str) -> bool {
+        let trimmed = tip_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.seen_tips.insert(trimmed.to_owned())
     }
 
     pub fn set_files_pane_enabled(&mut self, enabled: bool) -> bool {
@@ -1752,6 +1769,7 @@ impl AppSettings {
                 (!host.is_empty() && !list.is_empty()).then_some((host, list))
             })
             .collect();
+        self.seen_tips = normalize_agent_set(std::mem::take(&mut self.seen_tips));
     }
 
     pub(crate) fn migrate_remote_computers(

@@ -264,6 +264,15 @@ impl TerminalInteraction {
         }
     }
 
+    pub(crate) fn is_selecting(&self) -> bool {
+        self.drag.is_some()
+            || self
+                .session
+                .published_viewport_snapshot()
+                .pane_selection(self.active_selection_id())
+                .is_some()
+    }
+
     fn sync_interactive_selection(&mut self, interactive: bool) -> u64 {
         let current_owner = self.session.primary_selection_owner();
         let needs_sync = self.last_interactive != Some(interactive)

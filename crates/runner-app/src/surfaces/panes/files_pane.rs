@@ -2495,6 +2495,7 @@ impl NativeRoot {
         let Some(state) = layout.leaf(pane_id).and_then(PaneLeaf::files_app).cloned() else {
             return;
         };
+        self.retire_first_time_tip(crate::first_time_tips::TipId::SplitFiles, cx);
         let project_id = self.tab_project_id(&layout, cx);
         let context = self.peer_files_context(tab_id, pane_id, project_id, &state);
         let key = PaneKey::new(tab_id, pane_id);

@@ -8,6 +8,7 @@ mod panel;
 mod start;
 mod state;
 mod tab;
+mod tips;
 mod transition;
 mod tree;
 
@@ -666,3 +667,5 @@ pub(crate) fn adjacent_pane_index(
 mod files_pane_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tips_tests;

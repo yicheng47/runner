@@ -2168,3 +2168,38 @@ fn all_hosts_settings_availability_host_scope_persistence_and_guardrails() {
     );
     assert_eq!(remote_target.sidebar.last_view, PresetKind::Projects);
 }
+
+#[test]
+fn seen_tips_default_omitted_round_trips_and_normalizes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ui-settings.json");
+
+    // Empty seen_tips is omitted from JSON and defaults cleanly when missing.
+    let default_settings = AppSettings::default();
+    assert!(!default_settings.is_tip_seen("split-files"));
+    let default_json = serde_json::to_value(&default_settings).unwrap();
+    assert!(default_json.get("seenTips").is_none());
+
+    // Malformed / whitespace / duplicate entries normalize cleanly.
+    fs::write(
+        &path,
+        r#"{"seenTips":["  split-files ","","   ","split-files"]}"#,
+    )
+    .unwrap();
+    let mut loaded = AppSettings::load(&path).unwrap();
+    assert!(loaded.is_tip_seen("split-files"));
+    assert_eq!(loaded.seen_tips.len(), 1);
+    assert!(!loaded.mark_tip_seen("split-files"));
+    assert!(!loaded.mark_tip_seen("   "));
+    assert!(loaded.mark_tip_seen("future-tip"));
+
+    loaded.save(&path).unwrap();
+    let saved_json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved_json["seenTips"],
+        serde_json::json!(["future-tip", "split-files"])
+    );
+    let reloaded = AppSettings::load(&path).unwrap();
+    assert!(reloaded.is_tip_seen("split-files"));
+    assert!(reloaded.is_tip_seen("future-tip"));
+}

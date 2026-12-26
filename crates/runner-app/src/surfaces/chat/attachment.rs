@@ -153,10 +153,9 @@ impl NativeRoot {
             &self.app_store,
             window,
             cx,
-            |this, result, cx| {
-                if let Err(error) = result {
-                    this.show_chat_error(error, cx);
-                }
+            |this, result, cx| match result {
+                Ok(()) => this.note_first_time_tip_user_typing(cx),
+                Err(error) => this.show_chat_error(error, cx),
             },
         ) {
             self.attached.insert(session_id.to_owned(), attached);
@@ -853,6 +852,8 @@ impl NativeRoot {
             &execution_target,
         ) {
             self.show_chat_error(error.to_string(), cx);
+        } else {
+            self.note_first_time_tip_user_typing(cx);
         }
     }
 
@@ -892,6 +893,8 @@ impl NativeRoot {
         };
         if let Err(error) = chat.terminal.paste(&text) {
             self.show_chat_error(error.to_string(), cx);
+        } else {
+            self.note_first_time_tip_user_typing(cx);
         }
         cx.notify();
     }

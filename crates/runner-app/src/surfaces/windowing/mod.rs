@@ -175,6 +175,11 @@ impl NativeRoot {
         let was_active = self.window_active;
         let active = window.is_window_active();
         self.window_active = active;
+        if !active {
+            self.dismiss_first_time_tip(cx);
+        } else {
+            self.invalidate_first_time_tip_probe_cache();
+        }
         let viewed_tab = if active && self.remote_client.is_local() && self.route == AppRoute::Chat
         {
             self.tabs.active().map(|layout| {
@@ -538,6 +543,7 @@ impl NativeRoot {
         self.closing = true;
         self.last_remote_visibility = None;
         self._focus_map_tasks = None;
+        self.release_first_time_tip(window.window_handle().window_id(), cx);
         self.save_main_window_state(window, cx);
         self.save_settings(cx);
         self.attached.clear();

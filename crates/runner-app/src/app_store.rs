@@ -419,6 +419,7 @@ pub(crate) struct AppStore {
     pub(crate) revisions: StoreRevisions,
     pub(crate) error: Option<runner_app::i18n::Text>,
     collecting_startup_errors: bool,
+    settings_load_failed: bool,
     pub(crate) daemon_disconnected: bool,
     pub(crate) launch_epoch: Arc<AtomicU64>,
     pub(crate) daemon_notice: Option<runner_app::lifecycle::DaemonNotice>,
@@ -1104,6 +1105,7 @@ impl AppStore {
             revisions: StoreRevisions::default(),
             error: None,
             collecting_startup_errors: true,
+            settings_load_failed: settings_error.is_some(),
             daemon_disconnected: false,
             launch_epoch: Arc::default(),
             daemon_notice: None,
@@ -1185,6 +1187,7 @@ impl AppStore {
             cx,
         );
         store.collecting_startup_errors = false;
+        store.retire_split_files_tip_if_restored(cx);
         if !had_settings_error {
             store.schedule_startup_runtime_init(cx);
         }
@@ -1551,6 +1554,9 @@ impl AppStore {
                         self.nodes = nodes;
                         self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
                         self.revisions.tab_rows = self.revisions.tab_rows.wrapping_add(1);
+                        if !self.collecting_startup_errors {
+                            self.retire_split_files_tip_if_restored(cx);
+                        }
                     }
                 }
                 Err(error) => self.record_error(error.to_string()),
@@ -1748,6 +1754,7 @@ impl AppStore {
         self.node_row_revisions.clear();
         self.nodes = nodes;
         self.revisions.tab_rows = self.revisions.tab_rows.wrapping_add(1);
+        self.retire_split_files_tip_if_restored(cx);
         self.sync_worktree_checkouts(cx);
         cx.notify();
     }
@@ -1897,6 +1904,50 @@ impl AppStore {
         cx.notify();
     }
 
+    pub(crate) fn record_tip_seen(
+        &mut self,
+        tip: crate::first_time_tips::TipId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.settings.mark_tip_seen(tip.id()) {
+            return false;
+        }
+        self.revisions.settings = self.revisions.settings.wrapping_add(1);
+        if !self.settings_load_failed {
+            self.schedule_settings_save(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn retire_split_files_tip_if_restored(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .settings
+            .is_tip_seen(crate::first_time_tips::TipId::SplitFiles.id())
+        {
+            return false;
+        }
+        if !Self::nodes_contain_peer_files_pane(&self.nodes) {
+            return false;
+        }
+        self.record_tip_seen(crate::first_time_tips::TipId::SplitFiles, cx)
+    }
+
+    fn nodes_contain_peer_files_pane(nodes: &[NodeRow]) -> bool {
+        nodes.iter().any(|row| {
+            row.node_type == runner_core::protocol::node::NodeType::Tab
+                && runner_app::pane_layout::PaneLayout::from_node_row(row)
+                    .ok()
+                    .is_some_and(|layout| {
+                        layout
+                            .root
+                            .leaves()
+                            .into_iter()
+                            .any(|leaf| leaf.files_app().is_some())
+                    })
+        })
+    }
+
     pub(crate) fn update_settings(
         &mut self,
         update: impl FnOnce(&mut AppSettings) -> bool,
@@ -1932,6 +1983,7 @@ impl AppStore {
             self.sync_locale(cx);
         }
         if persist {
+            self.settings_load_failed = false;
             self.save_settings();
         }
         self.revisions.settings = self.revisions.settings.wrapping_add(1);

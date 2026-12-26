@@ -36,6 +36,13 @@ impl NativeRoot {
             }
         }
 
+        if revisions.worktrees != previous.worktrees
+            || revisions.sessions != previous.sessions
+            || revisions.nodes != previous.nodes
+            || revisions.settings != previous.settings
+        {
+            self.invalidate_first_time_tip_probe_cache();
+        }
         if revisions.settings != previous.settings {
             let settings = self.settings(cx).clone();
             if !settings.files_view && !settings.changes_view {
@@ -126,6 +133,7 @@ impl NativeRoot {
                 }
                 self.side_panel.clear_all_maximized();
                 self.dismiss_toast(cx);
+                self.dismiss_first_time_tip(cx);
             }
         }
         if let Some(message) = recovery_toast {
