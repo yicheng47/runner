@@ -64,7 +64,7 @@ Runner <version> is a <bug-fix | feature> release for macOS, Windows and Linux o
 
 - **Linux ARM64/x86_64:** use `Runner_<version>_linux-<arm64|x64>.tar.gz` or `.deb`; install/update through the same package installer. The opt-in user service is disabled on install, and uninstall retains user data. Each Linux package carries a matching minisign signature verified by the in-app updater.
 
-Windows ARM64 is not supported. The Intel Mac build is cross-compiled and not yet verified on Intel hardware. Linux ARM64/x86_64 downloads use tar/deb packages; signed in-app updates support managed tar installations and system-authorized APT installation. State the actual build baseline and native validation gaps, and do not claim local artifacts have already been published.
+Windows ARM64 is not supported. We have yet to test the app on an Intel Mac. Linux ARM64/x86_64 downloads use tar/deb packages; signed in-app updates support managed tar installations and system-authorized APT installation. State the actual build baseline and native validation gaps, and do not claim local artifacts have already been published.
 
 **Full changelog:** https://github.com/yicheng47/runner/compare/v<previous>...v<version>
 
@@ -82,7 +82,7 @@ Runner <version> 是 macOS、Windows 和 Linux 上基于 <previous> 的<修复�
 ## 下载与升级
 ...
 
-Windows ARM64 暂不支持；Intel Mac 版本为交叉编译，尚未在 Intel 硬件上验证。Linux ARM64/x86_64 提供 tar/deb 包及对应 minisign 签名，支持应用内验证更新：用户 tar 安装原子替换，deb 包经授权由 APT 安装；说明实际构建基线与原生验证缺口，不把本地包写成已发布。
+Windows ARM64 暂不支持。我们尚未在 Intel Mac 上实测应用的运行情况。Linux ARM64/x86_64 提供 tar/deb 包及对应 minisign 签名，支持应用内验证更新：用户 tar 安装原子替换，deb 包经授权由 APT 安装；说明实际构建基线与原生验证缺口，不把本地包写成已发布。
 
 **完整变更记录：** https://github.com/yicheng47/runner/compare/v<previous>...v<version>
 
