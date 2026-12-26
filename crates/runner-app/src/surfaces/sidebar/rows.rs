@@ -261,6 +261,8 @@ impl Sidebar {
         members: &[SessionDisplay],
         cx: &App,
     ) -> runner_app::ui::agent_status::StatusRollup {
+        #[cfg(test)]
+        super::projection_index::metrics::record_tab_status_scan();
         use runner_core::protocol::status::{AgentStatus, Lifecycle};
         let entries = members
             .iter()
@@ -296,52 +298,9 @@ impl Sidebar {
         &self,
         summary: &(impl Clone + Into<MissionSummary>),
     ) -> runner_app::ui::agent_status::StatusRollup {
-        use runner_core::protocol::status::{AgentStatus, HumanInteraction, Lifecycle, WaitReason};
-        use runner_core::protocol::MissionPhase;
         let summary: MissionSummary = summary.clone().into();
-        let mut entries = summary.session_statuses.clone();
-        if summary.mission.running && !summary.any_session_live {
-            for (_, status) in &mut entries {
-                status.unread_since = None;
-            }
-        }
-        if self.archiving_missions.contains(&summary.mission.id) {
-            for (_, status) in &mut entries {
-                mark_archiving_status(status);
-            }
-        }
-        let rollup = runner_app::ui::agent_status::StatusRollup { entries };
-        match summary.phase {
-            Some(MissionPhase::Failed) if rollup.priority_value() < 5 => {
-                let mut entries = rollup.entries;
-                entries.push((
-                    String::new(),
-                    AgentStatus {
-                        lifecycle: Lifecycle::Error,
-                        error_since: Some(0),
-                        ..Default::default()
-                    },
-                ));
-                return runner_app::ui::agent_status::StatusRollup { entries };
-            }
-            Some(MissionPhase::NeedsYou) if rollup.priority_value() < 4 => {
-                let mut entries = rollup.entries;
-                let mut status = AgentStatus {
-                    lifecycle: Lifecycle::Running,
-                    ..Default::default()
-                };
-                status.observation.interactions.push(HumanInteraction {
-                    id: format!("mission-ask:{}", summary.mission.id),
-                    reason: WaitReason::Answer,
-                    owners: Vec::new(),
-                    since: 0,
-                });
-                entries.push((String::new(), status));
-                return runner_app::ui::agent_status::StatusRollup { entries };
-            }
-            _ => {}
-        }
-        rollup
+        let archiving = self.archiving_missions.contains(&summary.mission.id);
+        mission_status_rollup_with_archiving(&summary, archiving)
     }
 
     pub(super) fn focus_status_target(
@@ -560,6 +519,8 @@ impl Sidebar {
         members: impl IntoIterator<Item = &'a SessionDisplay>,
         cx: &App,
     ) -> bool {
+        #[cfg(test)]
+        super::projection_index::metrics::record_tab_status_scan();
         members.into_iter().any(|member| {
             self.session_status(&member.session_id, cx)
                 .is_some_and(|status| status_has_mandatory_attention(member, &status))
@@ -860,6 +821,57 @@ pub(super) fn status_has_mandatory_attention(
     status.error_since.is_some()
         || status.failed_since.is_some()
         || (member.status == SessionStatus::Running && status.observation.needs_you())
+}
+
+pub(super) fn mission_status_rollup_with_archiving(
+    summary: &MissionSummary,
+    archiving: bool,
+) -> runner_app::ui::agent_status::StatusRollup {
+    use runner_core::protocol::status::{AgentStatus, HumanInteraction, Lifecycle, WaitReason};
+    use runner_core::protocol::MissionPhase;
+    let mut entries = summary.session_statuses.clone();
+    if summary.mission.running && !summary.any_session_live {
+        for (_, status) in &mut entries {
+            status.unread_since = None;
+        }
+    }
+    if archiving {
+        for (_, status) in &mut entries {
+            mark_archiving_status(status);
+        }
+    }
+    let rollup = runner_app::ui::agent_status::StatusRollup { entries };
+    match summary.phase {
+        Some(MissionPhase::Failed) if rollup.priority_value() < 5 => {
+            let mut entries = rollup.entries;
+            entries.push((
+                String::new(),
+                AgentStatus {
+                    lifecycle: Lifecycle::Error,
+                    error_since: Some(0),
+                    ..Default::default()
+                },
+            ));
+            return runner_app::ui::agent_status::StatusRollup { entries };
+        }
+        Some(MissionPhase::NeedsYou) if rollup.priority_value() < 4 => {
+            let mut entries = rollup.entries;
+            let mut status = AgentStatus {
+                lifecycle: Lifecycle::Running,
+                ..Default::default()
+            };
+            status.observation.interactions.push(HumanInteraction {
+                id: format!("mission-ask:{}", summary.mission.id),
+                reason: WaitReason::Answer,
+                owners: Vec::new(),
+                since: 0,
+            });
+            entries.push((String::new(), status));
+            return runner_app::ui::agent_status::StatusRollup { entries };
+        }
+        _ => {}
+    }
+    rollup
 }
 
 pub(super) fn mark_archiving_status(status: &mut runner_core::protocol::status::AgentStatus) {

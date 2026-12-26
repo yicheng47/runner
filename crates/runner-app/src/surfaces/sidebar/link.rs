@@ -1034,29 +1034,41 @@ impl super::Sidebar {
     }
 }
 
+pub(super) fn mission_unread_for_summary(summary: &MissionSummary) -> bool {
+    super::rows::mission_status_rollup_with_archiving(summary, false)
+        .entries
+        .iter()
+        .any(|(_, status)| status.unread_since.is_some())
+}
+
+pub(super) fn mission_attention_with_archiving(
+    summary: &MissionSummary,
+    archiving: bool,
+) -> AttentionState {
+    let attention = match summary.phase {
+        Some(phase) => phase_attention(phase, mission_unread_for_summary(summary)),
+        None => super::rows::status_attention(
+            super::rows::mission_status_rollup_with_archiving(summary, archiving).priority_value(),
+        ),
+    };
+    if archiving {
+        attention.max(AttentionState::Working)
+    } else {
+        attention
+    }
+}
+
 impl Sidebar {
     /// Whether a mission has output the person has not read.
     pub(super) fn mission_unread(&self, summary: &MissionSummary) -> bool {
-        self.mission_status_rollup(summary)
-            .entries
-            .iter()
-            .any(|(_, status)| status.unread_since.is_some())
+        mission_unread_for_summary(summary)
     }
 
     /// The mission's attention from the daemon's state; an older daemon's
     /// missions fall back to their members' statuses.
     pub(super) fn mission_attention(&self, summary: &MissionSummary) -> AttentionState {
-        let attention = match summary.phase {
-            Some(phase) => phase_attention(phase, self.mission_unread(summary)),
-            None => {
-                super::rows::status_attention(self.mission_status_rollup(summary).priority_value())
-            }
-        };
-        if self.archiving_missions.contains(&summary.mission.id) {
-            attention.max(AttentionState::Working)
-        } else {
-            attention
-        }
+        let archiving = self.archiving_missions.contains(&summary.mission.id);
+        mission_attention_with_archiving(summary, archiving)
     }
 
     /// A mission row's trailing status: its state, with a click focusing the
@@ -1067,8 +1079,18 @@ impl Sidebar {
         node_id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rollup = self.mission_status_rollup(summary);
         let archiving = self.archiving_missions.contains(&summary.mission.id);
+        self.render_mission_attention_with_archiving(summary, node_id, archiving, cx)
+    }
+
+    pub(super) fn render_mission_attention_with_archiving(
+        &self,
+        summary: &MissionSummary,
+        node_id: &str,
+        archiving: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rollup = super::rows::mission_status_rollup_with_archiving(summary, archiving);
         let id = SharedString::from(format!("attention-{node_id}"));
         let Some(phase) = summary.phase.filter(|_| !archiving) else {
             return self.render_rollup_attention(
@@ -1091,7 +1113,7 @@ impl Sidebar {
             })
             .flex_none()
             .cursor_pointer()
-            .child(phase_indicator(phase, self.mission_unread(summary)))
+            .child(phase_indicator(phase, mission_unread_for_summary(summary)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 if let Some((node_id, session)) = &target {

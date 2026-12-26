@@ -199,6 +199,8 @@ impl Sidebar {
             self.remote_all_hosts_drop = None;
         }
         if self.front_page.is_remote() && !self.has_remote_overview(cx) {
+            self.numbered_shortcut_rows.clear();
+            self.tab_index_by_node.clear();
             return sidebar_contents(div().flex_1().into_any_element()).into_any_element();
         }
         let session_view = self.active_session_view(cx);
@@ -213,7 +215,7 @@ impl Sidebar {
         );
         if is_all_hosts {
             self.hovered_role = None;
-            scroll = scroll.child(self.render_all_hosts_view(tabs, &session_view, cx));
+            scroll = scroll.child(self.render_all_hosts_view(tabs, &session_view, &index, cx));
         } else if is_projects {
             self.hovered_role = None;
             let projection = match tabs {

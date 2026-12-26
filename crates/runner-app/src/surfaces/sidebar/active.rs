@@ -348,6 +348,8 @@ impl Sidebar {
         index: &SidebarProjectionIndex,
         cx: &App,
     ) -> ActiveProjection {
+        #[cfg(test)]
+        super::projection_index::metrics::record_active_projection_build();
         let store = self.app_store.read(cx);
         let mission_members = if self.front_page.is_remote() {
             HashSet::new()
@@ -373,6 +375,8 @@ impl Sidebar {
                         continue;
                     }
                     let mandatory = self.tab_has_mandatory_attention(members.iter().copied(), cx);
+                    #[cfg(test)]
+                    super::projection_index::metrics::record_tab_status_scan();
                     let is_shell = |session: &SessionDisplay| {
                         Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
                     };

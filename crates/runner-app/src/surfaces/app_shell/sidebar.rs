@@ -446,7 +446,6 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.sync_sidebar_shortcut_rows(cx);
         let titlebar = self.render_sidebar_titlebar(window, cx);
         let zoom = self.settings(cx).app_zoom;
         if self.front_page_sidebar_collapsed() && !self.sidebar_preview.is_peeking() {
@@ -457,6 +456,11 @@ impl NativeRoot {
         let team_kind = TeamSidebarKind::from_selection(selection).filter(|_| {
             !self.remote_client.is_active() || self.front_page_client(cx).supports(&["catalog"])
         });
+        // Expanded All Hosts derives shortcut indexes from the single projection it paints;
+        // team views do not mount Sidebar so keep their shortcut rows synced here.
+        if !self.all_hosts_mode || team_kind.is_some() {
+            self.sync_sidebar_shortcut_rows(cx);
+        }
         let update = crate::surfaces::update_ui::visible_update_state(global_updater(cx).read(cx));
         let header = self.render_sidebar_header(update, window, cx);
         let (snapshot, visible_usage_runtimes, dimmed) = self.sidebar_usage(cx);

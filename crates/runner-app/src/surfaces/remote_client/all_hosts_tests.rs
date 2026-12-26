@@ -6788,3 +6788,1871 @@ fn all_hosts_bottom_popup_chrome_live_peer_status_latency_repaint_attention_and_
         })
         .unwrap();
 }
+
+#[test]
+fn all_hosts_click_and_shortcut_parity_across_focus_attention_archive_and_reconnect() {
+    use runner_core::companion::{SidebarNode, SidebarNodeKind, SplitDirection};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let win_pc = make_computer(
+        "win-pc",
+        "Win PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.20:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp.clone(), win_pc.clone()]);
+
+    let (loc_run, _, _, _, _) = seed_local_workspace(&store, &mut cx);
+    // Keep only one running local tab visible so shortcut indices are compact and predictable.
+    store.update(&mut cx, |store, cx| {
+        store.session_statuses.insert(
+            "loc-stopped-err".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Stopped,
+                ..Default::default()
+            },
+        );
+        for s in &mut store.sessions {
+            if s.session_id == "loc-stopped-err" {
+                s.status = SessionStatus::Stopped;
+            }
+        }
+        store.missions.clear();
+        store
+            .nodes
+            .retain(|n| n.node_type != runner_core::protocol::node::NodeType::Mission);
+        cx.notify();
+    });
+
+    let make_split_overview = |s1_status: Status, s2_status: Status| {
+        let mut ov = empty_overview();
+        ov.sessions.insert(
+            "s1".into(),
+            make_remote_session("Idle One", SessionKind::Chat, s1_status, None),
+        );
+        ov.sessions.insert(
+            "s2".into(),
+            make_remote_session("Idle Two", SessionKind::Chat, s2_status, None),
+        );
+        ov.sessions.insert(
+            "s-other".into(),
+            make_remote_session("Other Chat", SessionKind::Chat, Status::Idle, None),
+        );
+        ov.tabs = vec![
+            Tab {
+                id: "rtab-split".into(),
+                name: "Idle Split".into(),
+                project: None,
+                pinned: false,
+                panes: Pane::Split {
+                    split: SplitDirection::Row,
+                    sizes: [0.5, 0.5],
+                    a: Box::new(Pane::Leaf {
+                        session: Some("s1".into()),
+                    }),
+                    b: Box::new(Pane::Leaf {
+                        session: Some("s2".into()),
+                    }),
+                },
+                shells: Vec::new(),
+                has_local_files: false,
+            },
+            make_remote_tab("rtab-other", "Other Chat", "s-other", None, false),
+        ];
+        ov.sidebar = Some(vec![
+            SidebarNode {
+                kind: SidebarNodeKind::Tab,
+                id: "rtab-split".into(),
+                parent: None,
+                position: 0,
+                pinned_position: None,
+            },
+            SidebarNode {
+                kind: SidebarNodeKind::Tab,
+                id: "rtab-other".into(),
+                parent: None,
+                position: 1,
+                pinned_position: None,
+            },
+        ]);
+        ov
+    };
+
+    let ov_idle = make_split_overview(Status::Idle, Status::Idle);
+    fake.set_per_computer_overview("win-pc", ov_idle.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), ov_idle.clone());
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-parity");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "win-pc"]);
+
+    let current_dest = |visual: &mut VisualTestContext| {
+        window
+            .read_with(visual, |root, _| {
+                if let Some(computer) = root.remote_client.computer_id() {
+                    let item = match root.remote_client.active_item() {
+                        Some(RemoteItem::Tab(id)) => format!("tab:{id}"),
+                        Some(RemoteItem::Mission(id)) => format!("mission:{id}"),
+                        _ => "other".into(),
+                    };
+                    let focused = root
+                        .front_page_layout()
+                        .and_then(|l| l.focused_session_id().map(str::to_owned));
+                    (format!("remote:{computer}"), item, focused)
+                } else {
+                    let item = match &root.route {
+                        AppRoute::Mission(id) => format!("mission:{id}"),
+                        AppRoute::Chat => {
+                            format!("tab:{}", root.tabs.active_tab_id().unwrap_or_default())
+                        }
+                        _ => "other".into(),
+                    };
+                    let focused = root
+                        .tabs
+                        .active()
+                        .and_then(|l| l.focused_session_id().map(str::to_owned));
+                    ("local".into(), item, focused)
+                }
+            })
+            .unwrap()
+    };
+
+    // 1. Baseline case 1: active remote idle split with second pane focused and no attention override.
+    //    Check immediately after focus_pane (before any sync_remote_state) AND after switching tabs.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_all_hosts(window, cx);
+            root.open_remote_tab_from_all_hosts(
+                "win-pc",
+                "rtab-split".into(),
+                "s1".into(),
+                window,
+                cx,
+            );
+            let pane2 = root
+                .front_page_layout()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.session_id.as_deref() == Some("s2"))
+                .unwrap()
+                .id
+                .clone();
+            root.focus_pane(&pane2, cx);
+            root.sync_sidebar_shortcut_rows(cx);
+            let row2 = root
+                .sidebar
+                .read(cx)
+                .test_numbered_shortcut_rows()
+                .iter()
+                .find(|row| row.node_id == "remote:win-pc:rtab-split")
+                .expect("rtab-split numbered")
+                .clone();
+            assert_eq!(row2.index, 2);
+            assert_eq!(
+                row2.target,
+                crate::surfaces::sidebar::SidebarActivationTarget::RemoteTab {
+                    computer_id: "win-pc".into(),
+                    tab_id: "rtab-split".into(),
+                    session_id: "s2".into(),
+                },
+                "focus_pane must immediately propagate pane 2 to All Hosts shortcut target"
+            );
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // Click row 2 (rtab-split) vs invoke SelectTab2.
+    let split_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:rtab-split")
+        .expect("split row visible");
+    visual.simulate_click(split_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let click_dest = current_dest(&mut visual);
+    assert_eq!(
+        click_dest,
+        (
+            "remote:win-pc".into(),
+            "tab:rtab-split".into(),
+            Some("s2".into())
+        )
+    );
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab2);
+    refresh_and_render(&mut visual);
+    let shortcut_dest = current_dest(&mut visual);
+    assert_eq!(
+        shortcut_dest, click_dest,
+        "SelectTab2 must activate the exact same host, tab and focused pane as clicking the split row"
+    );
+
+    // 2. Attention override: pane 1 needs attention while pane 2 is focused -> both click and
+    //    shortcut must target pane 1 (s1), then return to pane 2 (s2) once attention clears.
+    let ov_needs_you = make_split_overview(Status::NeedsYou, Status::Idle);
+    fake.set_per_computer_overview("win-pc", ov_needs_you.clone());
+    clients.update(&mut visual, |c, cx| {
+        c.overviews.insert("win-pc".into(), ov_needs_you);
+        *c.overview_revisions.entry("win-pc".into()).or_default() += 1;
+        cx.notify();
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let split_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:rtab-split").unwrap();
+    visual.simulate_click(split_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let click_override = current_dest(&mut visual);
+    assert_eq!(
+        click_override,
+        (
+            "remote:win-pc".into(),
+            "tab:rtab-split".into(),
+            Some("s1".into())
+        ),
+        "click must respect attention override onto pane 1"
+    );
+
+    // Restore s2 focus on rtab-split while s1 still needs attention, switch away, then press ⌘2.
+    window
+        .update(&mut visual, |root, window, cx| {
+            if let Some(layout) = root.front_page_layout_mut() {
+                layout.focus_session("s2");
+            }
+            root.remote_client.sync_focused_layout_to_sidebar(cx);
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab2);
+    refresh_and_render(&mut visual);
+    assert_eq!(
+        current_dest(&mut visual),
+        click_override,
+        "shortcut must match click attention override onto pane 1"
+    );
+
+    // Clear attention back to idle and re-focus s2; verify disconnect + reconnect preserves s2.
+    fake.set_per_computer_overview("win-pc", ov_idle.clone());
+    clients.update(&mut visual, |c, cx| {
+        c.overviews.insert("win-pc".into(), ov_idle.clone());
+        *c.overview_revisions.entry("win-pc".into()).or_default() += 1;
+        cx.notify();
+    });
+    window
+        .update(&mut visual, |root, _, cx| {
+            if let Some(layout) = root.front_page_layout_mut() {
+                layout.focus_session("s2");
+            }
+            root.remote_client.sync_focused_layout_to_sidebar(cx);
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // 3. Reconnect: disconnect win-pc -> rows leave shortcuts (only local row 1 stays), then
+    //    reconnect -> win-pc returns with pane 2 still focused for both click and shortcut.
+    clients.update(&mut visual, |c, cx| {
+        c.invalidate_capabilities("win-pc");
+        c.connections
+            .insert("win-pc".into(), Connection::Reconnecting);
+        cx.notify();
+    });
+    refresh_and_render(&mut visual);
+    assert!(
+        bounds_of(&mut visual, "ALL_HOSTS_UNAVAILABLE:win-pc:Reconnecting").is_some(),
+        "disconnected host must move to unavailable section"
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            let ids: Vec<&str> = root
+                .sidebar
+                .read(cx)
+                .test_numbered_shortcut_rows()
+                .iter()
+                .map(|r| r.node_id.as_str())
+                .collect();
+            assert_eq!(ids, vec![format!("local:{loc_run}")]);
+        })
+        .unwrap();
+
+    clients.update(&mut visual, |c, cx| {
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), ov_idle);
+        *c.overview_revisions.entry("win-pc".into()).or_default() += 1;
+        cx.notify();
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let split_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:rtab-split")
+        .expect("split row restored after reconnect");
+    visual.simulate_click(split_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let after_reconnect_click = current_dest(&mut visual);
+    assert_eq!(
+        after_reconnect_click,
+        (
+            "remote:win-pc".into(),
+            "tab:rtab-split".into(),
+            Some("s2".into())
+        ),
+        "click after reconnect must preserve pane 2 focus"
+    );
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab2);
+    refresh_and_render(&mut visual);
+    assert_eq!(
+        current_dest(&mut visual),
+        after_reconnect_click,
+        "shortcut after reconnect must match click and preserve pane 2 focus"
+    );
+
+    // 4. Baseline case 2: archiving a stopped remote chat and mission with a status filter active.
+    let mut ov_archive = empty_overview();
+    ov_archive.sessions.insert(
+        "s-arch".into(),
+        make_remote_session(
+            "Stopped Archiving",
+            SessionKind::Chat,
+            Status::Stopped,
+            None,
+        ),
+    );
+    ov_archive.sessions.insert(
+        "s-run".into(),
+        make_remote_session("Running After", SessionKind::Chat, Status::Idle, None),
+    );
+    ov_archive.sessions.insert(
+        "ms-arch".into(),
+        make_remote_session("Mission Slot", SessionKind::Chat, Status::Stopped, None),
+    );
+    ov_archive.tabs = vec![
+        make_remote_tab("rtab-arch", "Stopped Archiving", "s-arch", None, false),
+        make_remote_tab("rtab-run", "Running After", "s-run", None, false),
+    ];
+    let mut m_arch =
+        make_remote_mission("rm-arch", "Stopped Mission", "ms-arch", None, None, false);
+    m_arch.state = MissionState::Stopped;
+    ov_archive.missions = vec![m_arch];
+    ov_archive.sidebar = Some(vec![
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "rtab-arch".into(),
+            parent: None,
+            position: 0,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "rtab-run".into(),
+            parent: None,
+            position: 1,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Mission,
+            id: "rm-arch".into(),
+            parent: None,
+            position: 2,
+            pinned_position: None,
+        },
+    ]);
+    fake.set_per_computer_overview("win-pc", ov_archive.clone());
+    clients.update(&mut visual, |c, cx| {
+        c.overviews.insert("win-pc".into(), ov_archive);
+        *c.overview_revisions.entry("win-pc".into()).or_default() += 1;
+        cx.notify();
+    });
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::AllHosts)
+                    .unwrap()
+                    .statuses = StatusFlags {
+                    running: true,
+                    attention: false,
+                    stopped: false,
+                };
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, _, cx| {
+            let rs = root.remote_client.sidebar().unwrap();
+            rs.update(cx, |sidebar, cx| {
+                sidebar.begin_archiving(&["s-arch".into()], &["rm-arch".into()], cx);
+            });
+            root.sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_test_shortcut_pills_shown(cx);
+            });
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // Local running row is #1; remote archiving chat is #2, running chat is #3, archiving mission is #4.
+    let expected_order = vec![
+        format!("local:{loc_run}"),
+        "remote:win-pc:rtab-arch".into(),
+        "remote:win-pc:rtab-run".into(),
+        "remote:win-pc:rm-arch".into(),
+    ];
+    window
+        .read_with(&visual, |root, cx| {
+            let s = root.sidebar.read(cx);
+            let actual: Vec<String> = s
+                .test_numbered_shortcut_rows()
+                .iter()
+                .map(|r| r.node_id.clone())
+                .collect();
+            assert_eq!(actual, expected_order);
+            for (idx, key) in expected_order.iter().enumerate() {
+                assert_eq!(
+                    s.test_tab_index_by_node().get(key).copied(),
+                    Some((idx + 1) as u8)
+                );
+            }
+        })
+        .unwrap();
+    for pill in [
+        "SIDEBAR_SHORTCUT_1",
+        "SIDEBAR_SHORTCUT_2",
+        "SIDEBAR_SHORTCUT_3",
+        "SIDEBAR_SHORTCUT_4",
+    ] {
+        assert!(
+            visual.debug_bounds(pill).is_some(),
+            "shortcut pill {pill} must paint for archiving + running rows"
+        );
+    }
+
+    // Compare click vs shortcut for each remote row (#2 archiving chat, #3 running chat, #4 archiving mission).
+    for (selector, shortcut_num, expected_item) in [
+        (
+            "ALL_HOSTS_TITLE:remote:win-pc:rtab-arch",
+            2u8,
+            "tab:rtab-arch",
+        ),
+        (
+            "ALL_HOSTS_TITLE:remote:win-pc:rtab-run",
+            3u8,
+            "tab:rtab-run",
+        ),
+        (
+            "ALL_HOSTS_TITLE:remote:win-pc:rm-arch",
+            4u8,
+            "mission:rm-arch",
+        ),
+    ] {
+        let bounds = bounds_of(&mut visual, selector).expect("row visible");
+        visual.simulate_click(bounds.center(), Default::default());
+        refresh_and_render(&mut visual);
+        let clicked = current_dest(&mut visual);
+        assert_eq!(clicked.0, "remote:win-pc");
+        assert_eq!(clicked.1, expected_item);
+
+        // Move away to another item on the same host (keeping active_remote on win-pc) and invoke shortcut.
+        let other = if expected_item == "tab:rtab-run" {
+            RemoteItem::Tab("rtab-arch".into())
+        } else {
+            RemoteItem::Tab("rtab-run".into())
+        };
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.select_remote_item(other, cx);
+                root.root_focus.focus(window, cx);
+            })
+            .unwrap();
+        refresh_and_render(&mut visual);
+        match shortcut_num {
+            2 => visual.dispatch_action(crate::SelectTab2),
+            3 => visual.dispatch_action(crate::SelectTab3),
+            4 => visual.dispatch_action(crate::SelectTab4),
+            _ => unreachable!(),
+        }
+        refresh_and_render(&mut visual);
+        assert_eq!(
+            current_dest(&mut visual),
+            clicked,
+            "shortcut destination must match click destination for {selector}"
+        );
+    }
+
+    // Mirror status filter: Stopped only -> archiving rows count as running, so BOTH rendered rows
+    // and shortcuts omit them (no ghost shortcuts).
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::AllHosts)
+                    .unwrap()
+                    .statuses = StatusFlags {
+                    running: false,
+                    attention: false,
+                    stopped: true,
+                };
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    assert!(bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:rtab-arch").is_none());
+    assert!(bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:rm-arch").is_none());
+    window
+        .read_with(&visual, |root, cx| {
+            let s = root.sidebar.read(cx);
+            assert!(
+                !s.test_tab_index_by_node()
+                    .contains_key("remote:win-pc:rtab-arch"),
+                "archiving chat hidden by Stopped-only filter must not keep a shortcut"
+            );
+            assert!(
+                !s.test_tab_index_by_node()
+                    .contains_key("remote:win-pc:rm-arch"),
+                "archiving mission hidden by Stopped-only filter must not keep a shortcut"
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn all_hosts_identical_ids_pins_links_collapse_and_unavailable_parity() {
+    use runner_core::companion::{SidebarNode, SidebarNodeKind};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let host_a = make_computer(
+        "host-a",
+        "Host Alpha",
+        "macos",
+        true,
+        true,
+        Some("192.168.1.30:4800"),
+        None,
+    );
+    let host_b = make_computer(
+        "host-b",
+        "Host Beta",
+        "linux",
+        true,
+        true,
+        Some("192.168.1.31:4800"),
+        None,
+    );
+    let offline_c = make_computer(
+        "host-off",
+        "Host Offline",
+        "windows",
+        true,
+        false,
+        None,
+        None,
+    );
+    let pair_again_d = make_computer(
+        "host-revoked",
+        "Host Revoked",
+        "macos",
+        true,
+        false,
+        None,
+        None,
+    );
+    fake.set_computers(vec![self_comp, host_a, host_b, offline_c, pair_again_d]);
+    fake.set_computer_offline("host-off");
+    fake.set_computer_offline("host-revoked");
+
+    // Seed identical IDs ("shared-tab", "shared-sess", "shared-mission") on Local, host-a, and host-b!
+    let local_layout = PaneLayout::single(Some("shared-sess"), &["shared-sess".into()]);
+    let local_tab_node = runner_core::protocol::node::NodeRow {
+        id: "shared-tab".into(),
+        parent_id: None,
+        position: 0,
+        node_type: runner_core::protocol::node::NodeType::Tab,
+        name: None,
+        ref_id: None,
+        layout: Some(local_layout.serialize().unwrap()),
+        pinned_position: Some(0),
+        last_completed_at: None,
+        last_viewed_at: None,
+        created_at: "2026-12-20T01:00:00Z".into(),
+    };
+    let local_mission_node = runner_core::protocol::node::NodeRow {
+        id: "shared-mission".into(),
+        parent_id: None,
+        position: 1,
+        node_type: runner_core::protocol::node::NodeType::Mission,
+        name: None,
+        ref_id: Some("shared-mission".into()),
+        layout: None,
+        pinned_position: None,
+        last_completed_at: None,
+        last_viewed_at: None,
+        created_at: "2026-12-20T01:01:00Z".into(),
+    };
+    let local_extra_layout = PaneLayout::single(Some("local-extra"), &["local-extra".into()]);
+    let local_extra_node = runner_core::protocol::node::NodeRow {
+        id: "local-extra-tab".into(),
+        parent_id: None,
+        position: 2,
+        node_type: runner_core::protocol::node::NodeType::Tab,
+        name: None,
+        ref_id: None,
+        layout: Some(local_extra_layout.serialize().unwrap()),
+        pinned_position: None,
+        last_completed_at: None,
+        last_viewed_at: None,
+        created_at: "2026-12-20T01:02:00Z".into(),
+    };
+    let ts = chrono::Utc::now();
+    store.update(&mut cx, |store, cx| {
+        store.nodes = vec![local_tab_node, local_mission_node, local_extra_node];
+        store.sessions = vec![
+            runner_core::protocol::session::DirectSessionEntry {
+                claude_account: None,
+                session_id: "shared-sess".into(),
+                project_id: None,
+                role_id: None,
+                handle: None,
+                agent_runtime: "codex".into(),
+                agent_command: "codex".into(),
+                agent_model: None,
+                agent_effort: None,
+                display_name: "codex".into(),
+                status: SessionStatus::Running,
+                title: Some("Local Shared Chat".into()),
+                live_title: None,
+                cwd: Some("/tmp/local".into()),
+                started_at: Some(ts),
+                stopped_at: None,
+                resumable: true,
+                native_fork: false,
+                forkable: false,
+                agent_session_key: None,
+                pinned: true,
+                archived_at: None,
+                execution_target: Default::default(),
+            },
+            runner_core::protocol::session::DirectSessionEntry {
+                claude_account: None,
+                session_id: "local-extra".into(),
+                project_id: None,
+                role_id: None,
+                handle: None,
+                agent_runtime: "codex".into(),
+                agent_command: "codex".into(),
+                agent_model: None,
+                agent_effort: None,
+                display_name: "codex".into(),
+                status: SessionStatus::Running,
+                title: Some("Local Unpinned".into()),
+                live_title: None,
+                cwd: Some("/tmp/local".into()),
+                started_at: Some(ts),
+                stopped_at: None,
+                resumable: true,
+                native_fork: false,
+                forkable: false,
+                agent_session_key: None,
+                pinned: false,
+                archived_at: None,
+                execution_target: Default::default(),
+            },
+        ];
+        store.session_statuses.insert(
+            "shared-sess".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                ..Default::default()
+            },
+        );
+        store.session_statuses.insert(
+            "local-extra".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                ..Default::default()
+            },
+        );
+        store.missions = vec![runner_core::protocol::mission::MissionSummary {
+            session_statuses: vec![(
+                "local-slot".into(),
+                AgentStatus {
+                    lifecycle: Lifecycle::Running,
+                    ..Default::default()
+                },
+            )],
+            mission: runner_core::protocol::model::Mission {
+                id: "shared-mission".into(),
+                crew_id: None,
+                project_id: None,
+                title: "Local Linked Mission".into(),
+                status: runner_core::protocol::model::MissionStatus::Running,
+                goal_override: None,
+                cwd: Some("/tmp/local".into()),
+                started_at: ts,
+                stopped_at: None,
+                pinned_at: None,
+                archived_at: None,
+                linked_chat: Some(runner_core::protocol::LinkedChat {
+                    session_id: "shared-sess".into(),
+                    title: "Local Shared Chat".into(),
+                    archived: false,
+                    reports: true,
+                }),
+            },
+            crew_name: None,
+            pending_ask_count: 0,
+            any_session_live: true,
+            all_sessions_live: true,
+            activity: None,
+            phase: Some(runner_core::protocol::MissionPhase::Working),
+        }];
+        store
+            .settings
+            .sidebar
+            .view_mut(PresetKind::AllHosts)
+            .unwrap()
+            .pinned_section = true;
+        cx.notify();
+    });
+
+    let make_host_ov = |label: &str, pinned_tab: bool, with_sidebar: bool| {
+        let mut ov = empty_overview();
+        ov.sessions.insert(
+            "shared-sess".into(),
+            make_remote_session(
+                &format!("{label} Chat"),
+                SessionKind::Chat,
+                Status::Idle,
+                None,
+            ),
+        );
+        ov.sessions.insert(
+            "m-slot".into(),
+            make_remote_session("Slot", SessionKind::Chat, Status::Working, None),
+        );
+        ov.tabs = vec![make_remote_tab(
+            "shared-tab",
+            &format!("{label} Chat"),
+            "shared-sess",
+            None,
+            pinned_tab,
+        )];
+        ov.missions = vec![make_remote_mission(
+            "shared-mission",
+            &format!("{label} Linked Mission"),
+            "m-slot",
+            None,
+            Some("shared-sess"),
+            false,
+        )];
+        if with_sidebar {
+            ov.sidebar = Some(vec![
+                SidebarNode {
+                    kind: SidebarNodeKind::Tab,
+                    id: "shared-tab".into(),
+                    parent: None,
+                    position: 0,
+                    pinned_position: pinned_tab.then_some(0),
+                },
+                SidebarNode {
+                    kind: SidebarNodeKind::Mission,
+                    id: "shared-mission".into(),
+                    parent: None,
+                    position: 1,
+                    pinned_position: None,
+                },
+            ]);
+        } else {
+            // Older peer without explicit overview.sidebar tree.
+            ov.sidebar = None;
+        }
+        ov
+    };
+
+    let ov_a = make_host_ov("Alpha", true, true);
+    let ov_b = make_host_ov("Beta", false, false);
+    fake.set_per_computer_overview("host-a", ov_a.clone());
+    fake.set_per_computer_overview("host-b", ov_b.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("host-a".into(), Connection::Connected);
+        c.overviews.insert("host-a".into(), ov_a);
+        c.connections.insert("host-b".into(), Connection::Connected);
+        c.overviews.insert("host-b".into(), ov_b);
+        c.connections.insert("host-off".into(), Connection::Offline);
+        c.connections
+            .insert("host-revoked".into(), Connection::Revoked);
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-ids");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(
+        &mut visual,
+        &clients,
+        &["self", "host-a", "host-b", "host-off", "host-revoked"],
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.tabs = TabSet::from_rows(&store.read(cx).nodes);
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // Expected order:
+    // PINNED: local:shared-tab (1), local:shared-mission (2), remote:host-a:shared-tab (3), remote:host-a:shared-mission (4)
+    // Local: local:local-extra-tab (5)
+    // Host Alpha: 0 unpinned items
+    // Host Beta (older peer, sidebar=None): remote:host-b:shared-tab (6), remote:host-b:shared-mission (7)
+    // Unavailable: host-off, host-revoked (0 shortcut numbers)
+    let expected_keys = vec![
+        "local:shared-tab",
+        "local:shared-mission",
+        "remote:host-a:shared-tab",
+        "remote:host-a:shared-mission",
+        "local:local-extra-tab",
+        "remote:host-b:shared-tab",
+        "remote:host-b:shared-mission",
+    ];
+    assert!(bounds_of(&mut visual, "ALL_HOSTS_UNAVAILABLE:host-off:Offline").is_some());
+    assert!(bounds_of(&mut visual, "ALL_HOSTS_UNAVAILABLE:host-revoked:PairAgain").is_some());
+    window
+        .read_with(&visual, |root, cx| {
+            let rows = root.sidebar.read(cx).test_numbered_shortcut_rows();
+            let keys: Vec<&str> = rows.iter().map(|r| r.node_id.as_str()).collect();
+            assert_eq!(keys, expected_keys);
+            assert_eq!(
+                rows[0].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::Tab {
+                    tab_id: "shared-tab".into(),
+                    session_id: "shared-sess".into(),
+                }
+            );
+            assert_eq!(
+                rows[2].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::RemoteTab {
+                    computer_id: "host-a".into(),
+                    tab_id: "shared-tab".into(),
+                    session_id: "shared-sess".into(),
+                }
+            );
+            assert_eq!(
+                rows[5].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::RemoteTab {
+                    computer_id: "host-b".into(),
+                    tab_id: "shared-tab".into(),
+                    session_id: "shared-sess".into(),
+                }
+            );
+        })
+        .unwrap();
+
+    // Activate host-a (tab #3) and host-b (mission #7) via click vs shortcut and verify exact host+item!
+    let host_a_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-a:shared-tab").unwrap();
+    visual.simulate_click(host_a_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-a"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "shared-tab"
+            ));
+        })
+        .unwrap();
+
+    // Switch to local tab via shortcut 1, then back to host-a via shortcut 3, then host-b mission via shortcut 7.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab1);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.tabs.active_tab_id(), Some("shared-tab"));
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab3);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-a"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "shared-tab"
+            ));
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab7);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-b"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Mission(id)) if id == "shared-mission"
+            ));
+        })
+        .unwrap();
+
+    // Collapse ONLY local's "shared-tab" link group -> local:shared-mission hides while
+    // remote:host-a:shared-mission stays visible and numbered!
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar_collapsed_link_groups
+                    .insert("shared-tab".into());
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            let keys: Vec<&str> = root
+                .sidebar
+                .read(cx)
+                .test_numbered_shortcut_rows()
+                .iter()
+                .map(|r| r.node_id.as_str())
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    "local:shared-tab",
+                    "remote:host-a:shared-tab",
+                    "remote:host-a:shared-mission",
+                    "local:local-extra-tab",
+                    "remote:host-b:shared-tab",
+                    "remote:host-b:shared-mission",
+                ],
+                "local link collapse must not collapse remote host with identical tab ID"
+            );
+        })
+        .unwrap();
+
+    // Verify live titles and project paths stay strictly host-scoped even when session IDs collide.
+    let mut local_live = std::collections::HashMap::new();
+    local_live.insert("shared-sess".into(), "Local Live Title".into());
+    let mut remote_live = std::collections::HashMap::new();
+    remote_live.insert("shared-sess".into(), "Alpha Live Title".into());
+    let mut remote_paths = std::collections::HashMap::new();
+    remote_paths.insert("proj-shared".into(), Some("/Users/alpha/proj".into()));
+    let snapshot = crate::surfaces::sidebar::all_hosts::AllHostsWindowSnapshot {
+        active_remote: Some(
+            crate::surfaces::sidebar::all_hosts::ActiveRemoteHostSnapshot {
+                computer_id: "host-a".into(),
+                archiving_sessions: Default::default(),
+                archiving_missions: Default::default(),
+                layouts: Default::default(),
+                project_paths: remote_paths,
+                live_titles: remote_live,
+            },
+        ),
+        local_live_titles: local_live,
+    };
+    assert_eq!(
+        snapshot
+            .live_title_for_host(&AllHostsKey::Local, "shared-sess")
+            .as_deref(),
+        Some("Local Live Title")
+    );
+    assert_eq!(
+        snapshot
+            .live_title_for_host(&AllHostsKey::Remote("host-a".into()), "shared-sess")
+            .as_deref(),
+        Some("Alpha Live Title")
+    );
+    assert_eq!(
+        snapshot.live_title_for_host(&AllHostsKey::Remote("host-b".into()), "shared-sess"),
+        None,
+        "live titles from local or active remote host must never leak onto another remote host with identical session ID"
+    );
+
+    // Collapse PINNED section -> all pinned items skipped; local:local-extra-tab becomes #1.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar_collapsed_active_groups
+                    .insert("pinned".into());
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            let keys: Vec<&str> = root
+                .sidebar
+                .read(cx)
+                .test_numbered_shortcut_rows()
+                .iter()
+                .map(|r| r.node_id.as_str())
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    "local:local-extra-tab",
+                    "remote:host-b:shared-tab",
+                    "remote:host-b:shared-mission",
+                ]
+            );
+        })
+        .unwrap();
+
+    // Host isolation under archive + status filter: a local mission archiving with bare ID
+    // `shared-stopped-m` must NOT mark a stopped, unlinked, unpinned peer mission with the same
+    // bare ID as Working or archiving under either Running-only or Stopped-only filters.
+    let ts = chrono::Utc::now();
+    store.update(&mut visual, |store, cx| {
+        store.nodes.push(runner_core::protocol::node::NodeRow {
+            id: "local-stopped-m-node".into(),
+            parent_id: None,
+            node_type: runner_core::protocol::node::NodeType::Mission,
+            name: None,
+            ref_id: Some("shared-stopped-m".into()),
+            layout: None,
+            position: 5,
+            pinned_position: None,
+            last_completed_at: None,
+            last_viewed_at: None,
+            created_at: "2026-12-20T01:05:00Z".into(),
+        });
+        store
+            .missions
+            .push(runner_core::protocol::mission::MissionSummary {
+                session_statuses: vec![(
+                    "local-stopped-slot".into(),
+                    AgentStatus {
+                        lifecycle: Lifecycle::Stopped,
+                        ..Default::default()
+                    },
+                )],
+                mission: runner_core::protocol::model::Mission {
+                    id: "shared-stopped-m".into(),
+                    crew_id: None,
+                    project_id: None,
+                    title: "Local Stopped Archiving Mission".into(),
+                    status: runner_core::protocol::model::MissionStatus::Completed,
+                    goal_override: None,
+                    cwd: Some("/tmp/local".into()),
+                    started_at: ts,
+                    stopped_at: Some(ts),
+                    pinned_at: None,
+                    archived_at: None,
+                    linked_chat: None,
+                },
+                crew_name: None,
+                pending_ask_count: 0,
+                any_session_live: false,
+                all_sessions_live: false,
+                activity: None,
+                phase: Some(runner_core::protocol::MissionPhase::Ended),
+            });
+        cx.notify();
+    });
+    let mut ov_b_with_stopped = make_host_ov("Beta", false, false);
+    ov_b_with_stopped.sessions.insert(
+        "b-stopped-slot".into(),
+        make_remote_session("Stopped Slot", SessionKind::Chat, Status::Stopped, None),
+    );
+    let mut peer_stopped_m = make_remote_mission(
+        "shared-stopped-m",
+        "Beta Stopped Unlinked Mission",
+        "b-stopped-slot",
+        None,
+        None,
+        false,
+    );
+    peer_stopped_m.state = MissionState::Stopped;
+    peer_stopped_m.phase = Some(runner_core::companion::MissionPhase::Ended);
+    ov_b_with_stopped.missions.insert(0, peer_stopped_m);
+    fake.set_per_computer_overview("host-b", ov_b_with_stopped.clone());
+    clients.update(&mut visual, |c, cx| {
+        c.overviews.insert("host-b".into(), ov_b_with_stopped);
+        cx.notify();
+    });
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.set_sidebar_mission_archiving("shared-stopped-m".into(), true, cx);
+        })
+        .unwrap();
+
+    // Under Running-only: local:local-stopped-m-node stays (archiving), while remote:host-b:shared-stopped-m
+    // stays out and does NOT displace remote:host-b:shared-tab (#3).
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::AllHosts)
+                    .unwrap()
+                    .statuses = StatusFlags {
+                    running: true,
+                    attention: false,
+                    stopped: false,
+                };
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            let keys: Vec<&str> = root
+                .sidebar
+                .read(cx)
+                .test_numbered_shortcut_rows()
+                .iter()
+                .map(|r| r.node_id.as_str())
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    "local:local-extra-tab",
+                    "local:local-stopped-m-node",
+                    "remote:host-b:shared-tab",
+                    "remote:host-b:shared-mission",
+                ],
+                "local archiving mission ID must not pull stopped same-ID peer mission into Running-only"
+            );
+        })
+        .unwrap();
+    assert!(
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-b:shared-stopped-m").is_none(),
+        "stopped peer mission with colliding local archiving ID must remain hidden under Running-only"
+    );
+    let beta_tab_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-b:shared-tab").unwrap();
+    visual.simulate_click(beta_tab_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-b"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "shared-tab"
+            ));
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_remote_item(RemoteItem::Mission("shared-mission".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab3);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-b"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "shared-tab"
+            ));
+        })
+        .unwrap();
+
+    // Under Stopped-only: remote:host-b:shared-stopped-m stays visible with non-archiving Ended
+    // indicator, and click vs shortcut #2 (after local:local-stopped-m-node which stays archiving)
+    // both activate host-b's shared-stopped-m.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::AllHosts)
+                    .unwrap()
+                    .statuses = StatusFlags {
+                    running: false,
+                    attention: false,
+                    stopped: true,
+                };
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            let keys: Vec<&str> = root
+                .sidebar
+                .read(cx)
+                .test_numbered_shortcut_rows()
+                .iter()
+                .map(|r| r.node_id.as_str())
+                .collect();
+            assert_eq!(
+                keys,
+                vec!["remote:host-b:shared-stopped-m"],
+                "stopped peer mission must stay present as #1 under Stopped-only while local same-ID mission archives"
+            );
+        })
+        .unwrap();
+    assert!(
+        bounds_of(
+            &mut visual,
+            "MISSION_STATE remote:host-b:shared-stopped-m Ended"
+        )
+        .is_some(),
+        "peer mission trailing indicator must stay Ended rather than borrowing local archiving spinner"
+    );
+    let peer_stopped_bounds = bounds_of(
+        &mut visual,
+        "ALL_HOSTS_TITLE:remote:host-b:shared-stopped-m",
+    )
+    .unwrap();
+    visual.simulate_click(peer_stopped_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-b"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Mission(id)) if id == "shared-stopped-m"
+            ));
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_remote_item(RemoteItem::Tab("shared-tab".into()), cx);
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab1);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-b"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Mission(id)) if id == "shared-stopped-m"
+            ));
+        })
+        .unwrap();
+}
+
+#[test]
+fn all_hosts_single_projection_per_paint_no_stale_hints_hidden_and_view_switch_before_paint() {
+    use crate::surfaces::sidebar::projection_metrics::measure;
+    use runner_core::companion::{SidebarNode, SidebarNodeKind, SplitDirection};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let win_pc = make_computer(
+        "win-pc",
+        "Win PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.25:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, win_pc]);
+
+    let (loc_run, loc_idle, _, loc_pin, _) = seed_local_workspace(&store, &mut cx);
+    let mut ov = empty_overview();
+    ov.sessions.insert(
+        "rs1".into(),
+        make_remote_session("Remote Pane 1", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "rs2".into(),
+        make_remote_session("Remote Pane 2", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.tabs = vec![Tab {
+        id: "rtab-split".into(),
+        name: "Remote Split".into(),
+        project: None,
+        pinned: false,
+        panes: Pane::Split {
+            split: SplitDirection::Row,
+            sizes: [0.5, 0.5],
+            a: Box::new(Pane::Leaf {
+                session: Some("rs1".into()),
+            }),
+            b: Box::new(Pane::Leaf {
+                session: Some("rs2".into()),
+            }),
+        },
+        shells: Vec::new(),
+        has_local_files: false,
+    }];
+    ov.sidebar = Some(vec![SidebarNode {
+        kind: SidebarNodeKind::Tab,
+        id: "rtab-split".into(),
+        parent: None,
+        position: 0,
+        pinned_position: None,
+    }]);
+    fake.set_per_computer_overview("win-pc", ov.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), ov);
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-single-paint");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "win-pc"]);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_all_hosts(window, cx);
+            root.open_remote_tab_from_all_hosts(
+                "win-pc",
+                "rtab-split".into(),
+                "rs2".into(),
+                window,
+                cx,
+            );
+            root.sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_test_shortcut_pills_shown(cx);
+            });
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // 1. One expanded All Hosts paint builds the projection and index exactly once (no duplicate pre-render walk).
+    let (_, paint_metrics) = measure(|| {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    });
+    assert_eq!(
+        paint_metrics.all_hosts_projection_builds, 1,
+        "expanded All Hosts paint must build exactly one projection: {paint_metrics:?}"
+    );
+    assert_eq!(
+        paint_metrics.index_builds, 1,
+        "expanded All Hosts paint must build SidebarProjectionIndex once: {paint_metrics:?}"
+    );
+    assert!(paint_metrics.rendered_rows > 0);
+    assert!(paint_metrics.shortcut_rows_walked <= 9);
+
+    // 2. Direct Sidebar repaint after host collapse updates shortcut pills immediately with no stale hints.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar_collapsed_hosts
+                    .insert(LOCAL_HOST_COLLAPSE_KEY.into());
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    let (_, collapse_paint) = measure(|| {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    });
+    assert_eq!(collapse_paint.all_hosts_projection_builds, 1);
+    assert_eq!(collapse_paint.index_builds, 1);
+    window
+        .read_with(&visual, |root, cx| {
+            let s = root.sidebar.read(cx);
+            assert_eq!(
+                s.test_tab_index_by_node().get("remote:win-pc:rtab-split"),
+                Some(&1),
+                "collapsing local host must renumber remote split to #1 during Sidebar paint without stale hints"
+            );
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("SIDEBAR_SHORTCUT_1").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_SHORTCUT_2").is_none());
+
+    // 3. Reentrant-safe update + shortcuts while sidebar is collapsed/hidden and after view change before repaint.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.set_sidebar_collapsed(true, false, cx);
+            // Calling sync_sidebar_shortcut_rows while NativeRoot is mutably borrowed and viewing
+            // an active remote split must not reentrantly read NativeRoot and must preserve rs2 focus.
+            root.sync_sidebar_shortcut_rows(cx);
+            let rows = root.sidebar.read(cx).test_numbered_shortcut_rows();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].target,
+                crate::surfaces::sidebar::SidebarActivationTarget::RemoteTab {
+                    computer_id: "win-pc".into(),
+                    tab_id: "rtab-split".into(),
+                    session_id: "rs2".into(),
+                }
+            );
+
+            // Expand local host in settings while sidebar stays hidden, WITHOUT repainting.
+            root.update_app_settings(cx, false, |settings| {
+                settings
+                    .sidebar_collapsed_hosts
+                    .remove(LOCAL_HOST_COLLAPSE_KEY);
+                true
+            });
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
+    // Dispatch SelectTab1 BEFORE any repaint -> must rebuild on current inputs and activate local running tab.
+    visual.dispatch_action(crate::SelectTab1);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.remote_client.is_local(),
+                "hidden All Hosts shortcut after collapse change before repaint must activate local host"
+            );
+            assert_eq!(root.tabs.active_tab_id(), Some(loc_run.as_str()));
+        })
+        .unwrap();
+
+    // Switch view All Hosts -> Projects while hidden and immediately dispatch SelectTab1 BEFORE repaint:
+    // Projects puts pinned tab `loc_pin` first (unlike All Hosts with pinned_section=false).
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), window, cx);
+            root.set_sidebar_collapsed(true, false, cx);
+            root.root_focus.focus(window, cx);
+            let _ = &loc_idle;
+        })
+        .unwrap();
+    visual.dispatch_action(crate::SelectTab1);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(
+                root.tabs.active_tab_id(),
+                Some(loc_pin.as_str()),
+                "view switch before paint while hidden must activate Projects #1 (pinned tab)"
+            );
+        })
+        .unwrap();
+}
+
+/// Regression for QA R1 finding on All Hosts remote mission Feed:
+/// Opening a remote (or local) mission from All Hosts must transfer focus from the unmounted
+/// chat pane onto the mounted `MissionWorkspace` (`focus_active_mission_terminal` / `root_focus`)
+/// so subsequent numbered shortcuts (`SelectTab1`..`SelectTab9`) leave the mission Feed without
+/// requiring an intermediate mouse click.
+#[test]
+fn all_hosts_remote_and_local_mission_activation_preserves_window_shortcut_focus() {
+    use runner_core::companion::{SidebarNode, SidebarNodeKind};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    fake.set_features(&[
+        "catalog",
+        "post",
+        "startChat",
+        "startShell",
+        "stop",
+        "resume",
+        "archive",
+        "layout",
+        "pin",
+        "move",
+        "stopMission",
+        "resumeMission",
+    ]);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let host_a = make_computer(
+        "win-pc",
+        "Win PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.45:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, host_a]);
+
+    let (loc_run, _, _, _, _) = seed_local_workspace(&store, &mut cx);
+    let loc_mission = "loc-m-linked".to_owned();
+
+    let mut ov = empty_overview();
+    ov.sessions.insert(
+        "chat-b-sess".into(),
+        make_remote_session("Chat B", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "chat-a-sess".into(),
+        make_remote_session("Chat A", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "rm-slot".into(),
+        make_remote_session("Remote Slot", SessionKind::Chat, Status::Working, None),
+    );
+    ov.tabs = vec![
+        make_remote_tab("chat-b", "Chat B", "chat-b-sess", None, false),
+        make_remote_tab("chat-a", "Chat A", "chat-a-sess", None, false),
+    ];
+    ov.missions = vec![make_remote_mission(
+        "rm-feed",
+        "Remote Mission",
+        "rm-slot",
+        None,
+        None,
+        false,
+    )];
+    ov.sidebar = Some(vec![
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "chat-b".into(),
+            parent: None,
+            position: 0,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "chat-a".into(),
+            parent: None,
+            position: 1,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Mission,
+            id: "rm-feed".into(),
+            parent: None,
+            position: 2,
+            pinned_position: None,
+        },
+    ]);
+    fake.set_per_computer_overview("win-pc", ov.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), ov);
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-mission-focus");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "win-pc"]);
+
+    // Collapse This Mac so Host rows are #1 Chat B, #2 Chat A, #3 Remote Mission.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar_collapsed_hosts
+                    .insert(LOCAL_HOST_COLLAPSE_KEY.into());
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // 1. Click Chat B -> Chat B is active and focused inside the window dispatch tree.
+    let chat_b_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:chat-b").expect("Chat B row visible");
+    visual.simulate_click(chat_b_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("win-pc"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "chat-b"
+            ));
+        })
+        .unwrap();
+
+    // 2. Without any manual root_focus.focus() or mouse click, dispatch SelectTab3 -> opens
+    // Remote Mission Feed. While on rm-feed with the Feed composer focused, pressing SelectTab3
+    // again (same host + same mission) must preserve composer focus rather than stealing it back
+    // to neutral workspace focus; then SelectTab1 immediately leaves Feed for Chat B!
+    visual.dispatch_action(crate::SelectTab3);
+    refresh_and_render(&mut visual);
+    let composer_focus = window
+        .update(&mut visual, |root, window, cx| {
+            assert!(
+                matches!(
+                    root.remote_client.active_item(),
+                    Some(RemoteItem::Mission(id)) if id == "rm-feed"
+                ),
+                "SelectTab3 from Chat B must open Remote Mission Feed"
+            );
+            assert!(
+                root.root_focus.contains_focused(window, cx),
+                "opening remote mission from All Hosts must keep window focus inside NativeRoot's mounted dispatch tree"
+            );
+            let workspace = root
+                .remote_client
+                .remote_mission_workspace()
+                .expect("remote mission workspace");
+            let composer_focus = workspace.read(cx).test_composer_focus_handle(cx);
+            composer_focus.focus(window, cx);
+            composer_focus
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            assert!(
+                composer_focus.is_focused(window),
+                "precondition: Feed composer holds focus before repeating SelectTab3"
+            );
+            assert!(
+                root.root_focus.contains_focused(window, cx),
+                "precondition: mounted Feed composer must live inside NativeRoot's dispatch tree"
+            );
+        })
+        .unwrap();
+    visual.dispatch_action(crate::SelectTab3);
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, _| {
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Mission(id)) if id == "rm-feed"
+            ));
+            assert!(
+                composer_focus.is_focused(window),
+                "re-selecting the already-active remote mission on the same host must preserve Feed composer focus"
+            );
+        })
+        .unwrap();
+
+    visual.dispatch_action(crate::SelectTab1);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                matches!(
+                    root.remote_client.active_item(),
+                    Some(RemoteItem::Tab(id)) if id == "chat-b"
+                ),
+                "SelectTab1 from Remote Mission Feed (without clicking) must switch back to Chat B"
+            );
+        })
+        .unwrap();
+
+    // 3. Repeat via real row click on Remote Mission -> SelectTab2 (without clicking) -> Chat A.
+    let mission_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:rm-feed")
+        .expect("Remote Mission row visible");
+    visual.simulate_click(mission_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Mission(id)) if id == "rm-feed"
+            ));
+            assert!(root.root_focus.contains_focused(window, cx));
+        })
+        .unwrap();
+    visual.dispatch_action(crate::SelectTab2);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                matches!(
+                    root.remote_client.active_item(),
+                    Some(RemoteItem::Tab(id)) if id == "chat-a"
+                ),
+                "SelectTab2 after clicking Remote Mission must switch to Chat A"
+            );
+        })
+        .unwrap();
+
+    // 4. Expand This Mac, verify returning from a remote chat to an already-open local mission
+    // in All Hosts also preserves window focus for immediate numbered shortcut switching back.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar_collapsed_hosts
+                    .remove(LOCAL_HOST_COLLAPSE_KEY);
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_local_mission_from_all_hosts(loc_mission.clone(), None, window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    // Switch to remote Chat B, verify the intermediate click actually reached remote Chat B,
+    // then return to the SAME local mission (hitting open_mission's already-active local route
+    // branch) and immediately dispatch SelectTab1 without clicking.
+    let chat_b_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:chat-b")
+        .expect("Chat B row visible after expanding local");
+    visual.simulate_click(chat_b_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("win-pc"));
+            assert!(
+                matches!(
+                    root.remote_client.active_item(),
+                    Some(RemoteItem::Tab(id)) if id == "chat-b"
+                ),
+                "intermediate click must land on remote Chat B before testing return to local mission"
+            );
+        })
+        .unwrap();
+    visual.dispatch_action(crate::SelectTab2);
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.route, AppRoute::Mission(loc_mission.clone()));
+            assert!(
+                root.root_focus.contains_focused(window, cx),
+                "returning from remote to an already-open local mission must keep focus inside NativeRoot"
+            );
+        })
+        .unwrap();
+    visual.dispatch_action(crate::SelectTab1);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(
+                root.route,
+                AppRoute::Chat,
+                "SelectTab1 from returned local mission must leave Mission route for Chat"
+            );
+            assert_eq!(
+                root.tabs.active_tab_id(),
+                Some(loc_run.as_str()),
+                "SelectTab1 from returned local mission must switch to local running chat without clicking"
+            );
+        })
+        .unwrap();
+}

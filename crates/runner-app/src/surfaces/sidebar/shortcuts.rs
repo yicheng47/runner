@@ -11,14 +11,35 @@ use crate::*;
 
 impl Sidebar {
     pub(crate) fn refresh_shortcut_rows(&mut self, tabs: &TabSet, cx: &App) {
+        self.refresh_shortcut_rows_with_all_hosts(tabs, None, cx);
+    }
+
+    pub(crate) fn refresh_shortcut_rows_with_all_hosts(
+        &mut self,
+        tabs: &TabSet,
+        all_hosts_inputs: Option<&super::all_hosts::AllHostsWindowSnapshot>,
+        cx: &App,
+    ) {
         let view = self.active_session_view(cx);
         let settings = self.settings(cx);
         let collapsed_links = &settings.sidebar_collapsed_link_groups;
         let collapsed_roles = &settings.sidebar_collapsed_roles;
         let index = self.projection_index(cx);
-        let walk = if view.preset == crate::app_settings::PresetKind::AllHosts {
-            self.all_hosts_shortcut_walk(tabs, &view, cx)
-        } else if view.preset == crate::app_settings::PresetKind::Active {
+        if view.preset == crate::app_settings::PresetKind::AllHosts {
+            let default_inputs = super::all_hosts::AllHostsWindowSnapshot::default();
+            let inputs = all_hosts_inputs.unwrap_or(&default_inputs);
+            let projection = self.build_all_hosts_projection_with_index(
+                tabs,
+                &view,
+                inputs.active_remote.as_ref(),
+                |id| inputs.local_live_title(id),
+                &index,
+                cx,
+            );
+            self.apply_all_hosts_shortcut_rows(&projection, cx);
+            return;
+        }
+        let walk = if view.preset == crate::app_settings::PresetKind::Active {
             let collapsed = &settings.sidebar_collapsed_active_groups;
             let projection =
                 self.resolved_active_projection_for_tabs_with_index(tabs, &view, &index, cx);

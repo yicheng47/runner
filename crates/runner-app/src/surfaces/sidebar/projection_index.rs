@@ -369,17 +369,22 @@ impl Sidebar {
 }
 
 #[cfg(test)]
-pub(super) mod metrics {
+pub(crate) mod metrics {
     use std::cell::Cell;
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(crate) struct ProjectionMetrics {
         pub(crate) rendered_rows: usize,
         pub(crate) shortcut_rows_walked: usize,
+        pub(crate) all_hosts_projection_builds: usize,
+        pub(crate) active_projection_builds: usize,
+        pub(crate) workspace_projection_builds: usize,
         pub(crate) source_nodes_copies: usize,
         pub(crate) source_projects_copies: usize,
         pub(crate) remote_overview_clones: usize,
+        pub(crate) remote_sidebar_nodes_copies: usize,
         pub(crate) linear_helper_scans: usize,
+        pub(crate) tab_status_scans: usize,
         pub(crate) index_builds: usize,
         pub(crate) lookup_visits: usize,
     }
@@ -398,10 +403,15 @@ pub(super) mod metrics {
         static CURRENT: Cell<ProjectionMetrics> = const { Cell::new(ProjectionMetrics {
             rendered_rows: 0,
             shortcut_rows_walked: 0,
+            all_hosts_projection_builds: 0,
+            active_projection_builds: 0,
+            workspace_projection_builds: 0,
             source_nodes_copies: 0,
             source_projects_copies: 0,
             remote_overview_clones: 0,
+            remote_sidebar_nodes_copies: 0,
             linear_helper_scans: 0,
+            tab_status_scans: 0,
             index_builds: 0,
             lookup_visits: 0,
         }) };
@@ -451,6 +461,18 @@ pub(super) mod metrics {
         update(|m| m.shortcut_rows_walked += 1);
     }
 
+    pub(crate) fn record_all_hosts_projection_build() {
+        update(|m| m.all_hosts_projection_builds += 1);
+    }
+
+    pub(crate) fn record_active_projection_build() {
+        update(|m| m.active_projection_builds += 1);
+    }
+
+    pub(crate) fn record_workspace_projection_build() {
+        update(|m| m.workspace_projection_builds += 1);
+    }
+
     pub(crate) fn record_source_nodes_copy() {
         update(|m| m.source_nodes_copies += 1);
     }
@@ -463,8 +485,16 @@ pub(super) mod metrics {
         update(|m| m.remote_overview_clones += 1);
     }
 
+    pub(crate) fn record_remote_sidebar_nodes_copy() {
+        update(|m| m.remote_sidebar_nodes_copies += 1);
+    }
+
     pub(crate) fn record_linear_helper_scan() {
         update(|m| m.linear_helper_scans += 1);
+    }
+
+    pub(crate) fn record_tab_status_scan() {
+        update(|m| m.tab_status_scans += 1);
     }
 
     pub(crate) fn record_index_build() {

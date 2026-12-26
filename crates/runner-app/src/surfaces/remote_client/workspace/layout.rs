@@ -286,6 +286,25 @@ impl RemoteClient {
         self.workspace.as_ref().map(|remote| remote.sidebar.clone())
     }
 
+    pub(crate) fn layouts(&self) -> Option<&HashMap<String, PaneLayout>> {
+        self.workspace.as_ref().map(|remote| &remote.layouts)
+    }
+
+    pub(crate) fn sync_focused_layout_to_sidebar(&self, cx: &mut App) {
+        let Some(remote) = self.workspace.as_ref() else {
+            return;
+        };
+        let Some(Item::Tab(id)) = &remote.active else {
+            return;
+        };
+        let Some(layout) = remote.layouts.get(id).cloned() else {
+            return;
+        };
+        remote.sidebar.update(cx, |sidebar, _| {
+            sidebar.sync_remote_tab_layout_quiet(layout);
+        });
+    }
+
     pub(crate) fn tab_layout(&self, id: &str) -> Option<&PaneLayout> {
         self.workspace.as_ref()?.layouts.get(id)
     }

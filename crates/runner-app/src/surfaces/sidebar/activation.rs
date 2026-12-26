@@ -172,11 +172,57 @@ impl NativeRoot {
         self.sync_window_activation(window, cx);
     }
 
+    pub(crate) fn all_hosts_window_snapshot(
+        &self,
+        cx: &App,
+    ) -> crate::surfaces::sidebar::all_hosts::AllHostsWindowSnapshot {
+        let active_remote = self.remote_client.computer_id().map(|computer_id| {
+            let live_layouts = self
+                .remote_client
+                .layouts()
+                .filter(|layouts| !layouts.is_empty());
+            let (archiving_sessions, archiving_missions, layouts, project_paths) = self
+                .remote_client
+                .sidebar()
+                .map(|remote_sidebar| {
+                    let rs = remote_sidebar.read(cx);
+                    let layouts = live_layouts.unwrap_or(&rs.remote_layouts).clone();
+                    (
+                        rs.archiving_sessions.clone(),
+                        rs.archiving_missions.clone(),
+                        layouts,
+                        rs.remote_project_paths.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        HashSet::new(),
+                        HashSet::new(),
+                        live_layouts.cloned().unwrap_or_default(),
+                        HashMap::new(),
+                    )
+                });
+            crate::surfaces::sidebar::all_hosts::ActiveRemoteHostSnapshot {
+                computer_id: computer_id.to_owned(),
+                archiving_sessions,
+                archiving_missions,
+                layouts,
+                project_paths,
+                live_titles: self.remote_client.attached_titles(),
+            }
+        });
+        crate::surfaces::sidebar::all_hosts::AllHostsWindowSnapshot {
+            active_remote,
+            local_live_titles: self.local_attached_titles(cx),
+        }
+    }
+
     pub(crate) fn sync_sidebar_shortcut_rows(&mut self, cx: &mut Context<Self>) {
         if self.all_hosts_mode {
+            let snapshot = self.all_hosts_window_snapshot(cx);
             let tabs = &self.tabs;
             self.sidebar.update(cx, |sidebar, sidebar_cx| {
-                sidebar.refresh_shortcut_rows(tabs, sidebar_cx)
+                sidebar.refresh_shortcut_rows_with_all_hosts(tabs, Some(&snapshot), sidebar_cx)
             });
             return;
         }
@@ -300,6 +346,7 @@ impl NativeRoot {
             if let Some(layout) = self.front_page_layout_mut() {
                 layout.focus_session(session_id);
             }
+            self.remote_client.sync_focused_layout_to_sidebar(cx);
             self.record_active_remote_tab_viewed(cx);
             self.focus_active_terminal(window, cx);
             return;
@@ -326,6 +373,7 @@ impl NativeRoot {
         if self.remote_client.is_active() {
             if let Some(tab) = self.remote_client.focus_session_layout(session_id) {
                 self.select_remote_item(crate::surfaces::remote_client::RemoteItem::Tab(tab), cx);
+                self.remote_client.sync_focused_layout_to_sidebar(cx);
                 self.remote_client
                     .focus_remote_terminal(session_id, window, cx);
                 return true;

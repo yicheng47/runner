@@ -454,43 +454,145 @@ fn session_status_for_local(session: &SessionDisplay, status: Option<&AgentStatu
     status
 }
 
-type AllHostsActiveRemote = (
-    String,
-    HashSet<String>,
-    HashSet<String>,
-    HashMap<String, PaneLayout>,
-    HashMap<String, Option<String>>,
-);
+#[derive(Clone, Default)]
+pub(crate) struct ActiveRemoteHostSnapshot {
+    pub(crate) computer_id: String,
+    pub(crate) archiving_sessions: HashSet<String>,
+    pub(crate) archiving_missions: HashSet<String>,
+    pub(crate) layouts: HashMap<String, PaneLayout>,
+    pub(crate) project_paths: HashMap<String, Option<String>>,
+    pub(crate) live_titles: HashMap<String, String>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct AllHostsWindowSnapshot {
+    pub(crate) active_remote: Option<ActiveRemoteHostSnapshot>,
+    pub(crate) local_live_titles: HashMap<String, String>,
+}
+
+impl AllHostsWindowSnapshot {
+    pub(crate) fn local_live_title(&self, session_id: &str) -> Option<String> {
+        self.local_live_titles.get(session_id).cloned()
+    }
+
+    pub(crate) fn active_remote_for(&self, computer_id: &str) -> Option<&ActiveRemoteHostSnapshot> {
+        self.active_remote
+            .as_ref()
+            .filter(|remote| remote.computer_id == computer_id)
+    }
+
+    pub(crate) fn live_title_for_host(
+        &self,
+        host: &AllHostsKey,
+        session_id: &str,
+    ) -> Option<String> {
+        match host {
+            AllHostsKey::Local => self.local_live_title(session_id),
+            AllHostsKey::Remote(computer_id) => self
+                .active_remote_for(computer_id)
+                .and_then(|remote| remote.live_titles.get(session_id))
+                .cloned(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AllHostsSelection {
+    local_active_tab_id: Option<String>,
+    local_active_mission_id: Option<String>,
+    remote_computer_id: Option<String>,
+    remote_active_item: Option<RemoteItem>,
+}
+
+impl AllHostsSelection {
+    fn from_root(shell: &NativeRoot) -> Self {
+        if shell.remote_client.is_active() {
+            Self {
+                local_active_tab_id: None,
+                local_active_mission_id: None,
+                remote_computer_id: shell.remote_client.computer_id().map(str::to_owned),
+                remote_active_item: shell.remote_client.active_item().cloned(),
+            }
+        } else {
+            Self {
+                local_active_tab_id: matches!(shell.route, AppRoute::Chat)
+                    .then(|| shell.tabs.active_tab_id().map(str::to_owned))
+                    .flatten(),
+                local_active_mission_id: match &shell.route {
+                    AppRoute::Mission(id) => Some(id.clone()),
+                    _ => None,
+                },
+                remote_computer_id: None,
+                remote_active_item: None,
+            }
+        }
+    }
+
+    fn matches(&self, row: &AllHostsRow) -> bool {
+        match (&row.host, &row.source) {
+            (AllHostsKey::Local, SidebarRow::Tab { node, .. }) => {
+                self.local_active_tab_id.as_deref() == Some(node.id.as_str())
+            }
+            (AllHostsKey::Local, SidebarRow::Mission { summary, .. }) => {
+                self.local_active_mission_id.as_deref() == Some(summary.mission.id.as_str())
+            }
+            (AllHostsKey::Remote(computer_id), SidebarRow::Tab { node, .. }) => {
+                self.remote_computer_id.as_deref() == Some(computer_id.as_str())
+                    && matches!(
+                        self.remote_active_item.as_ref(),
+                        Some(RemoteItem::Tab(id)) if id == &node.id
+                    )
+            }
+            (AllHostsKey::Remote(computer_id), SidebarRow::Mission { summary, .. }) => {
+                self.remote_computer_id.as_deref() == Some(computer_id.as_str())
+                    && matches!(
+                        self.remote_active_item.as_ref(),
+                        Some(RemoteItem::Mission(id)) if id == &summary.mission.id
+                    )
+            }
+        }
+    }
+}
+
+struct AllHostsRenderCtx<'a> {
+    snapshot: &'a AllHostsWindowSnapshot,
+    selection: &'a AllHostsSelection,
+    index: &'a SidebarProjectionIndex,
+}
 
 impl Sidebar {
+    #[cfg(test)]
     pub(crate) fn resolved_all_hosts_projection_for_tabs(
         &self,
         tabs: &TabSet,
         view: &SidebarView,
         cx: &App,
     ) -> AllHostsProjection {
-        self.resolved_all_hosts_projection_for_tabs_with_remote(tabs, view, None, |_| None, cx)
+        let index = self.projection_index(cx);
+        self.build_all_hosts_projection_with_index(tabs, view, None, |_| None, &index, cx)
     }
 
-    fn resolved_all_hosts_projection_for_tabs_with_remote(
+    pub(super) fn build_all_hosts_projection_with_index(
         &self,
         tabs: &TabSet,
         view: &SidebarView,
-        active_remote_info: Option<&AllHostsActiveRemote>,
+        active_remote_info: Option<&ActiveRemoteHostSnapshot>,
         live_title: impl Fn(&str) -> Option<String>,
+        local_index: &SidebarProjectionIndex,
         cx: &App,
     ) -> AllHostsProjection {
+        #[cfg(test)]
+        super::projection_index::metrics::record_all_hosts_projection_build();
         let store = self.app_store.read(cx);
         let clients = store.remote_clients.read(cx);
         let signed_in = store.remote_signed_in() || clients.is_signed_in();
 
         let (local_name, local_icon) = local_host_label_and_icon();
-        let local_index = self.projection_index(cx);
         let local_candidates = self.build_local_all_hosts_candidates(
             tabs,
             &local_name,
             view,
-            &local_index,
+            local_index,
             live_title,
             cx,
         );
@@ -530,13 +632,14 @@ impl Sidebar {
                         });
                         continue;
                     };
-                    let active_for_host = active_remote_info.filter(|(id, ..)| id == &computer.id);
+                    let active_for_host =
+                        active_remote_info.filter(|remote| remote.computer_id == computer.id);
                     let candidates = self.build_remote_all_hosts_candidates(
                         computer,
                         overview,
                         clients,
                         view,
-                        active_for_host.map(|(_, s, m, l, p)| (s, m, l, p)),
+                        active_for_host,
                         cx,
                     );
                     let (pinned, items) =
@@ -626,6 +729,8 @@ impl Sidebar {
                         continue;
                     }
                     let mandatory = self.tab_has_mandatory_attention(filtered.iter().copied(), cx);
+                    #[cfg(test)]
+                    super::projection_index::metrics::record_tab_status_scan();
                     let is_shell = |s: &SessionDisplay| {
                         Runtime::parse(&s.identity.runtime).is_some_and(Runtime::is_shell)
                     };
@@ -727,27 +832,22 @@ impl Sidebar {
         candidates
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn build_remote_all_hosts_candidates(
         &self,
         computer: &Computer,
         overview: &Overview,
         clients: &ClientState,
         view: &SidebarView,
-        active_remote: Option<(
-            &HashSet<String>,
-            &HashSet<String>,
-            &HashMap<String, PaneLayout>,
-            &HashMap<String, Option<String>>,
-        )>,
+        active_remote: Option<&ActiveRemoteHostSnapshot>,
         cx: &App,
     ) -> Vec<(bool, AllHostsRow)> {
         let store = self.app_store.read(cx);
         let empty_set = HashSet::new();
-        let archiving_sessions = active_remote.map_or(&empty_set, |(s, _, _, _)| s);
-        let archiving_missions = active_remote.map_or(&empty_set, |(_, m, _, _)| m);
-        let active_layouts = active_remote.map(|(_, _, l, _)| l);
-        let project_paths = active_remote.map(|(_, _, _, p)| p);
+        let archiving_sessions = active_remote.map_or(&empty_set, |r| &r.archiving_sessions);
+        let archiving_missions = active_remote.map_or(&empty_set, |r| &r.archiving_missions);
+        let active_layouts = active_remote.map(|r| &r.layouts);
+        let project_paths = active_remote.map(|r| &r.project_paths);
 
         let layouts: HashMap<String, PaneLayout> = overview
             .tabs
@@ -800,7 +900,13 @@ impl Sidebar {
             })
             .collect();
 
+        #[cfg(test)]
+        if overview.sidebar.is_some() {
+            super::projection_index::metrics::record_remote_sidebar_nodes_copy();
+        }
         let raw_nodes = crate::surfaces::remote_client::sidebar_nodes(overview);
+        #[cfg(test)]
+        super::projection_index::metrics::record_lookup_visits(raw_nodes.len());
         let project_nodes: HashMap<&str, &str> = raw_nodes
             .iter()
             .filter(|node| node.kind.effective() == SidebarNodeKind::Project)
@@ -853,6 +959,8 @@ impl Sidebar {
                         Runtime::parse(&s.identity.runtime).is_some_and(Runtime::is_shell)
                     };
                     let all_shells = members.iter().all(is_shell);
+                    #[cfg(test)]
+                    super::projection_index::metrics::record_tab_status_scan();
                     let mut mandatory = false;
                     let entries: Vec<(String, AgentStatus)> = members
                         .iter()
@@ -915,7 +1023,15 @@ impl Sidebar {
                     let fallback_project = members.iter().find_map(|m| m.project_id.as_deref());
                     let project_id = parent_project_id.or(fallback_project);
                     let project = project_id.and_then(|id| projects_by_id.get(id));
-                    let pane_labels: Vec<String> = members.iter().map(|m| m.label(None)).collect();
+                    let pane_labels: Vec<String> = members
+                        .iter()
+                        .map(|m| {
+                            let live = active_remote
+                                .and_then(|remote| remote.live_titles.get(&m.session_id))
+                                .map(String::as_str);
+                            m.label(live)
+                        })
+                        .collect();
                     let panes: Vec<PaneLocationInput<'_>> = members
                         .iter()
                         .zip(pane_labels.iter())
@@ -1024,21 +1140,12 @@ impl Sidebar {
                         phase: mission.phase.as_ref().and_then(|phase| phase.protocol()),
                     };
                     let archiving = archiving_missions.contains(&mission.id);
-                    let mut rollup = self.mission_status_rollup(&summary);
-                    if archiving {
-                        for (_, status) in &mut rollup.entries {
-                            super::rows::mark_archiving_status(status);
-                        }
-                    }
+                    let rollup =
+                        super::rows::mission_status_rollup_with_archiving(&summary, archiving);
                     let live = summary.mission.running && summary.any_session_live;
-                    let attention = self
-                        .mission_attention(&summary)
-                        .max(super::rows::status_attention(rollup.priority_value()))
-                        .max(if archiving {
-                            AttentionState::Working
-                        } else {
-                            AttentionState::None
-                        });
+                    let attention =
+                        super::link::mission_attention_with_archiving(&summary, archiving)
+                            .max(super::rows::status_attention(rollup.priority_value()));
                     let interrupted = attention == AttentionState::Interrupted
                         || rollup
                             .entries
@@ -1100,19 +1207,34 @@ impl Sidebar {
         candidates
     }
 
-    pub(super) fn all_hosts_shortcut_walk(
-        &self,
-        tabs: &TabSet,
-        view: &SidebarView,
+    pub(super) fn apply_all_hosts_shortcut_rows(
+        &mut self,
+        projection: &AllHostsProjection,
         cx: &App,
-    ) -> Vec<VisibleSidebarRow> {
-        let projection = self.resolved_all_hosts_projection_for_tabs(tabs, view, cx);
-        let settings = self.settings(cx);
+    ) {
+        let numbered_shortcut_rows = Self::numbered_all_hosts_rows(projection, self.settings(cx));
+        self.tab_index_by_node = numbered_shortcut_rows
+            .iter()
+            .map(|row| (row.node_id.clone(), row.index))
+            .collect();
+        self.numbered_shortcut_rows = numbered_shortcut_rows;
+    }
+
+    fn numbered_all_hosts_rows(
+        projection: &AllHostsProjection,
+        settings: &crate::app_settings::AppSettings,
+    ) -> Vec<NumberedSidebarRow> {
         let collapsed_links = &settings.sidebar_collapsed_link_groups;
         let collapsed_hosts = &settings.sidebar_collapsed_hosts;
         let collapsed_active = &settings.sidebar_collapsed_active_groups;
+        let mut walk = Vec::with_capacity(9);
         let push_items = |walk: &mut Vec<VisibleSidebarRow>, items: &[AllHostsGroupItem]| {
             for item in items {
+                if walk.len() >= 9 {
+                    return;
+                }
+                #[cfg(test)]
+                super::projection_index::metrics::record_shortcut_row_walked();
                 walk.push(VisibleSidebarRow::Activatable(item.head.shortcut_row()));
                 let link_key = item
                     .head
@@ -1122,21 +1244,28 @@ impl Sidebar {
                     continue;
                 }
                 for child in &item.missions {
+                    if walk.len() >= 9 {
+                        return;
+                    }
+                    #[cfg(test)]
+                    super::projection_index::metrics::record_shortcut_row_walked();
                     walk.push(VisibleSidebarRow::Activatable(child.shortcut_row()));
                 }
             }
         };
-        let mut walk = Vec::new();
         if !projection.pinned.is_empty() && !collapsed_active.contains("pinned") {
             push_items(&mut walk, &projection.pinned);
         }
         for host in &projection.online_hosts {
+            if walk.len() >= 9 {
+                break;
+            }
             if host.items.is_empty() || collapsed_hosts.contains(&host.key.collapse_key()) {
                 continue;
             }
             push_items(&mut walk, &host.items);
         }
-        walk
+        super::logic::numbered_sidebar_rows(walk)
     }
 
     pub(super) fn launcher_target_host_for(
@@ -1161,41 +1290,6 @@ impl Sidebar {
         (!collapsed).then_some(host)
     }
 
-    fn all_hosts_row_selected(&self, row: &AllHostsRow, cx: &App) -> bool {
-        let Some(shell) = self.shell.upgrade() else {
-            return false;
-        };
-        let shell = shell.read(cx);
-        match (&row.host, &row.source) {
-            (AllHostsKey::Local, SidebarRow::Tab { node, .. }) => {
-                shell.remote_client.is_local()
-                    && super::elements::chat_tab_row_active(
-                        &shell.route,
-                        shell.tabs.active_tab_id(),
-                        &node.id,
-                    )
-            }
-            (AllHostsKey::Local, SidebarRow::Mission { summary, .. }) => {
-                shell.remote_client.is_local()
-                    && matches!(&shell.route, AppRoute::Mission(id) if id == &summary.mission.id)
-            }
-            (AllHostsKey::Remote(computer_id), SidebarRow::Tab { node, .. }) => {
-                shell.remote_client.computer_id() == Some(computer_id.as_str())
-                    && matches!(
-                        shell.remote_client.active_item(),
-                        Some(RemoteItem::Tab(id)) if id == &node.id
-                    )
-            }
-            (AllHostsKey::Remote(computer_id), SidebarRow::Mission { summary, .. }) => {
-                shell.remote_client.computer_id() == Some(computer_id.as_str())
-                    && matches!(
-                        shell.remote_client.active_item(),
-                        Some(RemoteItem::Mission(id)) if id == &summary.mission.id
-                    )
-            }
-        }
-    }
-
     fn toggle_all_hosts_collapse(&mut self, key: String, cx: &mut Context<Self>) {
         self.update_app_settings(cx, true, move |settings| {
             if !settings.sidebar_collapsed_hosts.remove(&key) {
@@ -1214,57 +1308,48 @@ impl Sidebar {
     }
 
     pub(super) fn render_all_hosts_view(
-        &self,
+        &mut self,
         tabs: Option<&TabSet>,
         view: &SidebarView,
+        index: &SidebarProjectionIndex,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let active_remote_info = self.shell.upgrade().and_then(|shell| {
-            let shell = shell.read(cx);
-            let computer_id = shell.remote_client.computer_id()?.to_owned();
-            let remote_sidebar = shell.remote_client.sidebar()?;
-            let rs = remote_sidebar.read(cx);
-            Some((
-                computer_id,
-                rs.archiving_sessions.clone(),
-                rs.archiving_missions.clone(),
-                rs.remote_layouts.clone(),
-                rs.remote_project_paths.clone(),
-            ))
-        });
-        let projection = match tabs {
-            Some(tabs) => self.resolved_all_hosts_projection_for_tabs_with_remote(
-                tabs,
-                view,
-                active_remote_info.as_ref(),
-                |id| self.live_title(id, cx),
-                cx,
-            ),
-            None => {
-                if let Some(shell) = self.shell.upgrade() {
-                    let shell_ref = shell.read(cx);
-                    self.resolved_all_hosts_projection_for_tabs_with_remote(
-                        &shell_ref.tabs,
-                        view,
-                        active_remote_info.as_ref(),
-                        |id| self.live_title(id, cx),
-                        cx,
-                    )
-                } else {
-                    self.resolved_all_hosts_projection_for_tabs_with_remote(
-                        &TabSet::default(),
-                        view,
-                        active_remote_info.as_ref(),
-                        |id| self.live_title(id, cx),
-                        cx,
-                    )
-                }
-            }
+        let (snapshot, launcher_host, selection, projection) =
+            if let Some(shell) = self.shell.upgrade() {
+                let shell_ref = shell.read(cx);
+                let snapshot = shell_ref.all_hosts_window_snapshot(cx);
+                let launcher_host = self.launcher_target_host_for(shell_ref, cx);
+                let selection = AllHostsSelection::from_root(shell_ref);
+                let active_tabs = tabs.unwrap_or(&shell_ref.tabs);
+                let projection = self.build_all_hosts_projection_with_index(
+                    active_tabs,
+                    view,
+                    snapshot.active_remote.as_ref(),
+                    |id| snapshot.local_live_title(id),
+                    index,
+                    cx,
+                );
+                (snapshot, launcher_host, selection, projection)
+            } else {
+                let snapshot = AllHostsWindowSnapshot::default();
+                let default_tabs = TabSet::default();
+                let active_tabs = tabs.unwrap_or(&default_tabs);
+                let projection = self.build_all_hosts_projection_with_index(
+                    active_tabs,
+                    view,
+                    None,
+                    |_| None,
+                    index,
+                    cx,
+                );
+                (snapshot, None, AllHostsSelection::default(), projection)
+            };
+        self.apply_all_hosts_shortcut_rows(&projection, cx);
+        let render_ctx = AllHostsRenderCtx {
+            snapshot: &snapshot,
+            selection: &selection,
+            index,
         };
-        let launcher_host = self
-            .shell
-            .upgrade()
-            .and_then(|shell| self.launcher_target_host_for(shell.read(cx), cx));
 
         let mut list = div()
             .debug_selector(|| "ALL_HOSTS_LIST".into())
@@ -1275,13 +1360,22 @@ impl Sidebar {
             .flex_col();
 
         if !projection.pinned.is_empty() {
-            list = list.child(self.render_all_hosts_pinned_section(&projection.pinned, cx));
+            list = list.child(self.render_all_hosts_pinned_section(
+                &projection.pinned,
+                &render_ctx,
+                cx,
+            ));
         }
 
         let online_count = projection.online_hosts.len();
         for host in &projection.online_hosts {
             let show_launcher = launcher_host.as_ref() == Some(&host.key);
-            list = list.child(self.render_all_hosts_online_section(host, show_launcher, cx));
+            list = list.child(self.render_all_hosts_online_section(
+                host,
+                show_launcher,
+                &render_ctx,
+                cx,
+            ));
         }
 
         if !projection.unavailable_hosts.is_empty() {
@@ -1333,6 +1427,7 @@ impl Sidebar {
     fn render_all_hosts_pinned_section(
         &self,
         items: &[AllHostsGroupItem],
+        render_ctx: &AllHostsRenderCtx<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self
@@ -1380,7 +1475,7 @@ impl Sidebar {
                         let visible = pinned_visible_by_host
                             .get(&item.head.host)
                             .unwrap_or(&empty_pinned);
-                        self.render_all_hosts_group_item(item, true, visible, cx)
+                        self.render_all_hosts_group_item(item, true, visible, render_ctx, cx)
                     }))
             }))
             .into_any_element()
@@ -1390,6 +1485,7 @@ impl Sidebar {
         &self,
         host: &AllHostsSection,
         show_launcher: bool,
+        render_ctx: &AllHostsRenderCtx<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapse_key = host.key.collapse_key();
@@ -1558,7 +1654,7 @@ impl Sidebar {
                     .gap(rems(2. / 16.))
                     .children(show_launcher.then(|| self.launcher_row(cx)))
                     .children(host.items.iter().map(|item| {
-                        self.render_all_hosts_group_item(item, false, &empty_pinned, cx)
+                        self.render_all_hosts_group_item(item, false, &empty_pinned, render_ctx, cx)
                     }))
             }))
             .into_any_element()
@@ -1732,6 +1828,7 @@ impl Sidebar {
         item: &AllHostsGroupItem,
         in_pinned_section: bool,
         host_pinned_visible: &Rc<[String]>,
+        render_ctx: &AllHostsRenderCtx<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let head = &item.head;
@@ -1745,6 +1842,7 @@ impl Sidebar {
                 GroupHead::default(),
                 None,
                 host_pinned_visible,
+                render_ctx,
                 cx,
             );
         }
@@ -1774,13 +1872,14 @@ impl Sidebar {
             },
             None,
             host_pinned_visible,
+            render_ctx,
             cx,
         );
-        let selected = self.all_hosts_row_selected(head, cx)
+        let selected = render_ctx.selection.matches(head)
             || item
                 .missions
                 .iter()
-                .any(|mission| self.all_hosts_row_selected(mission, cx));
+                .any(|mission| render_ctx.selection.matches(mission));
         let missions = if group_collapsed {
             Vec::new()
         } else {
@@ -1797,6 +1896,7 @@ impl Sidebar {
                         GroupHead::default(),
                         Some(shape),
                         host_pinned_visible,
+                        render_ctx,
                         cx,
                     )
                 })
@@ -1826,18 +1926,16 @@ impl Sidebar {
         group: GroupHead,
         shape: Option<super::link::MissionShape>,
         host_pinned_visible: &Rc<[String]>,
+        render_ctx: &AllHostsRenderCtx<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        super::projection_index::metrics::record_rendered_row();
         let shortcut = row.shortcut_row();
-        let active = self.all_hosts_row_selected(row, cx);
+        let active = render_ctx.selection.matches(row);
         let renaming = row.host == AllHostsKey::Local && self.is_renaming_row(&row.source);
-        let (label, icon) = row.title_and_icon(|id| {
-            if row.host == AllHostsKey::Local {
-                self.live_title(id, cx)
-            } else {
-                None
-            }
-        });
+        let (label, icon) =
+            row.title_and_icon(|id| render_ctx.snapshot.live_title_for_host(&row.host, id));
         let live = row.source.is_live();
         let index = self.tab_index_by_node.get(&row.row_key).copied();
         let row_id = SharedString::from(format!("all-hosts-row-{}", row.row_key));
@@ -1879,58 +1977,67 @@ impl Sidebar {
             sidebar_row_label(label, active, false).into_any_element()
         };
 
-        let trailing: Option<gpui::Div> =
-            if let Some((index, hint)) = self.visible_tab_shortcut(index, cx) {
-                Some(sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active)))
-            } else if !renaming && self.hovered_row.as_deref() == Some(row.row_key.as_str()) {
-                let owner = cx.entity();
-                let menu_row = row.clone();
-                Some(
-                    sidebar_row_trailing_slot().child(
-                        IconButton::new(
-                            SharedString::from(format!("all-hosts-actions-{}", row.row_key)),
-                            "more-horizontal.svg",
-                        )
-                        .size(IconButtonSize::Xs)
-                        .stop_click_propagation(true)
-                        .tooltip(crate::i18n::text("ui.more_actions"))
-                        .on_press(move |window, cx| {
-                            owner.update(cx, |this, cx| {
-                                this.open_all_hosts_row_menu(
-                                    &menu_row,
-                                    window.mouse_position(),
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                    ),
-                )
-            } else if let Some(attention) = group.attention {
-                Some(
-                    sidebar_row_trailing_slot().child(super::rows_render::group_state_glyph(
-                        &row.row_key,
-                        attention,
-                    )),
-                )
-            } else if let SidebarRow::Mission { summary, .. } = &row.source {
-                Some(
-                    sidebar_row_trailing_slot().child(self.render_mission_attention(
-                        summary,
-                        &row.row_key,
-                        cx,
-                    )),
-                )
-            } else if !show_host_tag || row.rollup.priority_value() > 0 {
-                Some(
-                    sidebar_row_trailing_slot().child(row.rollup.render_pane_with_elapsed(
-                        SharedString::from(format!("all-hosts-status-{}", row.row_key)),
-                        row.host == AllHostsKey::Local,
-                    )),
-                )
-            } else {
-                None
+        let trailing: Option<gpui::Div> = if let Some((index, hint)) =
+            self.visible_tab_shortcut(index, cx)
+        {
+            Some(sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active)))
+        } else if !renaming && self.hovered_row.as_deref() == Some(row.row_key.as_str()) {
+            let owner = cx.entity();
+            let menu_row = row.clone();
+            Some(
+                sidebar_row_trailing_slot().child(
+                    IconButton::new(
+                        SharedString::from(format!("all-hosts-actions-{}", row.row_key)),
+                        "more-horizontal.svg",
+                    )
+                    .size(IconButtonSize::Xs)
+                    .stop_click_propagation(true)
+                    .tooltip(crate::i18n::text("ui.more_actions"))
+                    .on_press(move |window, cx| {
+                        owner.update(cx, |this, cx| {
+                            this.open_all_hosts_row_menu(
+                                &menu_row,
+                                window.mouse_position(),
+                                window,
+                                cx,
+                            )
+                        });
+                    }),
+                ),
+            )
+        } else if let Some(attention) = group.attention {
+            Some(
+                sidebar_row_trailing_slot().child(super::rows_render::group_state_glyph(
+                    &row.row_key,
+                    attention,
+                )),
+            )
+        } else if let SidebarRow::Mission { summary, .. } = &row.source {
+            let archiving = match &row.host {
+                AllHostsKey::Local => self.archiving_missions.contains(&summary.mission.id),
+                AllHostsKey::Remote(computer_id) => render_ctx
+                    .snapshot
+                    .active_remote_for(computer_id)
+                    .is_some_and(|remote| remote.archiving_missions.contains(&summary.mission.id)),
             };
+            Some(
+                sidebar_row_trailing_slot().child(self.render_mission_attention_with_archiving(
+                    summary,
+                    &row.row_key,
+                    archiving,
+                    cx,
+                )),
+            )
+        } else if !show_host_tag || row.rollup.priority_value() > 0 {
+            Some(
+                sidebar_row_trailing_slot().child(row.rollup.render_pane_with_elapsed(
+                    SharedString::from(format!("all-hosts-status-{}", row.row_key)),
+                    row.host == AllHostsKey::Local,
+                )),
+            )
+        } else {
+            None
+        };
 
         let bordered = !group.in_group && shape.is_none();
         let pin_id = row_id.clone();
@@ -2057,14 +2164,21 @@ impl Sidebar {
         let node_id = row.source.node().id.clone();
         let is_mission = matches!(row.source, SidebarRow::Mission { .. });
         let link_chats: Vec<(String, String)> = match &row.source {
-            SidebarRow::Tab { members, .. } => match &row.host {
-                AllHostsKey::Local => self.tab_link_chats(members, cx),
-                AllHostsKey::Remote(_) => members
-                    .iter()
-                    .filter(|member| super::link::is_agent_chat(member))
-                    .map(|member| (member.session_id.clone(), member.label(None)))
-                    .collect(),
-            },
+            SidebarRow::Tab { members, .. } => members
+                .iter()
+                .filter(|member| super::link::is_agent_chat(member))
+                .map(|member| {
+                    (
+                        member.session_id.clone(),
+                        member.label(
+                            render_ctx
+                                .snapshot
+                                .live_title_for_host(&row.host, &member.session_id)
+                                .as_deref(),
+                        ),
+                    )
+                })
+                .collect(),
             SidebarRow::Mission { .. } => Vec::new(),
         };
         let accepts_pinned_reorder = in_pinned_section && shape.is_none();
@@ -2294,21 +2408,19 @@ impl Sidebar {
         }
         if let Some(link_label) = link_label {
             let hint = match &row.host {
-                AllHostsKey::Local => {
-                    let index = self.projection_index(cx);
-                    self.link_drop
-                        .as_ref()
-                        .map(|drop| {
-                            self.link_drop_hint_with_index(
-                                &drop.mission_node,
-                                &drop.tab_node,
-                                link_label.clone(),
-                                &index,
-                                cx,
-                            )
-                        })
-                        .unwrap_or_else(|| super::link::DropHint::Link(link_label))
-                }
+                AllHostsKey::Local => self
+                    .link_drop
+                    .as_ref()
+                    .map(|drop| {
+                        self.link_drop_hint_with_index(
+                            &drop.mission_node,
+                            &drop.tab_node,
+                            link_label.clone(),
+                            render_ctx.index,
+                            cx,
+                        )
+                    })
+                    .unwrap_or_else(|| super::link::DropHint::Link(link_label)),
                 AllHostsKey::Remote(computer_id) => self
                     .remote_all_hosts_drop
                     .as_ref()
@@ -3172,13 +3284,9 @@ impl Sidebar {
         let store = self.app_store.read(cx);
         let clients = store.remote_clients.read(cx);
         let has_paired = clients.has_paired_computers();
-        let projection = self.resolved_all_hosts_projection_for_tabs_with_remote(
-            tabs,
-            view,
-            None,
-            &live_title,
-            cx,
-        );
+        let index = self.projection_index(cx);
+        let projection =
+            self.build_all_hosts_projection_with_index(tabs, view, None, &live_title, &index, cx);
         let has_any_remote =
             projection.online_hosts.len() > 1 || !projection.unavailable_hosts.is_empty();
         let has_any_rows = !projection.pinned.is_empty()

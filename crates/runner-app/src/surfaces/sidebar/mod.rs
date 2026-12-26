@@ -50,7 +50,9 @@ pub(crate) use elements::{
 pub(crate) use location::{
     resolve_row_location_with_resolver, LocationKind, LocationMode, PaneLocationInput,
 };
-pub(crate) use logic::{row_matches_status, AttentionState};
+pub(crate) use logic::{row_matches_status, AttentionState, SidebarActivationTarget};
+#[cfg(test)]
+pub(crate) use projection_index::metrics as projection_metrics;
 pub(crate) use worktree_archive::{
     checked_worktrees_to_remove, remote_archive_overview_fingerprint,
     render_worktree_remove_options, RemoteArchiveCleanup, WorktreeCleanScope, WorktreeRemoveOption,
@@ -63,9 +65,7 @@ use super::*;
 use crate::surfaces::front_page::model::{
     MissionDisplay as MissionSummary, SessionDisplay, SidebarNodeDisplay as NodeRow,
 };
-use crate::surfaces::sidebar::logic::{
-    DropTarget, NumberedSidebarRow, SidebarActivationTarget, SidebarShortcutRow,
-};
+use crate::surfaces::sidebar::logic::{DropTarget, NumberedSidebarRow, SidebarShortcutRow};
 use crate::*;
 use gpui::WeakEntity;
 use projection_index::{SidebarNodeRef, SidebarProjectionIndex};

@@ -65,6 +65,10 @@ impl Sidebar {
         self.remote_sessions = sessions;
     }
 
+    pub(crate) fn sync_remote_tab_layout_quiet(&mut self, layout: PaneLayout) {
+        self.remote_layouts.insert(layout.id.clone(), layout);
+    }
+
     pub(crate) fn set_remote_presentation(
         &mut self,
         layouts: HashMap<String, PaneLayout>,
@@ -208,6 +212,17 @@ impl Sidebar {
     #[cfg(test)]
     pub(crate) fn test_tab_index_by_node(&self) -> &HashMap<String, u8> {
         &self.tab_index_by_node
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_numbered_shortcut_rows(&self) -> &[NumberedSidebarRow] {
+        &self.numbered_shortcut_rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_shortcut_pills_shown(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_pills = logic::ShortcutPillState::Shown;
+        cx.notify();
     }
 
     pub(super) fn remote_computer_id(&self) -> Option<&str> {

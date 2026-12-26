@@ -201,10 +201,13 @@ pub(crate) fn project_header_icon(collapsed: bool) -> ChatIcon {
 
 impl Sidebar {
     pub(super) fn live_title(&self, session_id: &str, cx: &App) -> Option<String> {
-        self.shell
-            .upgrade()?
-            .read(cx)
-            .attached_title(session_id, cx)
+        let shell = self.shell.upgrade()?;
+        let shell = shell.read(cx);
+        if self.front_page.is_remote() {
+            shell.remote_client.attached_title(session_id)
+        } else {
+            shell.local_attached_title(session_id, cx)
+        }
     }
 
     /// A hovered row swaps its status for the "more" button in the same slot.
