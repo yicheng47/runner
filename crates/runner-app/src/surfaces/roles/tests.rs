@@ -702,12 +702,13 @@ fn entity_pages_keep_the_sidebar_cluster_when_it_collapses() {
                 "APP_CHROME"
             })
             .unwrap();
+        #[cfg(any(windows, target_os = "linux"))]
+        let controls_y = chrome.top() - px(16.);
+        #[cfg(target_os = "macos")]
         let controls_y = chrome.top()
-            + px(if cfg!(any(windows, target_os = "linux")) {
-                -16.
-            } else {
-                30.
-            });
+            + page
+                .visual
+                .update(|window, _| crate::platform_ui::pane_header_center_y(window, 1.));
         assert_eq!(controls.center().y, controls_y, "{route:?}");
         assert_eq!(controls.size.width, px(92.), "{route:?}");
         assert_eq!(controls.size.height, px(28.), "{route:?}");
