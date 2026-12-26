@@ -79,7 +79,7 @@ impl Sidebar {
         cx: &App,
     ) -> Option<(usize, usize)> {
         if self.front_page.is_remote() {
-            let overview = self.remote_overview(cx)?;
+            let overview = self.remote_overview_ref(cx)?;
             if !overview
                 .projects
                 .iter()
@@ -174,8 +174,17 @@ impl Sidebar {
         tabs: &TabSet,
         cx: &App,
     ) -> Vec<SidebarRow> {
+        self.resolved_sidebar_rows_for_tabs_inner(tabs, true, cx)
+    }
+
+    pub(super) fn resolved_sidebar_rows_for_tabs_inner(
+        &self,
+        tabs: &TabSet,
+        compute_tab_attention: bool,
+        cx: &App,
+    ) -> Vec<SidebarRow> {
         if self.front_page.is_remote() {
-            return self.remote_rows(cx);
+            return self.remote_rows_inner(compute_tab_attention, cx);
         }
         #[cfg(test)]
         crate::render_counts::count_render("project:local", cx);
@@ -217,22 +226,25 @@ impl Sidebar {
                         .into_iter()
                         .map(SessionDisplay::local)
                         .collect::<Vec<_>>();
-                    let rollup = self.tab_status_rollup(&members, cx);
-                    let attention = status_attention(rollup.priority_value()).max(
-                        if members
-                            .iter()
-                            .any(|member| self.archiving_sessions.contains(&member.session_id))
-                        {
-                            AttentionState::Working
-                        } else {
-                            AttentionState::None
-                        },
-                    );
+                    let (attention, rollup) = if compute_tab_attention {
+                        let summary = summarize_tab_members(
+                            members.iter(),
+                            &self.archiving_sessions,
+                            |member| self.session_status(&member.session_id, cx),
+                        );
+                        (summary.attention(), summary.rollup)
+                    } else {
+                        (
+                            AttentionState::None,
+                            runner_app::ui::agent_status::StatusRollup::default(),
+                        )
+                    };
                     Some(SidebarRow::Tab {
                         node: node.clone().into(),
                         layout: (*layout).clone(),
                         members,
                         attention,
+                        rollup,
                     })
                 }
                 NodeType::Mission => {
@@ -261,87 +273,19 @@ impl Sidebar {
         members: &[SessionDisplay],
         cx: &App,
     ) -> runner_app::ui::agent_status::StatusRollup {
-        use runner_core::protocol::status::{AgentStatus, Lifecycle};
-        let entries = members
-            .iter()
-            .filter_map(|member| {
-                let mut status =
-                    self.session_status(&member.session_id, cx)
-                        .unwrap_or(AgentStatus {
-                            lifecycle: Lifecycle::Running,
-                            ..Default::default()
-                        });
-                match member.status {
-                    SessionStatus::Running => {}
-                    SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
-                    SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
-                }
-                let archiving = self.archiving_sessions.contains(&member.session_id);
-                if Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell) {
-                    if !archiving && !status_has_mandatory_attention(member, &status) {
-                        return None;
-                    }
-                    status = shell_rollup_status(status);
-                }
-                if archiving {
-                    mark_archiving_status(&mut status);
-                }
-                Some((member.session_id.clone(), status))
-            })
-            .collect();
-        runner_app::ui::agent_status::StatusRollup { entries }
+        summarize_tab_members(members.iter(), &self.archiving_sessions, |member| {
+            self.session_status(&member.session_id, cx)
+        })
+        .rollup
     }
 
     pub(super) fn mission_status_rollup(
         &self,
         summary: &(impl Clone + Into<MissionSummary>),
     ) -> runner_app::ui::agent_status::StatusRollup {
-        use runner_core::protocol::status::{AgentStatus, HumanInteraction, Lifecycle, WaitReason};
-        use runner_core::protocol::MissionPhase;
         let summary: MissionSummary = summary.clone().into();
-        let mut entries = summary.session_statuses.clone();
-        if summary.mission.running && !summary.any_session_live {
-            for (_, status) in &mut entries {
-                status.unread_since = None;
-            }
-        }
-        if self.archiving_missions.contains(&summary.mission.id) {
-            for (_, status) in &mut entries {
-                mark_archiving_status(status);
-            }
-        }
-        let rollup = runner_app::ui::agent_status::StatusRollup { entries };
-        match summary.phase {
-            Some(MissionPhase::Failed) if rollup.priority_value() < 5 => {
-                let mut entries = rollup.entries;
-                entries.push((
-                    String::new(),
-                    AgentStatus {
-                        lifecycle: Lifecycle::Error,
-                        error_since: Some(0),
-                        ..Default::default()
-                    },
-                ));
-                return runner_app::ui::agent_status::StatusRollup { entries };
-            }
-            Some(MissionPhase::NeedsYou) if rollup.priority_value() < 4 => {
-                let mut entries = rollup.entries;
-                let mut status = AgentStatus {
-                    lifecycle: Lifecycle::Running,
-                    ..Default::default()
-                };
-                status.observation.interactions.push(HumanInteraction {
-                    id: format!("mission-ask:{}", summary.mission.id),
-                    reason: WaitReason::Answer,
-                    owners: Vec::new(),
-                    since: 0,
-                });
-                entries.push((String::new(), status));
-                return runner_app::ui::agent_status::StatusRollup { entries };
-            }
-            _ => {}
-        }
-        rollup
+        let archiving = self.archiving_missions.contains(&summary.mission.id);
+        mission_status_rollup_with_archiving(&summary, archiving)
     }
 
     pub(super) fn focus_status_target(
@@ -555,17 +499,6 @@ impl Sidebar {
             .into_any_element()
     }
 
-    pub(super) fn tab_has_mandatory_attention<'a>(
-        &self,
-        members: impl IntoIterator<Item = &'a SessionDisplay>,
-        cx: &App,
-    ) -> bool {
-        members.into_iter().any(|member| {
-            self.session_status(&member.session_id, cx)
-                .is_some_and(|status| status_has_mandatory_attention(member, &status))
-        })
-    }
-
     pub(super) fn row_matches_statuses(
         &self,
         row: &SidebarRow,
@@ -576,20 +509,22 @@ impl Sidebar {
             SidebarRow::Tab {
                 members, attention, ..
             } => {
-                if self.tab_has_mandatory_attention(members.iter(), cx) {
+                let summary =
+                    summarize_tab_members(members.iter(), &self.archiving_sessions, |member| {
+                        self.session_status(&member.session_id, cx)
+                    });
+                if summary.mandatory {
                     return true;
                 }
-                let live = row.is_live();
-                let archiving = members
-                    .iter()
-                    .any(|member| self.archiving_sessions.contains(&member.session_id));
-                let rollup = self.tab_status_rollup(members, cx);
-                let interrupted = rollup
-                    .entries
-                    .iter()
-                    .any(|(_, status)| status.interrupted_since.is_some());
-                let effective = (*attention).max(status_attention(rollup.priority_value()));
-                super::logic::row_matches_status(live, effective, interrupted, archiving, statuses)
+                let effective = (*attention).max(status_attention(summary.rollup.priority_value()));
+                let interrupted = summary.interrupted(effective);
+                super::logic::row_matches_status(
+                    summary.live,
+                    effective,
+                    interrupted,
+                    summary.archiving,
+                    statuses,
+                )
             }
             SidebarRow::Mission {
                 summary, attention, ..
@@ -832,6 +767,90 @@ pub(super) fn status_attention(priority: u8) -> AttentionState {
     }
 }
 
+pub(super) struct TabMemberStatusSummary {
+    pub(super) rollup: runner_app::ui::agent_status::StatusRollup,
+    pub(super) mandatory: bool,
+    pub(super) archiving: bool,
+    pub(super) live: bool,
+    pub(super) all_shells: bool,
+}
+
+impl TabMemberStatusSummary {
+    pub(super) fn attention(&self) -> AttentionState {
+        status_attention(self.rollup.priority_value()).max(if self.archiving {
+            AttentionState::Working
+        } else {
+            AttentionState::None
+        })
+    }
+
+    pub(super) fn interrupted(&self, attention: AttentionState) -> bool {
+        attention == AttentionState::Interrupted
+            || self
+                .rollup
+                .entries
+                .iter()
+                .any(|(_, status)| status.interrupted_since.is_some())
+    }
+}
+
+pub(super) fn summarize_tab_members<'a>(
+    members: impl IntoIterator<Item = &'a SessionDisplay>,
+    archiving_sessions: &HashSet<String>,
+    mut lookup_status: impl FnMut(&SessionDisplay) -> Option<runner_core::protocol::status::AgentStatus>,
+) -> TabMemberStatusSummary {
+    #[cfg(test)]
+    super::projection_index::metrics::record_tab_status_scan();
+    use runner_core::protocol::status::{AgentStatus, Lifecycle};
+
+    let mut entries = Vec::new();
+    let mut mandatory = false;
+    let mut any_archiving = false;
+    let mut live = false;
+    let mut all_shells = true;
+
+    for member in members {
+        if member.status == SessionStatus::Running {
+            live = true;
+        }
+        let is_shell = Runtime::parse(&member.identity.runtime).is_some_and(Runtime::is_shell);
+        if !is_shell {
+            all_shells = false;
+        }
+        let mut status = lookup_status(member).unwrap_or(AgentStatus {
+            lifecycle: Lifecycle::Running,
+            ..Default::default()
+        });
+        match member.status {
+            SessionStatus::Running => {}
+            SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
+            SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
+        }
+        let member_mandatory = status_has_mandatory_attention(member, &status);
+        mandatory |= member_mandatory;
+        let archiving = archiving_sessions.contains(&member.session_id);
+        any_archiving |= archiving;
+        if is_shell {
+            if !archiving && !member_mandatory {
+                continue;
+            }
+            status = shell_rollup_status(status);
+        }
+        if archiving {
+            mark_archiving_status(&mut status);
+        }
+        entries.push((member.session_id.clone(), status));
+    }
+
+    TabMemberStatusSummary {
+        rollup: runner_app::ui::agent_status::StatusRollup { entries },
+        mandatory,
+        archiving: any_archiving,
+        live,
+        all_shells,
+    }
+}
+
 pub(super) fn shell_rollup_status(
     mut status: runner_core::protocol::status::AgentStatus,
 ) -> runner_core::protocol::status::AgentStatus {
@@ -860,6 +879,57 @@ pub(super) fn status_has_mandatory_attention(
     status.error_since.is_some()
         || status.failed_since.is_some()
         || (member.status == SessionStatus::Running && status.observation.needs_you())
+}
+
+pub(super) fn mission_status_rollup_with_archiving(
+    summary: &MissionSummary,
+    archiving: bool,
+) -> runner_app::ui::agent_status::StatusRollup {
+    use runner_core::protocol::status::{AgentStatus, HumanInteraction, Lifecycle, WaitReason};
+    use runner_core::protocol::MissionPhase;
+    let mut entries = summary.session_statuses.clone();
+    if summary.mission.running && !summary.any_session_live {
+        for (_, status) in &mut entries {
+            status.unread_since = None;
+        }
+    }
+    if archiving {
+        for (_, status) in &mut entries {
+            mark_archiving_status(status);
+        }
+    }
+    let rollup = runner_app::ui::agent_status::StatusRollup { entries };
+    match summary.phase {
+        Some(MissionPhase::Failed) if rollup.priority_value() < 5 => {
+            let mut entries = rollup.entries;
+            entries.push((
+                String::new(),
+                AgentStatus {
+                    lifecycle: Lifecycle::Error,
+                    error_since: Some(0),
+                    ..Default::default()
+                },
+            ));
+            return runner_app::ui::agent_status::StatusRollup { entries };
+        }
+        Some(MissionPhase::NeedsYou) if rollup.priority_value() < 4 => {
+            let mut entries = rollup.entries;
+            let mut status = AgentStatus {
+                lifecycle: Lifecycle::Running,
+                ..Default::default()
+            };
+            status.observation.interactions.push(HumanInteraction {
+                id: format!("mission-ask:{}", summary.mission.id),
+                reason: WaitReason::Answer,
+                owners: Vec::new(),
+                since: 0,
+            });
+            entries.push((String::new(), status));
+            return runner_app::ui::agent_status::StatusRollup { entries };
+        }
+        _ => {}
+    }
+    rollup
 }
 
 pub(super) fn mark_archiving_status(status: &mut runner_core::protocol::status::AgentStatus) {

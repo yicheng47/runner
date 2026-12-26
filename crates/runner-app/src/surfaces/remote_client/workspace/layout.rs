@@ -1,40 +1,43 @@
 use super::*;
 
 pub(crate) fn sidebar_nodes(overview: &Overview) -> Vec<SidebarNode> {
-    overview.sidebar.clone().unwrap_or_else(|| {
-        let mut nodes = overview
-            .projects
-            .iter()
-            .enumerate()
-            .map(|(position, project)| SidebarNode {
-                kind: SidebarNodeKind::Project,
-                id: project.id.clone(),
-                parent: None,
-                position: position as i64,
-                pinned_position: None,
-            })
-            .collect::<Vec<_>>();
-        for (position, tab) in overview.tabs.iter().enumerate() {
-            nodes.push(SidebarNode {
-                kind: SidebarNodeKind::Tab,
-                id: tab.id.clone(),
-                parent: tab.project.clone(),
-                position: position as i64,
-                pinned_position: tab.pinned.then_some(position as i64),
-            });
-        }
-        for (position, mission) in overview.missions.iter().enumerate() {
-            let position = (overview.tabs.len() + position) as i64;
-            nodes.push(SidebarNode {
-                kind: SidebarNodeKind::Mission,
-                id: mission.id.clone(),
-                parent: mission.project.clone(),
-                position,
-                pinned_position: mission.pinned.then_some(position),
-            });
-        }
-        nodes
-    })
+    if let Some(nodes) = &overview.sidebar {
+        #[cfg(test)]
+        crate::surfaces::sidebar::projection_metrics::record_remote_sidebar_nodes_copy();
+        return nodes.clone();
+    }
+    let mut nodes = overview
+        .projects
+        .iter()
+        .enumerate()
+        .map(|(position, project)| SidebarNode {
+            kind: SidebarNodeKind::Project,
+            id: project.id.clone(),
+            parent: None,
+            position: position as i64,
+            pinned_position: None,
+        })
+        .collect::<Vec<_>>();
+    for (position, tab) in overview.tabs.iter().enumerate() {
+        nodes.push(SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: tab.id.clone(),
+            parent: tab.project.clone(),
+            position: position as i64,
+            pinned_position: tab.pinned.then_some(position as i64),
+        });
+    }
+    for (position, mission) in overview.missions.iter().enumerate() {
+        let position = (overview.tabs.len() + position) as i64;
+        nodes.push(SidebarNode {
+            kind: SidebarNodeKind::Mission,
+            id: mission.id.clone(),
+            parent: mission.project.clone(),
+            position,
+            pinned_position: mission.pinned.then_some(position),
+        });
+    }
+    nodes
 }
 
 impl RemoteClient {
@@ -284,6 +287,25 @@ impl RemoteClient {
 
     pub(crate) fn sidebar(&self) -> Option<Entity<Sidebar>> {
         self.workspace.as_ref().map(|remote| remote.sidebar.clone())
+    }
+
+    pub(crate) fn layouts(&self) -> Option<&HashMap<String, PaneLayout>> {
+        self.workspace.as_ref().map(|remote| &remote.layouts)
+    }
+
+    pub(crate) fn sync_focused_layout_to_sidebar(&self, cx: &mut App) {
+        let Some(remote) = self.workspace.as_ref() else {
+            return;
+        };
+        let Some(Item::Tab(id)) = &remote.active else {
+            return;
+        };
+        let Some(layout) = remote.layouts.get(id).cloned() else {
+            return;
+        };
+        remote.sidebar.update(cx, |sidebar, _| {
+            sidebar.sync_remote_tab_layout_quiet(layout);
+        });
     }
 
     pub(crate) fn tab_layout(&self, id: &str) -> Option<&PaneLayout> {

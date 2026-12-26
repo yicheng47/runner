@@ -317,13 +317,19 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_active() {
+        let was_remote = self.remote_client.is_active();
+        if was_remote {
             self.return_to_this_computer_inner(true, window, cx);
         }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_active_project(project_id, cx);
         });
         self.open_mission(mission_id, window, cx);
+        if was_remote {
+            self.mission_workspace.update(cx, |workspace, cx| {
+                workspace.focus_active_mission_terminal(window, cx);
+            });
+        }
         self.sidebar.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -362,6 +368,7 @@ impl NativeRoot {
         if let Some(layout) = self.front_page_layout_mut() {
             layout.focus_session(&session_id);
         }
+        self.remote_client.sync_focused_layout_to_sidebar(cx);
         self.sync_remote_all_hosts_chrome(cx);
         self.record_active_remote_tab_viewed(cx);
         self.focus_active_terminal(window, cx);
@@ -389,17 +396,23 @@ impl NativeRoot {
             return;
         };
         self.window_active = window.is_window_active();
+        let item = RemoteItem::Mission(mission_id);
+        let switched = self.remote_client.computer_id() != Some(computer_id)
+            || self.remote_client.active_item() != Some(&item);
         if self.remote_client.computer_id() != Some(computer_id) {
-            self.visit_computer_inner(
-                computer,
-                Some(RemoteItem::Mission(mission_id.clone())),
-                true,
-                window,
-                cx,
-            );
+            self.visit_computer_inner(computer, Some(item.clone()), true, window, cx);
         }
-        self.select_remote_item(RemoteItem::Mission(mission_id), cx);
+        self.select_remote_item(item, cx);
         self.sync_remote_all_hosts_chrome(cx);
+        if switched {
+            if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.focus_active_mission_terminal(window, cx);
+                });
+            } else {
+                self.root_focus.focus(window, cx);
+            }
+        }
         self.sidebar.update(cx, |_, cx| cx.notify());
         cx.notify();
     }

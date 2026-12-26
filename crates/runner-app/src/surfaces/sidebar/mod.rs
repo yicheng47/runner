@@ -31,8 +31,6 @@ mod tests;
 mod view;
 mod worktree_archive;
 
-use elements::sidebar_tab_target;
-
 pub(crate) use active::{
     SidebarPreviewData, SidebarPreviewHostSection, SidebarPreviewMission, SidebarPreviewRoleGroup,
     SidebarPreviewRow,
@@ -50,7 +48,9 @@ pub(crate) use elements::{
 pub(crate) use location::{
     resolve_row_location_with_resolver, LocationKind, LocationMode, PaneLocationInput,
 };
-pub(crate) use logic::{row_matches_status, AttentionState};
+pub(crate) use logic::{row_matches_status, AttentionState, SidebarActivationTarget};
+#[cfg(test)]
+pub(crate) use projection_index::metrics as projection_metrics;
 pub(crate) use worktree_archive::{
     checked_worktrees_to_remove, remote_archive_overview_fingerprint,
     render_worktree_remove_options, RemoteArchiveCleanup, WorktreeCleanScope, WorktreeRemoveOption,
@@ -63,9 +63,7 @@ use super::*;
 use crate::surfaces::front_page::model::{
     MissionDisplay as MissionSummary, SessionDisplay, SidebarNodeDisplay as NodeRow,
 };
-use crate::surfaces::sidebar::logic::{
-    DropTarget, NumberedSidebarRow, SidebarActivationTarget, SidebarShortcutRow,
-};
+use crate::surfaces::sidebar::logic::{DropTarget, NumberedSidebarRow, SidebarShortcutRow};
 use crate::*;
 use gpui::WeakEntity;
 use projection_index::{SidebarNodeRef, SidebarProjectionIndex};
@@ -88,6 +86,7 @@ enum SidebarRow {
         layout: PaneLayout,
         members: Vec<SessionDisplay>,
         attention: AttentionState,
+        rollup: runner_app::ui::agent_status::StatusRollup,
     },
     Mission {
         node: NodeRow,
@@ -126,15 +125,10 @@ impl SidebarRow {
         let target = match self {
             Self::Tab {
                 layout, members, ..
-            } => {
-                let session_id = sidebar_tab_target(layout, members)
-                    .map(|target| target.session_id.clone())
-                    .unwrap_or_default();
-                SidebarActivationTarget::Tab {
-                    tab_id: node.id.clone(),
-                    session_id,
-                }
-            }
+            } => SidebarActivationTarget::Tab {
+                tab_id: node.id.clone(),
+                session_id: elements::resolve_tab_activation_session(layout, members, None),
+            },
             Self::Mission { summary, .. } => SidebarActivationTarget::Mission {
                 mission_id: summary.mission.id.clone(),
                 project_id: resolve_project(node),
@@ -148,11 +142,6 @@ impl SidebarRow {
 
     fn shortcut_row_with_index(&self, index: &SidebarProjectionIndex) -> SidebarShortcutRow {
         self.shortcut_row_with_project(|node| index.node_project_id(node).map(str::to_owned))
-    }
-
-    #[cfg(test)]
-    fn shortcut_row(&self, nodes: &[impl SidebarNodeRef]) -> SidebarShortcutRow {
-        self.shortcut_row_with_project(|node| node_project_id(nodes, node))
     }
 }
 

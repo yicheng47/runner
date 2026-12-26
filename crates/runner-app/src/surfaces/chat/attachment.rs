@@ -562,6 +562,7 @@ impl NativeRoot {
             if let Some(layout) = self.front_page_layout_mut() {
                 layout.focus_pane(pane_id);
             }
+            self.remote_client.sync_focused_layout_to_sidebar(cx);
             let _ = self.panel_session_id(cx);
             self.remote_client.mark_remote_sessions_viewed(cx);
             cx.notify();

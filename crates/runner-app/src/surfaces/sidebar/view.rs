@@ -199,6 +199,8 @@ impl Sidebar {
             self.remote_all_hosts_drop = None;
         }
         if self.front_page.is_remote() && !self.has_remote_overview(cx) {
+            self.numbered_shortcut_rows.clear();
+            self.tab_index_by_node.clear();
             return sidebar_contents(div().flex_1().into_any_element()).into_any_element();
         }
         let session_view = self.active_session_view(cx);
@@ -213,7 +215,7 @@ impl Sidebar {
         );
         if is_all_hosts {
             self.hovered_role = None;
-            scroll = scroll.child(self.render_all_hosts_view(tabs, &session_view, cx));
+            scroll = scroll.child(self.render_all_hosts_view(tabs, &session_view, &index, cx));
         } else if is_projects {
             self.hovered_role = None;
             let projection = match tabs {
@@ -225,6 +227,7 @@ impl Sidebar {
                 ),
                 None => self.resolved_workspace_projection_with_index(&session_view, &index, cx),
             };
+            self.apply_workspace_shortcut_rows(&projection, &index, Some(9), cx);
             self.drop_hint = if self.dragged_id.is_some() && self.drop_target.is_some() {
                 let groups = super::link::LinkGroups::of(&projection.all_rows);
                 self.drop_hint_with_index(&projection.all_rows, &groups, &index, cx)
@@ -576,6 +579,7 @@ impl Sidebar {
                 ),
                 None => self.resolved_active_projection_with_index(&session_view, &index, cx),
             };
+            self.apply_active_shortcut_rows(&projection, &index, Some(9), cx);
             self.ensure_role_action_focus(
                 projection
                     .roles
@@ -726,11 +730,13 @@ impl Sidebar {
                 layout,
                 members,
                 attention,
+                rollup,
             } => self.render_tab_row(
                 node,
                 layout,
                 members,
                 attention,
+                rollup,
                 shortcut_index,
                 drop_kind,
                 parent_id,

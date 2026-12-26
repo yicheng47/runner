@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::App;
-use runner_core::companion::{SidebarNode, SidebarNodeKind};
+use runner_core::companion::{Overview, SidebarNode, SidebarNodeKind};
 use runner_core::protocol::node::{NodeRow as ProtocolNodeRow, NodeType};
 use runner_core::protocol::project::ProjectRow;
 use runner_core::protocol::worktree::WorktreeCheckout;
@@ -106,93 +106,72 @@ impl SidebarNodeRef for SidebarNode {
     }
 }
 
-/// Projection-scoped lookup index built once per sidebar render, preview, or
-/// shortcut refresh pass so per-row location, tooltip, shortcut, and workspace
-/// project lookups stay average `O(1)` without repeating collection copies.
-pub(super) struct SidebarProjectionIndex {
+/// Per-host project lookup tables shared across `SidebarProjectionIndex`
+/// (Projects/Active/local All Hosts) and remote All Hosts candidate building so
+/// remote hosts resolve parent projects without cloning `overview.sidebar`.
+pub(super) struct ProjectIndex {
     project_nodes_by_id: HashMap<String, NodeRow>,
     projects_by_id: HashMap<String, ProjectRow>,
-    local_role_labels: HashMap<String, String>,
-    location_mode: LocationMode,
-    home_dir: Option<String>,
-    is_remote: bool,
-    local_checkout_fallback: OnceCell<HashMap<PathBuf, WorktreeQueryKey>>,
 }
 
-impl SidebarProjectionIndex {
-    pub(super) fn build(sidebar: &Sidebar, cx: &App) -> Self {
-        #[cfg(test)]
-        metrics::record_index_build();
-
-        let store = sidebar.app_store.read(cx);
-        let remote = sidebar.remote_computer_id();
-        let clients = remote.map(|_| store.remote_clients.read(cx));
-        let (location_mode, home) = location_mode_and_home(remote, clients, store);
-        let home_dir = home.map(str::to_owned);
-
-        if let Some(computer) = remote {
-            let overview = clients.and_then(|clients| clients.overviews.get(computer));
-            let mut project_nodes_by_id = HashMap::new();
-            let mut projects_by_id = HashMap::new();
-            if let Some(overview) = overview {
-                if let Some(nodes) = &overview.sidebar {
-                    #[cfg(test)]
-                    metrics::record_lookup_visits(nodes.len());
-                    for node in nodes {
-                        if node.kind.effective() == SidebarNodeKind::Project {
-                            project_nodes_by_id
-                                .entry(node.id.clone())
-                                .or_insert_with(|| NodeRow::from(node.clone()));
-                        }
-                    }
-                } else {
-                    #[cfg(test)]
-                    metrics::record_lookup_visits(overview.projects.len());
-                    for (position, project) in overview.projects.iter().enumerate() {
-                        project_nodes_by_id
-                            .entry(project.id.clone())
-                            .or_insert_with(|| {
-                                NodeRow::from(SidebarNode {
-                                    kind: SidebarNodeKind::Project,
-                                    id: project.id.clone(),
-                                    parent: None,
-                                    position: position as i64,
-                                    pinned_position: None,
-                                })
-                            });
-                    }
-                }
-                projects_by_id.reserve(overview.projects.len());
-                #[cfg(test)]
-                metrics::record_lookup_visits(overview.projects.len());
-                for project in &overview.projects {
-                    let cwd = sidebar
-                        .remote_project_paths
-                        .get(&project.id)
-                        .cloned()
-                        .flatten();
-                    projects_by_id
-                        .entry(project.id.clone())
-                        .or_insert_with(|| ProjectRow {
-                            id: project.id.clone(),
-                            name: project.name.clone(),
-                            cwd,
-                            position: 0,
-                            created_at: String::new(),
-                        });
+impl ProjectIndex {
+    pub(super) fn from_remote_overview(
+        overview: &Overview,
+        remote_project_paths: Option<&HashMap<String, Option<String>>>,
+    ) -> Self {
+        let mut project_nodes_by_id = HashMap::new();
+        if let Some(nodes) = &overview.sidebar {
+            #[cfg(test)]
+            metrics::record_lookup_visits(nodes.len());
+            for node in nodes {
+                if node.kind.effective() == SidebarNodeKind::Project {
+                    project_nodes_by_id
+                        .entry(node.id.clone())
+                        .or_insert_with(|| NodeRow::from(node.clone()));
                 }
             }
-            return Self {
-                project_nodes_by_id,
-                projects_by_id,
-                local_role_labels: HashMap::new(),
-                location_mode,
-                home_dir: None,
-                is_remote: true,
-                local_checkout_fallback: OnceCell::new(),
-            };
+        } else {
+            #[cfg(test)]
+            metrics::record_lookup_visits(overview.projects.len());
+            for (position, project) in overview.projects.iter().enumerate() {
+                project_nodes_by_id
+                    .entry(project.id.clone())
+                    .or_insert_with(|| {
+                        NodeRow::from(SidebarNode {
+                            kind: SidebarNodeKind::Project,
+                            id: project.id.clone(),
+                            parent: None,
+                            position: position as i64,
+                            pinned_position: None,
+                        })
+                    });
+            }
         }
+        let mut projects_by_id = HashMap::with_capacity(overview.projects.len());
+        #[cfg(test)]
+        metrics::record_lookup_visits(overview.projects.len());
+        for project in &overview.projects {
+            let cwd = remote_project_paths
+                .and_then(|paths| paths.get(&project.id))
+                .cloned()
+                .flatten();
+            projects_by_id
+                .entry(project.id.clone())
+                .or_insert_with(|| ProjectRow {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    cwd,
+                    position: 0,
+                    created_at: String::new(),
+                });
+        }
+        Self {
+            project_nodes_by_id,
+            projects_by_id,
+        }
+    }
 
+    pub(super) fn from_local_store(store: &AppStore) -> Self {
         let mut project_nodes_by_id = HashMap::with_capacity(store.projects.len());
         #[cfg(test)]
         metrics::record_lookup_visits(store.nodes.len());
@@ -213,31 +192,17 @@ impl SidebarProjectionIndex {
                 .or_insert_with(|| project.clone());
         }
 
-        let mut local_role_labels = HashMap::with_capacity(store.roles.len());
-        #[cfg(test)]
-        metrics::record_lookup_visits(store.roles.len());
-        for role in &store.roles {
-            let trimmed = role.display_name.trim();
-            if !trimmed.is_empty() {
-                local_role_labels
-                    .entry(role.id.clone())
-                    .or_insert_with(|| trimmed.to_owned());
-            }
-        }
-
         Self {
             project_nodes_by_id,
             projects_by_id,
-            local_role_labels,
-            location_mode,
-            home_dir,
-            is_remote: false,
-            local_checkout_fallback: OnceCell::new(),
         }
     }
 
-    pub(super) fn node_project_id(&self, node: &NodeRow) -> Option<&str> {
-        self.parent_project_id(node.parent_id.as_deref())
+    pub(super) fn empty() -> Self {
+        Self {
+            project_nodes_by_id: HashMap::new(),
+            projects_by_id: HashMap::new(),
+        }
     }
 
     pub(super) fn parent_project_id(&self, parent_id: Option<&str>) -> Option<&str> {
@@ -289,6 +254,135 @@ impl SidebarProjectionIndex {
         let project_id = self.parent_project_id(parent_id)?;
         self.project_row(project_id)
             .map(|project| project.name.as_str())
+    }
+}
+
+/// Visits every non-project leaf node in a remote host overview without cloning
+/// `overview.sidebar`, preserving the synthesized older-peer order when
+/// `overview.sidebar` is absent.
+pub(super) fn for_each_remote_leaf_node(overview: &Overview, mut f: impl FnMut(NodeRow)) {
+    if let Some(nodes) = &overview.sidebar {
+        for node in nodes {
+            if node.kind.effective() != SidebarNodeKind::Project {
+                f(NodeRow::from(node.clone()));
+            }
+        }
+    } else {
+        for (position, tab) in overview.tabs.iter().enumerate() {
+            f(NodeRow::from(SidebarNode {
+                kind: SidebarNodeKind::Tab,
+                id: tab.id.clone(),
+                parent: tab.project.clone(),
+                position: position as i64,
+                pinned_position: tab.pinned.then_some(position as i64),
+            }));
+        }
+        for (position, mission) in overview.missions.iter().enumerate() {
+            let position = (overview.tabs.len() + position) as i64;
+            f(NodeRow::from(SidebarNode {
+                kind: SidebarNodeKind::Mission,
+                id: mission.id.clone(),
+                parent: mission.project.clone(),
+                position,
+                pinned_position: mission.pinned.then_some(position),
+            }));
+        }
+    }
+}
+
+/// Projection-scoped lookup index built once per sidebar render, preview, or
+/// shortcut refresh pass so per-row location, tooltip, shortcut, and workspace
+/// project lookups stay average `O(1)` without repeating collection copies.
+pub(super) struct SidebarProjectionIndex {
+    projects: ProjectIndex,
+    local_role_labels: HashMap<String, String>,
+    location_mode: LocationMode,
+    home_dir: Option<String>,
+    is_remote: bool,
+    local_checkout_fallback: OnceCell<HashMap<PathBuf, WorktreeQueryKey>>,
+}
+
+impl SidebarProjectionIndex {
+    pub(super) fn build(sidebar: &Sidebar, cx: &App) -> Self {
+        #[cfg(test)]
+        metrics::record_index_build();
+
+        let store = sidebar.app_store.read(cx);
+        let remote = sidebar.remote_computer_id();
+        let clients = remote.map(|_| store.remote_clients.read(cx));
+        let (location_mode, home) = location_mode_and_home(remote, clients, store);
+        let home_dir = home.map(str::to_owned);
+
+        if let Some(computer) = remote {
+            let projects = clients
+                .and_then(|clients| clients.overviews.get(computer))
+                .map(|overview| {
+                    ProjectIndex::from_remote_overview(
+                        overview,
+                        Some(&sidebar.remote_project_paths),
+                    )
+                })
+                .unwrap_or_else(ProjectIndex::empty);
+            return Self {
+                projects,
+                local_role_labels: HashMap::new(),
+                location_mode,
+                home_dir: None,
+                is_remote: true,
+                local_checkout_fallback: OnceCell::new(),
+            };
+        }
+
+        let projects = ProjectIndex::from_local_store(store);
+
+        let mut local_role_labels = HashMap::with_capacity(store.roles.len());
+        #[cfg(test)]
+        metrics::record_lookup_visits(store.roles.len());
+        for role in &store.roles {
+            let trimmed = role.display_name.trim();
+            if !trimmed.is_empty() {
+                local_role_labels
+                    .entry(role.id.clone())
+                    .or_insert_with(|| trimmed.to_owned());
+            }
+        }
+
+        Self {
+            projects,
+            local_role_labels,
+            location_mode,
+            home_dir,
+            is_remote: false,
+            local_checkout_fallback: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn node_project_id(&self, node: &NodeRow) -> Option<&str> {
+        self.projects.parent_project_id(node.parent_id.as_deref())
+    }
+
+    pub(super) fn project_node(&self, node_id: &str) -> Option<&NodeRow> {
+        self.projects.project_node(node_id)
+    }
+
+    pub(super) fn is_project_node(&self, node_id: &str) -> bool {
+        self.projects.is_project_node(node_id)
+    }
+
+    pub(super) fn project_row(&self, project_id: &str) -> Option<&ProjectRow> {
+        self.projects.project_row(project_id)
+    }
+
+    pub(super) fn project_display(&self, project_id: &str) -> Option<ProjectDisplay> {
+        self.projects.project_display(project_id)
+    }
+
+    pub(super) fn has_project(&self, project_id: &str) -> bool {
+        self.projects.has_project(project_id)
+    }
+
+    pub(super) fn parent_project_name(&self, parent_id: Option<&str>) -> Option<&str> {
+        self.projects.parent_project_name(parent_id)
     }
 
     pub(super) fn local_role_label(&self, role_id: &str) -> Option<&str> {
@@ -369,17 +463,22 @@ impl Sidebar {
 }
 
 #[cfg(test)]
-pub(super) mod metrics {
+pub(crate) mod metrics {
     use std::cell::Cell;
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(crate) struct ProjectionMetrics {
         pub(crate) rendered_rows: usize,
         pub(crate) shortcut_rows_walked: usize,
+        pub(crate) all_hosts_projection_builds: usize,
+        pub(crate) active_projection_builds: usize,
+        pub(crate) workspace_projection_builds: usize,
         pub(crate) source_nodes_copies: usize,
         pub(crate) source_projects_copies: usize,
         pub(crate) remote_overview_clones: usize,
+        pub(crate) remote_sidebar_nodes_copies: usize,
         pub(crate) linear_helper_scans: usize,
+        pub(crate) tab_status_scans: usize,
         pub(crate) index_builds: usize,
         pub(crate) lookup_visits: usize,
     }
@@ -398,10 +497,15 @@ pub(super) mod metrics {
         static CURRENT: Cell<ProjectionMetrics> = const { Cell::new(ProjectionMetrics {
             rendered_rows: 0,
             shortcut_rows_walked: 0,
+            all_hosts_projection_builds: 0,
+            active_projection_builds: 0,
+            workspace_projection_builds: 0,
             source_nodes_copies: 0,
             source_projects_copies: 0,
             remote_overview_clones: 0,
+            remote_sidebar_nodes_copies: 0,
             linear_helper_scans: 0,
+            tab_status_scans: 0,
             index_builds: 0,
             lookup_visits: 0,
         }) };
@@ -451,6 +555,18 @@ pub(super) mod metrics {
         update(|m| m.shortcut_rows_walked += 1);
     }
 
+    pub(crate) fn record_all_hosts_projection_build() {
+        update(|m| m.all_hosts_projection_builds += 1);
+    }
+
+    pub(crate) fn record_active_projection_build() {
+        update(|m| m.active_projection_builds += 1);
+    }
+
+    pub(crate) fn record_workspace_projection_build() {
+        update(|m| m.workspace_projection_builds += 1);
+    }
+
     pub(crate) fn record_source_nodes_copy() {
         update(|m| m.source_nodes_copies += 1);
     }
@@ -459,12 +575,21 @@ pub(super) mod metrics {
         update(|m| m.source_projects_copies += 1);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn record_remote_overview_clone() {
         update(|m| m.remote_overview_clones += 1);
     }
 
+    pub(crate) fn record_remote_sidebar_nodes_copy() {
+        update(|m| m.remote_sidebar_nodes_copies += 1);
+    }
+
     pub(crate) fn record_linear_helper_scan() {
         update(|m| m.linear_helper_scans += 1);
+    }
+
+    pub(crate) fn record_tab_status_scan() {
+        update(|m| m.tab_status_scans += 1);
     }
 
     pub(crate) fn record_index_build() {

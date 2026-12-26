@@ -7,8 +7,6 @@ use super::rows_render::GroupHead;
 use super::*;
 use crate::surfaces::sidebar::logic::{AttentionState, DropKind};
 use runner_app::ui::agent_status::StatusRollup;
-use runner_core::protocol::model::Runtime;
-use runner_core::protocol::status::{AgentStatus, Lifecycle};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum ActiveGroup {
@@ -169,39 +167,44 @@ impl ActiveSidebarRow {
         }
     }
 
-    fn apply_rollup_target(&self, mut row: SidebarShortcutRow) -> SidebarShortcutRow {
-        if let (SidebarActivationTarget::Tab { session_id, .. }, Some(target)) =
-            (&mut row.target, self.rollup.target())
-        {
-            *session_id = target.to_owned();
+    fn shortcut_row_with_project(
+        &self,
+        resolve_project: impl FnOnce(&NodeRow) -> Option<String>,
+    ) -> SidebarShortcutRow {
+        let node = self.source.node();
+        let target = match &self.source {
+            SidebarRow::Tab {
+                layout, members, ..
+            } => SidebarActivationTarget::Tab {
+                tab_id: node.id.clone(),
+                session_id: super::elements::resolve_tab_activation_session(
+                    layout,
+                    members,
+                    Some(&self.rollup),
+                ),
+            },
+            SidebarRow::Mission { summary, .. } => SidebarActivationTarget::Mission {
+                mission_id: summary.mission.id.clone(),
+                project_id: resolve_project(node),
+            },
+        };
+        SidebarShortcutRow {
+            node_id: node.id.clone(),
+            target,
         }
-        row
     }
 
     pub(super) fn shortcut_row_with_index(
         &self,
         index: &SidebarProjectionIndex,
     ) -> SidebarShortcutRow {
-        self.apply_rollup_target(self.source.shortcut_row_with_index(index))
+        self.shortcut_row_with_project(|node| index.node_project_id(node).map(str::to_owned))
     }
 
     #[cfg(test)]
     pub(super) fn shortcut_row(&self, nodes: &[impl SidebarNodeRef]) -> SidebarShortcutRow {
-        self.apply_rollup_target(self.source.shortcut_row(nodes))
+        self.shortcut_row_with_project(|node| node_project_id(nodes, node))
     }
-}
-
-fn active_session_status(session: &SessionDisplay, status: Option<&AgentStatus>) -> AgentStatus {
-    let mut status = status.cloned().unwrap_or(AgentStatus {
-        lifecycle: Lifecycle::Running,
-        ..Default::default()
-    });
-    match session.status {
-        SessionStatus::Running => {}
-        SessionStatus::Stopped => status.lifecycle = Lifecycle::Stopped,
-        SessionStatus::Crashed => status.lifecycle = Lifecycle::Error,
-    }
-    status
 }
 
 fn sort_active_rows(rows: &mut [ActiveSidebarRow]) {
@@ -337,7 +340,7 @@ impl Sidebar {
         index: &SidebarProjectionIndex,
         cx: &App,
     ) -> ActiveProjection {
-        let all_rows = self.resolved_sidebar_rows_for_tabs(tabs, cx);
+        let all_rows = self.resolved_sidebar_rows_for_tabs_inner(tabs, false, cx);
         self.resolved_active_projection_from_rows(all_rows, view, index, cx)
     }
 
@@ -348,6 +351,8 @@ impl Sidebar {
         index: &SidebarProjectionIndex,
         cx: &App,
     ) -> ActiveProjection {
+        #[cfg(test)]
+        super::projection_index::metrics::record_active_projection_build();
         let store = self.app_store.read(cx);
         let mission_members = if self.front_page.is_remote() {
             HashSet::new()
@@ -359,9 +364,11 @@ impl Sidebar {
                 .collect::<HashSet<_>>()
         };
         let mut candidates = Vec::new();
-        for source in all_rows {
-            let (group, rollup, live, archiving, mandatory) = match &source {
-                SidebarRow::Tab { members, .. } => {
+        for mut source in all_rows {
+            let (group, rollup, live, archiving, mandatory) = match &mut source {
+                SidebarRow::Tab {
+                    members, attention, ..
+                } => {
                     let members = members
                         .iter()
                         .filter(|session| {
@@ -372,45 +379,18 @@ impl Sidebar {
                     if members.is_empty() {
                         continue;
                     }
-                    let mandatory = self.tab_has_mandatory_attention(members.iter().copied(), cx);
-                    let is_shell = |session: &SessionDisplay| {
-                        Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
-                    };
-                    let entries = members
-                        .iter()
-                        .filter_map(|session| {
-                            let mut status = active_session_status(
-                                session,
-                                self.session_status(&session.session_id, cx).as_ref(),
-                            );
-                            let archiving = self.archiving_sessions.contains(&session.session_id);
-                            if is_shell(session) {
-                                if !archiving
-                                    && !super::rows::status_has_mandatory_attention(
-                                        session, &status,
-                                    )
-                                {
-                                    return None;
-                                }
-                                status = super::rows::shell_rollup_status(status);
-                            }
-                            if archiving {
-                                super::rows::mark_archiving_status(&mut status);
-                            }
-                            Some((session.session_id.clone(), status))
-                        })
-                        .collect();
-                    let archiving = members
-                        .iter()
-                        .any(|session| self.archiving_sessions.contains(&session.session_id));
+                    let summary = super::rows::summarize_tab_members(
+                        members,
+                        &self.archiving_sessions,
+                        |session| self.session_status(&session.session_id, cx),
+                    );
+                    *attention = summary.attention();
                     (
                         ActiveGroup::Sessions,
-                        StatusRollup { entries },
-                        members
-                            .iter()
-                            .any(|session| session.status == SessionStatus::Running),
-                        archiving,
-                        mandatory,
+                        summary.rollup,
+                        summary.live,
+                        summary.archiving,
+                        summary.mandatory,
                     )
                 }
                 SidebarRow::Mission { summary, .. } => {
@@ -458,75 +438,24 @@ impl Sidebar {
         // and a shown group keeps every linked mission, Ended included, until it
         // is archived. When the Pinned section is on, every pinned item and its
         // linked group render only under PINNED and never repeat below.
-        let groups =
-            super::link::LinkGroups::of_rows(candidates.iter().map(|(_, row)| &row.source));
         let roles_grouped = view.shows_roles_section();
-        let grouped_role_heads: HashSet<&str> = if roles_grouped {
+        let grouped_role_heads: HashSet<String> = if roles_grouped {
             candidates
                 .iter()
                 .filter_map(|(_, row)| {
                     self.role_identity_for_row_in(&row.source, index)
-                        .map(|_| row.source.node().id.as_str())
+                        .map(|_| row.source.node().id.clone())
                 })
                 .collect()
         } else {
             HashSet::new()
         };
-        let mut pinned_ids = HashSet::new();
-        if view.pinned_section {
-            for (_, row) in &candidates {
-                if row.source.node().pinned_position.is_some() {
-                    let id = row.source.node().id.as_str();
-                    let head = groups.head(id).unwrap_or(id);
-                    if grouped_role_heads.contains(head) {
-                        continue;
-                    }
-                    pinned_ids.insert(head.to_owned());
-                }
-            }
-            let pinned_heads = pinned_ids.iter().cloned().collect::<Vec<_>>();
-            for head in pinned_heads {
-                for mission_id in groups.missions(&head) {
-                    pinned_ids.insert(mission_id.clone());
-                }
-            }
-        }
-        let mut shown = candidates
-            .iter()
-            .filter(|(matched, row)| *matched && !pinned_ids.contains(&row.source.node().id))
-            .map(|(_, row)| row.source.node().id.clone())
-            .collect::<HashSet<_>>();
-        let heads = shown
-            .iter()
-            .filter_map(|id| groups.head(id).map(str::to_owned))
-            .filter(|head| !pinned_ids.contains(head))
-            .collect::<Vec<_>>();
-        shown.extend(heads);
-        for (_, row) in &candidates {
-            let id = &row.source.node().id;
-            if !pinned_ids.contains(id) && groups.head(id).is_some_and(|head| shown.contains(head))
-            {
-                shown.insert(id.clone());
-            }
-        }
-        let mut pinned = Vec::new();
-        let mut rows = Vec::new();
-        for (_, row) in candidates {
-            let id = &row.source.node().id;
-            if pinned_ids.contains(id) {
-                pinned.push(row);
-            } else if shown.contains(id) {
-                rows.push(row);
-            }
-        }
-        pinned.sort_by_cached_key(|row| {
-            let node = row.source.node();
-            (
-                node.pinned_position.unwrap_or(i64::MAX),
-                node.position,
-                node.id.clone(),
-            )
-        });
+        let (pinned, mut rows) = super::link::partition_linked_candidates(
+            candidates,
+            view.pinned_section,
+            |head| grouped_role_heads.contains(head),
+            |row| &row.source,
+        );
         sort_active_rows(&mut rows);
 
         let group_items = |section_rows: &[ActiveSidebarRow],
@@ -1953,10 +1882,15 @@ impl Sidebar {
             SidebarRow::Tab {
                 members, attention, ..
             } => {
-                let rollup = self.tab_status_rollup(members, cx);
-                let mut effective =
-                    (*attention).max(super::rows::status_attention(rollup.priority_value()));
-                if self.tab_has_mandatory_attention(members.iter(), cx)
+                let summary = super::rows::summarize_tab_members(
+                    members.iter(),
+                    &self.archiving_sessions,
+                    |member| self.session_status(&member.session_id, cx),
+                );
+                let mut effective = (*attention).max(super::rows::status_attention(
+                    summary.rollup.priority_value(),
+                ));
+                if summary.mandatory
                     && !matches!(effective, AttentionState::Error | AttentionState::NeedsYou)
                 {
                     effective = AttentionState::Error;
