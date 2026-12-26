@@ -159,6 +159,13 @@ impl NativeRoot {
         if self.launcher_tab_pending(&draft.id, cx) {
             return;
         }
+        if remote && self.remote_client.tab_has_local_files(&draft.id, cx) {
+            self.show_chat_error(
+                crate::i18n::message("ui.remote_mixed_tab_layout_locked"),
+                cx,
+            );
+            return;
+        }
         let closing_session_id = draft
             .root
             .leaves()
@@ -280,10 +287,9 @@ impl NativeRoot {
         }
         let remote = self.front_page_client(cx).is_remote();
         if !remote
-            && self
-                .tabs
-                .active()
-                .is_some_and(|layout| layout.all_session_ids().as_slice() == [session_id])
+            && self.tabs.active().is_some_and(|layout| {
+                !layout.has_app_panes() && layout.all_session_ids().as_slice() == [session_id]
+            })
         {
             self.close_terminal_tab(session_id, window, cx);
             return;
@@ -549,10 +555,11 @@ impl NativeRoot {
 
     pub(crate) fn prepare_tab_close(&mut self, session_ids: &[String], _cx: &mut Context<Self>) {
         let Some(layout) = self.tabs.active().filter(|layout| {
-            layout
-                .all_session_ids()
-                .iter()
-                .all(|id| session_ids.contains(id))
+            !layout.has_app_panes()
+                && layout
+                    .all_session_ids()
+                    .iter()
+                    .all(|id| session_ids.contains(id))
         }) else {
             return;
         };
@@ -744,7 +751,29 @@ impl NativeRoot {
         );
         let worktree_options = self.emptied_managed_worktrees(&session_ids, &[], cx);
         if confirmation_body.is_none() && !has_linked_missions && worktree_options.is_empty() {
-            self.archive_all_sessions(session_ids, source, window, cx);
+            let delete_tab = tab_id
+                .filter(|tid| {
+                    self.tabs.tabs().iter().any(|layout| {
+                        layout.id == *tid
+                            && layout.has_app_panes()
+                            && layout
+                                .all_session_ids()
+                                .iter()
+                                .all(|id| session_ids.contains(id))
+                    })
+                })
+                .map(str::to_owned);
+            self.archive_workspace_sessions_with_cleanup_and_tab(
+                session_ids,
+                source,
+                None,
+                Vec::new(),
+                None,
+                false,
+                delete_tab,
+                window,
+                cx,
+            );
             return;
         }
         if let Some(tab_id) = tab_id {
@@ -909,19 +938,36 @@ impl NativeRoot {
                 );
             }
             TerminalCloseTarget::ArchiveAll {
+                tab_id,
                 session_ids,
                 source,
                 ..
-            } => self.archive_workspace_sessions_with_cleanup(
-                session_ids,
-                source,
-                None,
-                worktree_removals,
-                remote_cleanup,
-                force_with_missions,
-                window,
-                cx,
-            ),
+            } => {
+                let delete_tab = (!self.remote_client.is_active())
+                    .then_some(tab_id)
+                    .flatten()
+                    .filter(|tid| {
+                        self.tabs.tabs().iter().any(|layout| {
+                            layout.id == *tid
+                                && layout.has_app_panes()
+                                && layout
+                                    .all_session_ids()
+                                    .iter()
+                                    .all(|id| session_ids.contains(id))
+                        })
+                    });
+                self.archive_workspace_sessions_with_cleanup_and_tab(
+                    session_ids,
+                    source,
+                    None,
+                    worktree_removals,
+                    remote_cleanup,
+                    force_with_missions,
+                    delete_tab,
+                    window,
+                    cx,
+                );
+            }
             TerminalCloseTarget::ArchiveMission { mission_id } => {
                 if self.front_page_client(cx).is_remote() {
                     self.execute_remote_archive_mission(&mission_id, remote_cleanup, cx);

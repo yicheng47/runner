@@ -301,7 +301,7 @@ impl RemoteClient {
         draft: &PaneLayout,
         cx: &mut Context<NativeRoot>,
     ) -> Option<WorkspaceAction> {
-        if self.layout_pending(&draft.id) {
+        if self.layout_pending(&draft.id) || self.tab_has_local_files(&draft.id, cx) {
             return None;
         }
         let client = self.workspace.as_ref()?.front_page.clone();

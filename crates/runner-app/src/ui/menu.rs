@@ -34,6 +34,7 @@ pub struct MenuItem {
     tooltip_source: Option<crate::i18n::Text>,
     pub description: Option<SharedString>,
     pub icon: Option<SharedString>,
+    pub badge: Option<SharedString>,
     pub shortcut: Option<SharedString>,
     pub tooltip: Option<SharedString>,
     pub destructive: bool,
@@ -65,6 +66,7 @@ impl MenuItem {
             tooltip_source: None,
             description: None,
             icon: None,
+            badge: None,
             shortcut: None,
             tooltip: None,
             destructive: false,
@@ -85,6 +87,12 @@ impl MenuItem {
 
     pub fn icon(mut self, icon: impl Into<SharedString>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    /// Small amber pill badge shown beside the label (e.g. uncommitted review count).
+    pub fn badge(mut self, badge: impl Into<SharedString>) -> Self {
+        self.badge = Some(badge.into());
         self
     }
 
@@ -588,6 +596,32 @@ impl PopoverMenu {
             .collect()
     }
 
+    #[cfg(test)]
+    pub fn has_label(&self, label: &str) -> bool {
+        self.items.iter().any(|item| item.label.as_ref() == label)
+    }
+
+    #[cfg(test)]
+    pub fn activate_label(
+        &mut self,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self
+            .items
+            .iter()
+            .position(|item| !item.disabled && !item.header && item.label.as_ref() == label)
+        else {
+            return false;
+        };
+        self.state.close();
+        self.restore_focus(window, cx);
+        (self.on_activate)(index, window, cx);
+        cx.notify();
+        true
+    }
+
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_handle.is_focused(window) {
             if let Some(focus) = self.return_focus.take() {
@@ -772,6 +806,22 @@ impl PopoverMenu {
                                     .child(description)
                             })),
                     )
+                    .children(item.badge.map(|badge| {
+                        div()
+                            .flex_none()
+                            .h(rems(1.))
+                            .px(rems(5. / 16.))
+                            .flex()
+                            .items_center()
+                            .rounded(rems(4. / 16.))
+                            .bg(theme::with_alpha(theme::warning(), 0.14))
+                            .border_1()
+                            .border_color(theme::with_alpha(theme::warning(), 0.35))
+                            .text_size(rems(10. / 16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::warning())
+                            .child(badge)
+                    }))
                     .children(item.shortcut.map(|shortcut| {
                         div()
                             .flex_none()
@@ -1349,6 +1399,22 @@ impl ContextMenu {
                                         .child(description)
                                 })),
                         )
+                        .children(item.badge.map(|badge| {
+                            div()
+                                .flex_none()
+                                .h(rems(1.))
+                                .px(rems(5. / 16.))
+                                .flex()
+                                .items_center()
+                                .rounded(rems(4. / 16.))
+                                .bg(theme::with_alpha(theme::warning(), 0.14))
+                                .border_1()
+                                .border_color(theme::with_alpha(theme::warning(), 0.35))
+                                .text_size(rems(10. / 16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::warning())
+                                .child(badge)
+                        }))
                         .children(item.shortcut.map(|shortcut| {
                             div()
                                 .flex_none()

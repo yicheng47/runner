@@ -31,7 +31,7 @@ Codex mission members already have access to the mission folder through Bypass. 
 
 Turn **Remote plugin catalog** off to skip Codex’s catalog download on each launch. Catalog plugins then do not load. Runner adds `-c features.remote_plugin=false` for that process and leaves Codex’s config file untouched.
 
-Leave **TUI workspace** off so Codex renders local Markdown file paths instead of opening its built-in TUI sidebar viewer, letting Runner open clicked file links in its right sidebar. Runner adds `-c features.tui_workspace=false` to interactive Codex launches (chats, resumes and missions) and leaves Codex’s config file and headless `codex exec fork` untouched. Turn it on to use Codex’s built-in file previews and side panes.
+Leave **TUI workspace** off so Codex renders local Markdown file paths instead of opening its built-in TUI sidebar viewer, letting Runner open clicked file links in its Files pane or mission right sidebar. Runner adds `-c features.tui_workspace=false` to interactive Codex launches (chats, resumes and missions) and leaves Codex’s config file and headless `codex exec fork` untouched. Turn it on to use Codex’s built-in file previews and side panes.
 
 Copilot CLI’s **Status hooks in chats** switch lives in the **Hooks** section directly below **Launch** rather than inside **Launch** itself; toggling it still updates the **Launch → Command** preview immediately. Codex, Claude Code, pi, Grok, OpenCode v2, Antigravity CLI, TRAE CLI 2.0, Cursor and oh-my-pi have no status-hooks switch.
 

@@ -380,6 +380,52 @@ pub fn reorder_pinned(conn: &Connection, ordered_ids: &[String]) -> rusqlite::Re
     Ok(())
 }
 
+/// Companion variant of `reorder_pinned`: validates that `ordered_ids` is the
+/// exact set of pinned nodes visible to companion clients (excluding host-only
+/// Files-only tabs), then merges omitted Files-only tabs back into their
+/// existing positions in the same transaction.
+pub fn reorder_pinned_merging_hidden(
+    conn: &Connection,
+    ordered_ids: &[String],
+) -> rusqlite::Result<()> {
+    let sql = format!(
+        "SELECT {} FROM nodes
+         WHERE pinned_position IS NOT NULL
+         ORDER BY pinned_position, created_at",
+        select_list(COLUMNS)
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let actual: Vec<NodeRow> = stmt
+        .query_map([], |row| from_row(row).map_err(de_err))?
+        .collect::<rusqlite::Result<_>>()?;
+    let visible: Vec<&str> = actual
+        .iter()
+        .filter(|row| !is_app_only_tab(row))
+        .map(|row| row.id.as_str())
+        .collect();
+    let expected: HashSet<&str> = visible.iter().copied().collect();
+    let provided: HashSet<&str> = ordered_ids.iter().map(String::as_str).collect();
+    if ordered_ids.len() != visible.len()
+        || provided.len() != ordered_ids.len()
+        || provided != expected
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "ordered node ids do not match pinned nodes".to_owned(),
+        ));
+    }
+    let mut vis_iter = ordered_ids.iter();
+    let mut merged = Vec::with_capacity(actual.len());
+    for row in &actual {
+        if is_app_only_tab(row) {
+            merged.push(row.id.clone());
+        } else if let Some(next_id) = vis_iter.next() {
+            merged.push(next_id.clone());
+        }
+    }
+    merged.extend(vis_iter.cloned());
+    reorder_pinned(conn, &merged)
+}
+
 /// The unified reparent/reposition op behind every sidebar drag.
 ///
 /// Nesting is enforced here at the app layer (the schema allows a
@@ -457,6 +503,107 @@ pub fn move_and_reorder(
     Ok(unlinked)
 }
 
+/// Companion variant of `move_and_reorder`: validates exact visible destination
+/// membership (omitting host-only Files-only tabs) and merges omitted tabs back
+/// into their existing destination positions in the same transaction.
+pub fn move_and_reorder_merging_hidden(
+    tx: &Transaction<'_>,
+    id: &str,
+    parent_id: Option<&str>,
+    ordered_ids: &[String],
+) -> rusqlite::Result<usize> {
+    let node = get(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if is_app_only_tab(&node) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot move a host-only Files tab from a companion client".to_owned(),
+        ));
+    }
+    let parent = match parent_id {
+        Some(parent_id) => Some(get(tx, parent_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?),
+        None => None,
+    };
+    let parent_type = parent.as_ref().map(|p| p.node_type);
+    let allowed = match node.node_type {
+        NodeType::Project => parent_type.is_none(),
+        NodeType::Tab | NodeType::Mission => {
+            matches!(parent_type, None | Some(NodeType::Project))
+        }
+    };
+    if !allowed {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "cannot nest a {} node under this parent",
+            node_type_str(node.node_type)
+        )));
+    }
+
+    let scope_sql = format!(
+        "SELECT {} FROM nodes
+         WHERE parent_id IS ?1 AND pinned_position IS NULL
+         ORDER BY position, created_at",
+        select_list(COLUMNS)
+    );
+    let before_rows: Vec<NodeRow> = {
+        let mut stmt = tx.prepare(&scope_sql)?;
+        stmt.query_map([parent_id], |row| from_row(row).map_err(de_err))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+
+    let old_project = effective_project(tx, node.parent_id.as_deref())?;
+    let new_project = match (&parent, parent_type) {
+        (Some(p), Some(NodeType::Project)) => p.ref_id.clone(),
+        _ => None,
+    };
+    let unlinked = if old_project != new_project {
+        write_project_through(tx, &node, new_project.as_deref())?
+    } else {
+        0
+    };
+
+    tx.execute(
+        "UPDATE nodes SET parent_id = ?2 WHERE id = ?1",
+        rusqlite::params![id, parent_id],
+    )?;
+
+    let after_rows: Vec<NodeRow> = {
+        let mut stmt = tx.prepare(&scope_sql)?;
+        stmt.query_map([parent_id], |row| from_row(row).map_err(de_err))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let visible: Vec<&str> = after_rows
+        .iter()
+        .filter(|row| !is_app_only_tab(row))
+        .map(|row| row.id.as_str())
+        .collect();
+    let expected: HashSet<&str> = visible.iter().copied().collect();
+    let provided: HashSet<&str> = ordered_ids.iter().map(String::as_str).collect();
+    if ordered_ids.len() != visible.len()
+        || provided.len() != ordered_ids.len()
+        || provided != expected
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "ordered node ids do not match destination scope".to_owned(),
+        ));
+    }
+
+    let mut vis_iter = ordered_ids.iter();
+    let mut merged = Vec::with_capacity(after_rows.len());
+    for row in &before_rows {
+        if is_app_only_tab(row) {
+            merged.push(row.id.clone());
+        } else if let Some(next_id) = vis_iter.next() {
+            merged.push(next_id.clone());
+        }
+    }
+    merged.extend(vis_iter.cloned());
+    for (position, node_id) in merged.iter().enumerate() {
+        tx.execute(
+            "UPDATE nodes SET position = ?2 WHERE id = ?1",
+            rusqlite::params![node_id, position as i64],
+        )?;
+    }
+    Ok(unlinked)
+}
+
 /// The project a node belongs to by placement: its parent when the
 /// parent is a project node.
 pub fn effective_project(
@@ -521,6 +668,23 @@ pub fn write_layout_project(
         )?;
     }
     super::mission::unlink_across_projects(conn)
+}
+
+pub fn layout_has_app_panes(layout: &str) -> bool {
+    runner_core::pane_layout::PaneLayout::from_layout_str("", layout)
+        .is_ok_and(|parsed| parsed.has_app_panes())
+}
+
+pub fn has_app_panes(row: &NodeRow) -> bool {
+    row.node_type == NodeType::Tab && row.layout.as_deref().is_some_and(layout_has_app_panes)
+}
+
+pub fn is_app_only_tab(row: &NodeRow) -> bool {
+    row.node_type == NodeType::Tab
+        && row.layout.as_deref().is_some_and(|layout| {
+            runner_core::pane_layout::PaneLayout::from_layout_str("", layout)
+                .is_ok_and(|parsed| parsed.is_app_only())
+        })
 }
 
 pub fn session_ids(row: &NodeRow) -> Vec<String> {
@@ -791,6 +955,42 @@ pub fn remove_session(conn: &Connection, session_id: &str) -> rusqlite::Result<(
     remove_session_except(conn, session_id, None)
 }
 
+fn remove_session_from_drawer_json(
+    drawer: &mut serde_json::Map<String, serde_json::Value>,
+    session_id: &str,
+) -> (bool, bool) {
+    let mut changed = false;
+    let active = drawer
+        .get("active")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default() as usize;
+    let (drawer_empty, next_active) =
+        if let Some(shells) = drawer.get_mut("shells").and_then(|v| v.as_array_mut()) {
+            let removed = shells
+                .iter()
+                .position(|shell| shell.as_str() == Some(session_id));
+            if let Some(index) = removed {
+                shells.remove(index);
+                changed = true;
+            }
+            let next_active = if shells.is_empty() {
+                0
+            } else if removed.is_some_and(|index| index <= active) {
+                active.saturating_sub(1)
+            } else {
+                active.min(shells.len() - 1)
+            };
+            (shells.is_empty(), next_active)
+        } else {
+            (true, 0)
+        };
+    if drawer_empty {
+        drawer.insert("open".into(), serde_json::Value::Bool(false));
+    }
+    drawer.insert("active".into(), serde_json::json!(next_active));
+    (changed, drawer_empty)
+}
+
 pub(crate) fn remove_session_except(
     conn: &Connection,
     session_id: &str,
@@ -808,6 +1008,56 @@ pub(crate) fn remove_session_except(
         let Ok(mut layout) = serde_json::from_str::<serde_json::Value>(layout_text) else {
             continue;
         };
+        if row.node_type == NodeType::Tab && layout_has_app_panes(layout_text) {
+            let Ok(mut parsed) = runner_core::pane_layout::PaneLayout::from_node_row(&row) else {
+                continue;
+            };
+            let matching_panes: Vec<String> = parsed
+                .root
+                .leaves()
+                .into_iter()
+                .filter(|leaf| leaf.session_id.as_deref() == Some(session_id))
+                .map(|leaf| leaf.id.clone())
+                .collect();
+            let mut mixed_changed = false;
+            for pane_id in matching_panes {
+                if !parsed.close_pane(&pane_id) {
+                    parsed.remove_session(session_id);
+                }
+                mixed_changed = true;
+            }
+            if let Some(drawer) = layout.get_mut("drawer").and_then(|v| v.as_object_mut()) {
+                let (drawer_changed, _) = remove_session_from_drawer_json(drawer, session_id);
+                if drawer_changed {
+                    mixed_changed = true;
+                }
+            }
+            if !mixed_changed {
+                continue;
+            }
+            let Ok(serialized) = parsed.serialize() else {
+                continue;
+            };
+            let Ok(mut next_value) = serde_json::from_str::<serde_json::Value>(&serialized) else {
+                continue;
+            };
+            if let Some(drawer) = layout.get("drawer").cloned() {
+                let has_drawer_shells = drawer
+                    .get("shells")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|shells| !shells.is_empty());
+                if has_drawer_shells {
+                    if let Some(obj) = next_value.as_object_mut() {
+                        obj.insert("drawer".into(), drawer);
+                    }
+                }
+            }
+            conn.execute(
+                "UPDATE nodes SET layout = ?2 WHERE id = ?1",
+                rusqlite::params![row.id, next_value.to_string()],
+            )?;
+            continue;
+        }
         let mut changed = false;
         let slots_empty =
             if let Some(slots) = layout.get_mut("slots").and_then(|v| v.as_array_mut()) {
@@ -823,34 +1073,11 @@ pub(crate) fn remove_session_except(
             };
         let drawer_empty =
             if let Some(drawer) = layout.get_mut("drawer").and_then(|v| v.as_object_mut()) {
-                let active = drawer
-                    .get("active")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_default() as usize;
-                let (drawer_empty, next_active) =
-                    if let Some(shells) = drawer.get_mut("shells").and_then(|v| v.as_array_mut()) {
-                        let removed = shells
-                            .iter()
-                            .position(|shell| shell.as_str() == Some(session_id));
-                        if let Some(index) = removed {
-                            shells.remove(index);
-                            changed = true;
-                        }
-                        let next_active = if shells.is_empty() {
-                            0
-                        } else if removed.is_some_and(|index| index <= active) {
-                            active.saturating_sub(1)
-                        } else {
-                            active.min(shells.len() - 1)
-                        };
-                        (shells.is_empty(), next_active)
-                    } else {
-                        (true, 0)
-                    };
-                if drawer_empty {
-                    drawer.insert("open".into(), serde_json::Value::Bool(false));
+                let (drawer_changed, drawer_empty) =
+                    remove_session_from_drawer_json(drawer, session_id);
+                if drawer_changed {
+                    changed = true;
                 }
-                drawer.insert("active".into(), serde_json::json!(next_active));
                 drawer_empty
             } else {
                 true

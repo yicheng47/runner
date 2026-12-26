@@ -112,6 +112,8 @@ fn crew_row(crew: &CrewEntry, label: Option<&str>) -> Row {
         runtime: None,
         avatar: None,
         crew: Some(crew.handles.iter().cloned().map(Into::into).collect()),
+        pinned: false,
+        count_badge: None,
         unavailable: false,
         dimmed: crew.roles == 0,
         used_at: None,
@@ -128,6 +130,8 @@ impl Row {
             runtime: None,
             avatar: None,
             crew: None,
+            pinned: true,
+            count_badge: None,
             unavailable: false,
             dimmed: false,
             used_at: None,
@@ -208,6 +212,9 @@ impl ChatLauncher {
         }
         if self.step.role_key() != step.role_key() {
             self.redraw_page_row(cx);
+        }
+        if self.step != step {
+            self.nav_gen = self.nav_gen.wrapping_add(1);
         }
         self.step = step;
         self.settle_goal_crew(cx);
@@ -357,6 +364,7 @@ impl ChatLauncher {
         };
         self.error = None;
         self.error_wsl_hint = false;
+        self.nav_gen = self.nav_gen.wrapping_add(1);
         self.pending = Some(Choice::Mission);
         let launcher = cx.entity();
         window.defer(cx, move |window, cx| {
@@ -1015,6 +1023,7 @@ impl NativeRoot {
                         launcher.update(cx, |launcher, cx| {
                             launcher.pending = None;
                             if let Some(gate) = gate {
+                                launcher.nav_gen = launcher.nav_gen.wrapping_add(1);
                                 launcher.update_retry = Some(UpdateRetry {
                                     runtime: gate.runtime,
                                     gate: Some(gate),

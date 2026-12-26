@@ -252,7 +252,6 @@ impl TerminalSettingsSnapshot {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MissionSettingsSnapshot {
-    show_side_panel: bool,
     rail_width: u32,
     fingerprint: u64,
 }
@@ -264,7 +263,6 @@ impl From<&AppSettings> for MissionSettingsSnapshot {
         settings.files_view.hash(&mut hasher);
         settings.changes_view.hash(&mut hasher);
         Self {
-            show_side_panel: settings.show_side_panel,
             rail_width: settings.mission_rail_width.to_bits(),
             fingerprint: hasher.finish(),
         }
@@ -295,7 +293,6 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         settings.sidebar_chats_open.hash(&mut hasher);
         settings.sidebar_collapsed_roles.hash(&mut hasher);
         settings.sidebar_collapsed_projects.hash(&mut hasher);
-        settings.show_side_panel.hash(&mut hasher);
         settings.files_view.hash(&mut hasher);
         settings.changes_view.hash(&mut hasher);
         settings.file_icons.hash(&mut hasher);

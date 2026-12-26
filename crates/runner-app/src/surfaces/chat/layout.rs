@@ -1,5 +1,4 @@
 use super::*;
-use crate::surfaces::panes::{side_panel_available, side_panel_surface, start_surface_visible};
 
 impl NativeRoot {
     pub(crate) fn apply_pane_drop(
@@ -24,6 +23,10 @@ impl NativeRoot {
         self.move_pane(&drag.pane_id, &target.pane_id, side, window, cx);
     }
 
+    pub(crate) fn remote_tab_layout_locked(&self, tab_id: &str, cx: &App) -> bool {
+        self.remote_client.is_active() && self.remote_client.tab_has_local_files(tab_id, cx)
+    }
+
     pub(crate) fn move_pane(
         &mut self,
         pane_id: &str,
@@ -43,6 +46,13 @@ impl NativeRoot {
             return;
         };
         if self.launcher_tab_pending(&draft.id, cx) {
+            return;
+        }
+        if remote && self.remote_client.tab_has_local_files(&draft.id, cx) {
+            self.show_chat_error(
+                crate::i18n::message("ui.remote_mixed_tab_layout_locked"),
+                cx,
+            );
             return;
         }
         let bounds = self
@@ -100,6 +110,13 @@ impl NativeRoot {
         if self.launcher_tab_pending(&original.id, cx) {
             return;
         }
+        if remote && self.remote_client.tab_has_local_files(&original.id, cx) {
+            self.show_chat_error(
+                crate::i18n::message("ui.remote_mixed_tab_layout_locked"),
+                cx,
+            );
+            return;
+        }
         let was_maximized = self.panes.is_pane_maximized(&original, pane_id);
         let zoom = self.settings(cx).app_zoom;
         let bounds = self.split_pane_bounds(&original.id, pane_id, window, cx);
@@ -125,13 +142,20 @@ impl NativeRoot {
             }
             cx.notify();
         }
-        let source_session_id = original
+        let source_leaf = original
             .root
             .leaves()
             .into_iter()
-            .find(|leaf| leaf.id == pane_id)
-            .and_then(|leaf| leaf.session_id.clone());
-        let terminal_location = self.active_tab_is_terminal(cx).then(|| {
+            .find(|leaf| leaf.id == pane_id);
+        let source_session_id = source_leaf.and_then(|leaf| leaf.session_id.clone());
+        let source_is_files = source_leaf.is_some_and(|leaf| leaf.files_app().is_some());
+        let split_source_cwd = (!remote)
+            .then(|| self.pane_source_path(&original, pane_id, cx))
+            .flatten();
+        // A split initiated from Files opens the split launcher at the selected
+        // folder, even beside a shell; splitting a shell directly still starts
+        // a shell when all session leaves are shells.
+        let terminal_location = (!source_is_files && self.active_tab_is_terminal(cx)).then(|| {
             let session = source_session_id.as_deref();
             if remote {
                 (
@@ -195,6 +219,12 @@ impl NativeRoot {
             return;
         }
         if !remote {
+            let new_key = PaneKey::new(&draft.id, &next);
+            self.launchers
+                .remove_pane(&self.front_page_client(cx).target, &new_key);
+            if let Some(cwd) = split_source_cwd {
+                self.panes.split_source_cwd.insert(new_key, cwd);
+            }
             *self.tabs.active_mut().unwrap() = draft.clone();
         }
         let saved = self.save_workspace_layout(draft, false, cx);
@@ -284,18 +314,6 @@ impl NativeRoot {
         if !self.front_page_is_chat() {
             return;
         }
-        if self.remote_client.is_local()
-            && (self.side_panel.maximized || self.chat_panel_contains_focus(window, cx))
-        {
-            let surface = side_panel_surface(self.active_tab_is_terminal(cx));
-            if !start_surface_visible(self.tabs.active())
-                && self.chat_panel_is_open(cx)
-                && side_panel_available(self.settings(cx), surface)
-            {
-                self.toggle_chat_panel_maximized(window, cx);
-                return;
-            }
-        }
         let Some(pane_id) = self
             .front_page_layout()
             .map(|layout| layout.focused_pane_id.clone())
@@ -311,19 +329,27 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session_id) = self.front_page_layout().and_then(|layout| {
-            layout
-                .root
-                .leaves()
-                .into_iter()
-                .find(|leaf| leaf.id == pane_id)
-                .map(|leaf| leaf.session_id.clone())
+        let Some((tab_id, session_id, files_nav)) = self.front_page_layout().and_then(|layout| {
+            layout.leaf(pane_id).map(|leaf| {
+                (
+                    layout.id.clone(),
+                    leaf.session_id.clone(),
+                    leaf.files_app().map(|state| state.navigator),
+                )
+            })
         }) else {
             return;
         };
-        match session_id {
-            Some(session_id) => self.focus_terminal(pane_id, &session_id, window, cx),
-            None => self.focus_pane(pane_id, cx),
+        match (session_id, files_nav) {
+            (Some(session_id), _) => self.focus_terminal(pane_id, &session_id, window, cx),
+            (None, Some(nav)) => {
+                self.focus_pane(pane_id, cx);
+                self.focus_peer_files_pane(&tab_id, pane_id, nav, window, cx);
+            }
+            (None, None) => {
+                self.focus_pane(pane_id, cx);
+                self.focus_visible_launcher(window, cx);
+            }
         }
         let Some(layout) = self.front_page_layout().cloned() else {
             return;
@@ -368,10 +394,10 @@ impl NativeRoot {
         if !self.front_page_client(cx).supports(&["layout"]) {
             return;
         }
-        if self
-            .front_page_layout()
-            .is_some_and(|layout| self.launcher_tab_pending(&layout.id, cx))
-        {
+        if self.front_page_layout().is_some_and(|layout| {
+            self.launcher_tab_pending(&layout.id, cx)
+                || self.remote_tab_layout_locked(&layout.id, cx)
+        }) {
             return;
         }
         self.panes.clear_transition();

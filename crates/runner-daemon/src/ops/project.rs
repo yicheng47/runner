@@ -336,7 +336,16 @@ pub(crate) fn project_delete_keep_members_impl(
 /// member tabs and the project node and row then change in one transaction,
 /// which unbinds the archived rows' pointers, so restored items come back
 /// unfiled. Returns archived member ids for event fanout.
+#[cfg(test)]
 pub(crate) async fn project_delete_impl(state: &AppCore, id: &str) -> Result<ProjectDeleteOutcome> {
+    project_delete_impl_with_options(state, id, false).await
+}
+
+async fn project_delete_impl_with_options(
+    state: &AppCore,
+    id: &str,
+    preserve_app_tabs: bool,
+) -> Result<ProjectDeleteOutcome> {
     let (project_node, children) = {
         let conn = state.db.get()?;
         if repo::project::get(&conn, id)?.is_none() {
@@ -363,7 +372,11 @@ pub(crate) async fn project_delete_impl(state: &AppCore, id: &str) -> Result<Pro
         // snapshot), so late arrivals archive too — or fail the guard
         // if their sessions are still running.
         let removed = match project_node.as_ref() {
-            Some(node) => super::node::delete_container_tabs_and_archive(&tx, &node.id)?,
+            Some(node) => super::node::delete_container_tabs_and_archive_with_options(
+                &tx,
+                &node.id,
+                preserve_app_tabs,
+            )?,
             None => (Vec::new(), Vec::new()),
         };
         // Refused while the node has children: a child that arrived during
@@ -403,7 +416,15 @@ pub fn project_delete_keep_members(state: &AppCore, id: String) -> Result<Projec
 }
 
 pub async fn project_delete(state: &AppCore, id: String) -> Result<ProjectDeleteOutcome> {
-    let result = project_delete_impl(state, &id).await;
+    project_delete_with_options(state, id, false).await
+}
+
+async fn project_delete_with_options(
+    state: &AppCore,
+    id: String,
+    preserve_app_tabs: bool,
+) -> Result<ProjectDeleteOutcome> {
+    let result = project_delete_impl_with_options(state, &id, preserve_app_tabs).await;
     // Mission archives commit one by one BEFORE the final transaction,
     // so even a failed delete may have durably archived children —
     // invalidate every consuming surface regardless of outcome.
@@ -460,6 +481,23 @@ pub async fn project_delete_checked(
     id: String,
     force: bool,
 ) -> Result<ProjectDeleteOutcome> {
+    project_delete_checked_with_options(state, id, force, false).await
+}
+
+pub(crate) async fn project_delete_checked_preserving_app_tabs(
+    state: &AppCore,
+    id: String,
+    force: bool,
+) -> Result<ProjectDeleteOutcome> {
+    project_delete_checked_with_options(state, id, force, true).await
+}
+
+async fn project_delete_checked_with_options(
+    state: &AppCore,
+    id: String,
+    force: bool,
+    preserve_app_tabs: bool,
+) -> Result<ProjectDeleteOutcome> {
     if !force {
         let conn = state.db.get()?;
         let live = live_members(&conn, &id)?;
@@ -467,7 +505,7 @@ pub async fn project_delete_checked(
             return Err(Error::msg("project has running members"));
         }
     }
-    project_delete(state, id).await
+    project_delete_with_options(state, id, preserve_app_tabs).await
 }
 
 #[cfg(test)]

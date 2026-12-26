@@ -65,6 +65,72 @@ pub fn resolve(git: Option<&Git>, saved: Option<&Path>, own: Option<&Path>) -> R
     })
 }
 
+/// Resolves an explicit selected folder without a session or mission subject.
+/// Inside Git, `FilesRoot.path` is always the normalized checkout top, with
+/// `cwd` carrying any subfolder relative to it. Outside Git, `FilesRoot.path`
+/// is the normalized folder itself. Missing folders report `Missing` without
+/// falling back to any other checkout.
+pub fn resolve_path(git: Option<&Git>, selected: &Path) -> Result<FilesRootOutcome> {
+    match runner_core::app_paths::check_existing_dir(selected) {
+        Ok(true) => Ok(FilesRootOutcome::Root(describe_explicit(git, selected))),
+        Ok(false) => Ok(FilesRootOutcome::Missing {
+            path: selected.to_path_buf(),
+        }),
+        Err(error) => Err(Error::msg(format!("{}: {error}", selected.display()))),
+    }
+}
+
+fn describe_explicit(git: Option<&Git>, dir: &Path) -> FilesRoot {
+    let discovery = git.and_then(|_| checkout_top_details(dir));
+    let worktrees = match (git, discovery.as_ref()) {
+        (Some(git), Some(_)) => git.worktrees(dir).ok(),
+        _ => None,
+    };
+    let dir_norm = discovery.as_ref().map(|found| found.dir.as_path());
+    let chosen_idx = match (dir_norm, worktrees.as_deref()) {
+        (Some(norm_dir), Some(entries)) => {
+            ValidatedWorktrees::new(entries).containing_index(norm_dir)
+        }
+        _ => None,
+    };
+    let checkout = match (chosen_idx, worktrees) {
+        (Some(idx), Some(worktrees)) => {
+            let chosen = &worktrees[idx];
+            Some(GitCheckout {
+                top: chosen.path.clone(),
+                worktree: chosen.kind,
+                branch: chosen.branch.clone(),
+                commit: chosen.commit.clone(),
+                worktrees,
+            })
+        }
+        _ => None,
+    };
+    let path = match &checkout {
+        Some(checkout) => checkout.top.clone(),
+        None => dir_norm
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| runner_core::app_paths::normalize_checkout_path(dir)),
+    };
+    let cwd = match (&checkout, dir_norm) {
+        (Some(checkout), Some(norm_dir)) => relative_below_normalized(&checkout.top, norm_dir),
+        _ => relative_below(&path, dir),
+    };
+    let named = checkout.as_ref().map_or(path.as_path(), |git| &git.top);
+    FilesRoot {
+        name: named
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| named.display().to_string()),
+        cwd,
+        git: checkout,
+        path,
+        source: FilesRootSource::Own,
+        own_checkout_top: None,
+        removed_checkout: None,
+    }
+}
+
 /// Resolves the checkout top for `own_dir`, reusing `worktrees` whose paths
 /// were already normalized by [`Git::worktrees`] so each worktree is not
 /// re-canonicalized or unnecessarily probed.

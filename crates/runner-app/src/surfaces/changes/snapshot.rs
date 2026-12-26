@@ -298,7 +298,11 @@ impl ChangesView {
         };
         let prev_target = state.selected_target.clone();
         let prev_files_seq = state.files_seq;
-        let next_target = if !state.initial_target_chosen {
+        let force_uncommitted = std::mem::take(&mut self.force_uncommitted_on_load);
+        let next_target = if force_uncommitted {
+            state.initial_target_chosen = true;
+            SelectedTarget::Uncommitted
+        } else if !state.initial_target_chosen {
             state.initial_target_chosen = true;
             choose_initial_target(&payload.commits, uncommitted_count)
         } else {

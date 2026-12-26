@@ -19,6 +19,7 @@ use crate::theme;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RightSidebarAvailability {
     pub(crate) toggle: bool,
+    pub(crate) toggle_is_files_pane: bool,
     pub(crate) show_files: bool,
     pub(crate) show_changes: bool,
     pub(crate) show_sessions: bool,
@@ -110,6 +111,13 @@ pub(crate) fn views(
 pub(crate) enum PanelSubject {
     Session(String),
     Mission(String),
+    PeerPane { tab_id: String, pane_id: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PeerRootSpec {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) tree_filter: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,6 +130,24 @@ pub(crate) struct PanelContext {
     /// Split-pane "Following <pane> · <branch/folder>" indicator when panes in
     /// the same tab work in different folders or worktrees.
     pub(crate) following: Option<String>,
+    /// Selected root and optional relative tree filter for a peer Files pane (#1817).
+    pub(crate) peer_root: Option<PeerRootSpec>,
+}
+
+impl PanelContext {
+    pub(crate) fn is_peer_pane(&self) -> bool {
+        matches!(self.subject, PanelSubject::PeerPane { .. })
+    }
+
+    pub(crate) fn peer_root_path(&self) -> Option<&std::path::Path> {
+        self.peer_root.as_ref().map(|spec| spec.root.as_path())
+    }
+
+    pub(crate) fn peer_tree_filter(&self) -> Option<&str> {
+        self.peer_root
+            .as_ref()
+            .and_then(|spec| spec.tree_filter.as_deref())
+    }
 }
 
 /// Beside a docked panel on a single-pane chat or mission, the main workspace
@@ -681,18 +707,6 @@ impl SidePanelState {
         );
     }
 
-    pub(crate) fn open_files_in_tab(&mut self, tab: &str) {
-        self.cancel_pending_show_changes();
-        if self.tab.as_deref() == Some(tab) {
-            self.surfaces.selection.select(PanelViewId::Files);
-            self.open = Some(true);
-        } else {
-            let panel = self.panels_by_tab.entry(tab.into()).or_default();
-            panel.selection.select(PanelViewId::Files);
-            panel.open = Some(true);
-        }
-    }
-
     pub(crate) fn info_prompt_expanded(&self, session_id: &str) -> bool {
         self.info_prompt_expanded.contains(session_id)
     }
@@ -701,14 +715,6 @@ impl SidePanelState {
         if !self.info_prompt_expanded.remove(&session_id) {
             self.info_prompt_expanded.insert(session_id);
         }
-    }
-
-    pub(crate) fn begin_resize(&mut self) -> bool {
-        if self.resizing {
-            return false;
-        }
-        self.resizing = true;
-        true
     }
 
     pub(crate) fn finish_resize(&mut self) -> bool {
@@ -1123,6 +1129,7 @@ mod tests {
         PaneNode::Leaf(PaneLeaf {
             id: id.into(),
             session_id: None,
+            app: None,
         })
     }
 

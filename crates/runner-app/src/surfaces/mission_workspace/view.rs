@@ -244,7 +244,7 @@ impl MissionWorkspace {
             .on_drop(cx.listener(|this, _: &DrawerResizeDrag, _, cx| {
                 this.finish_terminal_drawer_resize(cx)
             }));
-        let rail_open = self.settings(cx).show_side_panel && self.rail_is_open(cx);
+        let rail_open = self.rail_is_open(cx);
         if !rail_open && self.rail_maximized {
             self.rail_maximized = false;
         }
@@ -667,22 +667,21 @@ impl MissionWorkspace {
             })
             .into_any_element()
         });
-        let rail_action =
-            (self.settings(cx).show_side_panel && !self.rail_is_open(cx)).then(|| {
-                IconButton::new("open-mission-rail", "panel-right-hidden.svg")
-                    .tooltip(crate::i18n::text("ui.open_side_panel"))
-                    .tooltip_shortcut(crate::keymap::shortcut_hint(
-                        "toggle-right-sidebar",
-                        &self.settings(cx).keymap_overrides,
-                    ))
-                    .on_press(move |_, cx| {
-                        open_rail_root.update(cx, |this, cx| {
-                            this.set_rail_open(true, cx);
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element()
-            });
+        let rail_action = (!self.rail_is_open(cx)).then(|| {
+            IconButton::new("open-mission-rail", "panel-right-hidden.svg")
+                .tooltip(crate::i18n::text("ui.open_side_panel"))
+                .tooltip_shortcut(crate::keymap::shortcut_hint(
+                    "toggle-right-sidebar",
+                    &self.settings(cx).keymap_overrides,
+                ))
+                .on_press(move |_, cx| {
+                    open_rail_root.update(cx, |this, cx| {
+                        this.set_rail_open(true, cx);
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
+        });
         let mut header_builder = WorkspaceHeader::new(
             px(self.workspace_titlebar_padding(window, cx)),
             ChatIcon::mission().render(rems(15. / 16.), theme::accent(), true),

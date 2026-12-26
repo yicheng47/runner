@@ -77,6 +77,10 @@ impl LauncherState {
         self.entries.retain(|_, cached| cached != launcher);
     }
 
+    pub(crate) fn remove_pane(&mut self, target: &FrontPageTarget, pane: &PaneKey) {
+        self.entries.remove(&Self::cache_key(target, Some(pane)));
+    }
+
     pub(crate) fn page_role_key<'a>(
         &self,
         target: &FrontPageTarget,
@@ -315,14 +319,25 @@ impl LauncherState {
             } else {
                 tabs.tabs().iter().find(|layout| layout.id == pane.tab_id)
             };
-            layout.is_none_or(|layout| {
-                layout
-                    .root
-                    .leaves()
-                    .iter()
-                    .find(|leaf| leaf.id == pane.pane_id)
-                    .is_none_or(|leaf| leaf.session_id.is_none())
-            })
+            if launcher.client.is_remote() {
+                layout.is_none_or(|layout| {
+                    layout
+                        .root
+                        .leaves()
+                        .iter()
+                        .find(|leaf| leaf.id == pane.pane_id)
+                        .is_none_or(|leaf| leaf.is_empty())
+                })
+            } else {
+                layout.is_some_and(|layout| {
+                    layout
+                        .root
+                        .leaves()
+                        .iter()
+                        .find(|leaf| leaf.id == pane.pane_id)
+                        .is_some_and(|leaf| leaf.is_empty())
+                })
+            }
         });
     }
 
@@ -365,7 +380,9 @@ impl LauncherState {
             return false;
         }
         let pane = active_layout.map(|layout| PaneKey::new(&layout.id, &layout.focused_pane_id));
-        if active_layout.is_some_and(|layout| layout.focused_session_id().is_some()) {
+        if active_layout
+            .is_some_and(|layout| layout.focused_leaf().is_some_and(PaneLeaf::is_occupied))
+        {
             return false;
         }
         if let Some(launcher) = self
@@ -409,7 +426,7 @@ impl LauncherState {
                                 .root
                                 .leaves()
                                 .iter()
-                                .any(|leaf| leaf.id == pane.pane_id && leaf.session_id.is_none())
+                                .any(|leaf| leaf.id == pane.pane_id && leaf.is_empty())
                     })
                 })
         })
@@ -443,7 +460,9 @@ impl LauncherState {
             return TerminalStart::NoLauncher;
         }
         let pane = active_layout.map(|layout| PaneKey::new(&layout.id, &layout.focused_pane_id));
-        if active_layout.is_some_and(|layout| layout.focused_session_id().is_some()) {
+        if active_layout
+            .is_some_and(|layout| layout.focused_leaf().is_some_and(PaneLeaf::is_occupied))
+        {
             return TerminalStart::NoLauncher;
         }
         let launcher = self
@@ -537,7 +556,7 @@ impl LauncherState {
         pane.and_then(|pane| active_layout.filter(|layout| layout.id == pane.tab_id))
             .map_or(default_page, |layout| {
                 let leaves = layout.root.leaves();
-                leaves.len() == 1 && leaves[0].session_id.is_none()
+                leaves.len() == 1 && leaves[0].is_empty()
             })
     }
 

@@ -2997,9 +2997,9 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         let all = filtered_nav_groups("");
         assert_eq!(
             all.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            ["App", "Right sidebar", "Integrations", "Remote", "System"]
+            ["App", "Panes", "Integrations", "Remote", "System"]
         );
-        assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 16);
+        assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 15);
         assert_eq!(
             all[0],
             (
@@ -3015,32 +3015,35 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
                 ],
             )
         );
+        assert_eq!(all[1], ("Panes", vec![SettingsPane::Files]));
 
+        for query in [
+            "panes",
+            "enable files",
+            "files",
+            "file tree",
+            "changes",
+            "diff layout",
+            "unified",
+            "split",
+        ] {
+            assert_eq!(
+                filtered_nav_groups(query),
+                vec![("Panes", vec![SettingsPane::Files])],
+                "{query}"
+            );
+        }
         assert_eq!(
-            all[1],
-            (
-                "Right sidebar",
-                vec![SettingsPane::SidePanel, SettingsPane::Files]
-            )
-        );
-        assert_eq!(
-            filtered_nav_groups("files"),
-            vec![(
-                "Right sidebar",
-                vec![SettingsPane::SidePanel, SettingsPane::Files]
-            )]
-        );
-        assert_eq!(
-            filtered_nav_groups("changes"),
-            vec![("Right sidebar", vec![SettingsPane::SidePanel])]
-        );
-        assert_eq!(
-            filtered_nav_groups("workspace tools"),
-            vec![("Right sidebar", vec![SettingsPane::SidePanel])]
+            filtered_nav_groups("views"),
+            vec![
+                ("App", vec![SettingsPane::Sidebar]),
+                ("Panes", vec![SettingsPane::Files]),
+            ]
         );
         assert_eq!(
             SettingsPane::from_route(Some("side-panel")),
-            SettingsPane::SidePanel
+            SettingsPane::Files,
+            "legacy side-panel settings links route to Files"
         );
         assert_eq!(SettingsPane::from_route(Some("files")), SettingsPane::Files);
         assert_eq!(
@@ -3136,6 +3139,33 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         );
     });
     crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        let all_zh = filtered_nav_groups("");
+        assert_eq!(
+            all_zh.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            ["应用", "窗格", "集成", "远程", "系统"]
+        );
+        for row in [
+            "窗格",
+            "启用文件",
+            "文件树",
+            "更改",
+            "差异布局",
+            "统一",
+            "并排",
+        ] {
+            assert_eq!(
+                filtered_nav_groups(row),
+                vec![("窗格", vec![SettingsPane::Files])],
+                "{row}"
+            );
+        }
+        assert_eq!(
+            filtered_nav_groups("文件"),
+            vec![
+                ("应用", vec![SettingsPane::General]),
+                ("窗格", vec![SettingsPane::Files]),
+            ]
+        );
         for row in [
             "模式",
             "主题",
@@ -3719,7 +3749,6 @@ fn file_links_section_switches_open_in_shows_panel_fallback_and_syncs_editor_men
                     |settings| {
                         settings.file_link_open_in = FileLinkOpenIn::Preview;
                         settings.file_link_editor = FileLinkEditor::Zed;
-                        settings.show_side_panel = true;
                         settings.files_view = true;
                         true
                     },
@@ -3792,12 +3821,12 @@ fn file_links_section_switches_open_in_shows_panel_fallback_and_syncs_editor_men
                 FileLinkOpenIn::Preview
             );
 
-            // Panel off -> fallback note appears; switching to Editor hides it;
-            // Files off with Preview -> fallback note appears again.
+            // Files off with Preview -> fallback note appears; switching to Editor hides it.
             store.update(&mut visual, |store, cx| {
                 store.update_settings(
                     |settings| {
-                        settings.show_side_panel = false;
+                        settings.file_link_open_in = FileLinkOpenIn::Preview;
+                        settings.files_view = false;
                         true
                     },
                     false,
@@ -3818,17 +3847,26 @@ fn file_links_section_switches_open_in_shows_panel_fallback_and_syncs_editor_men
                 .debug_bounds("SETTINGS_FILE_LINK_FALLBACK_NOTE")
                 .is_none());
 
+            let preview_btn = visual
+                .debug_bounds("SETTINGS_FILE_LINK_OPEN_IN_PREVIEW")
+                .unwrap();
+            visual.simulate_click(preview_btn.center(), Modifiers::default());
+            visual.run_until_parked();
+            assert!(visual
+                .debug_bounds("SETTINGS_FILE_LINK_FALLBACK_NOTE")
+                .is_some());
+
+            // Files disabled via Enable Files (both views off) with Preview also shows fallback note.
             store.update(&mut visual, |store, cx| {
-                store.update_settings(
-                    |settings| {
-                        settings.file_link_open_in = FileLinkOpenIn::Preview;
-                        settings.show_side_panel = true;
-                        settings.files_view = false;
-                        true
-                    },
-                    false,
-                    cx,
-                );
+                store.update_settings(|settings| settings.set_files_pane_enabled(false), false, cx);
+            });
+            visual.run_until_parked();
+            assert!(visual
+                .debug_bounds("SETTINGS_FILE_LINK_FALLBACK_NOTE")
+                .is_some());
+            // Re-enable restores File-tree-off (Changes-only), keeping the fallback note visible.
+            store.update(&mut visual, |store, cx| {
+                store.update_settings(|settings| settings.set_files_pane_enabled(true), false, cx);
             });
             visual.run_until_parked();
             assert!(visual

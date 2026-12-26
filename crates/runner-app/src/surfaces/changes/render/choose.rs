@@ -171,9 +171,12 @@ impl ChangesView {
     }
 
     pub(super) fn render_missing(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let project = self.own_project(cx);
+        let project = self
+            .own_project(cx)
+            .filter(|(_, p)| !picker::same_checkout_path(p, path));
         let show_root = cx.entity();
         let choose_root = cx.entity();
+        let peer_close = self.peer_close_callback.clone();
         let actions = div()
             .flex()
             .gap_2()
@@ -200,6 +203,12 @@ impl ChangesView {
                     choose_root.update(cx, |this, cx| this.show_choose_screen(cx));
                 }),
             )
+            .children(peer_close.map(|on_close| {
+                Button::new("changes-missing-close", crate::i18n::text("ui.close"))
+                    .variant(ButtonVariant::Outline)
+                    .debug_selector("CHANGES_MISSING_CLOSE")
+                    .on_press(move |window, cx| on_close(window, cx))
+            }))
             .into_any_element();
         let shown = compact_missing_path(path);
         self.render_message(

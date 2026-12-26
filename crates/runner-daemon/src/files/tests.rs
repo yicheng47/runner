@@ -411,12 +411,19 @@ fn watch_ready(
     status
 }
 
+fn clean_git_status() -> GitStatus {
+    GitStatus {
+        review_count: Some(0),
+        ..GitStatus::default()
+    }
+}
+
 #[test]
 fn an_edit_gives_one_change_and_one_status() {
     let fixture = repo();
     let root = fixture.path();
     let (files, mut rx) = service();
-    assert_eq!(watch_ready(&files, &mut rx, root), GitStatus::default());
+    assert_eq!(watch_ready(&files, &mut rx, root), clean_git_status());
 
     std::fs::write(root.join("a.txt"), "a\nedited\n").unwrap();
     let events = events_during(
@@ -489,7 +496,7 @@ fn a_commit_in_a_linked_worktree_refreshes_its_status() {
     git(&worktree, &["commit", "-q", "-m", "commit in the worktree"]);
     assert_eq!(
         status_of(&next_event(&mut rx, &worktree, FILES_STATUS_EVENT)),
-        GitStatus::default()
+        clean_git_status()
     );
 }
 
@@ -1382,7 +1389,7 @@ fn git_metadata_events_refresh_status_for_local_base_remote_refs_and_worktrees()
     git(root, &["branch", "-D", "feat/umbrella"]);
     assert_eq!(
         status_of(&next_event(&mut rx, root, FILES_STATUS_EVENT)),
-        GitStatus::default()
+        clean_git_status()
     );
     events_during(&mut rx, root, Duration::from_millis(300));
 
@@ -1390,14 +1397,14 @@ fn git_metadata_events_refresh_status_for_local_base_remote_refs_and_worktrees()
     git(root, &["update-ref", "refs/remotes/origin/main", &head_sha]);
     assert_eq!(
         status_of(&next_event(&mut rx, root, FILES_STATUS_EVENT)),
-        GitStatus::default()
+        clean_git_status()
     );
     events_during(&mut rx, root, Duration::from_millis(300));
 
     git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
     assert_eq!(
         status_of(&next_event(&mut rx, root, FILES_STATUS_EVENT)),
-        GitStatus::default()
+        clean_git_status()
     );
     events_during(&mut rx, root, Duration::from_millis(300));
 
@@ -1417,7 +1424,7 @@ fn git_metadata_events_refresh_status_for_local_base_remote_refs_and_worktrees()
     );
     assert_eq!(
         status_of(&next_event(&mut rx, root, FILES_STATUS_EVENT)),
-        GitStatus::default()
+        clean_git_status()
     );
     events_during(&mut rx, root, Duration::from_millis(400));
 
@@ -1441,7 +1448,7 @@ fn git_metadata_events_refresh_status_for_local_base_remote_refs_and_worktrees()
     );
     assert_eq!(
         status_of(&next_event(&mut rx, root, FILES_STATUS_EVENT)),
-        GitStatus::default()
+        clean_git_status()
     );
 }
 
@@ -1762,14 +1769,14 @@ fn broken_git_index_propagates_error_invalidates_cache_and_recovers_cleanly() {
         );
 
         // Repair `.git/index`: watcher must recover and emit FILES_STATUS_EVENT even
-        // though the recovered status equals GitStatus::default().
+        // though the recovered status equals clean_git_status().
         std::fs::write(&index_path, &saved_index).unwrap();
         let recovered_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
         let parsed: runner_core::protocol::files::FilesStatusChanged =
             serde_json::from_value(recovered_ev.payload).unwrap();
-        assert_eq!(parsed.status, GitStatus::default());
+        assert_eq!(parsed.status, clean_git_status());
         assert!(!parsed.initial);
-        assert_eq!(files.watched_status(root).unwrap(), GitStatus::default());
+        assert_eq!(files.watched_status(root).unwrap(), clean_git_status());
         files.unwatch(1, root);
     }
 
@@ -1782,8 +1789,8 @@ fn broken_git_index_propagates_error_invalidates_cache_and_recovers_cleanly() {
         let saved_index = std::fs::read(&index_path).unwrap();
 
         let (files, mut rx) = service();
-        assert_eq!(watch_ready(&files, &mut rx, root), GitStatus::default());
-        assert_eq!(files.watched_status(root).unwrap(), GitStatus::default());
+        assert_eq!(watch_ready(&files, &mut rx, root), clean_git_status());
+        assert_eq!(files.watched_status(root).unwrap(), clean_git_status());
 
         let runs_before = files.status_runs(root);
         std::fs::write(&index_path, b"CORRUPT_GIT_INDEX_LATER").unwrap();
@@ -1798,7 +1805,7 @@ fn broken_git_index_propagates_error_invalidates_cache_and_recovers_cleanly() {
             std::thread::sleep(Duration::from_millis(15));
         }
         // Wait until latest_status is updated to Err so watched_status fails instead
-        // of returning the stale pre-failure Ok(GitStatus::default()).
+        // of returning the stale pre-failure Ok(clean_git_status()).
         let deadline = Instant::now() + Duration::from_secs(5);
         while files.watched_status(root).is_ok() {
             assert!(
@@ -1815,15 +1822,15 @@ fn broken_git_index_propagates_error_invalidates_cache_and_recovers_cleanly() {
         );
 
         // Repair `.git/index`: watcher must emit FILES_STATUS_EVENT even though
-        // status matches the earlier clean GitStatus::default().
+        // status matches the earlier clean clean_git_status().
         std::fs::write(&index_path, &saved_index).unwrap();
         let recovered_ev = next_event(&mut rx, root, FILES_STATUS_EVENT);
         let parsed: runner_core::protocol::files::FilesStatusChanged =
             serde_json::from_value(recovered_ev.payload).unwrap();
-        assert_eq!(parsed.status, GitStatus::default());
+        assert_eq!(parsed.status, clean_git_status());
         assert_eq!(parsed.flush_seq, None);
         assert!(!parsed.initial);
-        assert_eq!(files.watched_status(root).unwrap(), GitStatus::default());
+        assert_eq!(files.watched_status(root).unwrap(), clean_git_status());
         files.unwatch(1, root);
     }
 }
@@ -2381,4 +2388,87 @@ fn git_files_falls_back_on_legacy_git_without_no_deduplicate_and_caches_fallback
         2,
         "subsequent calls remember the legacy fallback and skip the 129 probe"
     );
+}
+
+#[test]
+fn explicit_path_resolution_dormant_wsl_wake_and_shared_checkout_watch() {
+    let fixture = repo();
+    let sub = fixture.path().join("src/nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    let core = crate::test_support::test_core();
+
+    // 1. Explicit-path resolution without session resolves checkout top and respects `record_recent`.
+    let resolved = super::root_path(&core, &sub, false).unwrap();
+    let FilesRootOutcome::Root(root) = resolved else {
+        panic!("expected git root, got {resolved:?}");
+    };
+    let canonical_repo = runner_core::app_paths::normalize_checkout_path(fixture.path());
+    assert_eq!(root.path, canonical_repo);
+    assert_eq!(root.cwd.as_deref(), Some("src/nested"));
+    assert!(super::recent_folders(&core).unwrap().is_empty());
+
+    let recorded = super::root_path(&core, &sub, true).unwrap();
+    assert!(matches!(recorded, FilesRootOutcome::Root(_)));
+    assert_eq!(super::recent_folders(&core).unwrap(), vec![sub]);
+
+    // 2. Dormant WSL explicit-path resolution reports WslStopped without waking.
+    core.wsl.set_test_running_distros(Some(&[]));
+    let wsl_path = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo");
+    let dormant = super::root_path(&core, &wsl_path, false).unwrap();
+    assert!(
+        matches!(
+            dormant,
+            FilesRootOutcome::WslStopped { ref distro, .. } if distro == "Ubuntu"
+        ),
+        "expected WslStopped, got {dormant:?}"
+    );
+
+    // Explicit wake routes through WSL readiness (on non-Windows it reports the
+    // platform WSL guard rather than silently returning WslStopped; once running,
+    // `root_path` leaves WslStopped and resolves normally).
+    let wake_res = super::root_wake_path(&core, &wsl_path);
+    #[cfg(not(windows))]
+    assert!(
+        wake_res.is_err(),
+        "explicit wake on non-Windows invokes ensure_distro_ready_reporting: {wake_res:?}"
+    );
+    #[cfg(windows)]
+    assert!(
+        !matches!(wake_res, Ok(FilesRootOutcome::WslStopped { .. })),
+        "explicit wake on Windows leaves WslStopped: {wake_res:?}"
+    );
+    core.wsl.set_test_running_distros(Some(&["Ubuntu"]));
+    let after_running = super::root_path(&core, &wsl_path, false).unwrap();
+    assert!(
+        !matches!(after_running, FilesRootOutcome::WslStopped { .. }),
+        "running distro must leave WslStopped, got {after_running:?}"
+    );
+
+    // 3. Two subscribers watching the same checkout share one underlying watch & status run.
+    let (files, _rx) = service();
+    let prep1 = files.prepare_watch(fixture.path()).unwrap();
+    let r1 = files
+        .subscribe(101, fixture.path().to_path_buf(), prep1)
+        .unwrap();
+    r1.wait_watches_installed();
+    let _ = files.watched_status(fixture.path()).unwrap();
+    let runs_after_first = files.status_runs(fixture.path());
+
+    let prep2 = files.prepare_watch(fixture.path()).unwrap();
+    let r2 = files
+        .subscribe(102, fixture.path().to_path_buf(), prep2)
+        .unwrap();
+    r2.wait_watches_installed();
+    let _ = files.watched_status(fixture.path()).unwrap();
+    assert_eq!(
+        files.status_runs(fixture.path()),
+        runs_after_first,
+        "second subscriber to same checkout must share existing watch without rerunning status"
+    );
+    files.unwatch(101, fixture.path());
+    assert!(
+        files.watched_status(fixture.path()).is_ok(),
+        "watch stays alive while second subscriber remains"
+    );
+    files.unwatch(102, fixture.path());
 }

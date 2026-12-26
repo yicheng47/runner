@@ -315,6 +315,7 @@ fn chat(id: &str) -> PanelContext {
         project: (id == "in-project").then(|| "runner".into()),
         remote: false,
         following: None,
+        peer_root: None,
     }
 }
 
@@ -326,6 +327,7 @@ fn mission(id: &str) -> PanelContext {
         project: Some("runner".into()),
         remote: false,
         following: None,
+        peer_root: None,
     }
 }
 

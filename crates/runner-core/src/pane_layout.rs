@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::protocol::node::NodeTabUpsertInput;
 use crate::protocol::node::{NodeRow, NodeType};
@@ -57,11 +58,64 @@ impl DropSide {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilesPaneNavigator {
+    #[default]
+    Files,
+    Changes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesPaneState {
+    pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_filter: Option<String>,
+    #[serde(default)]
+    pub navigator: FilesPaneNavigator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PaneApp {
+    Files(FilesPaneState),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaneLeaf {
     pub id: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<PaneApp>,
+}
+
+impl PaneLeaf {
+    pub fn is_empty(&self) -> bool {
+        self.session_id.is_none() && self.app.is_none()
+    }
+
+    pub fn is_occupied(&self) -> bool {
+        !self.is_empty()
+    }
+
+    pub fn is_app(&self) -> bool {
+        self.app.is_some()
+    }
+
+    pub fn files_app(&self) -> Option<&FilesPaneState> {
+        match self.app.as_ref() {
+            Some(PaneApp::Files(state)) => Some(state),
+            None => None,
+        }
+    }
+
+    pub fn files_app_mut(&mut self) -> Option<&mut FilesPaneState> {
+        match self.app.as_mut() {
+            Some(PaneApp::Files(state)) => Some(state),
+            None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +170,17 @@ impl PaneNode {
         new_node: &PaneNode,
         side: DropSide,
     ) -> bool {
+        self.split_leaf_sized(pane_id, split_id, new_node, side, [50., 50.])
+    }
+
+    fn split_leaf_sized(
+        &mut self,
+        pane_id: &str,
+        split_id: &str,
+        new_node: &PaneNode,
+        side: DropSide,
+        sizes: [f32; 2],
+    ) -> bool {
         match self {
             Self::Leaf(existing) => {
                 if existing.id != pane_id {
@@ -127,12 +192,16 @@ impl PaneNode {
                 } else {
                     (existing, new_node.clone())
                 };
-                *self = split(split_id, side.orientation(), [50., 50.], a, b);
+                *self = split(split_id, side.orientation(), sizes, a, b);
                 true
             }
             Self::Split(parent) => {
-                parent.a.split_leaf(pane_id, split_id, new_node, side)
-                    || parent.b.split_leaf(pane_id, split_id, new_node, side)
+                parent
+                    .a
+                    .split_leaf_sized(pane_id, split_id, new_node, side, sizes)
+                    || parent
+                        .b
+                        .split_leaf_sized(pane_id, split_id, new_node, side, sizes)
             }
         }
     }
@@ -141,16 +210,44 @@ impl PaneNode {
     // slot in the stored JSON when a session is archived or deleted
     // (`repo::node::remove_session_except`) and leaves the tree alone. So the
     // tree supplies the shape and `slots` supplies the sessions, in leaf order.
+    // A real session in an authoritative slot wins over a conflicting app field.
     fn apply_slots(&mut self, slots: &[Option<String>], next: &mut usize) {
         match self {
             Self::Leaf(leaf) => {
                 leaf.session_id = slots.get(*next).cloned().flatten();
                 *next += 1;
+                if leaf.session_id.is_some() {
+                    leaf.app = None;
+                }
             }
             Self::Split(split) => {
                 split.a.apply_slots(slots, next);
                 split.b.apply_slots(slots, next);
             }
+        }
+    }
+
+    fn sanitized(&self) -> Self {
+        match self {
+            Self::Leaf(leaf) => {
+                let app = if leaf.session_id.is_some() {
+                    None
+                } else {
+                    leaf.app.clone()
+                };
+                Self::Leaf(PaneLeaf {
+                    id: leaf.id.clone(),
+                    session_id: leaf.session_id.clone(),
+                    app,
+                })
+            }
+            Self::Split(split) => Self::Split(PaneSplit {
+                id: split.id.clone(),
+                orientation: split.orientation,
+                sizes: split.sizes,
+                a: Box::new(split.a.sanitized()),
+                b: Box::new(split.b.sanitized()),
+            }),
         }
     }
 
@@ -169,7 +266,7 @@ impl PaneNode {
     fn assign_session(&mut self, pane_id: &str, session_id: &str) {
         match self {
             Self::Leaf(leaf) => {
-                if leaf.id == pane_id {
+                if leaf.id == pane_id && leaf.app.is_none() {
                     leaf.session_id = Some(session_id.to_owned());
                 } else if leaf.session_id.as_deref() == Some(session_id) {
                     leaf.session_id = None;
@@ -179,6 +276,16 @@ impl PaneNode {
                 split.a.assign_session(pane_id, session_id);
                 split.b.assign_session(pane_id, session_id);
             }
+        }
+    }
+
+    fn leaf_mut(&mut self, pane_id: &str) -> Option<&mut PaneLeaf> {
+        match self {
+            Self::Leaf(leaf) => (leaf.id == pane_id).then_some(leaf),
+            Self::Split(split) => split
+                .a
+                .leaf_mut(pane_id)
+                .or_else(|| split.b.leaf_mut(pane_id)),
         }
     }
 
@@ -370,13 +477,9 @@ fn lenient_sizes<'de, D: Deserializer<'de>>(
 }
 
 impl PaneLayout {
-    pub fn from_node_row(row: &NodeRow) -> Result<Self> {
-        let layout = row
-            .layout
-            .as_deref()
-            .with_context(|| format!("tab node {} has no layout", row.id))?;
+    pub fn from_layout_str(id: &str, layout: &str) -> Result<Self> {
         let persisted: PersistedLayout =
-            serde_json::from_str(layout).with_context(|| format!("parse tab {} layout", row.id))?;
+            serde_json::from_str(layout).with_context(|| format!("parse tab {id} layout"))?;
         let root = match persisted.tree {
             Some(mut tree) => {
                 tree.apply_slots(&persisted.slots, &mut 0);
@@ -397,21 +500,33 @@ impl PaneLayout {
             .context("tab layout has no panes")?
             .id
             .clone();
-        let grouped = leaves.len() > 1;
         Ok(Self {
-            id: row.id.clone(),
-            parent_id: row.parent_id.clone(),
-            name: row
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty() && grouped)
-                .map(str::to_owned),
-            position: row.position,
+            id: id.to_owned(),
+            parent_id: None,
+            name: None,
+            position: 0,
             root,
             focused_pane_id,
             drawer: persisted.drawer.normalized(),
         })
+    }
+
+    pub fn from_node_row(row: &NodeRow) -> Result<Self> {
+        let layout = row
+            .layout
+            .as_deref()
+            .with_context(|| format!("tab node {} has no layout", row.id))?;
+        let mut parsed = Self::from_layout_str(&row.id, layout)?;
+        let grouped = parsed.root.leaves().len() > 1;
+        parsed.parent_id = row.parent_id.clone();
+        parsed.name = row
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && grouped)
+            .map(str::to_owned);
+        parsed.position = row.position;
+        Ok(parsed)
     }
 
     pub fn single(focused_session_id: Option<&str>, visible: &[String]) -> Self {
@@ -427,6 +542,53 @@ impl PaneLayout {
             focused_pane_id: "p1".to_owned(),
             drawer: TerminalDrawer::default(),
         }
+    }
+
+    pub fn single_app(app: PaneApp) -> Self {
+        Self {
+            id: String::new(),
+            parent_id: None,
+            name: None,
+            position: 0,
+            root: app_leaf("p1", app),
+            focused_pane_id: "p1".to_owned(),
+            drawer: TerminalDrawer::default(),
+        }
+    }
+
+    pub fn has_app_panes(&self) -> bool {
+        self.root.leaves().into_iter().any(PaneLeaf::is_app)
+    }
+
+    pub fn has_occupied_panes(&self) -> bool {
+        self.root.leaves().into_iter().any(PaneLeaf::is_occupied)
+    }
+
+    pub fn is_app_only(&self) -> bool {
+        self.has_app_panes() && self.all_session_ids().is_empty()
+    }
+
+    pub fn has_members(&self) -> bool {
+        !self.all_session_ids().is_empty() || self.has_app_panes()
+    }
+
+    pub fn leaf(&self, pane_id: &str) -> Option<&PaneLeaf> {
+        self.root
+            .leaves()
+            .into_iter()
+            .find(|leaf| leaf.id == pane_id)
+    }
+
+    pub fn leaf_mut(&mut self, pane_id: &str) -> Option<&mut PaneLeaf> {
+        self.root.leaf_mut(pane_id)
+    }
+
+    pub fn focused_leaf(&self) -> Option<&PaneLeaf> {
+        self.leaf(&self.focused_pane_id)
+    }
+
+    pub fn focused_app(&self) -> Option<&PaneApp> {
+        self.focused_leaf().and_then(|leaf| leaf.app.as_ref())
     }
 
     pub fn session_ids(&self) -> Vec<String> {
@@ -526,12 +688,71 @@ impl PaneLayout {
     }
 
     pub fn assign_session(&mut self, pane_id: &str, session_id: &str) -> Result<()> {
-        if !self.root.leaves().iter().any(|leaf| leaf.id == pane_id) {
-            bail!("pane not found: {pane_id}");
+        let target = self
+            .root
+            .leaves()
+            .into_iter()
+            .find(|leaf| leaf.id == pane_id)
+            .with_context(|| format!("pane not found: {pane_id}"))?;
+        if target.app.is_some() {
+            bail!("cannot assign session to app pane: {pane_id}");
         }
         self.root.assign_session(pane_id, session_id);
         self.focused_pane_id = pane_id.to_owned();
         Ok(())
+    }
+
+    pub fn assign_app(&mut self, pane_id: &str, app: PaneApp) -> Result<()> {
+        let leaf = self
+            .root
+            .leaf_mut(pane_id)
+            .with_context(|| format!("pane not found: {pane_id}"))?;
+        if leaf.session_id.is_some() {
+            bail!("cannot assign app to session pane: {pane_id}");
+        }
+        leaf.app = Some(app);
+        self.focused_pane_id = pane_id.to_owned();
+        Ok(())
+    }
+
+    pub fn update_app(&mut self, pane_id: &str, app: PaneApp) -> Result<()> {
+        let leaf = self
+            .root
+            .leaf_mut(pane_id)
+            .with_context(|| format!("pane not found: {pane_id}"))?;
+        if leaf.session_id.is_some() {
+            bail!("cannot update app on session pane: {pane_id}");
+        }
+        leaf.app = Some(app);
+        Ok(())
+    }
+
+    pub fn split_with_app(
+        &mut self,
+        pane_id: &str,
+        side: DropSide,
+        sizes: [f32; 2],
+        app: PaneApp,
+    ) -> Result<String> {
+        let sizes = if valid_sizes(sizes) {
+            sizes
+        } else {
+            [50., 50.]
+        };
+        let next = self.root.highest_node_number() + 1;
+        let split_id = format!("s{next}");
+        let new_pane_id = format!("p{}", next + 1);
+        if !self.root.split_leaf_sized(
+            pane_id,
+            &split_id,
+            &app_leaf(&new_pane_id, app),
+            side,
+            sizes,
+        ) {
+            bail!("pane not found: {pane_id}");
+        }
+        self.focused_pane_id = new_pane_id.clone();
+        Ok(new_pane_id)
     }
 
     pub fn remove_session(&mut self, session_id: &str) {
@@ -627,15 +848,16 @@ impl PaneLayout {
     }
 
     pub fn serialize(&self) -> Result<String> {
+        let tree = self.root.sanitized();
+        let slots = tree
+            .leaves()
+            .into_iter()
+            .map(|leaf| leaf.session_id.clone())
+            .collect();
         Ok(serde_json::to_string(&PersistedLayout {
-            tree: Some(self.root.clone()),
+            tree: Some(tree),
             preset: None,
-            slots: self
-                .root
-                .leaves()
-                .into_iter()
-                .map(|leaf| leaf.session_id.clone())
-                .collect(),
+            slots,
             sizes: BTreeMap::new(),
             drawer: self.drawer.clone(),
         })?)
@@ -778,6 +1000,15 @@ fn leaf(id: &str, session_id: Option<String>) -> PaneNode {
     PaneNode::Leaf(PaneLeaf {
         id: id.to_owned(),
         session_id,
+        app: None,
+    })
+}
+
+fn app_leaf(id: &str, app: PaneApp) -> PaneNode {
+    PaneNode::Leaf(PaneLeaf {
+        id: id.to_owned(),
+        session_id: None,
+        app: Some(app),
     })
 }
 
@@ -1142,5 +1373,186 @@ mod tests {
         assert_eq!(loaded.root, layout.root);
         assert!(loaded.drawer.shells().is_empty());
         assert_eq!(loaded.session_ids(), ["b", "a"]);
+    }
+
+    #[test]
+    fn files_pane_app_round_trips_mixed_and_standalone_layouts_and_preserves_legacy_reads() {
+        use super::{FilesPaneNavigator, FilesPaneState, PaneApp, PaneLeaf};
+        // Legacy preset and tree reads omit `app` and decode cleanly with `app: None`.
+        let legacy_preset_row = NodeRow {
+            id: "tab-legacy-preset".into(),
+            parent_id: None,
+            position: 0,
+            node_type: NodeType::Tab,
+            name: None,
+            ref_id: None,
+            layout: Some(r#"{"preset":"cols-2","slots":["a","b"],"sizes":{}}"#.into()),
+            pinned_position: None,
+            last_completed_at: None,
+            last_viewed_at: None,
+            created_at: String::new(),
+        };
+        let legacy_preset = PaneLayout::from_node_row(&legacy_preset_row).unwrap();
+        assert!(!legacy_preset.has_app_panes());
+        assert_eq!(legacy_preset.session_ids(), ["a", "b"]);
+        assert!(legacy_preset
+            .root
+            .leaves()
+            .into_iter()
+            .all(|l| l.app.is_none() && l.is_occupied() && !l.is_empty()));
+
+        // App-only standalone Files tab round-trips root, tree_filter and navigator with `[null]` slots.
+        let state = FilesPaneState {
+            root: std::path::PathBuf::from("/tmp/repo-a"),
+            tree_filter: Some("crates/runner-app".into()),
+            navigator: FilesPaneNavigator::Changes,
+        };
+        let standalone = PaneLayout::single_app(PaneApp::Files(state.clone()));
+        assert!(standalone.is_app_only());
+        assert!(standalone.has_app_panes());
+        assert!(standalone.has_occupied_panes());
+        assert!(standalone.has_members());
+        assert!(standalone.session_ids().is_empty());
+        let json: serde_json::Value =
+            serde_json::from_str(&standalone.serialize().unwrap()).unwrap();
+        assert_eq!(json["slots"], serde_json::json!([null]));
+        let loaded = PaneLayout::from_node_row(&tab_row(None, &standalone)).unwrap();
+        assert!(loaded.is_app_only());
+        assert_eq!(
+            loaded.focused_leaf().and_then(PaneLeaf::files_app),
+            Some(&state)
+        );
+
+        // Mixed tab round-trips sessions and Files app with positional slots.
+        let mut mixed = PaneLayout::single(Some("s1"), &["s1".into()]);
+        let files_id = mixed
+            .split_with_app(
+                "p1",
+                DropSide::Right,
+                [50., 50.],
+                PaneApp::Files(state.clone()),
+            )
+            .unwrap();
+        let s2_id = mixed.split(&files_id, SplitOrientation::Column).unwrap();
+        mixed.assign_session(&s2_id, "s2").unwrap();
+        assert!(!mixed.is_app_only());
+        assert!(mixed.has_app_panes());
+        let mixed_json: serde_json::Value =
+            serde_json::from_str(&mixed.serialize().unwrap()).unwrap();
+        assert_eq!(mixed_json["slots"], serde_json::json!(["s1", null, "s2"]));
+        let loaded_mixed = PaneLayout::from_node_row(&tab_row(None, &mixed)).unwrap();
+        assert_eq!(loaded_mixed.session_ids(), ["s1", "s2"]);
+        assert_eq!(
+            loaded_mixed.leaf(&files_id).and_then(PaneLeaf::files_app),
+            Some(&state)
+        );
+    }
+
+    #[test]
+    fn files_pane_conflicting_slot_prefers_authoritative_session_and_rejects_session_assign() {
+        use super::{FilesPaneNavigator, FilesPaneState};
+        let state = FilesPaneState {
+            root: std::path::PathBuf::from("/tmp/repo-conflict"),
+            tree_filter: None,
+            navigator: FilesPaneNavigator::Files,
+        };
+        let conflict_json = serde_json::json!({
+            "tree": {
+                "kind": "split",
+                "id": "s1",
+                "orientation": "row",
+                "sizes": [50.0, 50.0],
+                "a": {
+                    "kind": "leaf",
+                    "id": "p1",
+                    "session_id": "stale-s1",
+                    "app": {"kind": "files", "root": "/tmp/repo-conflict", "navigator": "files"}
+                },
+                "b": {
+                    "kind": "leaf",
+                    "id": "p2",
+                    "session_id": "stale-s2",
+                    "app": {"kind": "files", "root": "/tmp/repo-conflict", "navigator": "changes"}
+                }
+            },
+            "slots": ["authoritative-s1", null]
+        })
+        .to_string();
+        let row = NodeRow {
+            id: "tab-conflict".into(),
+            parent_id: None,
+            position: 0,
+            node_type: NodeType::Tab,
+            name: None,
+            ref_id: None,
+            layout: Some(conflict_json),
+            pinned_position: None,
+            last_completed_at: None,
+            last_viewed_at: None,
+            created_at: String::new(),
+        };
+        let mut loaded = PaneLayout::from_node_row(&row).unwrap();
+        // Leaf p1 had an authoritative session in `slots`: session wins, `app` is cleared.
+        let p1 = loaded.leaf("p1").unwrap();
+        assert_eq!(p1.session_id.as_deref(), Some("authoritative-s1"));
+        assert!(p1.app.is_none());
+        // Leaf p2 had `null` in `slots` and `app: Files`: stale session_id is cleared, `app` kept.
+        let p2 = loaded.leaf("p2").unwrap();
+        assert!(p2.session_id.is_none());
+        assert_eq!(
+            p2.files_app().map(|f| f.navigator),
+            Some(FilesPaneNavigator::Changes)
+        );
+
+        // Assigning a session into an occupied Files leaf must be rejected without mutation.
+        assert!(loaded.assign_session("p2", "intruder").is_err());
+        let p2_after = loaded.leaf("p2").unwrap();
+        assert!(p2_after.session_id.is_none());
+        assert_eq!(p2_after.files_app().map(|f| &f.root), Some(&state.root));
+    }
+
+    #[test]
+    fn moving_a_files_leaf_keeps_positional_slots_aligned() {
+        use super::{FilesPaneNavigator, FilesPaneState, PaneApp, PaneLeaf};
+        let state = FilesPaneState {
+            root: std::path::PathBuf::from("/tmp/repo-move"),
+            tree_filter: Some("src".into()),
+            navigator: FilesPaneNavigator::Files,
+        };
+        let mut layout = PaneLayout::single(Some("s1"), &["s1".into()]);
+        let files_id = layout
+            .split_with_app(
+                "p1",
+                DropSide::Right,
+                [50., 50.],
+                PaneApp::Files(state.clone()),
+            )
+            .unwrap();
+        let s2_id = layout.split(&files_id, SplitOrientation::Row).unwrap();
+        layout.assign_session(&s2_id, "s2").unwrap();
+
+        // Move Files before s1 -> slots become [null, "s1", "s2"].
+        layout.move_to(&files_id, "p1", DropSide::Left).unwrap();
+        let first_json: serde_json::Value =
+            serde_json::from_str(&layout.serialize().unwrap()).unwrap();
+        assert_eq!(first_json["slots"], serde_json::json!([null, "s1", "s2"]));
+        let reloaded = PaneLayout::from_node_row(&tab_row(None, &layout)).unwrap();
+        assert_eq!(
+            reloaded.leaf(&files_id).and_then(PaneLeaf::files_app),
+            Some(&state)
+        );
+        assert_eq!(reloaded.session_ids(), ["s1", "s2"]);
+
+        // Move Files after s2 -> slots become ["s1", "s2", null].
+        layout.move_to(&files_id, &s2_id, DropSide::Right).unwrap();
+        let second_json: serde_json::Value =
+            serde_json::from_str(&layout.serialize().unwrap()).unwrap();
+        assert_eq!(second_json["slots"], serde_json::json!(["s1", "s2", null]));
+        let reloaded2 = PaneLayout::from_node_row(&tab_row(None, &layout)).unwrap();
+        assert_eq!(
+            reloaded2.leaf(&files_id).and_then(PaneLeaf::files_app),
+            Some(&state)
+        );
+        assert_eq!(reloaded2.session_ids(), ["s1", "s2"]);
     }
 }

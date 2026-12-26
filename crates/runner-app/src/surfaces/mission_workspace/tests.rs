@@ -1944,6 +1944,7 @@ fn mission_panel_activity_bar_keeps_sessions_first_and_switches_files_and_change
         project: None,
         remote: false,
         following: None,
+        peer_root: None,
     };
     assert!(visual
         .debug_bounds(format!("FILES_VIEW {context:?}").leak())
@@ -6165,27 +6166,19 @@ fn a_file_link_in_a_mission_terminal_opens_the_rails_preview() {
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
 
-    // Files off, or the panel off: the editor.
-    for off in [
-        (|settings: &mut crate::app_settings::AppSettings| settings.files_view = false)
-            as fn(&mut crate::app_settings::AppSettings),
-        |settings| settings.show_side_panel = false,
-    ] {
-        store.update(&mut visual, |store, cx| {
-            store.update_settings(
-                |settings| {
-                    settings.files_view = true;
-                    settings.show_side_panel = true;
-                    off(settings);
-                    true
-                },
-                false,
-                cx,
-            )
-        });
-        click(&mut visual, root.join("lib.rs"));
-        assert_eq!(launched(), 1);
-    }
+    // Files off: the editor fallback runs.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.files_view = false;
+                true
+            },
+            false,
+            cx,
+        )
+    });
+    click(&mut visual, root.join("lib.rs"));
+    assert_eq!(launched(), 1);
 }
 
 #[test]
@@ -7912,7 +7905,7 @@ fn mission_sessions_clean_preview_clears_tab_badge_and_preserves_open_tab_and_wi
             v.debug_bounds("FILE_TAB_PREVIEW alpha.py").is_some()
                 && v.debug_bounds("FILE_TAB_LETTER alpha.py M").is_some()
                 && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
-                && panel_width(v).is_some_and(|w| (w - 700.).abs() < 2.)
+                && panel_width(v).is_some_and(|w| (w - 700.).abs() < 0.25)
         },
     );
     let widened_w = panel_width(&mut visual).unwrap();
@@ -10196,31 +10189,46 @@ fn mission_right_sidebar_shortcuts_toggle_focus_return_and_pin() {
     })
     .unwrap();
 
-    // With show_side_panel off, rail_availability hides every command and shortcuts do nothing.
-    store.update(&mut visual, |store, cx| {
-        store.update_settings(
-            |settings| {
-                settings.show_side_panel = false;
-                true
-            },
-            false,
-            cx,
-        );
-    });
-    visual.run_until_parked();
-    host.update(&mut visual, |workspace, window, cx| {
-        let avail = workspace.rail_availability(cx);
-        assert!(!avail.toggle && !avail.show_sessions && !avail.show_files && !avail.show_changes);
-        workspace.set_rail_open(false, cx);
-        workspace.show_right_sidebar_view(
-            PanelViewId::Sessions,
-            RemoteMissionFocusHandles::default(),
-            window,
-            cx,
-        );
-        assert!(!workspace.rail_is_open(cx));
-    })
-    .unwrap();
+    // All four (files_view, changes_view) combinations keep Mission Sessions and
+    // per-tab rail controls accessible, including when both Files and Changes are off.
+    for (files_view, changes_view) in [(true, true), (true, false), (false, true), (false, false)] {
+        store.update(&mut visual, |store, cx| {
+            store.update_settings(
+                |settings| {
+                    settings.files_view = files_view;
+                    settings.changes_view = changes_view;
+                    true
+                },
+                false,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        host.update(&mut visual, |workspace, window, cx| {
+            let avail = workspace.rail_availability(cx);
+            assert!(
+                avail.toggle && avail.show_sessions,
+                "Mission rail toggle and Sessions stay accessible for ({files_view}, {changes_view})"
+            );
+            assert_eq!(avail.show_files, files_view);
+            assert_eq!(avail.search_files, files_view);
+            if !changes_view {
+                assert!(!avail.show_changes);
+            }
+            workspace.set_rail_open(false, cx);
+            workspace.show_right_sidebar_view(
+                PanelViewId::Sessions,
+                RemoteMissionFocusHandles::default(),
+                window,
+                cx,
+            );
+            assert!(
+                workspace.rail_is_open(cx),
+                "Show Sessions opens rail even for ({files_view}, {changes_view})"
+            );
+        })
+        .unwrap();
+    }
 
     // Pin toggle pins and unpins the mission.
     assert_eq!(

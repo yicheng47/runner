@@ -476,6 +476,7 @@ impl NativeRoot {
             archived_session_key_copy,
             archived_title_menu: None,
             panes: surfaces::panes::PaneState::default(),
+            peer_files: surfaces::panes::PeerFilesManager::with_window(window.window_handle()),
             pending_remote_archive_previews: HashMap::new(),
             remote_archive_preview_seq: 0,
             #[cfg(test)]
@@ -725,6 +726,11 @@ impl NativeRoot {
             }
             root.focus_active_terminal(window, cx);
         }
+        let release_window_id = window.window_handle().window_id();
+        cx.on_release(move |this: &mut Self, cx| {
+            this.peer_files.release_all(release_window_id, cx);
+        })
+        .detach();
         root
     }
 }

@@ -137,7 +137,7 @@ fn tab_session_target(row: &SidebarRow) -> Option<(String, String)> {
     else {
         return None;
     };
-    let target = sidebar_tab_target(layout, members);
+    let target = sidebar_tab_target(layout, members)?;
     Some((node.id.clone(), target.session_id.clone()))
 }
 

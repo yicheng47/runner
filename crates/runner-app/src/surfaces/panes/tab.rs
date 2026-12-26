@@ -7,6 +7,8 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_chat_panel(cx);
+        self.peer_files.deactivate_except(None, None, cx);
+        self.sync_window_badge_consumers(window, cx);
         let Some(detail) = self.archived_chat_detail.as_ref() else {
             return div()
                 .flex_1()
@@ -157,23 +159,26 @@ impl NativeRoot {
                     && side_panel_available(self.settings(cx), PanelSurface::Chat),
                 |header| {
                     header.child(
-                        IconButton::new("open-archived-chat-panel", "panel-right-hidden.svg")
-                            .tooltip(crate::i18n::text("ui.open_side_panel"))
-                            .tooltip_shortcut(crate::keymap::shortcut_hint(
-                                "toggle-right-sidebar",
-                                &self.settings(cx).keymap_overrides,
-                            ))
-                            .on_press(move |window, cx| {
-                                panel_root.update(cx, |this, cx| {
-                                    this.set_chat_panel_open(true, cx);
-                                    this.focus_chat_panel_shown(window, cx);
-                                    cx.notify();
-                                });
-                            }),
+                        div().debug_selector(|| "CHAT_PANEL_TOGGLE".into()).child(
+                            IconButton::new("open-archived-chat-panel", "panel-right-hidden.svg")
+                                .tooltip(crate::i18n::text("ui.open_side_panel"))
+                                .tooltip_shortcut(crate::keymap::shortcut_hint(
+                                    "toggle-right-sidebar",
+                                    &self.settings(cx).keymap_overrides,
+                                ))
+                                .on_press(move |window, cx| {
+                                    panel_root.update(cx, |this, cx| {
+                                        this.set_chat_panel_open(true, cx);
+                                        this.focus_chat_panel_shown(window, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                     )
                 },
             );
         let chat_column = div()
+            .debug_selector(|| "ARCHIVED_CHAT_COLUMN".into())
             .flex_1()
             .min_w(px(0.))
             .h_full()
@@ -388,6 +393,8 @@ impl NativeRoot {
 
         let Some(layout) = layout_opt else {
             self.panes.clear_transition();
+            self.side_panel.files.hide(cx);
+            self.peer_files.deactivate_except(None, None, cx);
             let setup_visible = self.setup_visible(cx);
             let content = if setup_visible {
                 let task_pill_visible =
@@ -402,6 +409,7 @@ impl NativeRoot {
                 self.render_launcher(None, true, window, cx)
                     .into_any_element()
             };
+            self.sync_window_badge_consumers(window, cx);
             let close = (!setup_visible && self.launcher_page_closable(cx)).then(|| {
                 let root = cx.entity();
                 div()
@@ -482,8 +490,9 @@ impl NativeRoot {
                 }
             }
         }
+        self.side_panel.files.hide(cx);
+        let active_peer_tab = self.remote_client.is_local().then_some(layout.id.as_str());
         let tab_control_bar = self.tab_control_bar_spec(&layout, cx);
-        let show_start = start_surface_visible(Some(&layout));
         let grouped = layout.root.leaves().len() > 1;
         let split_control_bar = grouped
             .then(|| {
@@ -530,6 +539,11 @@ impl NativeRoot {
         }
         self.panes.prune_maximized(&layout);
         let maximized_leaf = self.panes.maximized_leaf(&layout).cloned();
+        self.peer_files.deactivate_except(
+            active_peer_tab,
+            maximized_leaf.as_ref().map(|leaf| leaf.id.as_str()),
+            cx,
+        );
         let active_transition = if maximized_leaf.is_some() {
             self.panes.clear_transition();
             None
@@ -556,6 +570,7 @@ impl NativeRoot {
                 cx,
             ),
         };
+        self.sync_window_badge_consumers(window, cx);
         let tab_archiving =
             split_tab_archiving(&layout, |id| self.sidebar_archiving_session(id, cx));
         let tab_body = div()
@@ -605,154 +620,18 @@ impl NativeRoot {
             .flex_col()
             .children(runner_app::ui::workspace_banner_stack(tab_banners))
             .child(tab_body);
-        let (surface, panel_available) = self.active_chat_panel_surface(cx);
-        let local = self.remote_client.is_local();
-        let split_columns =
-            side_panel::split_columns_for_layout(Some(&layout), self.panes.is_maximized(&layout));
-        let panel_open = !show_start && panel_available && self.chat_panel_is_open(cx);
-        if local && !panel_open && self.side_panel.maximized {
-            self.side_panel.maximized = false;
-        }
-        let panel_maximized = local && panel_open && self.side_panel.maximized;
-        let panel_layout = self.chat_panel_layout(
-            local.then_some(self.active_chat_detail.as_ref()).flatten(),
-            split_columns,
-            cx,
-        );
-        let side_panel::PanelAnimationFrame {
-            panel_sheet,
-            panel_visibility,
-            panel_animating,
-            sheet_progress,
-            animated_width,
-            animating,
-        } = self.side_panel.step_animation(
-            panel_open,
-            panel_maximized,
-            panel_layout,
-            Instant::now(),
-            Duration::from_millis(CHAT_PANEL_TRANSITION_MS),
-        );
-        if animating || pane_animating {
+        if pane_animating {
             let weak = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             });
             window.request_animation_frame();
         }
-        if !panel_open && !panel_animating {
-            self.side_panel.files.hide(cx);
-        }
-        let panel_region_style = if panel_maximized {
-            gpui::StyleRefinement::default()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-        } else if panel_sheet {
-            gpui::StyleRefinement::default()
-                .w(rems(panel_layout.width / 16.))
-                .h_full()
-                .flex_none()
-        } else {
-            gpui::StyleRefinement::default()
-                .w(rems(animated_width * panel_visibility / 16.))
-                .h_full()
-                .flex_none()
-        };
-        let side_panel = self.cached_region(
-            "side-panel",
-            panel_region_style,
-            move |root, window, cx| {
-                root.render_chat_side_panel(
-                    surface,
-                    panel_layout,
-                    animated_width,
-                    panel_visibility,
-                    panel_open || panel_animating,
-                    panel_open && !panel_animating,
-                    window,
-                    cx,
-                )
-            },
-            cx,
-        );
-        let widened = panel_layout.widened;
-        let docked_open = !panel_maximized && !panel_sheet && (panel_open || panel_animating);
-        let panel_resize = docked_open.then(|| {
-            let zoom = self.settings(cx).app_zoom;
-            let panel_width = animated_width * panel_visibility * zoom;
-            resize_strip(
-                "chat-panel-resize",
-                ResizeAxis::Columns,
-                self.side_panel.resizing,
-                runner_app::ui::resize::RESIZE_GRAB,
-                zoom,
-                None,
-                false,
-            )
-            .id("chat-panel-resize")
-            .when(cfg!(test), |handle| {
-                handle.debug_selector(|| "CHAT_PANEL_GUTTER".into())
-            })
-            .map(|handle| {
-                #[cfg(any(windows, target_os = "linux"))]
-                let handle = handle.occlude();
-                handle
-            })
-            .absolute()
-            .top_0()
-            .right(px(panel_width - resize_strip_inset(zoom)))
-            .on_drag(
-                ChatPanelResizeDrag,
-                |drag: &ChatPanelResizeDrag, _, _, cx: &mut App| cx.new(|_| drag.clone()),
-            )
-        });
-        let sheet_dismiss_root = cx.entity();
-        let (docked_panel, sheet_overlay) = if panel_sheet {
-            (
-                None,
-                Some(side_panel::overlay_sheet(
-                    "chat-panel-sheet",
-                    side_panel,
-                    panel_layout.width,
-                    sheet_progress,
-                    Rc::new(move |window, cx| {
-                        sheet_dismiss_root.update(cx, |this, cx| {
-                            this.set_chat_panel_open(false, cx);
-                            this.focus_active_terminal(window, cx);
-                            cx.notify();
-                        });
-                    }),
-                )),
-            )
-        } else {
-            (Some(side_panel), None)
-        };
-        let reserved_spacer = (panel_sheet && panel_layout.reserved_docked_width > 0.).then(|| {
-            div()
-                .w(rems(
-                    (panel_layout.reserved_docked_width + runner_app::ui::work_card::ISLAND_GAP)
-                        / 16.,
-                ))
-                .h_full()
-                .flex_none()
-        });
-
         div()
             .relative()
             .when(grouped, |surface| surface.key_context("ChatSplit"))
             .track_focus(&self.chat_focus)
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if panel_sheet
-                    && event.keystroke.key == "escape"
-                    && !event.keystroke.modifiers.modified()
-                {
-                    cx.stop_propagation();
-                    this.set_chat_panel_open(false, cx);
-                    this.focus_active_terminal(window, cx);
-                    cx.notify();
-                    return;
-                }
                 if tab_has_control_bar && crate::terminal::control::is_passive_enter(event) {
                     cx.stop_propagation();
                     this.take_control_active_tab(window, cx);
@@ -762,18 +641,7 @@ impl NativeRoot {
             .min_w(px(0.))
             .h_full()
             .flex()
-            .child(self.side_panel.files.measure(self.settings(cx).app_zoom))
-            .when(!panel_maximized, |el| el.child(chat_column))
-            .children(docked_open.then(|| {
-                div()
-                    .w(rems(runner_app::ui::work_card::ISLAND_GAP / 16.))
-                    .h_full()
-                    .flex_none()
-            }))
-            .children(reserved_spacer)
-            .children(docked_panel)
-            .children(panel_resize)
-            .children(sheet_overlay)
+            .child(chat_column)
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -790,40 +658,6 @@ impl NativeRoot {
                     this.finish_chat_panel_resize(cx);
                 }),
             )
-            .on_drag_move::<ChatPanelResizeDrag>(cx.listener(
-                move |this, event: &DragMoveEvent<ChatPanelResizeDrag>, _, cx| {
-                    let width = f32::from(event.bounds.right() - event.event.position.x)
-                        / this.settings(cx).app_zoom;
-                    if this.side_panel.begin_resize() {
-                        cx.notify();
-                    }
-                    // With a file or diff open the drag sizes the unified viewer beside the right rail.
-                    if let Some(widened) = widened {
-                        let tree = if widened.tree { widened.tree_width } else { 0. };
-                        let width = app_settings::clamp_file_viewer_width(width - tree);
-                        this.update_app_settings(cx, false, |settings| {
-                            if settings.file_viewer_width == width {
-                                return false;
-                            }
-                            settings.file_viewer_width = width;
-                            true
-                        });
-                        return;
-                    }
-                    let width = app_settings::clamp_chat_panel_width(width);
-                    this.update_app_settings(cx, false, |settings| {
-                        if settings.chat_panel_width == width {
-                            return false;
-                        }
-                        settings.chat_panel_width = width;
-                        true
-                    });
-                },
-            ))
-            .on_drop(cx.listener(|this, _: &ChatPanelResizeDrag, _, cx| {
-                this.finish_chat_panel_resize(cx);
-                this.save_settings(cx);
-            }))
             .into_any_element()
     }
 }

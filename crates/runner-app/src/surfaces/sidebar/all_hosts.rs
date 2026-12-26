@@ -182,8 +182,8 @@ impl AllHostsRow {
                 },
             ) => {
                 let mut session_id = super::elements::sidebar_tab_target(layout, members)
-                    .session_id
-                    .clone();
+                    .map(|target| target.session_id.clone())
+                    .unwrap_or_default();
                 if let Some(target) = self.rollup.target() {
                     session_id = target.to_owned();
                 }
@@ -208,8 +208,8 @@ impl AllHostsRow {
                 },
             ) => {
                 let mut session_id = super::elements::sidebar_tab_target(layout, members)
-                    .session_id
-                    .clone();
+                    .map(|target| target.session_id.clone())
+                    .unwrap_or_default();
                 if let Some(target) = self.rollup.target() {
                     session_id = target.to_owned();
                 }

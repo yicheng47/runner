@@ -583,7 +583,10 @@ struct Drawer {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Tree {
-    Leaf {},
+    Leaf {
+        #[serde(default)]
+        app: Option<serde_json::Value>,
+    },
     Split {
         orientation: SplitDirection,
         sizes: [f64; 2],
@@ -606,24 +609,41 @@ fn split(direction: SplitDirection, sizes: [f64; 2], a: Pane, b: Pane) -> Pane {
     }
 }
 impl Tree {
-    fn pane(self, slots: &mut std::slice::Iter<'_, Option<String>>) -> Pane {
+    fn project(self, slots: &mut std::slice::Iter<'_, Option<String>>) -> (Option<Pane>, bool) {
         match self {
-            Self::Leaf {} => Pane::Leaf {
-                session: slots.next().cloned().flatten(),
-            },
+            Self::Leaf { app } => {
+                let session = slots.next().cloned().flatten();
+                if session.is_some() {
+                    (Some(Pane::Leaf { session }), false)
+                } else if app.is_some() {
+                    (None, true)
+                } else {
+                    (Some(Pane::Leaf { session: None }), false)
+                }
+            }
             Self::Split {
                 orientation,
                 sizes,
                 a,
                 b,
-            } => split(orientation, sizes, a.pane(slots), b.pane(slots)),
+            } => {
+                let (pa, fa) = a.project(slots);
+                let (pb, fb) = b.project(slots);
+                let has_local_files = fa || fb;
+                let pane = match (pa, pb) {
+                    (Some(a), Some(b)) => Some(split(orientation, sizes, a, b)),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                };
+                (pane, has_local_files)
+            }
         }
     }
 }
 impl Layout {
-    fn pane(&mut self) -> Pane {
+    fn project_pane(&mut self) -> (Option<Pane>, bool) {
         if let Some(tree) = self.tree.take() {
-            return tree.pane(&mut self.slots.iter());
+            return tree.project(&mut self.slots.iter());
         }
         let leaf = |i| Pane::Leaf {
             session: self.slots.get(i).cloned().flatten(),
@@ -639,7 +659,7 @@ impl Layout {
                 .and_then(|value| serde_json::from_value::<[f64; 2]>(value.clone()).ok())
                 .unwrap_or(fallback)
         };
-        match self.preset.as_str() {
+        let pane = match self.preset.as_str() {
             "cols-2" | "cols2" => split(
                 direction,
                 size("cols-2:outer", [50., 50.]),
@@ -682,7 +702,15 @@ impl Layout {
                 )
             }
             _ => leaf(0),
-        }
+        };
+        (Some(pane), false)
+    }
+
+    #[cfg(test)]
+    fn pane(&mut self) -> Pane {
+        self.project_pane()
+            .0
+            .unwrap_or(Pane::Leaf { session: None })
     }
 }
 fn sidebar_order(nodes: &[repo::node::NodeRow]) -> Vec<&repo::node::NodeRow> {
@@ -805,6 +833,9 @@ fn overview_with_cache(
                 }
             }
             repo::node::NodeType::Tab => {
+                if repo::node::is_app_only_tab(node) {
+                    continue;
+                }
                 let conn = core.db.get()?;
                 let mut layout: Layout = node
                     .layout
@@ -812,14 +843,21 @@ fn overview_with_cache(
                     .map(serde_json::from_str)
                     .transpose()?
                     .unwrap_or_default();
+                let (projected, has_local_files) = layout.project_pane();
+                let Some(panes) = projected.or_else(|| {
+                    (!layout.drawer.shells.is_empty()).then_some(Pane::Leaf { session: None })
+                }) else {
+                    continue;
+                };
                 ids.extend(repo::node::session_ids(node));
                 overview.tabs.push(Tab {
                     id: node.id.clone(),
                     project: repo::node::effective_project(&conn, node.parent_id.as_deref())?,
                     name: node.name.clone().unwrap_or_default(),
                     pinned: node.pinned_position.is_some(),
-                    panes: layout.pane(),
+                    panes,
                     shells: layout.drawer.shells,
+                    has_local_files,
                 });
             }
             repo::node::NodeType::Mission => {

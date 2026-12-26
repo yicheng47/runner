@@ -4,10 +4,11 @@ use super::*;
 
 const PICKER_WIDTH: f32 = 300.;
 
-fn subject(context: &PanelContext) -> FilesSubject {
+fn subject(context: &PanelContext) -> Option<FilesSubject> {
     match &context.subject {
-        PanelSubject::Session(id) => FilesSubject::Session(id.clone()),
-        PanelSubject::Mission(id) => FilesSubject::Mission(id.clone()),
+        PanelSubject::Session(id) => Some(FilesSubject::Session(id.clone())),
+        PanelSubject::Mission(id) => Some(FilesSubject::Mission(id.clone())),
+        PanelSubject::PeerPane { .. } => None,
     }
 }
 
@@ -82,7 +83,21 @@ impl FilesView {
             cx.notify();
             return;
         }
-        let subject = subject(&self.context);
+        if self.context.is_peer_pane() {
+            let Some(path) = self.context.peer_root_path().map(Path::to_path_buf) else {
+                self.apply_outcome(Ok(FilesRootOutcome::ChooseFolder), cx);
+                return;
+            };
+            self.request(
+                cx,
+                move |client| client.files_root_path(&path, false),
+                |this, result, cx| this.apply_outcome(result, cx),
+            );
+            return;
+        }
+        let Some(subject) = subject(&self.context) else {
+            return;
+        };
         #[cfg(test)]
         if let Some(gate) = self.resolve_gate.take() {
             let client = self.client.clone();
@@ -116,9 +131,118 @@ impl FilesView {
             return;
         }
         self.picker = None;
+        if self.context.is_peer_pane() {
+            let Some(chosen) = path else {
+                return;
+            };
+            let peer_token = match &self.peer_root_callback {
+                Some(cb) => {
+                    let Some(token) = (cb.begin)(cx) else {
+                        return;
+                    };
+                    Some(token)
+                }
+                None => None,
+            };
+            self.root_change += 1;
+            let change = self.root_change;
+            let client = self.client.clone();
+            let previous = self.root_chain.take();
+            #[cfg(test)]
+            let gate = self.root_change_gate.take();
+            #[cfg(test)]
+            let gate_completed = gate.as_ref().map(|g| std::sync::Arc::clone(&g.completed));
+            let (reply, result) = futures::channel::oneshot::channel();
+            self.root_chain = Some(cx.background_spawn(async move {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                let res = client.files_root_path(&chosen, true);
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    gate.entered
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let _ = gate.rx.await;
+                }
+                let _ = reply.send(res);
+            }));
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = result.await else {
+                    #[cfg(test)]
+                    if let Some(done) = gate_completed {
+                        done.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.root_change != change {
+                        return;
+                    }
+                    match result {
+                        Ok(outcome) => {
+                            let accepted = match (this.peer_root_callback.clone(), peer_token) {
+                                (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                                (Some(_), None) => false,
+                                (None, _) => true,
+                            };
+                            if !accepted {
+                                if matches!(&outcome, FilesRootOutcome::Missing { .. }) {
+                                    this.error = Some(
+                                        crate::i18n::text("ui.this_folder_no_longer_exists").into(),
+                                    );
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            match &outcome {
+                                FilesRootOutcome::Root(root) => {
+                                    this.context.peer_root =
+                                        Some(crate::surfaces::side_panel::PeerRootSpec {
+                                            root: root.path.clone(),
+                                            tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                        });
+                                }
+                                FilesRootOutcome::Missing { path }
+                                | FilesRootOutcome::WslStopped { path, .. } => {
+                                    this.context.peer_root =
+                                        Some(crate::surfaces::side_panel::PeerRootSpec {
+                                            root: path.clone(),
+                                            tree_filter: None,
+                                        });
+                                }
+                                FilesRootOutcome::ChooseFolder => {}
+                            }
+                            let panel_subject = this.context.subject.clone();
+                            let origin = cx.entity_id();
+                            let client = this.client.clone();
+                            this.apply_outcome(Ok(outcome), cx);
+                            crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
+                                cx.emit(FilesEvent::RootChanged {
+                                    subject: panel_subject,
+                                    origin,
+                                });
+                            });
+                        }
+                        Err(error) => {
+                            this.error = Some(error.to_string().into());
+                            cx.notify();
+                        }
+                    }
+                });
+                #[cfg(test)]
+                if let Some(done) = gate_completed {
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         self.root_change += 1;
         let change = self.root_change;
-        let subject = subject(&self.context);
+        let Some(subject) = subject(&self.context) else {
+            return;
+        };
         let client = self.client.clone();
         let previous = self.root_chain.take();
         #[cfg(test)]
@@ -184,6 +308,19 @@ impl FilesView {
                 Body::Root(state) if same => {
                     let git_changed = state.root.git.is_some() != root.git.is_some();
                     state.root = root;
+                    let filter_loads = if self.context.is_peer_pane() {
+                        let desired_filter = self.context.peer_tree_filter().map(str::to_owned);
+                        if state.tree.scope_prefix() != desired_filter.as_deref() {
+                            state.tree.set_scope_prefix(desired_filter)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if !filter_loads.is_empty() {
+                        self.load(filter_loads, cx);
+                    }
                     if git_changed {
                         self.notify_owner(cx);
                     }
@@ -191,7 +328,12 @@ impl FilesView {
                 _ => {
                     self.reveal = None;
                     self.finder_root_changed();
-                    let tree = FileTree::new(root.cwd.clone());
+                    let scope_prefix = self
+                        .context
+                        .is_peer_pane()
+                        .then(|| self.context.peer_tree_filter().map(str::to_owned))
+                        .flatten();
+                    let tree = FileTree::new_scoped(root.cwd.clone(), scope_prefix);
                     let loads = tree.initial_loads();
                     self.body = Body::Root(Box::new(RootState {
                         root,
@@ -255,10 +397,29 @@ impl FilesView {
     }
 
     pub(super) fn wake_wsl_root(&mut self, cx: &mut Context<Self>) {
-        if let Body::WslStopped { waking, error, .. } = &mut self.body {
-            if *waking {
-                return;
+        let wake_path = match &self.body {
+            Body::WslStopped {
+                path,
+                waking: false,
+                ..
+            } => path.clone(),
+            _ => return,
+        };
+        let peer_pane = self.context.is_peer_pane();
+        let peer_token = if peer_pane {
+            match &self.peer_root_callback {
+                Some(cb) => {
+                    let Some(token) = (cb.begin)(cx) else {
+                        return;
+                    };
+                    Some(token)
+                }
+                None => None,
             }
+        } else {
+            None
+        };
+        if let Body::WslStopped { waking, error, .. } = &mut self.body {
             *waking = true;
             *error = None;
             cx.notify();
@@ -270,10 +431,40 @@ impl FilesView {
         let origin = cx.entity_id();
         self.request(
             cx,
-            move |client| client.files_root_wake(&subject),
+            move |client| {
+                if peer_pane {
+                    client.files_root_wake_path(&wake_path)
+                } else {
+                    match subject {
+                        Some(subject) => client.files_root_wake(&subject),
+                        None => client.files_root_wake_path(&wake_path),
+                    }
+                }
+            },
             move |this, result, cx| match result {
                 Ok(outcome) => {
                     let woke_root = matches!(&outcome, FilesRootOutcome::Root(_));
+                    if peer_pane && woke_root {
+                        let accepted = match (this.peer_root_callback.clone(), peer_token) {
+                            (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        if !accepted {
+                            if let Body::WslStopped { waking, .. } = &mut this.body {
+                                *waking = false;
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if let FilesRootOutcome::Root(root) = &outcome {
+                            this.context.peer_root =
+                                Some(crate::surfaces::side_panel::PeerRootSpec {
+                                    root: root.path.clone(),
+                                    tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                });
+                        }
+                    }
                     let client = this.client.clone();
                     this.apply_outcome(Ok(outcome), cx);
                     if woke_root {
@@ -583,7 +774,8 @@ impl FilesView {
         };
         match item.path {
             Some(path) => {
-                let is_own_worktree = matches!(item.kind, PickerKind::Worktree(_))
+                let is_own_worktree = !self.context.is_peer_pane()
+                    && matches!(item.kind, PickerKind::Worktree(_))
                     && matches!(
                         &self.body,
                         Body::Root(state)
@@ -639,6 +831,16 @@ impl FilesView {
                 .detach();
             }
         }));
+        if self.context.is_peer_pane() && self.tree_ref().and_then(FileTree::scope_prefix).is_some()
+        {
+            items.push(
+                MenuItem::new(crate::i18n::message("ui.show_whole_checkout"))
+                    .icon("folder-tree.svg"),
+            );
+            actions.push(Box::new(|this, _, cx| {
+                this.apply_peer_tree_filter(None, cx);
+            }));
+        }
         items.push(
             MenuItem::new(crate::i18n::message("ui.choose_another_folder")).icon("folder.svg"),
         );
@@ -857,6 +1059,67 @@ impl FilesView {
                 .child(following)
         });
 
+        let scope_bar = self
+            .context
+            .is_peer_pane()
+            .then(|| {
+                self.tree_ref()
+                    .and_then(FileTree::scope_prefix)
+                    .map(str::to_owned)
+            })
+            .flatten()
+            .map(|scope| {
+                div()
+                    .when(cfg!(test), |el| {
+                        let scope_copy = scope.clone();
+                        el.debug_selector(move || format!("FILES_TREE_FILTER {scope_copy}"))
+                    })
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .bg(theme::with_alpha(theme::raised(), 0.45))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(theme::text_caption())
+                    .child(
+                        svg()
+                            .flex_none()
+                            .size(px(11.))
+                            .path("folder-tree.svg")
+                            .text_color(theme::muted()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(theme::muted())
+                            .child(scope),
+                    )
+                    .child(
+                        div()
+                            .id("files-show-whole-checkout")
+                            .when(cfg!(test), |el| {
+                                el.debug_selector(|| "FILES_SHOW_WHOLE_CHECKOUT".into())
+                            })
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(theme::accent())
+                            .hover(|el| el.bg(theme::with_alpha(theme::surface_selected(), 0.6)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_peer_tree_filter(None, cx);
+                            }))
+                            .child(crate::i18n::text("ui.show_whole_checkout")),
+                    )
+            });
+
         let controls = (!missing).then(|| {
             let is_git = self.root_is_git();
             let status = self.tree_ref().and_then(|tree| tree.status());
@@ -1049,6 +1312,7 @@ impl FilesView {
             .border_color(theme::border())
             .child(top_row)
             .children(following_bar)
+            .children(scope_bar)
             .children(controls)
             .into_any_element()
     }
@@ -1508,9 +1772,12 @@ impl FilesView {
     }
 
     pub(super) fn render_missing(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let project = self.own_project(cx);
+        let project = self
+            .own_project(cx)
+            .filter(|(_, p)| !picker::same_checkout_path(p, path));
         let show_root = cx.entity();
         let choose_root = cx.entity();
+        let peer_close = self.peer_close_callback.clone();
         let actions = div()
             .flex()
             .gap_2()
@@ -1534,6 +1801,12 @@ impl FilesView {
                         choose_root.update(cx, |this, cx| this.toggle_picker(window, cx))
                     }),
             )
+            .children(peer_close.map(|on_close| {
+                Button::new("files-missing-close", crate::i18n::text("ui.close"))
+                    .variant(ButtonVariant::Outline)
+                    .debug_selector("FILES_MISSING_CLOSE")
+                    .on_press(move |window, cx| on_close(window, cx))
+            }))
             .into_any_element();
         let shown = compact_missing_path(path);
         self.render_message(

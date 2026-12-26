@@ -441,15 +441,14 @@ pub(super) fn chat_tab_row_active(
 pub(super) fn sidebar_tab_target<'a>(
     layout: &PaneLayout,
     members: &'a [SessionDisplay],
-) -> &'a SessionDisplay {
+) -> Option<&'a SessionDisplay> {
     let focused = layout
         .focused_session_id()
-        .or_else(|| members.first().map(|member| member.session_id.as_str()))
-        .unwrap_or_default();
+        .or_else(|| members.first().map(|member| member.session_id.as_str()))?;
     members
         .iter()
         .find(|member| member.session_id == focused)
-        .unwrap_or(&members[0])
+        .or_else(|| members.first())
 }
 
 pub(super) fn sidebar_fork_menu_target(
@@ -680,20 +679,55 @@ pub(super) fn tab_label_live(
         .to_string()
 }
 
+pub(super) fn tab_label_live_with_project(
+    layout: &PaneLayout,
+    sessions: &[SessionDisplay],
+    project_name: Option<&str>,
+    live_title: impl Fn(&str) -> Option<String>,
+) -> String {
+    tab_label_source_with_project(layout, sessions, project_name, live_title)
+        .resolve()
+        .to_string()
+}
+
 pub(super) fn tab_label_source(
     layout: &PaneLayout,
     sessions: &[SessionDisplay],
     live_title: impl Fn(&str) -> Option<String>,
 ) -> crate::i18n::Text {
+    tab_label_source_with_project(layout, sessions, None, live_title)
+}
+
+pub(super) fn tab_label_source_with_project(
+    layout: &PaneLayout,
+    sessions: &[SessionDisplay],
+    project_name: Option<&str>,
+    live_title: impl Fn(&str) -> Option<String>,
+) -> crate::i18n::Text {
     if let Some(name) = &layout.name {
         return name.clone().into();
     }
-    layout
+    if let Some(entry) = layout
         .session_ids()
         .iter()
         .find_map(|id| sessions.iter().find(|entry| entry.session_id == *id))
-        .map(|entry| entry.label(live_title(&entry.session_id).as_deref()).into())
-        .unwrap_or_else(|| crate::i18n::message("ui.empty_tab"))
+    {
+        return entry.label(live_title(&entry.session_id).as_deref()).into();
+    }
+    if layout.is_app_only() {
+        if let Some(project_name) = project_name.filter(|name| !name.trim().is_empty()) {
+            return project_name.to_owned().into();
+        }
+        if let Some(files) = layout
+            .root
+            .leaves()
+            .into_iter()
+            .find_map(runner_core::pane_layout::PaneLeaf::files_app)
+        {
+            return crate::surfaces::files::picker::folder_name(&files.root).into();
+        }
+    }
+    crate::i18n::message("ui.empty_tab")
 }
 
 pub(crate) fn session_label(entry: &DirectSessionEntry) -> String {

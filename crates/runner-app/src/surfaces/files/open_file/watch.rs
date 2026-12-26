@@ -34,7 +34,25 @@ impl UnifiedViewer {
             cx.notify();
             return;
         }
-        let subject = subject_protocol(&self.context);
+        if self.context.is_peer_pane() {
+            let Some(path) = self.context.peer_root_path().map(Path::to_path_buf) else {
+                self.apply_root_outcome(FilesRootOutcome::ChooseFolder, cx);
+                return;
+            };
+            self.request(
+                cx,
+                move |client| client.files_root_path(&path, false),
+                |this, result, cx| {
+                    if let Ok(outcome) = result {
+                        this.apply_root_outcome(outcome, cx);
+                    }
+                },
+            );
+            return;
+        }
+        let Some(subject) = subject_protocol(&self.context) else {
+            return;
+        };
         #[cfg(test)]
         if let Some(gate) = self.resolve_gate.take() {
             let client = self.client.clone();
@@ -741,11 +759,14 @@ impl UnifiedViewer {
     }
 
     pub(crate) fn diff_width(&self) -> f32 {
+        if let Some(width) = self.peer_doc_width {
+            return width;
+        }
         self.widened
             .map_or(crate::app_settings::FILE_VIEWER_DEFAULT, |w| w.file)
     }
 
-    pub(super) fn effective_diff_mode(&self, cx: &App) -> DiffViewMode {
+    pub(crate) fn effective_diff_mode(&self, cx: &App) -> DiffViewMode {
         let preferred = super::settings(cx).map_or(self.diff_mode_pref, |s| s.changes_diff_mode);
         side_panel::effective_diff_mode(preferred, self.diff_width(), self.maximized)
     }
@@ -771,7 +792,7 @@ impl UnifiedViewer {
         }
     }
 
-    pub(super) fn select_diff_mode(
+    pub(crate) fn select_diff_mode(
         &mut self,
         mode: DiffViewMode,
         window: &mut Window,
@@ -843,6 +864,33 @@ impl UnifiedViewer {
                 );
             });
         }
+        self.notify_owner(cx);
+        cx.notify();
+    }
+
+    /// Sizes the peer Files pane's navigator column without modifying `file_viewer_width`
+    /// or resizing any outer split.
+    pub(crate) fn resize_peer_tree(
+        &mut self,
+        tree: f32,
+        total_pane_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::app_settings::{clamp_file_tree_width, FILE_TREE_MIN, FILE_VIEWER_MIN};
+        self.tree_resizing = true;
+        let max_tree = (total_pane_width - FILE_VIEWER_MIN - 1.).max(FILE_TREE_MIN);
+        let tree = clamp_file_tree_width(tree).min(max_tree);
+        crate::app_store::global_app_store(cx).update(cx, |store, cx| {
+            store.update_settings(
+                |settings| {
+                    let changed = settings.file_tree_width != tree;
+                    settings.file_tree_width = tree;
+                    changed
+                },
+                false,
+                cx,
+            );
+        });
         self.notify_owner(cx);
         cx.notify();
     }

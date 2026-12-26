@@ -63,10 +63,15 @@ pub(crate) use render::{
     DiffHeaderProps, DiffModeCallback, PlaceholderViewedFooter,
 };
 
-fn subject(context: &PanelContext) -> FilesSubject {
+fn subject(context: &PanelContext) -> Option<FilesSubject> {
     match &context.subject {
-        crate::surfaces::side_panel::PanelSubject::Session(id) => FilesSubject::Session(id.clone()),
-        crate::surfaces::side_panel::PanelSubject::Mission(id) => FilesSubject::Mission(id.clone()),
+        crate::surfaces::side_panel::PanelSubject::Session(id) => {
+            Some(FilesSubject::Session(id.clone()))
+        }
+        crate::surfaces::side_panel::PanelSubject::Mission(id) => {
+            Some(FilesSubject::Mission(id.clone()))
+        }
+        crate::surfaces::side_panel::PanelSubject::PeerPane { .. } => None,
     }
 }
 
@@ -167,6 +172,9 @@ pub(crate) struct ChangesView {
     pub(super) reported_dirty: bool,
     pub(super) status_stale: bool,
     pub(super) pending_restore: Option<SavedChangesState>,
+    pub(super) force_uncommitted_on_load: bool,
+    pub(super) peer_root_callback: Option<files::PeerRootSelectCallback>,
+    pub(super) peer_close_callback: Option<crate::surfaces::side_panel::PanelCallback>,
     look: Option<Look>,
     tree_view_pref: bool,
     #[cfg(test)]
@@ -262,6 +270,9 @@ impl ChangesView {
             reported_dirty: false,
             status_stale: false,
             pending_restore: None,
+            force_uncommitted_on_load: false,
+            peer_root_callback: None,
+            peer_close_callback: None,
             look: Look::current(cx),
             tree_view_pref,
             #[cfg(test)]
@@ -299,11 +310,52 @@ impl ChangesView {
         if self.context == context {
             return;
         }
-        let moved =
-            self.context.remote != context.remote || self.context.project != context.project;
+        let peer_root_changed = match (self.context.peer_root.as_ref(), context.peer_root.as_ref())
+        {
+            (Some(a), Some(b)) => !picker::same_checkout_path(&a.root, &b.root),
+            (None, None) => false,
+            _ => true,
+        };
+        let moved = self.context.remote != context.remote
+            || self.context.project != context.project
+            || peer_root_changed;
         self.context = context;
         if moved {
             self.resolve(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_peer_callbacks(
+        &mut self,
+        on_root: Option<files::PeerRootSelectCallback>,
+        on_close: Option<crate::surfaces::side_panel::PanelCallback>,
+    ) {
+        self.peer_root_callback = on_root;
+        self.peer_close_callback = on_close;
+    }
+
+    /// Explicitly selects the Uncommitted row, overriding any prior commit selection
+    /// or initial-target fallback to `All changes` (used by dirty chip and launcher
+    /// `changes`/`diff` search).
+    pub(crate) fn select_uncommitted_target(&mut self, cx: &mut Context<Self>) {
+        self.pending_restore = None;
+        match &mut self.body {
+            Body::Root(state) if state.commits.is_some() => {
+                state.initial_target_chosen = true;
+                self.force_uncommitted_on_load = false;
+                if state.selected_target != SelectedTarget::Uncommitted {
+                    self.select_target(SelectedTarget::Uncommitted, cx);
+                }
+            }
+            Body::Root(state) => {
+                state.initial_target_chosen = true;
+                state.selected_target = SelectedTarget::Uncommitted;
+                self.force_uncommitted_on_load = true;
+            }
+            _ => {
+                self.force_uncommitted_on_load = true;
+            }
         }
         cx.notify();
     }
@@ -544,5 +596,39 @@ impl ChangesView {
             .read(cx)
             .home_dir
             .clone()
+    }
+
+    pub(crate) fn is_unavailable(&self) -> bool {
+        !matches!(self.body, Body::Root(_) | Body::Loading)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wsl_stopped_for_test(
+        &mut self,
+        path: PathBuf,
+        distro: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.body = Body::WslStopped {
+            path,
+            distro: distro.to_owned(),
+            waking: false,
+            error: None,
+        };
+        self.notify_owner(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wsl_stopped_waking(&self) -> Option<bool> {
+        match &self.body {
+            Body::WslStopped { waking, .. } => Some(*waking),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_wake_wsl_for_test(&mut self, cx: &mut Context<Self>) {
+        self.wake_wsl_root(cx);
     }
 }

@@ -241,14 +241,12 @@ pub(crate) fn reconcile_tab(
                     && !used.contains(id(node))
             }),
             Pane::Leaf { session: None } => position.filter(|n| {
-                matches!(n, PaneNode::Leaf(leaf) if leaf.session_id.is_none())
-                    && !used.contains(id(n))
+                matches!(n, PaneNode::Leaf(leaf) if leaf.is_empty()) && !used.contains(id(n))
             }),
             _ => None,
         };
         let empty_position = position.filter(|node| {
-            matches!(node, PaneNode::Leaf(leaf) if leaf.session_id.is_none())
-                && !used.contains(id(node))
+            matches!(node, PaneNode::Leaf(leaf) if leaf.is_empty()) && !used.contains(id(node))
         });
         let existing = exact.or(candidate).or(empty_position);
         let key = existing.map(|n| id(n).to_owned()).unwrap_or_else(|| loop {
@@ -309,10 +307,12 @@ pub(crate) fn reconcile_tab(
             Pane::Leaf { session } => PaneNode::Leaf(PaneLeaf {
                 id: key,
                 session_id: session.clone(),
+                app: None,
             }),
             Pane::Unknown(_) => PaneNode::Leaf(PaneLeaf {
                 id: key,
                 session_id: None,
+                app: None,
             }),
         }
     }

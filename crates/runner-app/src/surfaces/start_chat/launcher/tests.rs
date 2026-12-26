@@ -2246,6 +2246,34 @@ fn recency_is_cached_across_redraws_and_reloads_after_a_recorded_use() {
         view = Some(launcher);
     });
     assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:0").is_some());
+    let mut terminal_index_before = None;
+    harness.act(|_, _, cx| {
+        terminal_index_before = view
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .rows(cx)
+            .0
+            .iter()
+            .position(|row| row.choice == Choice::Terminal);
+    });
+    let terminal_index_before = terminal_index_before.expect("Terminal tile present before search");
+    assert!(harness
+        .visual
+        .debug_bounds("LAUNCHER_TILE_TERMINAL")
+        .is_some());
+    let terminal_hint_before = harness
+        .visual
+        .debug_bounds(Box::leak(
+            format!("LAUNCHER_BADGE:{terminal_index_before}").into_boxed_str(),
+        ))
+        .is_some();
+    if cfg!(target_os = "macos") {
+        assert!(
+            terminal_hint_before,
+            "Terminal should show its shortcut hint at normal 440 pt card width on macOS"
+        );
+    }
     harness.act(|_, _, cx| {
         view.as_ref().unwrap().update(cx, |launcher, cx| {
             launcher
@@ -2255,8 +2283,16 @@ fn recency_is_cached_across_redraws_and_reloads_after_a_recorded_use() {
     });
     assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:0").is_none());
     assert!(
+        harness
+            .visual
+            .debug_bounds("LAUNCHER_TILE_TERMINAL")
+            .is_some(),
+        "Terminal tile persists while searching"
+    );
+    assert_eq!(
         harness.visual.debug_bounds("LAUNCHER_BADGE:1").is_some(),
-        "Terminal keeps its shortcut badge while searching"
+        terminal_hint_before,
+        "Terminal preserves its shortcut hint visibility while searching"
     );
 }
 
@@ -2811,8 +2847,13 @@ fn a_short_split_measures_its_launcher_and_scrolls_ranked_rows_to_fit() {
             "{fit_ranked} visible rows in {height}"
         );
         assert_eq!(
-            (fit_ranked, rows.len() - ranked),
+            (fit_ranked, (rows.len() - ranked).min(1)),
             model::fit_rows(height, 5, 1)
+        );
+        assert_eq!(
+            rows.len() - ranked,
+            2,
+            "split footer holds Terminal and Files"
         );
         visible_ranked = fit_ranked;
     });
@@ -2924,7 +2965,7 @@ fn a_short_split_measures_its_launcher_and_scrolls_ranked_rows_to_fit() {
             .count();
         assert_eq!(ranked, 10);
         assert_eq!(fit_ranked, model::MAX_VISIBLE_ROWS);
-        assert_eq!(rows.len() - ranked, 1);
+        assert_eq!(rows.len() - ranked, 2);
     });
     let tall_scroll = harness
         .visual
@@ -4424,9 +4465,14 @@ fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wh
 
     harness.act(|_, _, cx| {
         let rows = launcher.read(cx).rows(cx).0;
-        assert_eq!(rows.len(), 12, "10 ranked rows + Terminal + Mission");
+        assert_eq!(
+            rows.len(),
+            13,
+            "10 ranked rows + Terminal + Files + Mission"
+        );
         assert_eq!(rows[10].choice, Choice::Terminal);
-        assert_eq!(rows[11].choice, Choice::Mission);
+        assert_eq!(rows[11].choice, Choice::Files);
+        assert_eq!(rows[12].choice, Choice::Mission);
     });
 
     let scroll = harness
@@ -4476,13 +4522,36 @@ fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wh
         harness.visual.debug_bounds("LAUNCHER_BADGE:9").is_none(),
         "tenth ranked row must have no badge"
     );
-    assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:10").is_some());
-    assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:11").is_some());
+    let terminal_hint_before = harness.visual.debug_bounds("LAUNCHER_BADGE:10").is_some();
+    if cfg!(target_os = "macos") {
+        assert!(terminal_hint_before);
+        assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:11").is_some());
+        assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:12").is_some());
+    } else {
+        // Non-macOS modifiers (e.g. Ctrl+Shift+M) may exceed one third of the
+        // 440 px card and intentionally drop across all three tiles before labels clip.
+        let shown = [10, 11, 12].map(|index| {
+            harness
+                .visual
+                .debug_bounds(Box::leak(
+                    format!("LAUNCHER_BADGE:{index}").into_boxed_str(),
+                ))
+                .is_some()
+        });
+        assert!(
+            shown.iter().all(|&v| v == shown[0]),
+            "footer shortcut hints must show or drop together across all tiles: {shown:?}"
+        );
+    }
 
     let terminal_before = harness.visual.debug_bounds("LAUNCHER_ROW:10").unwrap();
-    let mission_before = harness.visual.debug_bounds("LAUNCHER_ROW:11").unwrap();
+    let files_before = harness.visual.debug_bounds("LAUNCHER_ROW:11").unwrap();
+    let mission_before = harness.visual.debug_bounds("LAUNCHER_ROW:12").unwrap();
     assert!(terminal_before.top() > scroll.bottom());
-    assert!(mission_before.top() >= terminal_before.bottom());
+    assert!((files_before.top() - terminal_before.top()).abs() <= px(1.));
+    assert!(files_before.left() > terminal_before.right());
+    assert!((mission_before.top() - terminal_before.top()).abs() <= px(1.));
+    assert!(mission_before.left() > files_before.right());
 
     // Clicking a row covered by the bottom fade still activates the row (fade is paint-only).
     let row5 = harness.visual.debug_bounds("LAUNCHER_ROW:5").unwrap();
@@ -4603,13 +4672,16 @@ fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wh
         .debug_bounds("LAUNCHER_FADE_BOTTOM")
         .is_none());
 
-    // Down from last ranked row reaches Terminal, then Mission, then wraps to row 0 at the top.
+    // Down from last ranked row reaches Files, then Terminal, then Mission, then wraps to row 0 at the top.
     harness.visual.simulate_keystrokes("down");
     harness.visual.run_until_parked();
     harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 10));
     harness.visual.simulate_keystrokes("down");
     harness.visual.run_until_parked();
     harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 11));
+    harness.visual.simulate_keystrokes("down");
+    harness.visual.run_until_parked();
+    harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 12));
     harness.visual.simulate_keystrokes("down");
     harness.visual.run_until_parked();
     harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 0));
@@ -4625,8 +4697,8 @@ fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wh
         .debug_bounds("LAUNCHER_FADE_BOTTOM")
         .is_some());
 
-    // Up from row 0 wraps to Mission, then Terminal, then scrolls the last ranked row into view.
-    harness.visual.simulate_keystrokes("up up up");
+    // Up from row 0 wraps to Mission, then Terminal, then Files, then scrolls the last ranked row into view.
+    harness.visual.simulate_keystrokes("up up up up");
     harness.visual.run_until_parked();
     harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, 9));
     let row9 = harness.visual.debug_bounds("LAUNCHER_ROW:9").unwrap();
@@ -4646,7 +4718,7 @@ fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wh
     harness.visual.run_until_parked();
     harness.act(|_, _, cx| {
         let rows = launcher.read(cx).rows(cx).0;
-        let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
+        let ranked = rows.iter().filter(|row| !row.pinned).count();
         assert_eq!(ranked, 12, "9 roles + 3 matching crews scroll as one list");
     });
     assert!(harness
@@ -4654,7 +4726,18 @@ fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wh
         .debug_bounds("LAUNCHER_RANKED_SCROLL")
         .is_some());
     assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:0").is_none());
-    assert!(harness.visual.debug_bounds("LAUNCHER_BADGE:12").is_some());
+    assert!(
+        harness
+            .visual
+            .debug_bounds("LAUNCHER_TILE_TERMINAL")
+            .is_some(),
+        "Terminal tile persists while searching"
+    );
+    assert_eq!(
+        harness.visual.debug_bounds("LAUNCHER_BADGE:12").is_some(),
+        terminal_hint_before,
+        "Terminal preserves its shortcut hint visibility while searching"
+    );
     harness.visual.simulate_keystrokes("7");
     harness.visual.run_until_parked();
     harness.act(|_, _, cx| {
@@ -4682,7 +4765,7 @@ fn start_step_scrolls_past_six_keeps_pinned_rows_and_handles_digits_fades_and_wh
     harness.visual.run_until_parked();
     harness.act(|_, _, cx| {
         let rows = launcher.read(cx).rows(cx).0;
-        assert_eq!(rows.iter().filter(|row| !row.choice.pinned()).count(), 6);
+        assert_eq!(rows.iter().filter(|row| !row.pinned).count(), 6);
     });
     assert!(harness
         .visual
@@ -4730,10 +4813,10 @@ fn constrained_default_page_arrow_navigation_reveals_ranked_pinned_and_wrapped_r
     let launcher = view.unwrap();
 
     let column = harness.visual.debug_bounds("START_SURFACE_COLUMN").unwrap();
-    let mission_initial = harness.visual.debug_bounds("LAUNCHER_ROW:11").unwrap();
+    let mission_initial = harness.visual.debug_bounds("LAUNCHER_ROW:12").unwrap();
     assert!(
         mission_initial.bottom() > column.bottom(),
-        "400 px default page with sample prompt must clip pinned rows below outer viewport (mission={mission_initial:?}, column={column:?})"
+        "400 px default page with sample prompt must clip footer below outer viewport (mission={mission_initial:?}, column={column:?})"
     );
     harness.act(|_, _, cx| {
         assert!(
@@ -4764,8 +4847,8 @@ fn constrained_default_page_arrow_navigation_reveals_ranked_pinned_and_wrapped_r
         }
     };
 
-    // Walk every ranked row and into both pinned rows; every selected row must be visible in the outer viewport.
-    for index in 1..12 {
+    // Walk every ranked row and into all three footer tiles; every selected row must be visible in the outer viewport.
+    for index in 1..13 {
         harness.visual.simulate_keystrokes("down");
         harness.visual.run_until_parked();
         harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, index));
@@ -4790,7 +4873,7 @@ fn constrained_default_page_arrow_navigation_reveals_ranked_pinned_and_wrapped_r
     harness.act(|_, _, cx| {
         let view = launcher.read(cx);
         assert_eq!(
-            view.selected, 11,
+            view.selected, 12,
             "outer wheel scroll must not change selection"
         );
         assert!(
@@ -4843,7 +4926,7 @@ fn constrained_default_page_arrow_navigation_reveals_ranked_pinned_and_wrapped_r
         });
     });
     harness.visual.run_until_parked();
-    for (index, ranked) in [(11, false), (10, false), (9, true)] {
+    for (index, ranked) in [(12, false), (11, false), (10, false), (9, true)] {
         harness.visual.simulate_keystrokes("up");
         harness.visual.run_until_parked();
         harness.act(|_, _, cx| assert_eq!(launcher.read(cx).selected, index));

@@ -81,9 +81,8 @@ pub(crate) enum SettingsPane {
     Notifications,
     Remote,
     Terminal,
-    Shortcuts,
-    SidePanel,
     Files,
+    Shortcuts,
     Agents,
     Usage,
     Skills,
@@ -104,8 +103,7 @@ impl SettingsPane {
             Some("notifications") => Self::Notifications,
             Some("terminal") => Self::Terminal,
             Some("shortcuts") => Self::Shortcuts,
-            Some("side-panel") => Self::SidePanel,
-            Some("files") => Self::Files,
+            Some("side-panel") | Some("files") => Self::Files,
             Some("agents") => Self::Agents,
             Some("usage") => Self::Usage,
             Some("mcp") => Self::Mcp,
@@ -128,7 +126,6 @@ impl SettingsPane {
             Self::Notifications => "notifications",
             Self::Terminal => "terminal",
             Self::Shortcuts => "shortcuts",
-            Self::SidePanel => "side-panel",
             Self::Files => "files",
             Self::Agents => "agents",
             Self::Usage => "usage",
@@ -151,7 +148,6 @@ impl SettingsPane {
             Self::Notifications => "ui.notifications",
             Self::Terminal => "ui.terminal",
             Self::Shortcuts => "ui.keyboard_shortcuts",
-            Self::SidePanel => "side_panel.panel",
             Self::Files => "ui.files",
             Self::Agents => "ui.agents",
             Self::Usage => "ui.usage",
@@ -210,18 +206,22 @@ impl SettingsPane {
                 "terminal.scrollback",
                 "terminal.copy_on_select",
             ],
-            Self::SidePanel => &[
-                "side_panel.show",
+            Self::Files => &[
+                "ui.panes",
+                "side_panel.enable_files",
                 "side_panel.surfaces",
+                "side_panel.file_tree",
                 "ui.files",
                 "ui.changes",
-                "ui.sessions",
-            ],
-            Self::Files => &[
+                "side_panel.tree",
                 "side_panel.file_icons",
+                "side_panel.viewer",
                 "side_panel.font",
                 "side_panel.font_size",
                 "side_panel.markdown_open_as",
+                "side_panel.diff_layout",
+                "changes.unified",
+                "changes.split",
             ],
             Self::Privacy => &[
                 "privacy.telemetry_section",
@@ -253,7 +253,6 @@ impl SettingsPane {
             Self::Notifications => "bell.svg",
             Self::Terminal => "terminal.svg",
             Self::Shortcuts => "keyboard.svg",
-            Self::SidePanel => "panel-right-open.svg",
             Self::Files => "folder.svg",
             Self::Agents => "bot.svg",
             Self::Usage => "gauge.svg",
@@ -277,7 +276,7 @@ const APP_PANES: &[SettingsPane] = &[
     SettingsPane::Archived,
 ];
 
-const SIDE_PANEL_PANES: &[SettingsPane] = &[SettingsPane::SidePanel, SettingsPane::Files];
+const PANES_PANES: &[SettingsPane] = &[SettingsPane::Files];
 
 const INTEGRATION_PANES: &[SettingsPane] = &[SettingsPane::Agents, SettingsPane::Usage];
 
@@ -292,7 +291,7 @@ const SYSTEM_PANES: &[SettingsPane] = &[
 
 pub(crate) const NAV_GROUPS: &[(&str, &[SettingsPane])] = &[
     ("ui.app", APP_PANES),
-    ("side_panel.group", SIDE_PANEL_PANES),
+    ("ui.panes", PANES_PANES),
     ("ui.integrations", INTEGRATION_PANES),
     ("ui.remote", REMOTE_PANES),
     ("ui.system", SYSTEM_PANES),
@@ -1191,10 +1190,7 @@ impl NativeRoot {
             SettingsPane::Terminal => {
                 self.settings_page.terminal_fallback_fonts.clear_drag();
             }
-            SettingsPane::Shortcuts
-            | SettingsPane::SidePanel
-            | SettingsPane::Files
-            | SettingsPane::Notifications => {}
+            SettingsPane::Shortcuts | SettingsPane::Files | SettingsPane::Notifications => {}
         }
         self.sync_all_hosts_follows(cx);
         window.focus(&self.settings_page.focus, cx);

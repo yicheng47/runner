@@ -520,7 +520,7 @@ impl NativeRoot {
     }
 
     fn probe_active_changes_git(&self, cx: &mut Context<Self>) {
-        if !self.settings(cx).show_side_panel || !self.settings(cx).changes_view {
+        if !self.settings(cx).changes_view {
             return;
         }
         if let Some(workspace) = self.active_mission_workspace() {
@@ -528,7 +528,7 @@ impl NativeRoot {
             workspace.update(cx, |ws, ws_cx| ws.probe_rail_changes_git(notify, ws_cx));
             return;
         }
-        if self.showing_chat_panel_route() {
+        if self.showing_archived_chat() && self.archived_chat_detail.is_some() {
             if let Some(context) = self.active_chat_panel_context(cx) {
                 self.side_panel
                     .files
@@ -566,26 +566,25 @@ impl NativeRoot {
     }
 
     pub(crate) fn showing_chat_panel_route(&self) -> bool {
-        if self.route == AppRoute::Settings {
-            return false;
-        }
-        if self.showing_archived_chat() {
-            return self.archived_chat_detail.is_some();
-        }
-        self.front_page_is_chat() && !start_surface_visible(self.front_page_layout())
+        self.route != AppRoute::Settings
+            && self.showing_archived_chat()
+            && self.archived_chat_detail.is_some()
     }
 
     pub(crate) fn right_sidebar_availability(
         &self,
         cx: &App,
     ) -> crate::surfaces::side_panel::RightSidebarAvailability {
+        if self.route == AppRoute::Settings {
+            return Default::default();
+        }
         if let Some(workspace) = self.active_mission_workspace() {
             return workspace.read(cx).rail_availability(cx);
         }
         if self.showing_chat_panel_route() {
             return self.chat_right_sidebar_availability(cx);
         }
-        Default::default()
+        self.live_chat_files_availability(None, cx)
     }
 
     pub(crate) fn active_pin_state(&self, cx: &App) -> Option<bool> {
@@ -645,7 +644,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.command_palette.read(cx).is_open() {
+        if self.route == AppRoute::Settings || self.command_palette.read(cx).is_open() {
             return;
         }
         if let Some(workspace) = self.active_mission_workspace() {
@@ -657,7 +656,13 @@ impl NativeRoot {
         }
         if self.showing_chat_panel_route() {
             self.toggle_chat_right_sidebar(window, cx);
+            return;
         }
+        self.open_peer_files_from_command(
+            crate::surfaces::panes::PeerFilesIntent::Toggle,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn show_files(
@@ -711,7 +716,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.command_palette.read(cx).is_open() {
+        if self.route == AppRoute::Settings || self.command_palette.read(cx).is_open() {
             return;
         }
         if let Some(workspace) = self.active_mission_workspace() {
@@ -723,7 +728,20 @@ impl NativeRoot {
         }
         if self.showing_chat_panel_route() {
             self.show_chat_right_sidebar_view(view, window, cx);
+            return;
         }
+        let intent = match view {
+            crate::surfaces::side_panel::PanelViewId::Files => {
+                crate::surfaces::panes::PeerFilesIntent::ShowFiles
+            }
+            crate::surfaces::side_panel::PanelViewId::Changes => {
+                crate::surfaces::panes::PeerFilesIntent::ShowChanges {
+                    force_uncommitted: false,
+                }
+            }
+            crate::surfaces::side_panel::PanelViewId::Sessions => return,
+        };
+        self.open_peer_files_from_command(intent, window, cx);
     }
 
     pub(crate) fn show_command_palette_switch_computer(
@@ -805,7 +823,9 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         match self.route {
-            AppRoute::Chat => self.search_files_in_chat(window, cx),
+            AppRoute::Chat | AppRoute::Launcher | AppRoute::ArchivedChat => {
+                self.search_files_in_chat(window, cx)
+            }
             AppRoute::Mission(_) => self.mission_workspace.update(cx, |workspace, cx| {
                 workspace.search_files(window, cx);
             }),

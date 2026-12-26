@@ -43,6 +43,7 @@ fn overlapping_tab_upserts_reconcile_current_membership_and_input_owner() {
                     name: "A".into(),
                     layout: serde_json::json!({"slots": ["a", "p"]}).to_string(),
                 },
+                false,
             )
             .unwrap();
             committed.wait();
@@ -1613,4 +1614,178 @@ fn viewed_completion_counts_and_companion_terminal_release_db_before_session_loc
     counts_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     counts_worker.join().unwrap();
     state.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn peer_files_pane_survives_archive_move_shell_exit_and_startup_cleanup_with_slot_alignment() {
+    use runner_core::pane_layout::{
+        DropSide, FilesPaneNavigator, FilesPaneState, PaneApp, PaneLayout, SplitOrientation,
+    };
+
+    let state = test_core();
+    let files_a = FilesPaneState {
+        root: std::path::PathBuf::from("/tmp/repo-alpha"),
+        tree_filter: Some("src".into()),
+        navigator: FilesPaneNavigator::Changes,
+    };
+    let files_b = FilesPaneState {
+        root: std::path::PathBuf::from("/tmp/repo-beta"),
+        tree_filter: None,
+        navigator: FilesPaneNavigator::Files,
+    };
+    let files_c = FilesPaneState {
+        root: std::path::PathBuf::from("/tmp/repo-gamma"),
+        tree_filter: None,
+        navigator: FilesPaneNavigator::Files,
+    };
+
+    // 1. Mixed 3-pane tab [s1, s2, Files(alpha)]: archiving middle session s2 collapses its leaf
+    //    and keeps positional slots ["s1", null] aligned with [s1, Files(alpha)].
+    let mixed_tab_id = {
+        let conn = state.db.get().unwrap();
+        for id in ["s1", "s2"] {
+            conn.execute(
+                "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES (?1, 'stopped', 'codex', 'codex')",
+                [id],
+            )
+            .unwrap();
+        }
+        let mut layout = PaneLayout::single(Some("s1"), &["s1".into()]);
+        let mid = layout.split("p1", SplitOrientation::Row).unwrap();
+        layout.assign_session(&mid, "s2").unwrap();
+        let _files_pane = layout
+            .split_with_app(
+                &mid,
+                DropSide::Right,
+                [50., 50.],
+                PaneApp::Files(files_a.clone()),
+            )
+            .unwrap();
+        repo::node::create_tab(&conn, None, "Mixed", 0, &layout.serialize().unwrap())
+            .unwrap()
+            .id
+    };
+
+    crate::ops::session::session_archive(&state, "s2").unwrap();
+    {
+        let conn = state.db.get().unwrap();
+        let row = repo::node::get(&conn, &mixed_tab_id).unwrap().unwrap();
+        let raw: serde_json::Value = serde_json::from_str(row.layout.as_deref().unwrap()).unwrap();
+        assert_eq!(raw["slots"], serde_json::json!(["s1", null]));
+        let parsed = PaneLayout::from_node_row(&row).unwrap();
+        assert_eq!(parsed.session_ids(), ["s1"]);
+        assert!(parsed.has_app_panes());
+        assert_eq!(
+            parsed
+                .root
+                .leaves()
+                .iter()
+                .find_map(|leaf| leaf.files_app()),
+            Some(&files_a)
+        );
+    }
+
+    // 2. Moving s1 out of the mixed tab via `remove_session_except` preserves the standalone Files tab.
+    {
+        let conn = state.db.get().unwrap();
+        repo::node::remove_session_except(&conn, "s1", Some("other-tab")).unwrap();
+        let row = repo::node::get(&conn, &mixed_tab_id).unwrap().unwrap();
+        let raw: serde_json::Value = serde_json::from_str(row.layout.as_deref().unwrap()).unwrap();
+        assert_eq!(raw["slots"], serde_json::json!([null]));
+        let parsed = PaneLayout::from_node_row(&row).unwrap();
+        assert!(parsed.is_app_only());
+        assert_eq!(
+            parsed.focused_leaf().and_then(|leaf| leaf.files_app()),
+            Some(&files_a)
+        );
+    }
+
+    // 3. Shell exit (`close_shell_row`) in [shell-live, Files(beta)] collapses shell and keeps Files.
+    let shell_tab_id = {
+        let conn = state.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES ('shell-live', 'stopped', 'shell', 'zsh')",
+            [],
+        )
+        .unwrap();
+        let mut layout = PaneLayout::single(Some("shell-live"), &["shell-live".into()]);
+        layout
+            .split_with_app(
+                "p1",
+                DropSide::Right,
+                [50., 50.],
+                PaneApp::Files(files_b.clone()),
+            )
+            .unwrap();
+        repo::node::create_tab(&conn, None, "", 1, &layout.serialize().unwrap())
+            .unwrap()
+            .id
+    };
+    {
+        let mut conn = state.db.get().unwrap();
+        crate::ops::session::close_shell_row(&mut conn, "shell-live").unwrap();
+        assert!(repo::session::get_row(&conn, "shell-live")
+            .unwrap()
+            .is_none());
+        let row = repo::node::get(&conn, &shell_tab_id).unwrap().unwrap();
+        let raw: serde_json::Value = serde_json::from_str(row.layout.as_deref().unwrap()).unwrap();
+        assert_eq!(raw["slots"], serde_json::json!([null]));
+        let parsed = PaneLayout::from_node_row(&row).unwrap();
+        assert!(parsed.is_app_only());
+        assert_eq!(
+            parsed.focused_leaf().and_then(|leaf| leaf.files_app()),
+            Some(&files_b)
+        );
+    }
+
+    // 4. Startup cleanup (`close_exited_shells`) in [shell-dead, Files(gamma)] preserves Files.
+    let startup_tab_id = {
+        let conn = state.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, status, agent_runtime, agent_command, resume_on_launch) VALUES ('shell-dead', 'stopped', 'shell', 'zsh', 0)",
+            [],
+        )
+        .unwrap();
+        let mut layout = PaneLayout::single(Some("shell-dead"), &["shell-dead".into()]);
+        layout
+            .split_with_app(
+                "p1",
+                DropSide::Right,
+                [50., 50.],
+                PaneApp::Files(files_c.clone()),
+            )
+            .unwrap();
+        repo::node::create_tab(&conn, None, "", 2, &layout.serialize().unwrap())
+            .unwrap()
+            .id
+    };
+    {
+        let mut conn = state.db.get().unwrap();
+        crate::ops::session::close_exited_shells(&mut conn).unwrap();
+        let row = repo::node::get(&conn, &startup_tab_id).unwrap().unwrap();
+        let parsed = PaneLayout::from_node_row(&row).unwrap();
+        assert!(parsed.is_app_only());
+        assert_eq!(
+            parsed.focused_leaf().and_then(|leaf| leaf.files_app()),
+            Some(&files_c)
+        );
+    }
+
+    // 5. Pure empty tabs (no sessions, no app panes) still prune on last session removal.
+    let pure_tab_id = {
+        let conn = state.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES ('solo-chat', 'stopped', 'codex', 'codex')",
+            [],
+        )
+        .unwrap();
+        let layout = PaneLayout::single(Some("solo-chat"), &["solo-chat".into()]);
+        repo::node::create_tab(&conn, None, "", 3, &layout.serialize().unwrap())
+            .unwrap()
+            .id
+    };
+    crate::ops::session::session_archive(&state, "solo-chat").unwrap();
+    assert!(repo::node::get(&state.db.get().unwrap(), &pure_tab_id)
+        .unwrap()
+        .is_none());
 }

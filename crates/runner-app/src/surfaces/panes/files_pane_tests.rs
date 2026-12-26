@@ -1,0 +1,6508 @@
+//! Spec automated matrix tests (Rows 5, 6, 7) for #1817 peer Files pane:
+//! app routing, app lifecycle, and app discovery.
+
+use super::*;
+use crate::app_settings::DiffViewMode;
+use crate::file_links::{FileLinkDecision, FileLinkTarget, LAUNCHED};
+use crate::surfaces::files::badges::try_checkout_badges;
+use crate::surfaces::start_chat::launcher_model;
+use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+use runner_core::app_paths::normalize_checkout_path;
+use runner_core::pane_layout::{
+    DropSide, FilesPaneNavigator, FilesPaneState, PaneApp, PaneLayout, SplitOrientation,
+};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn init_git_repo(dir: &Path, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "core.autocrlf", "false"][..],
+        &["config", "user.email", "runner@example.com"][..],
+        &["config", "user.name", "Runner"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?} failed in {}",
+            dir.display()
+        );
+    }
+    for (rel, body) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, body).unwrap();
+    }
+    for args in [
+        &["add", "-A"][..],
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?} failed"
+        );
+    }
+}
+
+fn add_linked_worktree(repo: &Path, wt_dir: &Path, branch: &str) {
+    assert!(
+        Command::new("git")
+            .current_dir(repo)
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                wt_dir.to_str().unwrap(),
+                "main",
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success(),
+        "git worktree add failed"
+    );
+}
+
+fn wait_until(
+    visual: &mut VisualTestContext,
+    what: &str,
+    mut pred: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !pred(visual) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(15));
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    }
+}
+
+fn click(visual: &mut VisualTestContext, selector: &'static str) {
+    let bounds = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing selector {selector}"));
+    visual.simulate_click(bounds.center(), Modifiers::default());
+    visual.run_until_parked();
+}
+
+fn canon_norm(path: &Path) -> PathBuf {
+    normalize_checkout_path(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
+// ---------------------------------------------------------------------------
+// Row 5 — App routing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn peer_files_routing_source_vs_focus_aliases_worktrees_and_outside_tree_filter() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    let wt_a = temp.path().join("repo-a-wt");
+    init_git_repo(
+        &repo_a,
+        &[
+            ("root.rs", "pub fn root() {}\n"),
+            ("sub/mod.rs", "pub fn sub() {}\n"),
+        ],
+    );
+    init_git_repo(&repo_b, &[("other.rs", "pub fn other() {}\n")]);
+    add_linked_worktree(&repo_a, &wt_a, "feat/wt-a");
+
+    // Make repo_a dirty at root.rs (outside sub/) and wt_a dirty at sub/mod.rs.
+    std::fs::write(repo_a.join("root.rs"), "pub fn root() { let _ = 1; }\n").unwrap();
+    std::fs::write(wt_a.join("sub/mod.rs"), "pub fn sub() { let _ = 2; }\n").unwrap();
+
+    #[cfg(unix)]
+    let alias_a = {
+        let link = temp.path().join("alias-a");
+        std::os::unix::fs::symlink(&repo_a, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let alias_a = repo_a.join("sub");
+
+    let repo_a_norm = canon_norm(&repo_a);
+    let wt_a_norm = canon_norm(&wt_a);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_id, pane_b, pane_sub, pane_alias, pane_wt) = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        for (id, cwd) in [
+            ("sess-a", repo_a.to_string_lossy().into_owned()),
+            ("sess-b", repo_b.to_string_lossy().into_owned()),
+            ("sess-sub", repo_a.join("sub").to_string_lossy().into_owned()),
+            ("sess-alias", alias_a.to_string_lossy().into_owned()),
+            ("sess-wt", wt_a.to_string_lossy().into_owned()),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                 VALUES (?1, ?1, 'stopped', 'codex', 'codex', ?2, ?2)",
+                [id, &cwd],
+            )
+            .unwrap();
+        }
+        let mut layout = PaneLayout::single(Some("sess-a"), &["sess-a".into()]);
+        let pane_b = layout.split("p1", SplitOrientation::Row).unwrap();
+        layout.assign_session(&pane_b, "sess-b").unwrap();
+        let pane_sub = layout.split(&pane_b, SplitOrientation::Column).unwrap();
+        layout.assign_session(&pane_sub, "sess-sub").unwrap();
+        let pane_alias = layout.split(&pane_sub, SplitOrientation::Column).unwrap();
+        layout.assign_session(&pane_alias, "sess-alias").unwrap();
+        let pane_wt = layout.split("p1", SplitOrientation::Column).unwrap();
+        layout.assign_session(&pane_wt, "sess-wt").unwrap();
+        assert!(layout.focus_pane(&pane_b));
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Mixed",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (row.id, pane_b, pane_sub, pane_alias, pane_wt)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "routing-source-focus".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        assert!(root.tabs.active_mut().unwrap().focus_pane(&pane_b));
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1800.), px(1000.)));
+    visual.run_until_parked();
+
+    // 1. Source vs focus: pane_b is focused, but clicking p1's dirty chip opens repo_a on Changes!
+    assert_eq!(
+        host.read_with(&visual, |root, _| root
+            .tabs
+            .active()
+            .unwrap()
+            .focused_pane_id
+            .clone())
+            .unwrap(),
+        pane_b
+    );
+    wait_until(
+        &mut visual,
+        "p1 dirty chip appears while pane_b focused",
+        |v| v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some(),
+    );
+    click(&mut visual, "PANE_DIRTY_CHIP:p1");
+    wait_until(
+        &mut visual,
+        "repo_a peer Files pane opens on Changes",
+        |v| {
+            host.read_with(v, |root, _| {
+                let tab = root.tabs.active().unwrap();
+                tab.root.leaves().into_iter().any(|l| {
+                    l.files_app().is_some_and(|st| {
+                        canon_norm(&st.root) == repo_a_norm
+                            && st.navigator == FilesPaneNavigator::Changes
+                    })
+                })
+            })
+            .unwrap()
+        },
+    );
+    let files_a_pane = host
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| {
+                    l.files_app()
+                        .is_some_and(|st| canon_norm(&st.root) == repo_a_norm)
+                })
+                .map(|l| l.id.clone())
+        })
+        .unwrap()
+        .unwrap();
+
+    // 2. Aliases (subdirectory + symlink) of repo_a share ONE peer Files pane — no duplicate!
+    for source_pane in [pane_sub.clone(), pane_alias.clone()] {
+        host.update(&mut visual, |root, window, cx| {
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_id.clone(),
+                    source_pane_id: source_pane.clone(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        wait_until(
+            &mut visual,
+            "alias focuses existing repo_a Files pane",
+            |v| {
+                host.read_with(v, |root, _| {
+                    let tab = root.tabs.active().unwrap();
+                    let files_leaves: Vec<_> = tab
+                        .root
+                        .leaves()
+                        .into_iter()
+                        .filter(|l| l.files_app().is_some())
+                        .collect();
+                    files_leaves.len() == 1
+                        && files_leaves[0].id == files_a_pane
+                        && tab.focused_pane_id == files_a_pane
+                        && files_leaves[0].files_app().unwrap().navigator
+                            == FilesPaneNavigator::Files
+                })
+                .unwrap()
+            },
+        );
+    }
+
+    // 3. Linked worktree of the same repository opens its OWN peer Files pane (2 total).
+    host.update(&mut visual, |root, window, cx| {
+        root.open_peer_files(
+            PeerFilesOrigin::TabPane {
+                tab_id: tab_id.clone(),
+                source_pane_id: pane_wt.clone(),
+                from_click: true,
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "linked worktree opens second Files pane",
+        |v| {
+            host.read_with(v, |root, _| {
+                let tab = root.tabs.active().unwrap();
+                let roots: Vec<PathBuf> = tab
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .filter_map(|l| l.files_app().map(|st| canon_norm(&st.root)))
+                    .collect();
+                roots.len() == 2 && roots.contains(&repo_a_norm) && roots.contains(&wt_a_norm)
+            })
+            .unwrap()
+        },
+    );
+
+    // 4. Changed file outside a tree_filter ("sub") remains a normal checkout-relative document!
+    let files_a_view = host
+        .read_with(&visual, |root, _| {
+            root.peer_files.view(&tab_id, &files_a_pane)
+        })
+        .unwrap()
+        .expect("files_a_view");
+    files_a_view.update(&mut visual, |v, cx| {
+        v.apply_peer_tree_filter(Some("sub".into()), cx)
+    });
+    wait_until(&mut visual, "tree_filter persisted as sub", |v| {
+        host.read_with(v, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .leaf(&files_a_pane)
+                .and_then(|l| l.files_app())
+                .and_then(|st| st.tree_filter.as_deref())
+                == Some("sub")
+        })
+        .unwrap()
+    });
+    // Open root.rs (outside sub/, inside repo_a) via file link from sess-a:
+    let route = host
+        .update(&mut visual, |root, _, cx| {
+            root.file_link_route("sess-a", cx)
+        })
+        .unwrap();
+    visual.update(|_, cx| {
+        route.open(
+            FileLinkTarget {
+                path: repo_a.join("root.rs"),
+                line: Some(1),
+                column: None,
+            },
+            cx,
+        );
+    });
+    wait_until(
+        &mut visual,
+        "root.rs opens as normal checkout-relative tab",
+        |v| {
+            host.read_with(v, |root, cx| {
+                root.peer_files
+                    .view(&tab_id, &files_a_pane)
+                    .and_then(|view| view.read(cx).active_tab(cx))
+            })
+            .unwrap()
+                == Some("root.rs".into())
+        },
+    );
+    // Tree filter stays intact while Changes remains checkout-wide (shows root.rs).
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_peer_files_navigator(
+            &tab_id,
+            &files_a_pane,
+            FilesPaneNavigator::Changes,
+            true,
+            true,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "Changes lists checkout-wide root.rs despite sub filter",
+        |v| v.debug_bounds("CHANGES_ROW root.rs").is_some(),
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_routing_chooser_cancel_duplicate_requests_and_late_replies() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo_a, &[("a.rs", "fn a() {}\n")]);
+    init_git_repo(&repo_b, &[("b.rs", "fn b() {}\n")]);
+    let repo_b_norm = canon_norm(&repo_b);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_no_cwd, tab_two, pane_b) = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('no-cwd', 'No Cwd', 'stopped', 'codex', 'codex', NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        for (id, cwd) in [
+            ("dup-a", repo_a.to_string_lossy().into_owned()),
+            ("dup-b", repo_b.to_string_lossy().into_owned()),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                 VALUES (?1, ?1, 'stopped', 'codex', 'codex', ?2, ?2)",
+                [id, &cwd],
+            )
+            .unwrap();
+        }
+        let t1 = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "NoCwd",
+            0,
+            &PaneLayout::single(Some("no-cwd"), &["no-cwd".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut layout2 = PaneLayout::single(Some("dup-a"), &["dup-a".into()]);
+        let pane_b = layout2.split("p1", SplitOrientation::Row).unwrap();
+        layout2.assign_session(&pane_b, "dup-b").unwrap();
+        let t2 = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Dup",
+            1,
+            &layout2.serialize().unwrap(),
+        )
+        .unwrap();
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (t1.id, t2.id, pane_b)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "routing-cancel-dup".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_no_cwd);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Folder chooser cancellation makes zero layout mutations.
+    host.update(&mut visual, |root, window, cx| {
+        root.peer_files.next_choose_folder = Some(None);
+        root.open_peer_files(
+            PeerFilesOrigin::TabPane {
+                tab_id: tab_no_cwd.clone(),
+                source_pane_id: "p1".into(),
+                from_click: true,
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            let tab = root.tabs.active().unwrap();
+            (
+                tab.root.leaves().len(),
+                root.peer_files.next_choose_folder.is_none(),
+            )
+        })
+        .unwrap(),
+        (1, true),
+        "cancelling folder chooser must leave layout untouched"
+    );
+
+    // 2. Deterministic gated stale-request races (zero sleeps):
+    //    (a) Superseded async open (repo_a gated -> repo_b starts -> repo_a completes and drops)
+    //    (b) Fast synchronous Files action supersedes an older in-flight open
+    //    (c) Tab switch while open is in flight -> drops without stealing active tab or focus
+    //    (d) Delayed link probe superseded by a newer shortcut drops cleanly
+    //    (e) Session replaced in leaf during resolution -> drops cleanly
+    //    (f) Launcher checkout change, entering New worktree, and stale empty_tab_id drop cleanly
+    let mut gate_a = host
+        .update(&mut visual, |root, window, cx| {
+            root.tabs.activate(&tab_two);
+            root.sync_active_chat_detail(cx);
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_two.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "repo_a open enters resolve gate", |_| {
+        gate_a.is_entered()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.open_peer_files(
+            PeerFilesOrigin::TabPane {
+                tab_id: tab_two.clone(),
+                source_pane_id: pane_b.clone(),
+                from_click: true,
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "superseded open creates only repo_b pane",
+        |v| {
+            host.read_with(v, |root, _| {
+                let tab = root.tabs.active().unwrap();
+                let files: Vec<_> = tab
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .filter_map(|l| l.files_app().map(|s| canon_norm(&s.root)))
+                    .collect();
+                files == vec![repo_b_norm.clone()]
+            })
+            .unwrap()
+        },
+    );
+    gate_a.release();
+    wait_until(
+        &mut visual,
+        "stale repo_a reply completes deterministically and is dropped",
+        |_| gate_a.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .filter(|l| l.files_app().is_some())
+                .count()
+        })
+        .unwrap(),
+        1
+    );
+
+    // (b) Fast synchronous Files action supersedes an older in-flight async open.
+    let files_pane_b = host
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    let mut gate_sync = host
+        .update(&mut visual, |root, window, cx| {
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_two.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "gated repo_a open enters before sync action",
+        |_| gate_sync.is_entered(),
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_peer_files_navigator(
+            &tab_two,
+            &files_pane_b,
+            FilesPaneNavigator::Changes,
+            false,
+            true,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    gate_sync.release();
+    wait_until(
+        &mut visual,
+        "stale open after fast sync action completes and drops",
+        |_| gate_sync.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .filter(|l| l.files_app().is_some())
+                .count()
+        })
+        .unwrap(),
+        1,
+        "synchronous Files action must supersede in-flight open for repo_a"
+    );
+
+    // (c) Tab switch while open is in flight drops without stealing active tab or focus.
+    let mut gate_switch = host
+        .update(&mut visual, |root, window, cx| {
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_two.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "gated open enters before tab switch", |_| {
+        gate_switch.is_entered()
+    });
+    host.update(&mut visual, |root, _, cx| {
+        root.tabs.activate(&tab_no_cwd);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    gate_switch.release();
+    wait_until(
+        &mut visual,
+        "stale open after tab switch completes and drops",
+        |_| gate_switch.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| root
+            .tabs
+            .active_tab_id()
+            .map(str::to_owned))
+            .unwrap()
+            .as_deref(),
+        Some(tab_no_cwd.as_str()),
+        "switching tabs during resolution must not steal focus back to old tab"
+    );
+
+    // (d) Delayed link probe superseded by a newer shortcut drops cleanly.
+    std::fs::write(repo_a.join("a.rs"), "fn a() {}\n").unwrap();
+    let mut link_gate = host
+        .update(&mut visual, |root, _, cx| {
+            root.tabs.activate(&tab_two);
+            root.sync_active_chat_detail(cx);
+            let gate = root.peer_files.stage_link_probe_gate();
+            root.open_peer_file_link(
+                "dup-a".into(),
+                FileLinkTarget {
+                    path: repo_a.join("a.rs"),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "delayed link probe enters gate", |_| {
+        link_gate.is_entered()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_peer_files_navigator(
+            &tab_two,
+            &files_pane_b,
+            FilesPaneNavigator::Files,
+            false,
+            true,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    link_gate.release();
+    wait_until(
+        &mut visual,
+        "superseded link probe completes and drops",
+        |_| link_gate.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .filter(|l| l.files_app().is_some())
+                .count()
+        })
+        .unwrap(),
+        1,
+        "delayed link probe superseded by newer Files command must not create repo_a pane"
+    );
+
+    // (e) Replacing session in leaf during resolution drops stale open.
+    let mut gate_replace = host
+        .update(&mut visual, |root, window, cx| {
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_two.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "gated open enters before session replacement",
+        |_| gate_replace.is_entered(),
+    );
+    host.update(&mut visual, |root, _, cx| {
+        let mut draft = root.tabs.active().unwrap().clone();
+        draft.remove_session("dup-a");
+        let _ = root
+            .save_workspace_layout(draft, false, cx)
+            .and_then(|_| root.reload_tabs(cx));
+    })
+    .unwrap();
+    gate_replace.release();
+    wait_until(
+        &mut visual,
+        "stale open after session removal completes and drops",
+        |_| gate_replace.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .filter(|l| l.files_app().is_some())
+                .count()
+        })
+        .unwrap(),
+        1,
+        "replacing/removing source session during resolution must drop stale open"
+    );
+
+    // (f) Launcher checkout change, entering New worktree, and stale empty_tab_id drop cleanly.
+    let empty_tab_id = store.update(&mut visual, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            10,
+            &PaneLayout::single(None, &[]).serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        row.id
+    });
+    let launcher_entity = host
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.tabs.activate(&empty_tab_id);
+            root.route = AppRoute::Chat;
+            let key = PaneKey::new(&empty_tab_id, "p1");
+            root.render_launcher(Some(key), true, window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let tabs_before_stale_empty = host.read_with(&visual, |r, _| r.tabs.tabs().len()).unwrap();
+    let mut gate_wt = host
+        .update(&mut visual, |root, window, cx| {
+            launcher_entity.update(cx, |l, cx| {
+                l.set_test_cwd(repo_a.to_string_lossy().into_owned(), cx);
+            });
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::NewTabLauncher {
+                    empty_tab_id: Some(empty_tab_id.clone()),
+                    project_id: None,
+                    cwd: Some(repo_a.clone()),
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "launcher open enters gate before New worktree",
+        |_| gate_wt.is_entered(),
+    );
+    // Switch away so empty_tab_id is stale AND enter New worktree on launcher.
+    host.update(&mut visual, |root, window, cx| {
+        launcher_entity.update(cx, |l, cx| l.enter_new_worktree(window, cx));
+        root.tabs.activate(&tab_no_cwd);
+        cx.notify();
+    })
+    .unwrap();
+    gate_wt.release();
+    wait_until(
+        &mut visual,
+        "stale empty_tab_id + New worktree open completes and drops",
+        |_| gate_wt.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| r.tabs.tabs().len()).unwrap(),
+        tabs_before_stale_empty,
+        "stale empty_tab_id must NEVER fall through to standalone Files tab creation"
+    );
+    assert_eq!(
+        host.read_with(&visual, |r, _| r.tabs.active_tab_id().map(str::to_owned))
+            .unwrap()
+            .as_deref(),
+        Some(tab_no_cwd.as_str())
+    );
+
+    // (g) New Tab launcher moving to Step::Crews OR starting Terminal while a Files
+    //     open is delayed must drop the stale Files open!
+    let tabs_before_nav = host.read_with(&visual, |r, _| r.tabs.tabs().len()).unwrap();
+    let (page_launcher, mut gate_crews) = host
+        .update(&mut visual, |root, window, cx| {
+            root.open_launcher_page(
+                runner_core::protocol::project::ProjectScope::Root,
+                crate::surfaces::start_chat::launcher::Step::Start,
+                false,
+                window,
+                cx,
+            );
+            let launcher = root.render_launcher(None, true, window, cx);
+            launcher.update(cx, |l, cx| {
+                l.set_test_cwd(repo_a.to_string_lossy().into_owned(), cx)
+            });
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::NewTabLauncher {
+                    empty_tab_id: None,
+                    project_id: None,
+                    cwd: Some(repo_a.clone()),
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            (launcher, gate)
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "New Tab Files open enters gate before Step::Crews",
+        |_| gate_crews.is_entered(),
+    );
+    host.update(&mut visual, |root, window, cx| {
+        page_launcher.update(cx, |l, cx| {
+            l.open_step(
+                crate::surfaces::start_chat::launcher::Step::Crews,
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            page_launcher.read(cx).files_shortcut_availability(cx),
+            (false, false),
+            "Step::Crews must disable launcher Files/Changes shortcut availability"
+        );
+        let avail = root.live_chat_files_availability(Some(window), cx);
+        assert!(
+            !avail.show_files && !avail.show_changes,
+            "Step::Crews must disable live_chat_files_availability"
+        );
+    })
+    .unwrap();
+    gate_crews.release();
+    wait_until(
+        &mut visual,
+        "stale Files open after Step::Crews drops",
+        |_| gate_crews.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| (r.route.clone(), r.tabs.tabs().len()))
+            .unwrap(),
+        (AppRoute::Launcher, tabs_before_nav),
+        "entering Step::Crews while Files open is delayed must drop the old Files request"
+    );
+
+    let mut gate_term_pending = host
+        .update(&mut visual, |root, window, cx| {
+            page_launcher.update(cx, |l, cx| {
+                l.open_step(
+                    crate::surfaces::start_chat::launcher::Step::Start,
+                    window,
+                    cx,
+                );
+            });
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::NewTabLauncher {
+                    empty_tab_id: None,
+                    project_id: None,
+                    cwd: Some(repo_a.clone()),
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "New Tab Files open enters gate before Terminal pending",
+        |_| gate_term_pending.is_entered(),
+    );
+    host.update(&mut visual, |root, window, cx| {
+        page_launcher.update(cx, |l, cx| {
+            assert!(l.test_begin_terminal_start(cx));
+        });
+        assert_eq!(
+            page_launcher.read(cx).files_shortcut_availability(cx),
+            (false, false),
+            "pending launch must disable launcher Files/Changes shortcut availability"
+        );
+        let avail = root.live_chat_files_availability(Some(window), cx);
+        assert!(
+            !avail.show_files && !avail.show_changes,
+            "pending launch must disable live_chat_files_availability"
+        );
+    })
+    .unwrap();
+    gate_term_pending.release();
+    wait_until(
+        &mut visual,
+        "stale Files open after starting Terminal drops",
+        |_| gate_term_pending.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| (r.route.clone(), r.tabs.tabs().len()))
+            .unwrap(),
+        (AppRoute::Launcher, tabs_before_nav),
+        "starting Terminal while Files open is delayed must drop the old Files request"
+    );
+
+    // Entering a runtime update retry (`update_retry.is_some()`) also disables
+    // shortcut/palette availability and drops an in-flight Files open!
+    let (retry_launcher, mut gate_update_retry) = host
+        .update(&mut visual, |root, window, cx| {
+            root.launchers
+                .reset_page(&crate::surfaces::front_page::FrontPageTarget::Local, cx);
+            root.open_launcher_page(
+                runner_core::protocol::project::ProjectScope::Root,
+                crate::surfaces::start_chat::launcher::Step::Start,
+                false,
+                window,
+                cx,
+            );
+            let launcher = root.render_launcher(None, true, window, cx);
+            launcher.update(cx, |l, cx| {
+                l.set_test_cwd(repo_a.to_string_lossy().into_owned(), cx)
+            });
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::NewTabLauncher {
+                    empty_tab_id: None,
+                    project_id: None,
+                    cwd: Some(repo_a.clone()),
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            (launcher, gate)
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "New Tab Files open enters gate before update_retry",
+        |_| gate_update_retry.is_entered(),
+    );
+    host.update(&mut visual, |root, window, cx| {
+        retry_launcher.update(cx, |l, cx| {
+            l.set_update_retry_for_test(runner_core::protocol::model::Runtime::Codex, cx);
+        });
+        assert_eq!(
+            retry_launcher.read(cx).files_shortcut_availability(cx),
+            (false, false),
+            "update_retry must disable launcher Files/Changes shortcut availability"
+        );
+        let avail = root.live_chat_files_availability(Some(window), cx);
+        assert!(
+            !avail.show_files && !avail.show_changes,
+            "update_retry must disable live_chat_files_availability"
+        );
+    })
+    .unwrap();
+    gate_update_retry.release();
+    wait_until(
+        &mut visual,
+        "stale Files open after update_retry drops",
+        |_| gate_update_retry.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| (r.route.clone(), r.tabs.tabs().len()))
+            .unwrap(),
+        (AppRoute::Launcher, tabs_before_nav),
+        "entering update_retry while Files open is delayed must drop the old Files request"
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_routing_launchers_pending_worktree_split_fill_fallback_and_cmd_t() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo, &[("lib.rs", "fn main() {}\n")]);
+    init_git_repo(&repo_b, &[("beta.rs", "fn beta() {}\n")]);
+    std::fs::write(
+        repo.join("lib.rs"),
+        "fn main() { println!(\"changed\"); }\n",
+    )
+    .unwrap();
+    let repo_norm = canon_norm(&repo);
+    let repo_b_norm = canon_norm(&repo_b);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (project_id, proj_a_node_id, project_b_id, proj_b_node_id, chat_tab_id): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = store.update(&mut cx, |store, cx| {
+        let proj = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "Proj".into(),
+            Some(repo.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let proj_b = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "ProjB".into(),
+            Some(repo_b.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let conn = store.test_core.db.get().unwrap();
+        let all_nodes = runner_daemon::repo::node::list(&conn).unwrap();
+        let proj_node_id = all_nodes
+            .iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+            .unwrap()
+            .id
+            .clone();
+        let proj_b_node_id = all_nodes
+            .iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj_b.id.as_str()))
+            .unwrap()
+            .id
+            .clone();
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('chat-1', ?1, 'Chat 1', 'stopped', 'codex', 'codex', ?2, ?2)",
+            [proj.id.as_str(), repo.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node_id),
+            "ChatTab",
+            0,
+            &PaneLayout::single(Some("chat-1"), &["chat-1".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&store.test_core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (proj.id, proj_node_id, proj_b.id, proj_b_node_id, tab.id)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "routing-launchers".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&chat_tab_id);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. New Tab launcher: ShowFiles opens standalone Files tab; ShowChanges opens standalone Changes tab;
+    //    while New worktree… is pending, file tools and shortcuts are disabled!
+    let launcher_view = host
+        .update(&mut visual, |root, window, cx| {
+            root.open_launcher_page(
+                runner_core::protocol::project::ProjectScope::Project(project_id.clone()),
+                crate::surfaces::start_chat::launcher::Step::Start,
+                false,
+                window,
+                cx,
+            );
+            root.render_launcher(None, true, window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    wait_until(&mut visual, "launcher resolves repo checkout", |v| {
+        launcher_view.read_with(v, |l, cx| l.files_shortcut_availability(cx) == (true, true))
+    });
+
+    // Pending New worktree… disables both Files & Changes shortcuts and prevents opening!
+    let tabs_before_wt = host.read_with(&visual, |r, _| r.tabs.tabs().len()).unwrap();
+    host.update(&mut visual, |_, window, cx| {
+        launcher_view.update(cx, |launcher, cx| {
+            launcher.enter_new_worktree(window, cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        launcher_view.read_with(&visual, |l, cx| l.files_shortcut_availability(cx)),
+        (false, false)
+    );
+    visual.dispatch_action(crate::ShowFiles);
+    visual.dispatch_action(crate::ShowChanges);
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| r.tabs.tabs().len()).unwrap(),
+        tabs_before_wt,
+        "pending New worktree must block ShowFiles and ShowChanges"
+    );
+
+    // Exit New worktree and dispatch ShowChanges from New Tab launcher -> standalone Changes tab.
+    host.update(&mut visual, |_, window, cx| {
+        launcher_view.update(cx, |launcher, cx| {
+            launcher.exit_new_worktree(window, cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    wait_until(
+        &mut visual,
+        "New worktree dismissed and shortcuts re-enabled",
+        |v| launcher_view.read_with(v, |l, cx| l.files_shortcut_availability(cx) == (true, true)),
+    );
+    visual.dispatch_action(crate::ShowChanges);
+    wait_until(
+        &mut visual,
+        "New Tab launcher ShowChanges opens standalone Changes tab",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.active().is_some_and(|tab| {
+                    tab.id != chat_tab_id
+                        && tab.is_app_only()
+                        && tab
+                            .focused_leaf()
+                            .and_then(|l| l.files_app())
+                            .is_some_and(|st| {
+                                canon_norm(&st.root) == repo_norm
+                                    && st.navigator == FilesPaneNavigator::Changes
+                            })
+                })
+            })
+            .unwrap()
+        },
+    );
+
+    // 2. ⌘T (NewTerminal) from an occupied Files pane opens a Recents terminal at host home!
+    let standalone_files_id = host
+        .read_with(&visual, |r, _| r.tabs.active_tab_id().unwrap().to_owned())
+        .unwrap();
+    assert!(
+        host.read_with(&visual, |r, _| r.tabs.active().unwrap().parent_id.is_some())
+            .unwrap(),
+        "standalone Files tab was created under project"
+    );
+    let tabs_before_term = host.read_with(&visual, |r, _| r.tabs.tabs().len()).unwrap();
+    visual.dispatch_action(crate::NewTerminal);
+    wait_until(
+        &mut visual,
+        "Cmd+T from occupied Files pane opens Recents terminal",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.tabs().len() == tabs_before_term + 1
+                    && root.tabs.active().is_some_and(|tab| {
+                        tab.id != standalone_files_id
+                            && !tab.is_app_only()
+                            && tab.parent_id.is_none()
+                    })
+            })
+            .unwrap()
+        },
+    );
+
+    // 3a. Single empty-pane tab (`default_page = true`) under Project A:
+    //     switching its project to Project B, checking pending `New worktree…` hides
+    //     Files/Changes from its header Split menu, then invoking the real Split menu
+    //     → Files converts the empty tab in-place AND moves its persisted parent_id to
+    //     Project B! A second empty tab under Project A switched to explicit No project
+    //     moves to Recents (`parent_id == None`) in the persisted DB row.
+    let single_empty_tab = store.update(&mut visual, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_a_node_id),
+            "",
+            9,
+            &PaneLayout::single(None, &[]).serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    let empty_tab_launcher = host
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.activate_tab(&single_empty_tab, window, cx);
+            let key = PaneKey::new(&single_empty_tab, "p1");
+            let l = root.render_launcher(Some(key), true, window, cx);
+            l.update(cx, |view, cx| {
+                view.choose_project_for_test(&project_b_id, cx);
+            });
+            l
+        })
+        .unwrap();
+    visual.run_until_parked();
+    wait_until(
+        &mut visual,
+        "single empty-tab launcher resolves Project B Git checkout",
+        |v| {
+            empty_tab_launcher
+                .read_with(v, |l, cx| l.files_shortcut_availability(cx) == (true, true))
+        },
+    );
+    host.update(&mut visual, |root, window, cx| {
+        empty_tab_launcher.update(cx, |view, cx| view.enter_new_worktree(window, cx));
+        let menu = root.split_menu(
+            crate::surfaces::panes::SplitMenuSurface::Pane,
+            &single_empty_tab,
+            "p1",
+            window,
+            cx,
+        );
+        assert!(
+            !menu.read(cx).has_label(crate::i18n::text("ui.files"))
+                && !menu.read(cx).has_label(crate::i18n::text("ui.changes")),
+            "pending New worktree… must hide Files/Changes in the empty-tab launcher's Split menu"
+        );
+        empty_tab_launcher.update(cx, |view, cx| view.exit_new_worktree(window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let empty_tab_menu = host
+        .update(&mut visual, |root, window, cx| {
+            root.split_menu(
+                crate::surfaces::panes::SplitMenuSurface::Pane,
+                &single_empty_tab,
+                "p1",
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    visual.update(|window, cx| {
+        assert!(
+            empty_tab_menu.update(cx, |m, cx| m.activate_label(
+                crate::i18n::text("ui.files"),
+                window,
+                cx
+            )),
+            "single empty-tab Split menu must offer Files after exiting New worktree…"
+        );
+    });
+    wait_until(
+        &mut visual,
+        "real Split menu Files converts single empty tab in-place under Project B",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.active().is_some_and(|tab| {
+                    tab.id == single_empty_tab
+                        && tab.parent_id.as_deref() == Some(proj_b_node_id.as_str())
+                        && tab.root.leaves().len() == 1
+                        && tab
+                            .leaf("p1")
+                            .and_then(|l| l.files_app())
+                            .is_some_and(|st| canon_norm(&st.root) == repo_b_norm)
+                })
+            })
+            .unwrap()
+        },
+    );
+    host.update(&mut visual, |root, _, cx| {
+        root.reload_tabs(cx).unwrap();
+    })
+    .unwrap();
+    let persisted_proj_b_parent = store.read_with(&visual, |s, _| {
+        let conn = s.test_core.db.get().unwrap();
+        runner_daemon::repo::node::get(&conn, &single_empty_tab)
+            .unwrap()
+            .unwrap()
+            .parent_id
+    });
+    assert_eq!(
+        persisted_proj_b_parent.as_deref(),
+        Some(proj_b_node_id.as_str()),
+        "persisted DB row must reflect moved Project B parent after reload"
+    );
+
+    // Switching an empty tab under Project A to explicit No project ("") and invoking
+    // Split menu -> Files moves the persisted DB row to Recents (`parent_id == None`).
+    let empty_to_recents_tab = store.update(&mut visual, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_a_node_id),
+            "",
+            10,
+            &PaneLayout::single(None, &[]).serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    let recents_launcher = host
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.activate_tab(&empty_to_recents_tab, window, cx);
+            let key = PaneKey::new(&empty_to_recents_tab, "p1");
+            let l = root.render_launcher(Some(key), true, window, cx);
+            l.update(cx, |view, cx| {
+                view.choose_project_for_test("", cx);
+                view.set_cwd_for_test(&repo.to_string_lossy(), cx);
+            });
+            l
+        })
+        .unwrap();
+    visual.run_until_parked();
+    wait_until(
+        &mut visual,
+        "No-project empty-tab launcher resolves Git checkout",
+        |v| {
+            recents_launcher.read_with(v, |l, cx| l.files_shortcut_availability(cx) == (true, true))
+        },
+    );
+    let recents_menu = host
+        .update(&mut visual, |root, window, cx| {
+            root.split_menu(
+                crate::surfaces::panes::SplitMenuSurface::Pane,
+                &empty_to_recents_tab,
+                "p1",
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    visual.update(|window, cx| {
+        assert!(
+            recents_menu.update(cx, |m, cx| m.activate_label(
+                crate::i18n::text("ui.files"),
+                window,
+                cx
+            )),
+            "No-project empty-tab Split menu must offer Files"
+        );
+    });
+    wait_until(
+        &mut visual,
+        "real Split menu Files moves No-project empty tab to Recents",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.active().is_some_and(|tab| {
+                    tab.id == empty_to_recents_tab
+                        && tab.parent_id.is_none()
+                        && tab
+                            .leaf("p1")
+                            .and_then(|l| l.files_app())
+                            .is_some_and(|st| canon_norm(&st.root) == repo_norm)
+                })
+            })
+            .unwrap()
+        },
+    );
+    host.update(&mut visual, |root, _, cx| {
+        root.reload_tabs(cx).unwrap();
+    })
+    .unwrap();
+    let persisted_recents_parent = store.read_with(&visual, |s, _| {
+        let conn = s.test_core.db.get().unwrap();
+        runner_daemon::repo::node::get(&conn, &empty_to_recents_tab)
+            .unwrap()
+            .unwrap()
+            .parent_id
+    });
+    assert_eq!(
+        persisted_recents_parent, None,
+        "explicit No project on empty tab must persist parent_id = None (Recents) after reload"
+    );
+
+    // 3a-ii. Pressing ⌘N (`open_launcher_page` -> `AppRoute::Launcher`) while an empty tab
+    //        remains retained as `self.tabs.active()` targets the New Tab launcher page, NOT
+    //        the background empty tab (even if the background empty tab is in `New worktree…`).
+    let bg_empty_tab = store.update(&mut visual, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_a_node_id),
+            "",
+            11,
+            &PaneLayout::single(None, &[]).serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    let bg_launcher = host
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.activate_tab(&bg_empty_tab, window, cx);
+            let bg_key = PaneKey::new(&bg_empty_tab, "p1");
+            let bg = root.render_launcher(Some(bg_key), true, window, cx);
+            bg.update(cx, |view, cx| {
+                view.set_cwd_for_test(&repo.to_string_lossy(), cx);
+            });
+            bg
+        })
+        .unwrap();
+    visual.run_until_parked();
+    wait_until(
+        &mut visual,
+        "background empty-tab launcher finishes Git checkout discovery",
+        |v| bg_launcher.read_with(v, |l, _| l.has_checkout()),
+    );
+    let page_launcher_after_empty = host
+        .update(&mut visual, |root, window, cx| {
+            bg_launcher.update(cx, |view, cx| {
+                view.enter_new_worktree(window, cx);
+            });
+            assert!(
+                bg_launcher.read(cx).new_worktree_is_open(),
+                "background empty-tab launcher must actually open New worktree…"
+            );
+            assert_eq!(
+                bg_launcher.read(cx).files_shortcut_availability(cx),
+                (false, false),
+                "background empty-tab launcher must be blocked before opening AppRoute::Launcher"
+            );
+            // Now open the New Tab launcher page (⌘N) while bg_empty_tab stays retained in tabs.active()!
+            root.launchers
+                .reset_page(&crate::surfaces::front_page::FrontPageTarget::Local, cx);
+            root.open_launcher_page(
+                runner_core::protocol::project::ProjectScope::Project(project_b_id.clone()),
+                crate::surfaces::start_chat::launcher::Step::Start,
+                false,
+                window,
+                cx,
+            );
+            root.render_launcher(None, true, window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    wait_until(
+        &mut visual,
+        "New Tab launcher after empty tab resolves Project B checkout",
+        |v| {
+            page_launcher_after_empty
+                .read_with(v, |l, cx| l.files_shortcut_availability(cx) == (true, true))
+        },
+    );
+    assert!(
+        bg_launcher.read_with(&visual, |l, _| l.new_worktree_is_open())
+            && bg_launcher.read_with(&visual, |l, cx| l.files_shortcut_availability(cx))
+                == (false, false),
+        "background empty-tab launcher must still be blocked while AppRoute::Launcher is shown"
+    );
+    let (avail_on_page, tabs_before_page_open) = host
+        .update(&mut visual, |root, window, cx| {
+            assert_eq!(root.route, AppRoute::Launcher);
+            assert_eq!(root.tabs.active_tab_id(), Some(bg_empty_tab.as_str()));
+            (
+                root.live_chat_files_availability(Some(window), cx),
+                root.tabs.tabs().len(),
+            )
+        })
+        .unwrap();
+    assert!(
+        avail_on_page.show_files && avail_on_page.show_changes && !avail_on_page.toggle,
+        "AppRoute::Launcher over a retained empty tab must read availability from the New Tab launcher, not the blocked background empty tab"
+    );
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(
+        &mut visual,
+        "ShowFiles from AppRoute::Launcher opens standalone Project B tab without mutating bg_empty_tab",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.tabs().len() == tabs_before_page_open + 1
+                    && root.tabs.active().is_some_and(|tab| {
+                        tab.id != bg_empty_tab
+                            && tab.parent_id.as_deref() == Some(proj_b_node_id.as_str())
+                            && tab.is_app_only()
+                            && tab
+                                .focused_leaf()
+                                .and_then(PaneLeaf::files_app)
+                                .is_some_and(|st| canon_norm(&st.root) == repo_b_norm)
+                    })
+            })
+            .unwrap()
+        },
+    );
+    assert!(
+        host.read_with(&visual, |root, _| {
+            root.tabs
+                .tabs()
+                .iter()
+                .find(|t| t.id == bg_empty_tab)
+                .is_some_and(|t| t.leaf("p1").is_some_and(PaneLeaf::is_empty))
+        })
+        .unwrap(),
+        "background empty tab must stay untouched when ShowFiles runs from AppRoute::Launcher"
+    );
+
+    // 3b. Real split-launcher Split menu → Files fills in-place (preserving Column orientation,
+    //     NOT creating a 3rd pane) and collapses duplicate empty leaves!
+    let split_down_leaf = host
+        .update(&mut visual, |root, window, cx| {
+            root.activate_tab(&chat_tab_id, window, cx);
+            let mut draft = root.tabs.active().unwrap().clone();
+            let empty_down = draft.split("p1", SplitOrientation::Column).unwrap();
+            draft.focus_pane(&empty_down);
+            root.save_workspace_layout(draft, false, cx).unwrap();
+            root.reload_tabs(cx).unwrap();
+            root.focus_active_terminal(window, cx);
+            empty_down
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let split_files_menu = host
+        .update(&mut visual, |root, window, cx| {
+            root.split_menu(
+                crate::surfaces::panes::SplitMenuSurface::Pane,
+                &chat_tab_id,
+                &split_down_leaf,
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    visual.update(|window, cx| {
+        assert!(
+            split_files_menu.update(cx, |m, cx| m.activate_label(
+                crate::i18n::text("ui.files"),
+                window,
+                cx
+            )),
+            "empty launcher Split menu must offer Files"
+        );
+    });
+    wait_until(
+        &mut visual,
+        "real Split menu Files fills split launcher in place preserving Column",
+        |v| {
+            host.read_with(v, |root, _| {
+                let tab = root.tabs.active().unwrap();
+                tab.id == chat_tab_id
+                    && tab.root.leaves().len() == 2
+                    && tab
+                        .leaf(&split_down_leaf)
+                        .and_then(|l| l.files_app())
+                        .is_some_and(|st| canon_norm(&st.root) == repo_norm)
+                    && matches!(
+                        &tab.root,
+                        runner_core::pane_layout::PaneNode::Split(split)
+                            if split.orientation == SplitOrientation::Column
+                    )
+            })
+            .unwrap()
+        },
+    );
+
+    // Add another empty split leaf and invoke Files through its REAL Split menu for the SAME checkout:
+    // must collapse ONLY the invoking empty leaf and focus the existing Files pane (never create a 3rd pane!).
+    let extra_empty = host
+        .update(&mut visual, |root, window, cx| {
+            let mut draft = root.tabs.active().unwrap().clone();
+            let empty_right = draft.split("p1", SplitOrientation::Row).unwrap();
+            draft.focus_pane(&empty_right);
+            root.save_workspace_layout(draft, false, cx).unwrap();
+            root.reload_tabs(cx).unwrap();
+            root.focus_active_terminal(window, cx);
+            empty_right
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let extra_menu = host
+        .update(&mut visual, |root, window, cx| {
+            root.split_menu(
+                crate::surfaces::panes::SplitMenuSurface::Pane,
+                &chat_tab_id,
+                &extra_empty,
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    visual.update(|window, cx| {
+        assert!(
+            extra_menu.update(cx, |m, cx| m.activate_label(
+                crate::i18n::text("ui.files"),
+                window,
+                cx
+            )),
+            "duplicate empty launcher Split menu must offer Files"
+        );
+    });
+    wait_until(
+        &mut visual,
+        "real Split menu duplicate collapses empty leaf and focuses existing Files pane",
+        |v| {
+            host.read_with(v, |root, _| {
+                let tab = root.tabs.active().unwrap();
+                tab.root.leaves().len() == 2
+                    && tab.leaf(&extra_empty).is_none()
+                    && tab.focused_pane_id == split_down_leaf
+                    && tab
+                        .leaf(&split_down_leaf)
+                        .and_then(|l| l.files_app())
+                        .is_some_and(|st| st.navigator == FilesPaneNavigator::Files)
+            })
+            .unwrap()
+        },
+    );
+
+    // 4. Fallback tab reuse below split floor: close split Files, narrow window, open Files
+    //    (creates fallback tab), return to chat_tab, request Changes (REUSES same fallback tab!).
+    host.update(&mut visual, |root, window, cx| {
+        root.close_peer_files_pane(&chat_tab_id, &split_down_leaf, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_resize(size(px(460.), px(800.)));
+    visual.run_until_parked();
+    let count_before_fallback = host.read_with(&visual, |r, _| r.tabs.tabs().len()).unwrap();
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&chat_tab_id, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(&mut visual, "narrow fallback tab created", |v| {
+        host.read_with(v, |root, _| {
+            root.tabs.tabs().len() == count_before_fallback + 1
+                && root
+                    .tabs
+                    .active()
+                    .is_some_and(|t| t.id != chat_tab_id && t.is_app_only())
+        })
+        .unwrap()
+    });
+    let fallback_tab_id = host
+        .read_with(&visual, |r, _| r.tabs.active_tab_id().unwrap().to_owned())
+        .unwrap();
+
+    // Return to chat_tab and request Changes -> must reuse fallback_tab_id without creating another tab!
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&chat_tab_id, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ShowChanges);
+    wait_until(
+        &mut visual,
+        "repeat request reuses same fallback tab on Changes",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.tabs().len() == count_before_fallback + 1
+                    && root.tabs.active_tab_id() == Some(fallback_tab_id.as_str())
+                    && root
+                        .tabs
+                        .active()
+                        .unwrap()
+                        .focused_leaf()
+                        .and_then(|l| l.files_app())
+                        .is_some_and(|st| st.navigator == FilesPaneNavigator::Changes)
+            })
+            .unwrap()
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_routing_passive_mirror_never_mutates_source_tab() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo, &[("lib.rs", "fn main() {}\n")]);
+    std::fs::write(repo.join("lib.rs"), "fn main() { let _ = 42; }\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let tab_id = store.update(&mut cx, |store, cx| {
+        let core = store.test_core.clone();
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('mirrored', 'Mirrored Chat', 'running', 'codex', 'codex', ?1, ?1)",
+            [repo.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Mirrored",
+            0,
+            &PaneLayout::single(Some("mirrored"), &["mirrored".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        let events: std::sync::Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            std::sync::Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("mirrored", (80, 24), &core.db, &events)
+            .unwrap();
+        store.bridge.attach("mirrored").unwrap();
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    cx.run_until_parked();
+
+    // Window 1 takes control of `mirrored`; Window 2 opens the same tab as a passive mirror!
+    let owner_win = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "owner-win".into(),
+            temp.path().join("logs-owner"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.activate_tab(&tab_id, window, cx);
+        root
+    });
+    let passive_win = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "passive-win".into(),
+            temp.path().join("logs-passive"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.activate_tab(&tab_id, window, cx);
+        root
+    });
+    let mut visual_owner = VisualTestContext::from_window(owner_win.into(), &cx);
+    visual_owner.simulate_resize(size(px(1400.), px(900.)));
+    let mut visual_passive = VisualTestContext::from_window(passive_win.into(), &cx);
+    visual_passive.simulate_resize(size(px(1400.), px(900.)));
+    visual_owner.run_until_parked();
+    visual_passive.run_until_parked();
+
+    assert!(
+        passive_win
+            .read_with(&visual_passive, |root, cx| {
+                let layout = root.tabs.active().unwrap();
+                root.is_passive_local_tab(layout, cx)
+            })
+            .unwrap(),
+        "second window viewing the same running session must be passive"
+    );
+
+    // 1. Chip click from passive window routes to standalone fallback tab; source tab untouched!
+    wait_until(
+        &mut visual_passive,
+        "passive window shows dirty chip",
+        |v| v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some(),
+    );
+    click(&mut visual_passive, "PANE_DIRTY_CHIP:p1");
+    wait_until(
+        &mut visual_passive,
+        "passive chip opens fallback tab",
+        |v| {
+            passive_win
+                .read_with(v, |root, _| {
+                    root.tabs
+                        .active()
+                        .is_some_and(|t| t.id != tab_id && t.is_app_only())
+                })
+                .unwrap()
+        },
+    );
+    let fallback_id = passive_win
+        .read_with(&visual_passive, |r, _| {
+            r.tabs.active_tab_id().unwrap().to_owned()
+        })
+        .unwrap();
+
+    // 2. Toggle, ShowFiles, and preview link from passive mirror all reuse fallback without mutating tab_id!
+    for action in ["show_files", "toggle", "link"] {
+        passive_win
+            .update(&mut visual_passive, |root, window, cx| {
+                root.activate_tab(&tab_id, window, cx);
+            })
+            .unwrap();
+        visual_passive.run_until_parked();
+        match action {
+            "show_files" => visual_passive.dispatch_action(crate::ShowFiles),
+            "toggle" => visual_passive.dispatch_action(crate::ToggleRightSidebar),
+            "link" => {
+                let route = passive_win
+                    .update(&mut visual_passive, |root, _, cx| {
+                        root.file_link_route("mirrored", cx)
+                    })
+                    .unwrap();
+                visual_passive.update(|_, cx| {
+                    route.open(
+                        FileLinkTarget {
+                            path: repo.join("lib.rs"),
+                            line: Some(1),
+                            column: None,
+                        },
+                        cx,
+                    );
+                });
+            }
+            _ => unreachable!(),
+        }
+        wait_until(&mut visual_passive, action, |v| {
+            passive_win
+                .read_with(v, |root, _| {
+                    root.tabs.active_tab_id() == Some(fallback_id.as_str())
+                })
+                .unwrap()
+        });
+        // Source tab in daemon DB and owner window STILL has only 1 leaf (zero source mutations)!
+        let source_leaves = store.read_with(&visual_passive, |s, _| {
+            let conn = s.test_core.db.get().unwrap();
+            let row = runner_daemon::repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id == tab_id)
+                .unwrap();
+            PaneLayout::from_node_row(&row).unwrap().root.leaves().len()
+        });
+        assert_eq!(
+            source_leaves, 1,
+            "passive {action} must never mutate source tab"
+        );
+    }
+
+    // 3. Already mixed tab (`session + Files`) in owner window -> passive window must NEVER
+    //    write shared layout on navigator switch click, picker, tree filter, or pane close!
+    let repo_other = temp.path().join("repo-other");
+    init_git_repo(&repo_other, &[("other.rs", "fn other() {}\n")]);
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::fs::write(repo.join("sub/file.rs"), "pub fn sub() {}\n").unwrap();
+
+    owner_win
+        .update(&mut visual_owner, |root, window, cx| {
+            root.activate_tab(&tab_id, window, cx);
+        })
+        .unwrap();
+    visual_owner.run_until_parked();
+    visual_owner.dispatch_action(crate::ShowFiles);
+    wait_until(&mut visual_owner, "owner opens mixed Files pane", |v| {
+        owner_win
+            .read_with(v, |root, _| {
+                root.tabs.active().is_some_and(|t| {
+                    t.id == tab_id && t.root.leaves().iter().any(|l| l.files_app().is_some())
+                })
+            })
+            .unwrap()
+    });
+    let mixed_files_pane_id = owner_win
+        .read_with(&visual_owner, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    let persisted_mixed_before = store.read_with(&visual_owner, |s, _| {
+        let conn = s.test_core.db.get().unwrap();
+        runner_daemon::repo::node::get(&conn, &tab_id)
+            .unwrap()
+            .unwrap()
+            .layout
+            .unwrap()
+    });
+
+    // Sync passive window onto the already-mixed tab and verify passive control remains intact.
+    passive_win
+        .update(&mut visual_passive, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.activate_tab(&tab_id, window, cx);
+        })
+        .unwrap();
+    visual_passive.run_until_parked();
+    assert!(
+        passive_win
+            .read_with(&visual_passive, |root, cx| {
+                let layout = root.tabs.active().unwrap();
+                root.is_passive_local_tab(layout, cx)
+            })
+            .unwrap(),
+        "second window viewing already-mixed tab must remain passive"
+    );
+    assert!(
+        owner_win
+            .read_with(&visual_owner, |root, cx| {
+                let layout = root.tabs.active().unwrap();
+                !root.is_passive_local_tab(layout, cx)
+            })
+            .unwrap(),
+        "owner window must keep control of mixed tab"
+    );
+
+    // Clicking Changes switch on passive mirror routes to standalone fallback, NOT shared layout!
+    passive_win
+        .update(&mut visual_passive, |root, window, cx| {
+            root.switch_peer_files_navigator(
+                &tab_id,
+                &mixed_files_pane_id,
+                FilesPaneNavigator::Changes,
+                false,
+                true,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    wait_until(
+        &mut visual_passive,
+        "passive navigator switch routes to fallback tab with focus",
+        |v| {
+            passive_win
+                .read_with(v, |root, _| {
+                    root.tabs.active_tab_id() == Some(fallback_id.as_str())
+                })
+                .unwrap()
+        },
+    );
+
+    // Return to mixed tab in passive window and exercise tree filter, picker, and pane close.
+    passive_win
+        .update(&mut visual_passive, |root, window, cx| {
+            root.activate_tab(&tab_id, window, cx);
+        })
+        .unwrap();
+    visual_passive.run_until_parked();
+    wait_until(
+        &mut visual_passive,
+        "passive mixed Files view mounts",
+        |v| {
+            passive_win
+                .read_with(v, |root, _| {
+                    root.peer_files
+                        .view(&tab_id, &mixed_files_pane_id)
+                        .is_some()
+                })
+                .unwrap()
+        },
+    );
+    let passive_files_view = passive_win
+        .read_with(&visual_passive, |root, _| {
+            root.peer_files.view(&tab_id, &mixed_files_pane_id).unwrap()
+        })
+        .unwrap();
+    visual_passive.update(|_, cx| {
+        passive_files_view.update(cx, |v, cx| {
+            v.apply_peer_tree_filter(Some("sub".into()), cx);
+        });
+    });
+    passive_win
+        .update(&mut visual_passive, |root, window, cx| {
+            root.close_peer_files_pane(&tab_id, &mixed_files_pane_id, window, cx);
+        })
+        .unwrap();
+    visual_passive.run_until_parked();
+    // Picker callback on passive mirror routes to a standalone fallback tab without mutating mixed tab.
+    let other_norm = canon_norm(&repo_other);
+    visual_passive.update(|_, cx| {
+        passive_files_view.update(cx, |v, cx| v.set_root(Some(repo_other.clone()), cx));
+    });
+    wait_until(
+        &mut visual_passive,
+        "passive picker opens standalone fallback for chosen checkout",
+        |v| {
+            passive_win
+                .read_with(v, |root, _| {
+                    root.tabs.active().is_some_and(|t| {
+                        t.id != tab_id
+                            && t.is_app_only()
+                            && t.focused_leaf()
+                                .and_then(PaneLeaf::files_app)
+                                .is_some_and(|s| canon_norm(&s.root) == other_norm)
+                    })
+                })
+                .unwrap()
+        },
+    );
+
+    let persisted_mixed_after = store.read_with(&visual_owner, |s, _| {
+        let conn = s.test_core.db.get().unwrap();
+        runner_daemon::repo::node::get(&conn, &tab_id)
+            .unwrap()
+            .unwrap()
+            .layout
+            .unwrap()
+    });
+    assert_eq!(
+        persisted_mixed_after, persisted_mixed_before,
+        "passive mirror must NEVER mutate the shared mixed tab's persisted layout"
+    );
+    assert!(
+        owner_win
+            .read_with(&visual_owner, |root, cx| {
+                let layout = root.tabs.active().unwrap();
+                !root.is_passive_local_tab(layout, cx)
+            })
+            .unwrap(),
+        "owner window must still hold control of the mixed tab"
+    );
+
+    owner_win
+        .update(&mut visual_owner, |_, window, _| window.remove_window())
+        .unwrap();
+    passive_win
+        .update(&mut visual_passive, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Row 6 — App lifecycle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn peer_files_lifecycle_focus_close_order_empty_launcher_and_hide_restore() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo, &[("lib.rs", "pub fn lib() {}\n")]);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let tab_id = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        for id in ["sess-1", "sess-2"] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                 VALUES (?1, ?1, 'stopped', 'codex', 'codex', ?2, ?2)",
+                [id, repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+        let tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Lifecycle",
+            0,
+            &PaneLayout::single(Some("sess-1"), &["sess-1".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        tab.id
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "lifecycle-close-hide".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.activate_tab(&tab_id, window, cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Open Files pane, open lib.rs, verify ⌘W closes active doc first then closes pane.
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(&mut visual, "Files pane shows lib.rs", |v| {
+        v.debug_bounds("FILES_ROW lib.rs").is_some()
+    });
+    let files_pane_id = host
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    click(&mut visual, "FILES_ROW lib.rs");
+    wait_until(&mut visual, "lib.rs opens in peer viewer", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+
+    // First ⌘W closes active doc tab while Files pane stays open!
+    host.update(&mut visual, |root, window, cx| {
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_until(&mut visual, "first Cmd+W closes lib.rs doc only", |v| {
+        v.debug_bounds("FILE_CODE").is_none() && v.debug_bounds("PEER_FILES_SWITCH").is_some()
+    });
+    // Second ⌘W with no doc tabs closes the Files pane and returns focus to sess-1 (p1).
+    host.update(&mut visual, |root, window, cx| {
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_until(&mut visual, "second Cmd+W closes Files pane", |v| {
+        host.read_with(v, |root, _| {
+            let tab = root.tabs.active().unwrap();
+            tab.root.leaves().len() == 1 && tab.focused_pane_id == "p1"
+        })
+        .unwrap()
+    });
+
+    // 2. Pane × button ALWAYS closes the Files pane even when a document tab is open!
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(&mut visual, "reopened Files shows lib.rs", |v| {
+        v.debug_bounds("FILES_ROW lib.rs").is_some()
+    });
+    click(&mut visual, "FILES_ROW lib.rs");
+    wait_until(&mut visual, "lib.rs reopened", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+    let reopened_pane = host
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    let close_sel: &'static str = Box::leak(format!("PANE_CLOSE:{reopened_pane}").into_boxed_str());
+    click(&mut visual, close_sel);
+    wait_until(&mut visual, "pane X closes Files pane directly", |v| {
+        host.read_with(v, |root, _| {
+            root.tabs.active().unwrap().root.leaves().len() == 1
+        })
+        .unwrap()
+    });
+
+    // 3. Hide (⌘/) preserves open documents in memory; move a sibling pane; restore with ⌘/!
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(&mut visual, "Files opens for hide/restore", |v| {
+        v.debug_bounds("FILES_ROW lib.rs").is_some()
+    });
+    click(&mut visual, "FILES_ROW lib.rs");
+    wait_until(&mut visual, "lib.rs open before hide", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    wait_until(&mut visual, "⌘/ hides Files pane", |v| {
+        host.read_with(v, |root, _| {
+            root.tabs.active().unwrap().root.leaves().len() == 1
+                && !root.peer_files.hidden.is_empty()
+        })
+        .unwrap()
+    });
+    // Mutate sibling layout (split p1 with sess-2 and move sess-2 to Left of p1), then restore!
+    host.update(&mut visual, |root, window, cx| {
+        let mut draft = root.tabs.active().unwrap().clone();
+        let s2 = draft.split("p1", SplitOrientation::Row).unwrap();
+        draft.assign_session(&s2, "sess-2").unwrap();
+        draft.move_to(&s2, "p1", DropSide::Left).unwrap();
+        draft.focus_pane("p1");
+        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.reload_tabs(cx).unwrap();
+        root.focus_active_terminal(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    wait_until(
+        &mut visual,
+        "⌘/ restores hidden Files pane with lib.rs intact",
+        |v| {
+            v.debug_bounds("FILE_CODE").is_some()
+                && host
+                    .read_with(v, |root, _| {
+                        root.tabs
+                            .active()
+                            .unwrap()
+                            .root
+                            .leaves()
+                            .into_iter()
+                            .any(|l| l.files_app().is_some())
+                    })
+                    .unwrap()
+        },
+    );
+
+    // 4. Closing Files beside an empty split launcher deletes the tab (no stranded launcher).
+    let files_plus_empty_tab = store.update(&mut visual, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        let mut layout = PaneLayout::single_app(PaneApp::Files(FilesPaneState {
+            root: repo.clone(),
+            tree_filter: None,
+            navigator: FilesPaneNavigator::Files,
+        }));
+        let _empty = layout.split("p1", SplitOrientation::Row).unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "FilesPlusEmpty",
+            1,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        root.apply_tab_rows(cx);
+        root.activate_tab(&files_plus_empty_tab, window, cx);
+        root.close_peer_files_pane(&files_plus_empty_tab, "p1", window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "Files beside empty launcher deletes tab",
+        |v| {
+            host.read_with(v, |root, _| {
+                !root
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .any(|t| t.id == files_plus_empty_tab)
+            })
+            .unwrap()
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+    let _ = files_pane_id;
+}
+
+#[test]
+fn peer_files_lifecycle_standalone_sidebar_and_explicit_mixed_tab_close() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("my-checkout");
+    init_git_repo(&repo, &[("lib.rs", "fn main() {}\n")]);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (proj_files_tab, recents_files_tab, mixed_tab, partial_tab) =
+        store.update(&mut cx, |store, cx| {
+            let proj = runner_daemon::ops::project::project_create(
+                &store.test_core,
+                "Alpha Project".into(),
+                Some(repo.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+            let conn = store.test_core.db.get().unwrap();
+            let proj_node_id = runner_daemon::repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+                .unwrap()
+                .id;
+            for (id, status, runtime) in [
+                ("mix-sess", "stopped", "codex"),
+                ("mix-sess-2", "stopped", "shell"),
+                ("part-ok", "stopped", "codex"),
+                ("part-missing", "stopped", "codex"),
+            ] {
+                conn.execute(
+                    "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                     VALUES (?1, ?1, ?2, ?3, ?3, ?4, ?4)",
+                    [id, status, runtime, repo.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            }
+            let files_state = || {
+                PaneApp::Files(FilesPaneState {
+                    root: repo.clone(),
+                    tree_filter: None,
+                    navigator: FilesPaneNavigator::Files,
+                })
+            };
+            let t_proj = runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_node_id),
+                "",
+                0,
+                &PaneLayout::single_app(files_state()).serialize().unwrap(),
+            )
+            .unwrap();
+            let t_rec = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                1,
+                &PaneLayout::single_app(files_state()).serialize().unwrap(),
+            )
+            .unwrap();
+            let mut mix = PaneLayout::single(Some("mix-sess"), &["mix-sess".into()]);
+            let m2 = mix.split("p1", SplitOrientation::Column).unwrap();
+            mix.assign_session(&m2, "mix-sess-2").unwrap();
+            mix.split_with_app("p1", DropSide::Right, [0.5, 0.5], files_state())
+                .unwrap();
+            let t_mix = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "MixedTab",
+                2,
+                &mix.serialize().unwrap(),
+            )
+            .unwrap();
+
+            let mut part = PaneLayout::single(Some("part-ok"), &["part-ok".into()]);
+            let p2 = part.split("p1", SplitOrientation::Row).unwrap();
+            part.assign_session(&p2, "ghost-missing-session").unwrap();
+            part.split_with_app("p1", DropSide::Down, [0.5, 0.5], files_state())
+                .unwrap();
+            let t_part = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "PartialTab",
+                3,
+                &part.serialize().unwrap(),
+            )
+            .unwrap();
+
+            store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            (t_proj.id, t_rec.id, t_mix.id, t_part.id)
+        });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "lifecycle-sidebar-mixed".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.activate_tab(&proj_files_tab, window, cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Standalone Files tabs appear in Projects/Recents sidebar and survive reload;
+    //    right-clicking opens ONLY Pin/Unpin and Close (no Rename, Archive, Fork).
+    let proj_row_sel: &'static str =
+        Box::leak(format!("SIDEBAR_DRAG_ROW {proj_files_tab}").into_boxed_str());
+    let rec_row_sel: &'static str =
+        Box::leak(format!("SIDEBAR_DRAG_ROW {recents_files_tab}").into_boxed_str());
+    assert!(visual.debug_bounds(proj_row_sel).is_some());
+    assert!(visual.debug_bounds(rec_row_sel).is_some());
+
+    // Open tab context menu on recents_files_tab and check exact menu items.
+    let row_bounds = visual.debug_bounds(rec_row_sel).unwrap();
+    visual.simulate_mouse_down(
+        row_bounds.center(),
+        gpui::MouseButton::Right,
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        row_bounds.center(),
+        gpui::MouseButton::Right,
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    let menu_labels: Vec<String> = host
+        .read_with(&visual, |root, cx| {
+            root.sidebar
+                .read(cx)
+                .test_context_menu_items(cx)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| item.label.to_string())
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(menu_labels, vec!["Pin", "Close"]);
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // Reload tabs: both standalone Files tabs survive!
+    host.update(&mut visual, |root, _, cx| {
+        root.reload_tabs(cx).unwrap();
+    })
+    .unwrap();
+    assert!(host
+        .read_with(&visual, |r, _| {
+            r.tabs.tabs().iter().any(|t| t.id == proj_files_tab)
+                && r.tabs.tabs().iter().any(|t| t.id == recents_files_tab)
+        })
+        .unwrap());
+
+    // Active filter omits Files-only tabs!
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.sidebar.current = crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Active,
+                );
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds(proj_row_sel).is_none());
+    assert!(visual.debug_bounds(rec_row_sel).is_none());
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.sidebar.current = crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Projects,
+                );
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+
+    // 2. Explicit mixed-tab close (Archive all) — Cancel preserves all panes; Confirm deletes whole tab!
+    host.update(&mut visual, |root, window, cx| {
+        root.request_archive_all(
+            Some(&mixed_tab),
+            vec!["mix-sess".into(), "mix-sess-2".into()],
+            crate::surfaces::ArchiveAllSource::Sidebar,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(host
+        .read_with(&visual, |r, _| r.panes.has_close_confirm())
+        .unwrap());
+    // Cancel preserves BOTH chats and Files pane!
+    host.update(&mut visual, |root, window, cx| {
+        root.cancel_terminal_close(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| {
+            r.tabs
+                .tabs()
+                .iter()
+                .find(|t| t.id == mixed_tab)
+                .unwrap()
+                .root
+                .leaves()
+                .len()
+        })
+        .unwrap(),
+        3
+    );
+
+    // Confirm deletes the entire mixed tab (including Files)!
+    host.update(&mut visual, |root, window, cx| {
+        root.request_archive_all(
+            Some(&mixed_tab),
+            vec!["mix-sess".into(), "mix-sess-2".into()],
+            crate::surfaces::ArchiveAllSource::Sidebar,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        root.confirm_terminal_close(window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "confirmed Archive all deletes whole mixed tab",
+        |v| {
+            host.read_with(v, |root, _| {
+                !root.tabs.tabs().iter().any(|t| t.id == mixed_tab)
+            })
+            .unwrap()
+        },
+    );
+
+    // 3. Explicit mixed-tab close with partial failure (one session fails to archive):
+    //    preserves the tab and its Files pane!
+    host.update(&mut visual, |root, window, cx| {
+        root.archive_workspace_sessions_with_cleanup_and_tab(
+            vec!["part-ok".into(), "ghost-missing-session".into()],
+            crate::surfaces::ArchiveAllSource::Sidebar,
+            None,
+            Vec::new(),
+            None,
+            false,
+            Some(partial_tab.clone()),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "partial failure preserves Files pane in partial_tab",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == partial_tab)
+                    .is_some_and(|t| {
+                        !t.contains_session("part-ok")
+                            && t.root.leaves().into_iter().any(|l| l.files_app().is_some())
+                    })
+            })
+            .unwrap()
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_lifecycle_watch_release_and_narrow_split_diff_maximize() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo, &[("lib.rs", "pub fn alpha() {}\n")]);
+    std::fs::write(repo.join("lib.rs"), "pub fn alpha() { let _ = 1; }\n").unwrap();
+    let repo_norm = canon_norm(&repo);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let tab_id = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('watch-sess', 'Watch Chat', 'stopped', 'codex', 'codex', ?1, ?1)",
+            [repo.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "WatchTab",
+            0,
+            &PaneLayout::single(Some("watch-sess"), &["watch-sess".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    cx.run_until_parked();
+
+    // 1. Two windows share ONE checkout watch; held status (#1631) is respected; leaving/closing releases watch!
+    let win1 = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "watch-win-1".into(),
+            temp.path().join("logs-w1"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let win2 = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "watch-win-2".into(),
+            temp.path().join("logs-w2"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual1 = VisualTestContext::from_window(win1.into(), &cx);
+    visual1.simulate_resize(size(px(1200.), px(800.)));
+    let mut visual2 = VisualTestContext::from_window(win2.into(), &cx);
+    visual2.simulate_resize(size(px(1200.), px(800.)));
+
+    wait_until(
+        &mut visual1,
+        "two windows share one checkout badge watch",
+        |v| {
+            v.update(|_, cx| {
+                try_checkout_badges(cx).is_some_and(|svc| {
+                    let b = svc.read(cx);
+                    b.watched_roots().len() == 1
+                        && b.consumer_count() >= 2
+                        && b.review_count_for_checkout(&repo_norm) == Some(1)
+                })
+            })
+        },
+    );
+
+    // 1b. Exercise REAL held watched-status across remove/re-add (monotonic global watch_status_seq),
+    //     failed-resolve recovery on Resync, and ZERO filesystem syscalls in paint!
+    let repo_norm_2 = temp.path().join("repo-held");
+    init_git_repo(&repo_norm_2, &[("one.rs", "fn one() {}\n")]);
+    std::fs::write(repo_norm_2.join("one.rs"), "fn one() { let _ = 1; }\n").unwrap();
+    let repo2_canon = canon_norm(&repo_norm_2);
+    let repo_retry = temp.path().join("repo-retry");
+    init_git_repo(&repo_retry, &[("r.rs", "fn r() {}\n")]);
+    std::fs::write(repo_retry.join("r.rs"), "fn r() { let _ = 9; }\n").unwrap();
+    let (tab_held, tab_retry) = store.update(&mut visual1, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('held-sess', 'Held', 'stopped', 'codex', 'codex', ?1, ?1)",
+            [repo_norm_2.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('retry-sess', 'Retry', 'stopped', 'codex', 'codex', ?1, ?1)",
+            [repo_retry.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let t_held = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Held",
+            1,
+            &PaneLayout::single(Some("held-sess"), &["held-sess".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        let t_retry = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Retry",
+            2,
+            &PaneLayout::single(Some("retry-sess"), &["retry-sess".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (t_held.id, t_retry.id)
+    });
+    win1.update(&mut visual1, |root, _, cx| {
+        root.apply_tab_rows(cx);
+        let svc = try_checkout_badges(cx).unwrap();
+        svc.update(cx, |b, _| b.set_hold_watched_status(true));
+        root.tabs.activate(&tab_held);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait_until(
+        &mut visual1,
+        "real watched-status request is held on gate",
+        |v| {
+            v.update(|_, cx| {
+                try_checkout_badges(cx)
+                    .is_some_and(|svc| svc.read(cx).held_watched_status_ready_len() == 1)
+            })
+        },
+    );
+    std::fs::write(repo_norm_2.join("two.rs"), "fn two() {}\n").unwrap();
+    // Remove watch by leaving tab_held, then re-add by returning with hold disabled.
+    // Wait until the NEW watch's count 2 arrives FIRST, THEN release the old captured count 1
+    // reply, wait for it to finish, and verify count STAYS 2 (proving monotonic watch_status_seq
+    // actually rejected the captured stale count 1)!
+    win1.update(&mut visual1, |root, window, cx| {
+        let svc = try_checkout_badges(cx).unwrap();
+        svc.update(cx, |b, _| b.set_hold_watched_status(false));
+        root.tabs.activate(&tab_id);
+        root.sync_active_chat_detail(cx);
+        root.sync_window_badge_consumers(window, cx);
+        root.tabs.activate(&tab_held);
+        root.sync_active_chat_detail(cx);
+        root.sync_window_badge_consumers(window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait_until(
+        &mut visual1,
+        "re-added watch delivers fresh count 2 while old count 1 reply is still held",
+        |v| {
+            v.update(|_, cx| {
+                try_checkout_badges(cx).is_some_and(|svc| {
+                    svc.read(cx).review_count_for_checkout(&repo2_canon) == Some(2)
+                })
+            })
+        },
+    );
+    let held_released = visual1.update(|_, cx| {
+        try_checkout_badges(cx)
+            .unwrap()
+            .update(cx, |b, _| b.release_held_watched_status())
+    });
+    assert_eq!(
+        held_released, 1,
+        "must release the real held watched-status request carrying stale count 1"
+    );
+    wait_until(
+        &mut visual1,
+        "released stale count 1 reply completes its rejection path",
+        |v| {
+            v.update(|_, cx| {
+                try_checkout_badges(cx)
+                    .is_some_and(|svc| svc.read(cx).released_watched_status_all_completed())
+            })
+        },
+    );
+    visual1.run_until_parked();
+    assert_eq!(
+        visual1.update(|_, cx| {
+            try_checkout_badges(cx)
+                .unwrap()
+                .read(cx)
+                .review_count_for_checkout(&repo2_canon)
+        }),
+        Some(2),
+        "stale held count 1 reply must NOT overwrite fresh count 2"
+    );
+
+    // Failed lookup recovers automatically on FilesEvent::Resync!
+    let retry_key = crate::surfaces::files::badges::BadgeConsumerKey::Pane {
+        window_id: win1.window_id(),
+        tab_id: tab_retry.clone(),
+        pane_id: "p1".into(),
+    };
+    win1.update(&mut visual1, |root, window, cx| {
+        let svc = try_checkout_badges(cx).unwrap();
+        svc.update(cx, |b, _| b.fail_next_resolve());
+        root.tabs.activate(&tab_retry);
+        root.sync_active_chat_detail(cx);
+        root.sync_window_badge_consumers(window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    visual1.run_until_parked();
+    assert_eq!(
+        visual1.update(|_, cx| try_checkout_badges(cx).unwrap().read(cx).is_git(&retry_key)),
+        None,
+        "failed resolve leaves consumer unbound"
+    );
+    visual1.update(|_, cx| {
+        let client = store.read(cx).client.clone();
+        crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
+            cx.emit(crate::surfaces::files::FilesEvent::Resync { rewatch: true });
+        });
+    });
+    wait_until(
+        &mut visual1,
+        "unbound consumer re-resolves and binds on Resync",
+        |v| {
+            v.update(|_, cx| {
+                try_checkout_badges(cx).is_some_and(|svc| {
+                    let b = svc.read(cx);
+                    b.is_git(&retry_key) == Some(true) && b.review_count(&retry_key) == Some(1)
+                })
+            })
+        },
+    );
+    win1.update(&mut visual1, |root, window, cx| {
+        root.tabs.activate(&tab_id);
+        root.sync_active_chat_detail(cx);
+        root.sync_window_badge_consumers(window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    visual1.run_until_parked();
+
+    // Paint-path zero-FS-I/O check: sync_window_badge_consumers, session_pane_dirty_chip,
+    // pane_review_count, and existing_peer_link_root perform ZERO filesystem syscalls!
+    win1.update(&mut visual1, |root, window, cx| {
+        runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
+            root.sync_window_badge_consumers(window, cx);
+            let layout = root.tabs.active().unwrap();
+            let _ = root.session_pane_dirty_chip(layout, "p1", window, cx);
+            let _ = root.pane_review_count(layout, "p1", window, cx);
+            let _ = root.existing_peer_link_root("s1", cx);
+        });
+    })
+    .unwrap();
+
+    // Moving win1 to Settings releases win1's consumer while win2 keeps the watch alive.
+    win1.update(&mut visual1, |root, _, cx| {
+        root.set_route(AppRoute::Settings, cx);
+    })
+    .unwrap();
+    visual1.run_until_parked();
+    wait_until(&mut visual2, "win2 still holds the single watch", |v| {
+        v.update(|_, cx| {
+            try_checkout_badges(cx).is_some_and(|svc| {
+                let b = svc.read(cx);
+                b.watched_roots().len() == 1 && b.consumer_count() == 1
+            })
+        })
+    });
+
+    // Closing win2 drops consumer_count and watched_roots to 0!
+    win2.update(&mut visual2, |root, window, cx| {
+        root.prepare_window_close(window, cx);
+        window.remove_window();
+    })
+    .unwrap();
+    drop(visual2);
+    visual1.run_until_parked();
+    wait_until(
+        &mut visual1,
+        "closing last window releases watch completely",
+        |v| {
+            v.update(|_, cx| {
+                try_checkout_badges(cx).is_some_and(|svc| {
+                    let b = svc.read(cx);
+                    b.watched_roots().is_empty() && b.consumer_count() == 0
+                })
+            })
+        },
+    );
+
+    // 2. Narrow Split diff auto-maximizes grouped peer Files pane, and restore returns to Unified!
+    win1.update(&mut visual1, |root, window, cx| {
+        root.set_route(AppRoute::Chat, cx);
+        root.activate_tab(&tab_id, window, cx);
+    })
+    .unwrap();
+    visual1.simulate_resize(size(px(960.), px(800.)));
+    visual1.run_until_parked();
+    visual1.dispatch_action(crate::ShowChanges);
+    wait_until(
+        &mut visual1,
+        "Changes row appears in grouped peer Files pane",
+        |v| v.debug_bounds("CHANGES_ROW lib.rs").is_some(),
+    );
+    let files_pane = win1
+        .read_with(&visual1, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    click(&mut visual1, "CHANGES_ROW lib.rs");
+    wait_until(&mut visual1, "diff opens in narrow grouped pane", |v| {
+        v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+    });
+
+    // Narrow single-column document view keeps Files/Changes switch, Split, Maximize and Close
+    // unclipped inside the pane header at both ~290 px (full switch) and ~240 px (compact switch).
+    let pane_sel: &'static str =
+        Box::leak(format!("PEER_FILES_PANE:{files_pane}").into_boxed_str());
+    let max_sel: &'static str = Box::leak(format!("PANE_MAXIMIZE:{files_pane}").into_boxed_str());
+    let close_sel: &'static str = Box::leak(format!("PANE_CLOSE:{files_pane}").into_boxed_str());
+    let assert_header_unclipped = |visual: &mut VisualTestContext,
+                                   label: &str,
+                                   expect_tab_strip: bool| {
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.run_until_parked();
+        let pane_bounds = visual
+            .debug_bounds(pane_sel)
+            .unwrap_or_else(|| panic!("missing pane bounds for {label}"));
+        let files_tab = visual
+            .debug_bounds("PEER_FILES_TAB_FILES active")
+            .or_else(|| visual.debug_bounds("PEER_FILES_TAB_FILES"))
+            .unwrap_or_else(|| panic!("missing PEER_FILES_TAB_FILES for {label}"));
+        let changes_tab = visual
+            .debug_bounds("PEER_FILES_TAB_CHANGES active")
+            .or_else(|| visual.debug_bounds("PEER_FILES_TAB_CHANGES"))
+            .unwrap_or_else(|| panic!("missing PEER_FILES_TAB_CHANGES for {label}"));
+        let mut controls = vec![
+            ("PEER_FILES_TAB_FILES", files_tab),
+            ("PEER_FILES_TAB_CHANGES", changes_tab),
+            (
+                max_sel,
+                visual
+                    .debug_bounds(max_sel)
+                    .unwrap_or_else(|| panic!("missing {max_sel} for {label}")),
+            ),
+            (
+                close_sel,
+                visual
+                    .debug_bounds(close_sel)
+                    .unwrap_or_else(|| panic!("missing {close_sel} for {label}")),
+            ),
+        ];
+        if expect_tab_strip {
+            controls.push((
+                "FILE_TAB_STRIP",
+                visual
+                    .debug_bounds("FILE_TAB_STRIP")
+                    .unwrap_or_else(|| panic!("missing FILE_TAB_STRIP for {label}")),
+            ));
+        }
+        for (name, bounds) in controls {
+            assert!(
+                    bounds.left() >= pane_bounds.left() - px(0.5)
+                        && bounds.right() <= pane_bounds.right() + px(0.5)
+                        && bounds.bottom() <= pane_bounds.bottom() + px(0.5),
+                    "control {name} clipped outside pane in {label}: control={bounds:?} pane={pane_bounds:?}"
+                );
+        }
+        pane_bounds
+    };
+
+    for win_w in [840.0_f32, 740.0_f32] {
+        visual1.simulate_resize(size(px(win_w), px(800.)));
+        let pane_bounds = assert_header_unclipped(&mut visual1, &format!("narrow-{win_w}"), true);
+        assert!(
+            pane_bounds.size.width < px(441.),
+            "expected narrow single-column peer pane at win_w={win_w}, got {pane_bounds:?}"
+        );
+    }
+    // Clicking Changes in the narrow document header reveals the Changes list again,
+    // and clicking lib.rs returns to the open diff!
+    click(&mut visual1, "PEER_FILES_TAB_CHANGES");
+    wait_until(
+        &mut visual1,
+        "clicking Changes in narrow document header returns to Changes navigator",
+        |v| v.debug_bounds("CHANGES_ROW lib.rs").is_some(),
+    );
+    click(&mut visual1, "CHANGES_ROW lib.rs");
+    wait_until(&mut visual1, "diff reopens after navigator visit", |v| {
+        v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+    });
+    visual1.simulate_resize(size(px(960.), px(800.)));
+    visual1.run_until_parked();
+
+    // Request Split diff while grouped pane is narrower than 720 px -> auto-maximizes!
+    let viewer = win1
+        .read_with(&visual1, |root, _| {
+            root.peer_files.viewer(&tab_id, &files_pane)
+        })
+        .unwrap()
+        .expect("peer viewer");
+    visual1.update(|window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.select_diff_mode(DiffViewMode::Split, window, cx)
+        });
+    });
+    wait_until(
+        &mut visual1,
+        "narrow Split diff auto-maximizes grouped pane",
+        |v| {
+            win1.read_with(v, |root, cx| {
+                let layout = root.tabs.active().unwrap();
+                let viewer = root.peer_files.viewer(&tab_id, &files_pane).unwrap();
+                root.panes.is_pane_maximized(layout, &files_pane)
+                    && viewer.read(cx).effective_diff_mode(cx) == DiffViewMode::Split
+            })
+            .unwrap()
+        },
+    );
+    // Maximized grouped two-column header at default 240 pt navigator keeps × unclipped!
+    assert_header_unclipped(&mut visual1, "maximized-default-240-nav", true);
+
+    // Restore maximize while still narrow -> returns to split AND effective diff mode switches to Unified,
+    // while keeping the persisted toolbar Split preference intact!
+    win1.update(&mut visual1, |root, window, cx| {
+        root.toggle_maximize_pane(&files_pane, window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual1,
+        "restore switches narrow pane back to Unified while keeping persisted Split preference",
+        |v| {
+            win1.read_with(v, |root, cx| {
+                let layout = root.tabs.active().unwrap();
+                let viewer = root.peer_files.viewer(&tab_id, &files_pane).unwrap();
+                !root.panes.is_maximized(layout)
+                    && viewer.read(cx).effective_diff_mode(cx) == DiffViewMode::Unified
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(
+        store.read_with(&visual1, |s, _| s.settings.changes_diff_mode),
+        DiffViewMode::Split,
+        "narrow fallback must keep persisted toolbar Split preference in AppSettings"
+    );
+    // Leftmost Files pane with collapsed sidebar (macOS traffic-light + 92 pt spacer reserve):
+    // both ~400 pt (compact single row) and ~290 pt (stacked controls row) stay unclipped
+    // in document view AND navigator view with back-to-doc button!
+    win1.update(&mut visual1, |root, window, cx| {
+        let mut draft = root.tabs.active().unwrap().clone();
+        draft.move_to(&files_pane, "p1", DropSide::Left).unwrap();
+        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.reload_tabs(cx).unwrap();
+        root.set_sidebar_collapsed(true, false, cx);
+        root.focus_pane(&files_pane, cx);
+        let _ = window;
+    })
+    .unwrap();
+    for (win_w, tag) in [
+        (810.0_f32, "leftmost-collapsed-400"),
+        (590.0_f32, "leftmost-collapsed-290"),
+    ] {
+        visual1.simulate_resize(size(px(win_w), px(800.)));
+        assert_header_unclipped(&mut visual1, &format!("{tag}-doc"), true);
+        click(&mut visual1, "PEER_FILES_TAB_CHANGES");
+        wait_until(
+            &mut visual1,
+            "leftmost collapsed switches to navigator",
+            |v| v.debug_bounds("CHANGES_ROW lib.rs").is_some(),
+        );
+        assert_header_unclipped(&mut visual1, &format!("{tag}-nav"), false);
+        click(&mut visual1, "CHANGES_ROW lib.rs");
+        wait_until(&mut visual1, "leftmost collapsed reopens diff", |v| {
+            v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+        });
+    }
+    win1.update(&mut visual1, |root, _, cx| {
+        root.set_sidebar_collapsed(false, false, cx);
+        let mut draft = root.tabs.active().unwrap().clone();
+        draft.move_to(&files_pane, "p1", DropSide::Right).unwrap();
+        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.reload_tabs(cx).unwrap();
+    })
+    .unwrap();
+    visual1.simulate_resize(size(px(960.), px(800.)));
+    visual1.run_until_parked();
+    visual1.update(|window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.select_diff_mode(DiffViewMode::Unified, window, cx)
+        });
+    });
+    visual1.run_until_parked();
+    assert_eq!(
+        store.read_with(&visual1, |s, _| s.settings.changes_diff_mode),
+        DiffViewMode::Unified,
+        "toolbar Unified selection must persist Unified in AppSettings"
+    );
+
+    // Changing Diff layout in Settings (in another window) to Split must persist `Split`
+    // and reflect it in Settings WITHOUT maximizing the narrow grouped peer pane, opening
+    // panes, or stealing focus — while effective mode stays Unified until maximized/widened,
+    // and then picks up Split automatically!
+    let tabs_before_settings_diff = win1
+        .read_with(&visual1, |r, _| r.tabs.tabs().len())
+        .unwrap();
+    let leaves_before_settings_diff = win1
+        .read_with(&visual1, |r, _| {
+            r.tabs.active().unwrap().root.leaves().len()
+        })
+        .unwrap();
+    let focused_before_settings_diff = win1
+        .read_with(&visual1, |r, _| {
+            r.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    let settings_win = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "settings-diff-win".into(),
+            temp.path().join("logs-settings-diff"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.enter_settings_pane(crate::SettingsPane::Files, window, cx);
+        root
+    });
+    let mut settings_visual = VisualTestContext::from_window(settings_win.into(), &cx);
+    settings_visual.simulate_resize(size(px(1440.), px(900.)));
+    settings_visual.run_until_parked();
+    click(&mut settings_visual, "SETTINGS_FILES_DIFF_LAYOUT_SPLIT");
+    visual1.run_until_parked();
+    assert_eq!(
+        store.read_with(&settings_visual, |s, _| s.settings.changes_diff_mode),
+        DiffViewMode::Split,
+        "clicking Split in Settings → Panes → Files persists Split"
+    );
+    win1.read_with(&visual1, |root, cx| {
+        let layout = root.tabs.active().unwrap();
+        let viewer = root.peer_files.viewer(&tab_id, &files_pane).unwrap();
+        assert_eq!(
+            root.tabs.tabs().len(),
+            tabs_before_settings_diff,
+            "Settings Diff layout change must not open panes or tabs"
+        );
+        assert_eq!(
+            layout.root.leaves().len(),
+            leaves_before_settings_diff,
+            "Settings Diff layout change must not add panes"
+        );
+        assert_eq!(
+            layout.focused_pane_id, focused_before_settings_diff,
+            "Settings Diff layout change must not steal focus in chat window"
+        );
+        assert!(
+            !root.panes.is_maximized(layout),
+            "Settings Diff layout change must never auto-maximize a narrow grouped pane"
+        );
+        assert_eq!(
+            viewer.read(cx).effective_diff_mode(cx),
+            DiffViewMode::Unified,
+            "narrow unmaximized pane keeps effective Unified while saved preference is Split"
+        );
+    })
+    .unwrap();
+    // Maximizing the pane now adopts the saved Split preference without touching toolbar;
+    // then switching toolbar back to Unified syncs Settings back to Unified.
+    win1.update(&mut visual1, |root, window, cx| {
+        root.toggle_maximize_pane(&files_pane, window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual1,
+        "maximizing narrow pane applies saved Split preference from Settings",
+        |v| {
+            win1.read_with(v, |root, cx| {
+                let layout = root.tabs.active().unwrap();
+                let viewer = root.peer_files.viewer(&tab_id, &files_pane).unwrap();
+                root.panes.is_pane_maximized(layout, &files_pane)
+                    && viewer.read(cx).effective_diff_mode(cx) == DiffViewMode::Split
+            })
+            .unwrap()
+        },
+    );
+    visual1.update(|window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.select_diff_mode(DiffViewMode::Unified, window, cx)
+        });
+    });
+    win1.update(&mut visual1, |root, window, cx| {
+        root.toggle_maximize_pane(&files_pane, window, cx);
+    })
+    .unwrap();
+    visual1.run_until_parked();
+    settings_visual.run_until_parked();
+    assert_eq!(
+        store.read_with(&settings_visual, |s, _| s.settings.changes_diff_mode),
+        DiffViewMode::Unified,
+        "toolbar Unified change syncs back to Settings"
+    );
+    settings_win
+        .update(&mut settings_visual, |_, window, _| window.remove_window())
+        .unwrap();
+    drop(settings_visual);
+
+    // 3. Maximizing sibling session `p1` hides `files_pane`: deactivates its bundle AND unsubscribes
+    //    the hidden sibling consumer so only visible sources stay subscribed!
+    win1.update(&mut visual1, |root, window, cx| {
+        root.toggle_maximize_pane("p1", window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual1,
+        "maximizing sibling p1 deactivates hidden Files pane and keeps only 1 consumer",
+        |v| {
+            let hidden_unwatched = win1
+                .read_with(v, |root, cx| {
+                    let layout = root.tabs.active().unwrap();
+                    let viewer = root.peer_files.viewer(&tab_id, &files_pane).unwrap();
+                    let changes = root.peer_files.changes_view(&tab_id, &files_pane);
+                    root.panes.is_pane_maximized(layout, "p1")
+                        && viewer.read(cx).watched().is_none()
+                        && changes.is_none_or(|c| c.read(cx).watched().is_none())
+                })
+                .unwrap();
+            let single_consumer = v.update(|_, cx| {
+                try_checkout_badges(cx).is_some_and(|svc| svc.read(cx).consumer_count() == 1)
+            });
+            hidden_unwatched && single_consumer
+        },
+    );
+
+    // 4. Standalone Files tab still subscribes its visible root for Split menu count!
+    win1.update(&mut visual1, |root, window, cx| {
+        root.toggle_maximize_pane("p1", window, cx);
+        root.set_route(AppRoute::Launcher, cx);
+        root.open_peer_files(
+            PeerFilesOrigin::NewTabLauncher {
+                empty_tab_id: None,
+                project_id: None,
+                cwd: Some(repo.clone()),
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(
+        &mut visual1,
+        "standalone Files tab exposes live Split-menu review_count",
+        |v| {
+            win1.update(v, |root, window, cx| {
+                let Some(layout) = root.tabs.active() else {
+                    return false;
+                };
+                layout.id != tab_id
+                    && layout.is_app_only()
+                    && root.pane_review_count(layout, &layout.focused_pane_id, window, cx)
+                        == Some(1)
+            })
+            .unwrap()
+        },
+    );
+
+    win1.update(&mut visual1, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Row 7 — App discovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn peer_files_discovery_settings_matrix_chat_vs_mission_and_find_precedence() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo, &[("lib.rs", "fn main() {}\n")]);
+    std::fs::write(repo.join("lib.rs"), "fn main() { let _ = 7; }\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let tab_id = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('disc-sess', 'Disc Chat', 'stopped', 'codex', 'codex', ?1, ?1)",
+            [repo.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "DiscTab",
+            0,
+            &PaneLayout::single(Some("disc-sess"), &["disc-sess".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "discovery-matrix".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.activate_tab(&tab_id, window, cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Upgrading from legacy settings containing obsolete `"showSidePanel": false`
+    //    never blocks preview links or per-tab controls; hover & click WITHOUT any
+    //    existing viewer still previews and opens the peer Files pane!
+    let upgraded_legacy: crate::app_settings::AppSettings = serde_json::from_str(
+        r#"{"showSidePanel":false,"filesView":true,"changesView":true,"fileLinkOpenIn":"preview"}"#,
+    )
+    .unwrap();
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                *s = upgraded_legacy.clone();
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    let route = host
+        .update(&mut visual, |root, _, cx| {
+            root.file_link_route("disc-sess", cx)
+        })
+        .unwrap();
+    let since = Instant::now();
+    wait_until(
+        &mut visual,
+        "hover probe decides Preview with rail off",
+        |v| {
+            v.update(|_, cx| {
+                route.decision(&repo.join("lib.rs"), since, std::rc::Rc::new(|_| {}), cx)
+            }) == Some(FileLinkDecision::Preview)
+        },
+    );
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    visual.update(|_, cx| {
+        route.open(
+            FileLinkTarget {
+                path: repo.join("lib.rs"),
+                line: Some(1),
+                column: None,
+            },
+            cx,
+        );
+    });
+    wait_until(
+        &mut visual,
+        "click link opens peer Files pane with rail off",
+        |v| v.debug_bounds("FILE_CODE").is_some(),
+    );
+    assert!(LAUNCHED.with(|l| l.borrow().is_empty()));
+
+    // 2. Settings matrix (files_view x changes_view):
+    //    (true, false): Files stays open without Changes tab or dirty dot.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.files_view = true;
+                s.changes_view = false;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_CHANGES").is_none());
+
+    //    (false, true): switches to Changes; file links fall back to Editor.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.files_view = false;
+                s.changes_view = true;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("PEER_FILES_TAB_CHANGES active")
+        .is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES").is_none());
+    let route_no_files = host
+        .update(&mut visual, |root, _, cx| {
+            root.file_link_route("disc-sess", cx)
+        })
+        .unwrap();
+    assert_eq!(
+        visual.update(|_, cx| {
+            route_no_files.decision(
+                &repo.join("lib.rs"),
+                Instant::now(),
+                std::rc::Rc::new(|_| {}),
+                cx,
+            )
+        }),
+        Some(FileLinkDecision::Editor)
+    );
+
+    //    Enable Files off from Changes-only (false, true): uses full both-off behavior
+    //    (open pane enters disabled recovery without deleting tab, file links route to Editor,
+    //    badges/shortcuts/launcher tools hide), and re-enabling restores Changes-only and recovers
+    //    the open peer Files pane back onto Changes!
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(|s| s.set_files_pane_enabled(false), false, cx);
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("FILES_PANE_DISABLED").is_some());
+    assert!(visual.debug_bounds("FILES_DISABLED_CLOSE").is_some());
+    assert!(host
+        .read_with(&visual, |r, _| r.tabs.tabs().iter().any(|t| t.id == tab_id))
+        .unwrap());
+    let route_master_off = host
+        .update(&mut visual, |root, _, cx| {
+            root.file_link_route("disc-sess", cx)
+        })
+        .unwrap();
+    assert_eq!(
+        visual.update(|_, cx| {
+            route_master_off.decision(
+                &repo.join("lib.rs"),
+                Instant::now(),
+                std::rc::Rc::new(|_| {}),
+                cx,
+            )
+        }),
+        Some(FileLinkDecision::Editor)
+    );
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(|s| s.set_files_pane_enabled(true), false, cx);
+    });
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("FILES_PANE_DISABLED").is_none()
+            && visual
+                .debug_bounds("PEER_FILES_TAB_CHANGES active")
+                .is_some()
+            && visual.debug_bounds("PEER_FILES_TAB_FILES").is_none(),
+        "re-enabling Enable Files must restore prior Changes-only view and recover open pane"
+    );
+
+    //    (false, false): retains saved leaf with FILES_PANE_DISABLED + Close without deleting tab!
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(|s| s.set_files_pane_enabled(false), false, cx);
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("FILES_PANE_DISABLED").is_some());
+    assert!(visual.debug_bounds("FILES_DISABLED_CLOSE").is_some());
+    assert!(host
+        .read_with(&visual, |r, _| r.tabs.tabs().iter().any(|t| t.id == tab_id))
+        .unwrap());
+
+    // Clicking Close on the disabled state closes the Files pane cleanly.
+    click(&mut visual, "FILES_DISABLED_CLOSE");
+    wait_until(&mut visual, "disabled Close removes Files pane", |v| {
+        v.debug_bounds("FILES_PANE_DISABLED").is_none()
+            && host
+                .read_with(v, |r, _| r.tabs.active().unwrap().root.leaves().len() == 1)
+                .unwrap()
+    });
+
+    // 3. Command palette toggle label: "Toggle Files pane" on live chat vs "Toggle right sidebar" on archived chat/Mission.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.files_view = true;
+                s.changes_view = true;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    host.update(&mut visual, |root, window, cx| {
+        root.show_command_palette_root(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, cx| {
+            root.command_palette
+                .read(cx)
+                .item_label_for_test("toggle-right-sidebar")
+        })
+        .unwrap()
+        .as_deref(),
+        Some(crate::i18n::text("ui.toggle_files_pane"))
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // 4. Find bar ⇧⌘G precedence: keymap binds FindPrevious inside the FindBar context
+    //    while ShowChanges is bound globally, so Find retains Previous match precedence.
+    let show_changes = crate::keymap::entry("show-changes").unwrap();
+    assert!(show_changes.default.is_some());
+    assert_eq!(
+        crate::keymap::entry("toggle-right-sidebar").unwrap().id,
+        "toggle-right-sidebar"
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_discovery_launcher_ranking_keys_short_card_and_translations() {
+    use crate::i18n::{testing::with_locale, Locale};
+
+    // 1. Exact search promotion in EN and zh-Hans (files/changes/diff/terminal).
+    assert_eq!(
+        launcher_model::exact_tool_promotion("files"),
+        Some(launcher_model::PromotedTool::Files)
+    );
+    assert_eq!(
+        launcher_model::exact_tool_promotion("文件"),
+        Some(launcher_model::PromotedTool::Files)
+    );
+    assert_eq!(
+        launcher_model::exact_tool_promotion("CHANGES"),
+        Some(launcher_model::PromotedTool::Changes)
+    );
+    assert_eq!(
+        launcher_model::exact_tool_promotion("diff"),
+        Some(launcher_model::PromotedTool::Changes)
+    );
+    assert_eq!(
+        launcher_model::exact_tool_promotion("更改"),
+        Some(launcher_model::PromotedTool::Changes)
+    );
+    assert_eq!(
+        launcher_model::exact_tool_promotion("terminal"),
+        Some(launcher_model::PromotedTool::Terminal)
+    );
+    assert_eq!(
+        launcher_model::exact_tool_promotion("终端"),
+        Some(launcher_model::PromotedTool::Terminal)
+    );
+    assert_eq!(launcher_model::exact_tool_promotion("codex"), None);
+
+    // 2. Keyboard traversal: Left/Right move ONLY when a footer tile is selected;
+    //    normal text cursor editing is preserved when a ranked row is selected!
+    assert_eq!(
+        launcher_model::key_result_with_footer("left", false, 0, 5, 3, true),
+        launcher_model::KeyResult::Text
+    );
+    assert_eq!(
+        launcher_model::key_result_with_footer("right", false, 4, 5, 3, true),
+        launcher_model::KeyResult::Text
+    );
+    assert_eq!(
+        launcher_model::key_result_with_footer("right", true, 5, 5, 3, true),
+        launcher_model::KeyResult::Select(6)
+    );
+    assert_eq!(
+        launcher_model::key_result_with_footer("right", true, 7, 5, 3, true),
+        launcher_model::KeyResult::Select(5)
+    );
+    assert_eq!(
+        launcher_model::key_result_with_footer("left", true, 5, 5, 3, true),
+        launcher_model::KeyResult::Select(7)
+    );
+    assert_eq!(
+        launcher_model::key_result_with_footer("down", true, 4, 5, 3, true),
+        launcher_model::KeyResult::Select(5)
+    );
+    assert_eq!(
+        launcher_model::key_result_with_footer("2", true, 0, 5, 3, true),
+        launcher_model::KeyResult::Start(1)
+    );
+
+    // 3. Short-card sizing: B2 footer counts as 1 row in fit_rows (pinned_rows = 1),
+    //    preserving ranked rows on short cards.
+    let (fit_ranked, fit_pinned) = launcher_model::fit_rows(320., 6, 1);
+    assert!(
+        fit_ranked >= 3 && fit_pinned == 1,
+        "fit_rows=({fit_ranked}, {fit_pinned})"
+    );
+
+    // 4. Translation parity across EN and Simplified Chinese for all #1817 keys.
+    let keys = [
+        "ui.panes",
+        "ui.toggle_files_pane",
+        "ui.files_pane_disabled_title",
+        "ui.files_pane_disabled_body",
+        "ui.files_pane_file_tree_disabled_body",
+        "ui.remote_mixed_tab_layout_locked",
+        "ui.show_whole_checkout",
+        "ui.files_pane_destination",
+        "launcher.search",
+        "launcher.files",
+        "launcher.changes",
+        "launcher.files_subtitle",
+        "launcher.changes_subtitle",
+        "launcher.terminal_subtitle",
+        "launcher.files_pending_worktree_tooltip",
+        "side_panel.enable_files",
+        "side_panel.enable_files_on_description",
+        "side_panel.enable_files_off_description",
+        "side_panel.surfaces",
+        "side_panel.file_tree",
+        "side_panel.files_page_description",
+        "side_panel.files_description",
+        "side_panel.changes_description",
+        "side_panel.file_icons_description",
+        "side_panel.font_description",
+        "side_panel.font_size_description",
+        "side_panel.markdown_open_as_description",
+        "side_panel.diff_layout",
+        "side_panel.diff_layout_description",
+        "side_panel.open_in_note",
+        "settings.file_link_editor_description",
+        "settings.file_link_files_off",
+        "settings.file_link_files_disabled",
+        "format.dirty_chip_changed",
+        "format.open_changes_uncommitted",
+        "format.open_in_files_pane",
+        "format.open_in_files_pane_at_line",
+        "keymap.toggle-right-sidebar.description",
+        "keymap.show-files.description",
+        "keymap.show-changes.description",
+        "keymap.search-files.description",
+    ];
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            for key in keys {
+                let value = crate::i18n::text(key);
+                assert!(
+                    !value.trim().is_empty() && value != key,
+                    "missing or untranslated key {key} in {locale:?}"
+                );
+            }
+            for key in [
+                "ui.files_pane_disabled_body",
+                "ui.files_pane_file_tree_disabled_body",
+                "settings.file_link_files_off",
+                "settings.file_link_files_disabled",
+            ] {
+                let copy = crate::i18n::text(key);
+                if locale == Locale::English {
+                    assert!(
+                        copy.contains("Settings → Panes → Files")
+                            && !copy.contains("Extensions")
+                            && !copy.contains("Right sidebar"),
+                        "{key} must point to Settings → Panes → Files: {copy}"
+                    );
+                } else {
+                    assert!(
+                        copy.contains("设置 → 窗格 → 文件")
+                            && !copy.contains("扩展")
+                            && !copy.contains("右侧边栏"),
+                        "Chinese {key} must point to 设置 → 窗格 → 文件: {copy}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn peer_files_review_picker_missing_duplicate_focus_split_location_and_project() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    let repo_c = temp.path().join("repo-c");
+    init_git_repo(&repo_a, &[("a.rs", "fn a() {}\n")]);
+    init_git_repo(
+        &repo_b,
+        &[("sub/b.rs", "fn b() {}\n"), ("root.rs", "fn r() {}\n")],
+    );
+    init_git_repo(&repo_c, &[("c.rs", "fn c() {}\n")]);
+    let missing_dir = temp.path().join("does-not-exist");
+    let repo_a_norm = canon_norm(&repo_a);
+    let repo_b_norm = canon_norm(&repo_b);
+    let repo_c_norm = canon_norm(&repo_c);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (project_id, tab_id, files_pane_id) = store.update(&mut cx, |store, cx| {
+        let project = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "ProjB".into(),
+            Some(repo_b.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let conn = store.test_core.db.get().unwrap();
+        let pnode = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(project.id.as_str()))
+            .unwrap();
+        assert_ne!(
+            project.id, pnode.id,
+            "project ID and sidebar project node ID must differ to catch wrong-ID regressions"
+        );
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root, project_id)
+             VALUES ('shell-a', 'Shell A', 'stopped', 'shell', 'zsh', ?1, ?1, ?2)",
+            [repo_a.to_string_lossy().as_ref(), project.id.as_str()],
+        )
+        .unwrap();
+        let mut layout = PaneLayout::single(Some("shell-a"), &["shell-a".into()]);
+        let files_pane = layout
+            .split_with_app(
+                "p1",
+                DropSide::Right,
+                [50., 50.],
+                PaneApp::Files(FilesPaneState {
+                    root: repo_b_norm.clone(),
+                    tree_filter: Some("sub".into()),
+                    navigator: FilesPaneNavigator::Files,
+                }),
+            )
+            .unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&pnode.id),
+            "Mixed Proj",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (project.id, row.id, files_pane)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "picker-and-split".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Finding 1: real FilesView::set_root picker callback succeeds without GPUI re-entrant panic!
+    wait_until(&mut visual, "FilesView mounts on repo_b", |v| {
+        host.read_with(v, |root, _| {
+            root.peer_files.view(&tab_id, &files_pane_id).is_some()
+        })
+        .unwrap()
+    });
+    let files_view = host
+        .read_with(&visual, |r, _| {
+            r.peer_files.view(&tab_id, &files_pane_id).unwrap()
+        })
+        .unwrap();
+
+    // 1a. Missing folder choice preserves the current good root (`repo_b_norm`)!
+    visual.update(|_, cx| {
+        files_view.update(cx, |v, cx| v.set_root(Some(missing_dir.clone()), cx));
+    });
+    wait_until(
+        &mut visual,
+        "Missing choice preserves old good root and surfaces error",
+        |v| {
+            let root_kept = host
+                .read_with(v, |root, _| {
+                    root.tabs
+                        .active()
+                        .unwrap()
+                        .leaf(&files_pane_id)
+                        .and_then(PaneLeaf::files_app)
+                        .is_some_and(|s| canon_norm(&s.root) == repo_b_norm)
+                })
+                .unwrap();
+            let has_err = files_view.read_with(v, |view, _| view.error_message().is_some());
+            root_kept && has_err
+        },
+    );
+
+    // 1b. Valid choice via real FilesView::set_root updates root + persisted layout without panic!
+    visual.update(|_, cx| {
+        files_view.update(cx, |v, cx| v.set_root(Some(repo_c.clone()), cx));
+    });
+    wait_until(
+        &mut visual,
+        "real FilesView picker callback switches root to repo_c without panic",
+        |v| {
+            host.read_with(v, |root, cx| {
+                let leaf_ok = root
+                    .tabs
+                    .active()
+                    .unwrap()
+                    .leaf(&files_pane_id)
+                    .and_then(PaneLeaf::files_app)
+                    .is_some_and(|s| canon_norm(&s.root) == repo_c_norm);
+                let viewer_ok = root
+                    .peer_files
+                    .viewer(&tab_id, &files_pane_id)
+                    .and_then(|vw| vw.read(cx).root_path().map(canon_norm))
+                    == Some(repo_c_norm.clone());
+                leaf_ok && viewer_ok
+            })
+            .unwrap()
+        },
+    );
+
+    // Split from Files (`repo_c`), mount its launcher, and close that empty split so step 2
+    // exercises reusing the exact same split pane ID from a different source folder (`repo_b/sub`)!
+    let first_split_pane = host
+        .update(&mut visual, |root, window, cx| {
+            root.split_pane(&files_pane_id, SplitOrientation::Row, window, cx);
+            let layout = root.tabs.active().unwrap();
+            let leaf = layout.focused_leaf().unwrap();
+            assert!(leaf.is_empty());
+            leaf.id.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let first_split_cwd = host
+        .update(&mut visual, |root, window, cx| {
+            let key = PaneKey::new(&tab_id, &first_split_pane);
+            let launcher = root.render_launcher(Some(key), false, window, cx);
+            PathBuf::from(launcher.read(cx).test_cwd(cx))
+        })
+        .unwrap();
+    assert_eq!(canon_norm(&first_split_cwd), repo_c_norm);
+    host.update(&mut visual, |root, window, cx| {
+        root.close_pane(&first_split_pane, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 1c. Switch to Changes and test real ChangesView::set_root picker callback back to repo_b/sub!
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_peer_files_navigator(
+            &tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Changes,
+            false,
+            true,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(&mut visual, "ChangesView mounts", |v| {
+        host.read_with(v, |r, _| {
+            r.peer_files.changes_view(&tab_id, &files_pane_id).is_some()
+        })
+        .unwrap()
+    });
+    let changes_view = host
+        .read_with(&visual, |r, _| {
+            r.peer_files.changes_view(&tab_id, &files_pane_id).unwrap()
+        })
+        .unwrap();
+    visual.update(|_, cx| {
+        changes_view.update(cx, |v, cx| v.set_root(Some(repo_b.join("sub")), cx));
+    });
+    wait_until(
+        &mut visual,
+        "real ChangesView picker callback switches back to repo_b/sub without panic",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs
+                    .active()
+                    .unwrap()
+                    .leaf(&files_pane_id)
+                    .and_then(PaneLeaf::files_app)
+                    .is_some_and(|s| {
+                        canon_norm(&s.root) == repo_b_norm
+                            && s.tree_filter.as_deref() == Some("sub")
+                    })
+            })
+            .unwrap()
+        },
+    );
+
+    // 1d. Duplicate checkout selection via real picker moves BOTH layout focus AND GPUI focus
+    //     to the matching Files pane while leaving the requesting pane intact!
+    host.update(&mut visual, |root, window, cx| {
+        root.open_peer_files(
+            PeerFilesOrigin::TabPane {
+                tab_id: tab_id.clone(),
+                source_pane_id: "p1".into(),
+                from_click: true,
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(&mut visual, "second Files pane opens for repo_a", |v| {
+        host.read_with(v, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .any(|l| {
+                    l.id != files_pane_id
+                        && l.files_app()
+                            .is_some_and(|s| canon_norm(&s.root) == repo_a_norm)
+                })
+        })
+        .unwrap()
+    });
+    let pane_a_files = host
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| {
+                    l.id != files_pane_id
+                        && l.files_app()
+                            .is_some_and(|s| canon_norm(&s.root) == repo_a_norm)
+                })
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    // Move both layout focus and GPUI focus back to `files_pane_id` FIRST so the
+    // duplicate picker selection below genuinely transfers focus to `pane_a_files`!
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_pane(&files_pane_id, cx);
+        root.focus_peer_files_pane(
+            &tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Changes,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "focus starts on Files B before duplicate picker selection",
+        |v| {
+            host.update(v, |root, window, cx| {
+                let layout = root.tabs.active().unwrap();
+                layout.focused_pane_id == files_pane_id
+                    && root
+                        .peer_files
+                        .contains_focus(&tab_id, &files_pane_id, window, cx)
+                    && !root
+                        .peer_files
+                        .contains_focus(&tab_id, &pane_a_files, window, cx)
+            })
+            .unwrap()
+        },
+    );
+    visual.update(|_, cx| {
+        changes_view.update(cx, |v, cx| v.set_root(Some(repo_a.clone()), cx));
+    });
+    wait_until(
+        &mut visual,
+        "duplicate picker selection gives actual GPUI focus to matching Files pane",
+        |v| {
+            host.update(v, |root, window, cx| {
+                let layout = root.tabs.active().unwrap();
+                let still_repo_b = layout
+                    .leaf(&files_pane_id)
+                    .and_then(PaneLeaf::files_app)
+                    .is_some_and(|s| canon_norm(&s.root) == repo_b_norm);
+                still_repo_b
+                    && layout.focused_pane_id == pane_a_files
+                    && root
+                        .peer_files
+                        .contains_focus(&tab_id, &pane_a_files, window, cx)
+            })
+            .unwrap()
+        },
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.close_peer_files_pane(&tab_id, &pane_a_files, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 2. Finding 4 & reused split ID (Finding 2):
+    //    Splitting from Files B (`repo_b/sub`) beside Shell A (`repo_a`) reuses the exact
+    //    split pane ID previously opened from `repo_c` and closed in 1b; the stale launcher
+    //    must be evicted so the new split launcher inherits `repo_b/sub`, not stale `repo_c` or `repo_a`!
+    host.update(&mut visual, |root, window, cx| {
+        root.split_pane(&files_pane_id, SplitOrientation::Row, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let split_empty_pane = host
+        .read_with(&visual, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            let leaf = layout.focused_leaf().unwrap();
+            assert!(
+                leaf.is_empty(),
+                "splitting from Files beside a shell must open a split launcher, not a shell"
+            );
+            leaf.id.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        split_empty_pane, first_split_pane,
+        "PaneLayout::split must reuse the removed pane ID to exercise stale launcher eviction"
+    );
+    let split_launcher_cwd = host
+        .update(&mut visual, |root, window, cx| {
+            let key = PaneKey::new(&tab_id, &split_empty_pane);
+            let launcher = root.render_launcher(Some(key), false, window, cx);
+            PathBuf::from(launcher.read(cx).test_cwd(cx))
+        })
+        .unwrap();
+    assert_eq!(
+        canon_norm(&split_launcher_cwd),
+        canon_norm(&repo_b.join("sub")),
+        "reused split ID created from Files B (repo_b/sub) after closing a repo_c split must inherit repo_b/sub, not stale repo_c or Shell A"
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.close_pane(&split_empty_pane, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 2b. Picker supersession (Finding 3): a delayed `FilesView::set_root` reply after switching
+    //     to another tab OR after a superseding Files action drops without mutating or stealing focus!
+    let other_tab_id = store.update(&mut visual, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "OtherTab",
+            5,
+            &PaneLayout::single(None, &[]).serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.apply_tab_rows(cx);
+        root.switch_peer_files_navigator(
+            &tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Files,
+            false,
+            true,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let files_view_again = host
+        .read_with(&visual, |r, _| {
+            r.peer_files.view(&tab_id, &files_pane_id).unwrap()
+        })
+        .unwrap();
+    let mut picker_tab_gate = visual.update(|_, cx| {
+        files_view_again.update(cx, |v, cx| {
+            let gate = v.stage_root_change_gate();
+            v.set_root(Some(repo_c.clone()), cx);
+            gate
+        })
+    });
+    wait_until(
+        &mut visual,
+        "picker root change enters gate before tab switch",
+        |_| picker_tab_gate.is_entered(),
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&other_tab_id, window, cx);
+    })
+    .unwrap();
+    picker_tab_gate.release();
+    wait_until(
+        &mut visual,
+        "stale picker reply after tab switch completes and drops",
+        |_| picker_tab_gate.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            let active_id = root.tabs.active_tab_id().map(str::to_owned);
+            let orig_root = root
+                .tabs
+                .tabs()
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.leaf(&files_pane_id))
+                .and_then(PaneLeaf::files_app)
+                .map(|s| canon_norm(&s.root));
+            (active_id, orig_root)
+        })
+        .unwrap(),
+        (Some(other_tab_id.clone()), Some(repo_b_norm.clone())),
+        "stale picker reply after tab switch must not mutate old tab or steal active tab"
+    );
+    // Superseding a delayed picker reply with a newer Files command also drops the old picker reply!
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&tab_id, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let mut picker_superseded_gate = visual.update(|_, cx| {
+        files_view_again.update(cx, |v, cx| {
+            let gate = v.stage_root_change_gate();
+            v.set_root(Some(repo_c.clone()), cx);
+            gate
+        })
+    });
+    wait_until(
+        &mut visual,
+        "picker root change enters gate before superseding Files action",
+        |_| picker_superseded_gate.is_entered(),
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_peer_files_navigator(
+            &tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Changes,
+            false,
+            true,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    picker_superseded_gate.release();
+    wait_until(
+        &mut visual,
+        "superseded picker reply completes and drops",
+        |_| picker_superseded_gate.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .leaf(&files_pane_id)
+                .and_then(PaneLeaf::files_app)
+                .map(|s| canon_norm(&s.root))
+        })
+        .unwrap(),
+        Some(repo_b_norm.clone()),
+        "superseded picker reply must not overwrite Files root after a newer Files command"
+    );
+
+    // Opening Files from a New Tab launcher pointed at `repo_b/sub` preserves `tree_filter = Some("sub")`!
+    host.update(&mut visual, |root, window, cx| {
+        root.set_route(AppRoute::Launcher, cx);
+        root.open_peer_files(
+            PeerFilesOrigin::NewTabLauncher {
+                empty_tab_id: None,
+                project_id: Some(project_id.clone()),
+                cwd: Some(repo_b.join("sub")),
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "launcher subfolder preserves tree_filter = Some(\"sub\")",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.active().is_some_and(|t| {
+                    t.id != tab_id
+                        && t.focused_leaf()
+                            .and_then(PaneLeaf::files_app)
+                            .is_some_and(|s| {
+                                canon_norm(&s.root) == repo_b_norm
+                                    && s.tree_filter.as_deref() == Some("sub")
+                            })
+                })
+            })
+            .unwrap()
+        },
+    );
+
+    // 3. Finding 4: `Split -> Terminal` from project Files B (`repo_b/sub`) passes the real
+    //    `project_id` (NOT sidebar node ID!) and opens the shell at `repo_b/sub`!
+    let proj_files_tab = host
+        .read_with(&visual, |r, _| r.tabs.active_tab_id().unwrap().to_owned())
+        .unwrap();
+    let proj_files_pane = host
+        .read_with(&visual, |r, _| {
+            r.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap();
+    host.update(&mut visual, |root, window, cx| {
+        root.split_pane_terminal(&proj_files_pane, window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "Split -> Terminal from project Files B succeeds in real project at repo_b/sub",
+        |v| {
+            host.read_with(v, |root, cx| {
+                let Some(tab) = root.tabs.active() else {
+                    return false;
+                };
+                if tab.id != proj_files_tab {
+                    return false;
+                }
+                tab.root.leaves().into_iter().any(|l| {
+                    l.session_id.as_deref().is_some_and(|sid| {
+                        root.session_entry(sid, cx).is_some_and(|entry| {
+                            entry.project_id.as_deref() == Some(project_id.as_str())
+                                && entry.cwd.as_deref().is_some_and(|c| {
+                                    canon_norm(Path::new(c)) == canon_norm(&repo_b.join("sub"))
+                                })
+                        })
+                    })
+                })
+            })
+            .unwrap()
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_review_availability_plain_folder_disabled_tree_hidden_focus_and_dirty_chip_copy() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let plain = temp.path().join("plain");
+    let git_repo = temp.path().join("git-repo");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("note.txt"), "hello\n").unwrap();
+    init_git_repo(&git_repo, &[("lib.rs", "fn main() {}\n")]);
+    std::fs::write(git_repo.join("lib.rs"), "fn main() { let _ = 1; }\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (plain_tab, git_tab) = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('s-plain', 'Plain', 'stopped', 'codex', 'codex', ?1, ?1)",
+            [plain.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('s-git', 'Git', 'stopped', 'codex', 'codex', ?1, ?1)",
+            [git_repo.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let t_plain = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Plain",
+            0,
+            &PaneLayout::single(Some("s-plain"), &["s-plain".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        let t_git = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Git",
+            1,
+            &PaneLayout::single(Some("s-git"), &["s-git".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (t_plain.id, t_git.id)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "avail-and-chip".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&plain_tab);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Finding 5: `right_sidebar_availability(cx)` (palette path passing `window: None`)
+    //    must see known session non-Git status and hide `show_changes` on confirmed plain folder!
+    wait_until(
+        &mut visual,
+        "palette right_sidebar_availability hides show_changes on confirmed plain folder",
+        |v| {
+            host.read_with(v, |root, cx| {
+                let avail = root.right_sidebar_availability(cx);
+                avail.show_files && !avail.show_changes
+            })
+            .unwrap()
+        },
+    );
+
+    // 2. Finding 5: plain-folder Files pane with an open document + `tree_hidden` focus rule!
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(&mut visual, "plain folder Files pane opens", |v| {
+        host.read_with(v, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .iter()
+                .any(|l| l.files_app().is_some())
+        })
+        .unwrap()
+    });
+    let plain_files_pane = host
+        .read_with(&visual, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    wait_until(&mut visual, "note.txt listed in plain Files pane", |v| {
+        v.debug_bounds("FILES_ROW note.txt").is_some()
+    });
+    click(&mut visual, "FILES_ROW note.txt");
+    wait_until(&mut visual, "note.txt opens in viewer", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+
+    // Hide tree while document holds focus -> ShowFiles must reveal & focus tree (NOT return to terminal!),
+    // and a second ShowFiles while tree has focus returns focus to `s-plain` (p1)!
+    host.update(&mut visual, |root, window, cx| {
+        let viewer = root
+            .peer_files
+            .viewer(&plain_tab, &plain_files_pane)
+            .unwrap();
+        viewer.update(cx, |v, cx| {
+            v.tree_hidden = true;
+            v.focus_active(window, cx);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(host
+        .read_with(&visual, |root, cx| {
+            root.peer_files
+                .viewer(&plain_tab, &plain_files_pane)
+                .unwrap()
+                .read(cx)
+                .tree_hidden
+        })
+        .unwrap());
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(
+        &mut visual,
+        "ShowFiles reveals hidden tree and focuses navigator instead of returning to terminal",
+        |v| {
+            host.update(v, |root, window, cx| {
+                let viewer = root
+                    .peer_files
+                    .viewer(&plain_tab, &plain_files_pane)
+                    .unwrap();
+                !viewer.read(cx).tree_hidden
+                    && root.peer_files.navigator_contains_focus(
+                        &plain_tab,
+                        &plain_files_pane,
+                        FilesPaneNavigator::Files,
+                        window,
+                        cx,
+                    )
+            })
+            .unwrap()
+        },
+    );
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(
+        &mut visual,
+        "repeated ShowFiles with navigator focused returns focus to session",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.active().unwrap().focused_pane_id == "p1"
+            })
+            .unwrap()
+        },
+    );
+
+    // 3. Finding 5: plain folder with `files_view = false, changes_view = true` renders
+    //    `FILES_PANE_DISABLED`, hides open documents, and suspends watches!
+    host.update(&mut visual, |root, _, cx| {
+        root.update_app_settings(cx, false, |s| {
+            s.files_view = false;
+            s.changes_view = true;
+            true
+        });
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "plain folder with files_view=false renders disabled state, hides document, suspends watches",
+        |v| {
+            v.debug_bounds("FILES_PANE_DISABLED").is_some()
+                && v.debug_bounds("FILE_CODE").is_none()
+                && host
+                    .read_with(v, |root, cx| {
+                        let viewer = root
+                            .peer_files
+                            .viewer(&plain_tab, &plain_files_pane)
+                            .unwrap();
+                        let files = root
+                            .peer_files
+                            .view(&plain_tab, &plain_files_pane)
+                            .unwrap();
+                        viewer.read(cx).watched().is_none() && files.read(cx).watched().is_none()
+                    })
+                    .unwrap()
+        },
+    );
+
+    // Launcher shortcut availability agrees with tile on unknown Git state (`files_view=false`).
+    let launcher_unknown = host
+        .update(&mut visual, |root, window, cx| {
+            root.open_launcher_page(
+                runner_core::protocol::project::ProjectScope::Root,
+                crate::surfaces::start_chat::launcher::Step::Start,
+                false,
+                window,
+                cx,
+            );
+            let l = root.render_launcher(None, true, window, cx);
+            l.update(cx, |v, cx| v.set_test_cwd(String::new(), cx));
+            l
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        launcher_unknown.read_with(&visual, |l, cx| l.files_shortcut_availability(cx)),
+        (false, false),
+        "unknown Git state with files_view=false must keep Changes shortcut off just like the tile"
+    );
+    assert!(
+        visual.debug_bounds("LAUNCHER_TILE_CHANGES").is_none(),
+        "unknown Git state must not render Changes tile"
+    );
+
+    // 4. Finding 8: verify rendered dirty chip label (`format.dirty_chip_changed`) and tooltip
+    //    (`format.open_changes_uncommitted`) in BOTH English and Simplified Chinese!
+    host.update(&mut visual, |root, _, cx| {
+        root.update_app_settings(cx, false, |s| {
+            s.files_view = true;
+            s.changes_view = true;
+            true
+        });
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&git_tab);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "English rendered dirty chip uses format.dirty_chip_changed and format.open_changes_uncommitted",
+        |v| {
+            v.debug_bounds("PANE_DIRTY_CHIP_TEXT:p1:1 changed").is_some()
+                && v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some()
+        },
+    );
+    let en_tip: &'static str = Box::leak(
+        format!(
+            "PANE_DIRTY_CHIP_TIP:p1:Open Changes · 1 uncommitted · {}",
+            crate::keymap::format_combo(
+                &crate::keymap::effective_binding("show-changes", &Default::default()).unwrap()
+            )
+        )
+        .into_boxed_str(),
+    );
+    assert!(
+        visual.debug_bounds(en_tip).is_some(),
+        "missing expected English dirty chip tooltip selector `{en_tip}`"
+    );
+
+    crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds("PANE_DIRTY_CHIP_TEXT:p1:1 处更改")
+                .is_some(),
+            "zh-Hans dirty chip must render `1 处更改`"
+        );
+        let zh_tip: &'static str = Box::leak(
+            format!(
+                "PANE_DIRTY_CHIP_TIP:p1:打开更改 · 1 项未提交 · {}",
+                crate::keymap::format_combo(
+                    &crate::keymap::effective_binding("show-changes", &Default::default()).unwrap()
+                )
+            )
+            .into_boxed_str(),
+        );
+        assert!(
+            visual.debug_bounds(zh_tip).is_some(),
+            "missing expected zh-Hans dirty chip tooltip selector `{zh_tip}`"
+        );
+    });
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_wsl_wake_rejected_callback_clears_waking() {
+    use crate::surfaces::changes::ChangesView;
+    use crate::surfaces::files::{FilesView, PeerRootSelectCallback, UnifiedViewer};
+    use crate::surfaces::side_panel::{PanelContext, PanelSubject, PanelSurface, PeerRootSpec};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo, &[("lib.rs", "pub fn wake() {}\n")]);
+
+    let mut cx = TestAppContext::single();
+    let _store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    cx.run_until_parked();
+
+    let ctx = PanelContext {
+        surface: PanelSurface::Chat,
+        subject: PanelSubject::PeerPane {
+            tab_id: "tab-wsl".into(),
+            pane_id: "p1".into(),
+        },
+        cwd: None,
+        project: None,
+        following: None,
+        remote: false,
+        peer_root: Some(PeerRootSpec {
+            root: repo.clone(),
+            tree_filter: None,
+        }),
+    };
+    let (files_view, changes_view) = cx.update(|cx| {
+        let viewer = cx.new(|cx| UnifiedViewer::new(ctx.clone(), cx));
+        let files = cx.new(|cx| FilesView::new(ctx.clone(), viewer.clone(), cx));
+        let changes = cx.new(|cx| ChangesView::new(ctx.clone(), viewer, cx));
+        (files, changes)
+    });
+    cx.run_until_parked();
+
+    let reject_begin_cb =
+        |begins: Arc<AtomicUsize>, commits: Arc<AtomicBool>| PeerRootSelectCallback {
+            begin: std::rc::Rc::new(move |_| {
+                begins.fetch_add(1, Ordering::SeqCst);
+                None
+            }),
+            commit: std::rc::Rc::new(move |_, _, _| {
+                commits.store(true, Ordering::SeqCst);
+                false
+            }),
+        };
+    let reject_commit_cb = |committed: Arc<AtomicBool>| PeerRootSelectCallback {
+        begin: std::rc::Rc::new(|_| Some((1, 1))),
+        commit: std::rc::Rc::new(move |_, _, _| {
+            committed.store(true, Ordering::SeqCst);
+            false
+        }),
+    };
+
+    let wait_app =
+        |cx: &mut TestAppContext, what: &str, pred: &dyn Fn(&mut TestAppContext) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !pred(cx) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(15));
+                cx.run_until_parked();
+            }
+        };
+
+    // 1. FilesView: `begin` returning None never strands `waking = true`;
+    //    `commit` returning false clears `waking` back to `false`.
+    let files_begins = Arc::new(AtomicUsize::new(0));
+    let files_begin_commit = Arc::new(AtomicBool::new(false));
+    cx.update(|cx| {
+        files_view.update(cx, |v, cx| {
+            v.set_peer_callbacks(
+                Some(reject_begin_cb(
+                    Arc::clone(&files_begins),
+                    Arc::clone(&files_begin_commit),
+                )),
+                None,
+                None,
+            );
+            v.set_wsl_stopped_for_test(repo.clone(), "Ubuntu", cx);
+            v.trigger_wake_wsl_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(files_begins.load(Ordering::SeqCst), 1);
+    assert!(!files_begin_commit.load(Ordering::SeqCst));
+    assert_eq!(
+        files_view.read_with(&cx, |v, _| v.wsl_stopped_waking()),
+        Some(false),
+        "FilesView must not set waking=true when peer begin callback declines"
+    );
+
+    let files_commit_called = Arc::new(AtomicBool::new(false));
+    cx.update(|cx| {
+        files_view.update(cx, |v, cx| {
+            v.set_peer_callbacks(
+                Some(reject_commit_cb(Arc::clone(&files_commit_called))),
+                None,
+                None,
+            );
+            v.set_wsl_stopped_for_test(repo.clone(), "Ubuntu", cx);
+            v.trigger_wake_wsl_for_test(cx);
+        });
+    });
+    wait_app(
+        &mut cx,
+        "FilesView rejected wake commit runs and clears waking",
+        &|cx| {
+            files_commit_called.load(Ordering::SeqCst)
+                && files_view.read_with(cx, |view, _| view.wsl_stopped_waking()) == Some(false)
+        },
+    );
+
+    // 2. ChangesView: same invariants for both rejected `begin` and rejected `commit`.
+    let changes_begins = Arc::new(AtomicUsize::new(0));
+    let changes_begin_commit = Arc::new(AtomicBool::new(false));
+    cx.update(|cx| {
+        changes_view.update(cx, |v, cx| {
+            v.set_peer_callbacks(
+                Some(reject_begin_cb(
+                    Arc::clone(&changes_begins),
+                    Arc::clone(&changes_begin_commit),
+                )),
+                None,
+            );
+            v.set_wsl_stopped_for_test(repo.clone(), "Ubuntu", cx);
+            v.trigger_wake_wsl_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(changes_begins.load(Ordering::SeqCst), 1);
+    assert!(!changes_begin_commit.load(Ordering::SeqCst));
+    assert_eq!(
+        changes_view.read_with(&cx, |v, _| v.wsl_stopped_waking()),
+        Some(false),
+        "ChangesView must not set waking=true when peer begin callback declines"
+    );
+
+    let changes_commit_called = Arc::new(AtomicBool::new(false));
+    cx.update(|cx| {
+        changes_view.update(cx, |v, cx| {
+            v.set_peer_callbacks(
+                Some(reject_commit_cb(Arc::clone(&changes_commit_called))),
+                None,
+            );
+            v.set_wsl_stopped_for_test(repo.clone(), "Ubuntu", cx);
+            v.trigger_wake_wsl_for_test(cx);
+        });
+    });
+    wait_app(
+        &mut cx,
+        "ChangesView rejected wake commit runs and clears waking",
+        &|cx| {
+            changes_commit_called.load(Ordering::SeqCst)
+                && changes_view.read_with(cx, |view, _| view.wsl_stopped_waking()) == Some(false)
+        },
+    );
+}
+
+#[test]
+fn peer_files_split_launcher_click_search_syncs_focus_and_cmd_t_fills_inherited_folder() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let plain = temp.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("plain.txt"), "hello plain\n").unwrap();
+    let plain_norm = canon_norm(&plain);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (project_id, files_tab_id, files_pane_id): (String, String, String) =
+        store.update(&mut cx, |store, cx| {
+            let proj = runner_daemon::ops::project::project_create(
+                &store.test_core,
+                "PlainProj".into(),
+                Some(plain.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+            let conn = store.test_core.db.get().unwrap();
+            let proj_node_id = runner_daemon::repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+                .unwrap()
+                .id;
+            let layout = PaneLayout::single_app(PaneApp::Files(FilesPaneState {
+                root: plain.clone(),
+                tree_filter: None,
+                navigator: FilesPaneNavigator::Files,
+            }));
+            let pane_id = layout.focused_pane_id.clone();
+            let tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_node_id),
+                "PlainFiles",
+                0,
+                &layout.serialize().unwrap(),
+            )
+            .unwrap();
+            drop(conn);
+            runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+            store.onboarding.completed = true;
+            store.replace_nodes(
+                runner_daemon::repo::node::list(&store.test_core.db.get().unwrap()).unwrap(),
+                cx,
+            );
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            (proj.id, tab.id, pane_id)
+        });
+    cx.run_until_parked();
+    let _ = project_id;
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "split-launcher-click-focus".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&files_tab_id);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Split down from the Files-only plain-folder pane -> lower empty split launcher `p2`.
+    host.update(&mut visual, |root, window, cx| {
+        root.split_pane(&files_pane_id, SplitOrientation::Column, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let split_pane_id = host
+        .read_with(&visual, |root, _| {
+            let tab = root.tabs.active().unwrap();
+            assert_eq!(tab.id, files_tab_id);
+            let other = tab
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.id != files_pane_id)
+                .unwrap();
+            assert!(other.is_empty());
+            assert_eq!(tab.focused_pane_id, other.id);
+            other.id.clone()
+        })
+        .unwrap();
+
+    // 2. Click directly into the top Files pane (`FILES_SEARCH`, which calls stop_propagation(),
+    //    and `FILES_ROW plain.txt`, which opens the file and takes focus in the Files pane).
+    //    `layout.focused_pane_id` must move back to `files_pane_id`.
+    wait_until(&mut visual, "Files pane lists plain.txt", |v| {
+        v.debug_bounds("FILES_ROW plain.txt").is_some()
+    });
+    let files_search_bounds = visual
+        .debug_bounds("FILES_SEARCH")
+        .expect("FILES_SEARCH rendered in peer Files pane");
+    visual.simulate_click(files_search_bounds.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        files_pane_id,
+        "clicking Find files inside peer Files pane must sync layout.focused_pane_id"
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    let file_row_bounds = visual
+        .debug_bounds("FILES_ROW plain.txt")
+        .expect("FILES_ROW plain.txt rendered in peer Files pane");
+    visual.simulate_click(file_row_bounds.center(), Modifiers::default());
+    wait_until(&mut visual, "plain.txt opens in peer Files pane", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        files_pane_id,
+        "clicking a file row inside peer Files pane must sync layout.focused_pane_id"
+    );
+
+    // 3. Pressing Cmd+T while the occupied Files pane is focused still opens a Recents home
+    //    terminal tab and leaves the lower split launcher empty.
+    let tabs_before_home = host
+        .read_with(&visual, |root, _| root.tabs.tabs().len())
+        .unwrap();
+    visual.dispatch_action(crate::NewTerminal);
+    wait_until(
+        &mut visual,
+        "Cmd+T from occupied Files pane opens Recents terminal",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.tabs().len() == tabs_before_home + 1
+                    && root.tabs.active().is_some_and(|tab| {
+                        tab.id != files_tab_id && !tab.is_app_only() && tab.parent_id.is_none()
+                    })
+            })
+            .unwrap()
+        },
+    );
+
+    // 4. Return to the Files + empty split tab; focus Files, then cycle to the empty
+    //    split launcher with FocusNextPane and verify both pane focus and launcher search focus
+    //    move together.
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&files_tab_id, window, cx);
+        root.focus_pane(&files_pane_id, cx);
+        root.focus_peer_files_pane(
+            &files_tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Files,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let files_tree_focus = visual
+        .update(|window, cx| window.focused(cx))
+        .expect("Files tree holds window focus");
+
+    visual.dispatch_action(crate::FocusNextPane);
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        split_pane_id,
+        "FocusNextPane must focus the empty split launcher pane"
+    );
+    let launcher_focus = visual
+        .update(|window, cx| window.focused(cx))
+        .expect("FocusNextPane must move window focus into the split launcher");
+    assert_ne!(
+        launcher_focus, files_tree_focus,
+        "FocusNextPane must move window focus off Files into the split launcher"
+    );
+
+    // 4b. Clicking `FILES_SEARCH` returns pane focus to Files; dismissing the finder when
+    //     opened from `p3` restores `launcher_focus`, which triggers `on_focus_in` and syncs
+    //     `focused_pane_id` back to `split_pane_id`. Also verify explicit focus transfer from
+    //     Files tree -> `launcher_focus` via `on_focus_in`.
+    let files_search_bounds = visual
+        .debug_bounds("FILES_SEARCH")
+        .expect("FILES_SEARCH visible before focus-in check");
+    visual.simulate_click(files_search_bounds.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        files_pane_id
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        split_pane_id,
+        "returning window focus to the split launcher via on_focus_in must sync layout.focused_pane_id"
+    );
+
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_pane(&files_pane_id, cx);
+        root.focus_peer_files_pane(
+            &files_tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Files,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.update(|window, cx| window.focus(&launcher_focus, cx));
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        split_pane_id,
+        "focusing the split launcher field directly must sync layout.focused_pane_id"
+    );
+
+    // 5. Move focus back to the Files pane (tree focused, finder closed), then simulate
+    //    clicking directly inside the lower split launcher's search box (`LAUNCHER_SEARCH`,
+    //    which calls stop_propagation()). Both `layout.focused_pane_id` AND window focus must
+    //    transfer to `split_pane_id`.
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_pane(&files_pane_id, cx);
+        root.focus_peer_files_pane(
+            &files_tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Files,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        files_pane_id
+    );
+    assert_eq!(
+        visual.update(|window, cx| window.focused(cx)),
+        Some(files_tree_focus)
+    );
+
+    let launcher_search_bounds = visual
+        .debug_bounds("LAUNCHER_SEARCH")
+        .expect("LAUNCHER_SEARCH rendered in lower split launcher");
+    visual.simulate_click(launcher_search_bounds.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        split_pane_id,
+        "clicking lower split launcher search box must sync layout.focused_pane_id to the split leaf"
+    );
+    assert_eq!(
+        visual.update(|window, cx| window.focused(cx)),
+        Some(launcher_focus),
+        "clicking lower split launcher search box must keep window focus on the search input"
+    );
+
+    // 6. Now pressing Cmd+T fills `split_pane_id` in place at the inherited plain folder,
+    //    without opening a new Recents tab.
+    let tabs_before_fill = host
+        .read_with(&visual, |root, _| root.tabs.tabs().len())
+        .unwrap();
+    visual.dispatch_action(crate::NewTerminal);
+    wait_until(
+        &mut visual,
+        "Cmd+T in clicked split launcher fills split leaf at inherited plain folder",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.tabs().len() == tabs_before_fill
+                    && root.tabs.active().is_some_and(|tab| {
+                        tab.id == files_tab_id
+                            && tab
+                                .leaf(&split_pane_id)
+                                .and_then(|leaf| leaf.session_id.as_deref())
+                                .is_some()
+                    })
+            })
+            .unwrap()
+        },
+    );
+    let (shell_sid, spawned_cwd) = host
+        .read_with(&visual, |root, cx| {
+            let sid = root
+                .tabs
+                .active()
+                .unwrap()
+                .leaf(&split_pane_id)
+                .unwrap()
+                .session_id
+                .clone()
+                .unwrap();
+            let cwd = root.session_entry(&sid, cx).unwrap().cwd.clone().unwrap();
+            (sid, cwd)
+        })
+        .unwrap();
+    assert_eq!(
+        canon_norm(std::path::Path::new(&spawned_cwd)),
+        plain_norm,
+        "Cmd+T in focused split launcher must inherit the source Files pane's plain folder"
+    );
+
+    // 7. Focused live shell -> click sibling Files pane's `Find files` -> Escape without
+    //    choosing a match must return BOTH actual keyboard focus AND `layout.focused_pane_id`
+    //    to the live shell so shortcuts (⇧⌘↵, ⌘W) target the shell, not Files.
+    wait_until(
+        &mut visual,
+        "spawned split shell is running and attached",
+        |v| {
+            host.read_with(v, |root, cx| {
+                root.session_entry(&shell_sid, cx)
+                    .is_some_and(|entry| entry.status == SessionStatus::Running)
+                    && root.attached.contains_key(&shell_sid)
+            })
+            .unwrap()
+        },
+    );
+    let shell_focus = host
+        .update(&mut visual, |root, window, cx| {
+            root.focus_terminal(&split_pane_id, &shell_sid, window, cx);
+            root.attached[&shell_sid].terminal_focus.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        split_pane_id
+    );
+    assert_eq!(
+        visual.update(|window, cx| window.focused(cx)),
+        Some(shell_focus.clone())
+    );
+
+    let files_search_bounds = visual
+        .debug_bounds("FILES_SEARCH")
+        .expect("FILES_SEARCH visible beside running shell");
+    visual.simulate_click(files_search_bounds.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("FILES_FINDER").is_some(),
+        "clicking Find files opens the peer finder"
+    );
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        files_pane_id
+    );
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("FILES_FINDER").is_none(),
+        "Escape closes the peer finder"
+    );
+    assert_eq!(
+        visual.update(|window, cx| window.focused(cx)),
+        Some(shell_focus),
+        "Escape from peer finder must restore keyboard focus to the live shell"
+    );
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        split_pane_id,
+        "Escape from peer finder must restore layout.focused_pane_id to the live shell"
+    );
+
+    // ⇧⌘↵ maximizes the live shell (not Files), then restores the split.
+    visual.dispatch_action(crate::ToggleMaximizePane);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        let layout = root.tabs.active().unwrap();
+        assert!(
+            root.panes.is_pane_maximized(layout, &split_pane_id),
+            "⇧⌘↵ after Finder Escape must maximize the restored live shell pane"
+        );
+        assert!(
+            !root.panes.is_pane_maximized(layout, &files_pane_id),
+            "⇧⌘↵ after Finder Escape must not maximize the Files pane"
+        );
+    })
+    .unwrap();
+    visual.dispatch_action(crate::ToggleMaximizePane);
+    visual.run_until_parked();
+
+    // ⌘W closes the live shell pane and preserves the Files pane and its open file tab.
+    host.update(&mut visual, |root, window, cx| {
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "Cmd+W closes live shell and keeps Files pane",
+        |v| {
+            host.read_with(v, |root, _| {
+                root.tabs.active().is_some_and(|tab| {
+                    tab.id == files_tab_id
+                        && tab.leaf(&split_pane_id).is_none()
+                        && tab.leaf(&files_pane_id).is_some()
+                })
+            })
+            .unwrap()
+        },
+    );
+    assert!(
+        visual.debug_bounds("FILE_CODE").is_some(),
+        "Cmd+W after Finder Escape must target the live shell and keep the open file tab in Files"
+    );
+}
+
+#[test]
+fn peer_files_two_sessions_stopped_b_finder_escape_targets_b_and_skips_missing_session() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("shared-repo");
+    init_git_repo(&repo, &[("a.txt", "alpha\n"), ("b.txt", "beta\n")]);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_id, pane_a, pane_b, pane_files): (String, String, String, String) =
+        store.update(&mut cx, |store, cx| {
+            let proj = runner_daemon::ops::project::project_create(
+                &store.test_core,
+                "SharedProj".into(),
+                Some(repo.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+            let conn = store.test_core.db.get().unwrap();
+            let proj_node_id = runner_daemon::repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+                .unwrap()
+                .id;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, title, status, agent_runtime, agent_command, cwd, files_root)
+                 VALUES ('sess-a', ?1, 'Shell A', 'stopped', 'shell', '/bin/sh', ?2, ?2),
+                        ('sess-b', ?1, 'Shell B', 'stopped', 'shell', '/bin/sh', ?2, ?2)",
+                [proj.id.as_str(), repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let mut layout = PaneLayout::single(Some("sess-a"), &["sess-a".into(), "sess-b".into()]);
+            let pane_a = layout.focused_pane_id.clone();
+            let pane_b = layout.split(&pane_a, SplitOrientation::Column).unwrap();
+            layout.assign_session(&pane_b, "sess-b").unwrap();
+            let pane_files = layout.split(&pane_a, SplitOrientation::Row).unwrap();
+            layout
+                .assign_app(
+                    &pane_files,
+                    PaneApp::Files(FilesPaneState {
+                        root: repo.clone(),
+                        tree_filter: None,
+                        navigator: FilesPaneNavigator::Files,
+                    }),
+                )
+                .unwrap();
+            layout.focus_pane(&pane_a);
+            let tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                Some(&proj_node_id),
+                "SharedTab",
+                0,
+                &layout.serialize().unwrap(),
+            )
+            .unwrap();
+            drop(conn);
+            runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+            store.onboarding.completed = true;
+            store.replace_nodes(
+                runner_daemon::repo::node::list(&store.test_core.db.get().unwrap()).unwrap(),
+                cx,
+            );
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            (tab.id, pane_a, pane_b, pane_files)
+        });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "two-sessions-finder-escape".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Start from session A, then click an ordinary file (`a.txt`) in Files.
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_terminal(&pane_a, "sess-a", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    wait_until(&mut visual, "Files pane lists a.txt", |v| {
+        v.debug_bounds("FILES_ROW a.txt").is_some()
+    });
+    let row_a = visual
+        .debug_bounds("FILES_ROW a.txt")
+        .expect("FILES_ROW a.txt rendered");
+    visual.simulate_click(row_a.center(), Modifiers::default());
+    wait_until(&mut visual, "a.txt opens in Files viewer", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        pane_files
+    );
+
+    // 2. Focus stopped session B (uses shared `chat_focus`), open Find files via ⇧⌘O, then Escape.
+    let chat_focus = host
+        .update(&mut visual, |root, window, cx| {
+            root.focus_terminal(&pane_b, "sess-b", window, cx);
+            root.chat_focus.clone()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        pane_b
+    );
+    assert_eq!(
+        visual.update(|window, cx| window.focused(cx)),
+        Some(chat_focus.clone())
+    );
+
+    visual.dispatch_action(crate::SearchFiles);
+    wait_until(
+        &mut visual,
+        "⇧⌘O opens peer finder from stopped B",
+        |v| v.debug_bounds("FILES_FINDER").is_some(),
+    );
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        pane_files
+    );
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("FILES_FINDER").is_none(),
+        "Escape closes the peer finder"
+    );
+    assert_eq!(
+        visual.update(|window, cx| window.focused(cx)),
+        Some(chat_focus.clone()),
+        "Escape must restore keyboard focus to B's chat_focus"
+    );
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        pane_b,
+        "Escape must restore layout.focused_pane_id to B, not stale A"
+    );
+
+    // 3. Maximize (⇧⌘↵) targets B, not A or Files, then restores cleanly.
+    visual.dispatch_action(crate::ToggleMaximizePane);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        let layout = root.tabs.active().unwrap();
+        assert!(root.panes.is_pane_maximized(layout, &pane_b));
+        assert!(!root.panes.is_pane_maximized(layout, &pane_a));
+        assert!(!root.panes.is_pane_maximized(layout, &pane_files));
+    })
+    .unwrap();
+    visual.dispatch_action(crate::ToggleMaximizePane);
+    visual.run_until_parked();
+
+    // 4. Close (⌘W) closes B and preserves A and Files (with its open `a.txt` tab).
+    host.update(&mut visual, |root, window, cx| {
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_until(&mut visual, "Cmd+W closes B and keeps A and Files", |v| {
+        host.read_with(v, |root, _| {
+            root.tabs.active().is_some_and(|tab| {
+                tab.id == tab_id
+                    && tab.leaf(&pane_b).is_none()
+                    && tab.leaf(&pane_a).is_some()
+                    && tab.leaf(&pane_files).is_some()
+            })
+        })
+        .unwrap()
+    });
+    assert!(
+        visual.debug_bounds("FILE_CODE").is_some(),
+        "closing B must preserve Files and its open file tab"
+    );
+
+    // 5. If the recorded session no longer exists in the tab when Escape returns to `chat_focus`,
+    //    skip restoring a session pane rather than falling back to unrelated session A.
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_pane(&pane_files, cx);
+        root.peer_files.record_active_session(&tab_id, "sess-b");
+        window.focus(&chat_focus, cx);
+        root.toggle_peer_files_finder(&tab_id, &pane_files, window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "finder opens with missing recorded session",
+        |v| v.debug_bounds("FILES_FINDER").is_some(),
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, _| {
+            root.tabs.active().unwrap().focused_pane_id.clone()
+        })
+        .unwrap(),
+        pane_files,
+        "missing recorded session must not fall back to unrelated session A"
+    );
+}
+
+#[test]
+fn b2_split_footer_drops_shortcut_hints_before_labels_truncate_on_narrow_panes() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("dirty-repo");
+    init_git_repo(&repo, &[("editor.txt", "before\n")]);
+    std::fs::write(repo.join("editor.txt"), "after\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_id, split_pane_id): (String, String) = store.update(&mut cx, |store, cx| {
+        let proj = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "NarrowFooter".into(),
+            Some(repo.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let conn = store.test_core.db.get().unwrap();
+        let proj_node_id = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+            .unwrap()
+            .id;
+        let mut layout = PaneLayout::single_app(PaneApp::Files(FilesPaneState {
+            root: repo.clone(),
+            tree_filter: None,
+            navigator: FilesPaneNavigator::Files,
+        }));
+        let files_pane = layout.focused_pane_id.clone();
+        let split_pane = layout.split(&files_pane, SplitOrientation::Column).unwrap();
+        layout.focus_pane(&split_pane);
+        let tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node_id),
+            "NarrowSplitTab",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&store.test_core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (tab.id, split_pane)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "narrow-b2-footer".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        root.panes
+            .split_source_cwd
+            .insert(PaneKey::new(&tab_id, &split_pane_id), repo.clone());
+        root.set_sidebar_collapsed(true, false, cx);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    // Wide 900 px window -> standard 400 px split card shows both shortcut hints.
+    visual.simulate_resize(size(px(900.), px(900.)));
+    visual.run_until_parked();
+    let footer_wide = visual
+        .debug_bounds("LAUNCHER_FOOTER")
+        .expect("wide split launcher renders B2 footer");
+    assert!(
+        f32::from(footer_wide.size.width) >= 350.,
+        "wide split footer should be near full 400 pt card width: {footer_wide:?}"
+    );
+    let footer_tile_indices: Vec<usize> = (0..16)
+        .filter(|i| {
+            let sel = Box::leak(format!("LAUNCHER_ROW:{i}").into_boxed_str());
+            visual.debug_bounds(sel).is_some_and(|b| {
+                b.top() >= footer_wide.top() - px(1.) && b.bottom() <= footer_wide.bottom() + px(1.)
+            })
+        })
+        .collect();
+    assert_eq!(
+        footer_tile_indices.len(),
+        2,
+        "split footer must render Terminal and Files tiles"
+    );
+    let term_badge =
+        Box::leak(format!("LAUNCHER_BADGE:{}", footer_tile_indices[0]).into_boxed_str());
+    let files_badge =
+        Box::leak(format!("LAUNCHER_BADGE:{}", footer_tile_indices[1]).into_boxed_str());
+    assert!(
+        visual.debug_bounds(term_badge).is_some() && visual.debug_bounds(files_badge).is_some(),
+        "standard 400 pt split card must show both Terminal and Files shortcut hints"
+    );
+
+    // Narrow ~290 pt pane -> ~248 pt footer drops shortcut hints so full labels fit unclipped.
+    visual.simulate_resize(size(px(300.), px(900.)));
+    visual.run_until_parked();
+    let footer_narrow = visual
+        .debug_bounds("LAUNCHER_FOOTER")
+        .expect("narrow split launcher still renders B2 footer");
+    assert!(
+        f32::from(footer_narrow.size.width) <= 260.,
+        "expected ~248 pt narrow footer, got {footer_narrow:?}"
+    );
+    assert!(
+        visual.debug_bounds("LAUNCHER_TILE_TERMINAL").is_some()
+            && visual.debug_bounds("LAUNCHER_TILE_FILES").is_some(),
+        "both Terminal and Files tiles must remain visible on narrow cards"
+    );
+    assert!(
+        visual.debug_bounds(term_badge).is_none() && visual.debug_bounds(files_badge).is_none(),
+        "narrow ~248 pt footer must drop shortcut hints before labels truncate"
+    );
+}
+
+#[test]
+fn peer_files_wide_empty_viewer_breakpoint_custom_width_and_divider_drag() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    // Translation parity for Option A (`UdrRU`, board `eL0G1` at `bd05ebf`).
+    assert_eq!(
+        crate::i18n::text_for(crate::i18n::Locale::English, "files.select_file_to_preview"),
+        "Select a file to preview"
+    );
+    assert_eq!(
+        crate::i18n::text_for(
+            crate::i18n::Locale::SimplifiedChinese,
+            "files.select_file_to_preview"
+        ),
+        "选择文件以预览"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(
+        &repo,
+        &[
+            ("alpha.rs", "pub fn alpha() {}\n"),
+            ("beta.rs", "pub fn beta() {}\n"),
+        ],
+    );
+    std::fs::write(repo.join("alpha.rs"), "pub fn alpha() { let _ = 1; }\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_id, files_pane_id) = store.update(&mut cx, |store, cx| {
+        let proj = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "EmptyViewerProj".into(),
+            Some(repo.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let conn = store.test_core.db.get().unwrap();
+        let proj_node_id = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+            .unwrap()
+            .id;
+        let layout = PaneLayout::single_app(PaneApp::Files(FilesPaneState {
+            root: repo.clone(),
+            tree_filter: None,
+            navigator: FilesPaneNavigator::Files,
+        }));
+        let files_pane = layout.focused_pane_id.clone();
+        let tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node_id),
+            "EmptyViewerTab",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&store.test_core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (tab.id, files_pane)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "empty-viewer-breakpoint".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        root.set_sidebar_collapsed(true, false, cx);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    let pane_sel: &'static str =
+        Box::leak(format!("PEER_FILES_PANE:{files_pane_id}").into_boxed_str());
+    let nav_sel: &'static str =
+        Box::leak(format!("PEER_FILES_NAV_COLUMN:{files_pane_id}").into_boxed_str());
+    let gutter_sel: &'static str =
+        Box::leak(format!("PEER_FILE_TREE_GUTTER:{files_pane_id}").into_boxed_str());
+    let resize_and_settle = |visual: &mut VisualTestContext, win_w: f32| {
+        visual.simulate_resize(size(px(win_w), px(700.)));
+        visual.run_until_parked();
+        visual.update(|w, _| w.refresh());
+        visual.run_until_parked();
+    };
+
+    // Wait for initial Files root to resolve.
+    resize_and_settle(&mut visual, 740.);
+    wait_until(&mut visual, "Files tree resolves", |v| {
+        v.debug_bounds("FILES_ROW alpha.rs").is_some()
+    });
+
+    // 1. Default 240 pt nav -> breakpoint is 200 + 240 + 1 = 441 pt.
+    //    Below 441 pt (window ~450 -> pane ~434 pt): narrow single-column navigator only.
+    resize_and_settle(&mut visual, 450.);
+    let narrow_pane = visual.debug_bounds(pane_sel).unwrap();
+    assert!(
+        f32::from(narrow_pane.size.width) < 441.,
+        "expected pane < 441 pt at win_w=450, got {narrow_pane:?}"
+    );
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+            && visual.debug_bounds(gutter_sel).is_none()
+            && visual.debug_bounds("FILE_VIEWER").is_none(),
+        "narrow pane (< 441 pt) must render single-column navigator without empty viewer or gutter"
+    );
+
+    //    At/above 441 pt (window 462 -> pane ~446 pt, and wide 740 -> pane ~724 pt):
+    //    two-column [Empty viewer | 240 pt Navigator] with draggable divider, no dummy tab/controls.
+    for win_w in [462., 740.] {
+        resize_and_settle(&mut visual, win_w);
+        let pane = visual.debug_bounds(pane_sel).unwrap();
+        assert!(
+            f32::from(pane.size.width) >= 441.,
+            "expected pane >= 441 pt at win_w={win_w}, got {pane:?}"
+        );
+        let empty = visual
+            .debug_bounds("PEER_FILES_EMPTY_VIEWER")
+            .unwrap_or_else(|| panic!("expected PEER_FILES_EMPTY_VIEWER at win_w={win_w}"));
+        let nav = visual
+            .debug_bounds(nav_sel)
+            .unwrap_or_else(|| panic!("expected {nav_sel} at win_w={win_w}"));
+        let gutter = visual
+            .debug_bounds(gutter_sel)
+            .unwrap_or_else(|| panic!("expected {gutter_sel} at win_w={win_w}"));
+        assert!(
+            empty.right() <= nav.left() + px(1.5),
+            "empty viewer must sit left of navigator at win_w={win_w}: empty={empty:?} nav={nav:?}"
+        );
+        assert!(
+            (f32::from(nav.size.width) - 240.).abs() <= 1.5,
+            "navigator must keep default 240 pt width at win_w={win_w}, got {nav:?}"
+        );
+        assert!(
+            (f32::from(gutter.center().x) - f32::from(nav.left())).abs() <= 2.0,
+            "gutter must align with navigator left edge at win_w={win_w}: gutter={gutter:?} nav={nav:?}"
+        );
+        assert!(
+            visual.debug_bounds("FILE_TAB_STRIP").is_none()
+                && visual.debug_bounds("FILE_VIEWER").is_none(),
+            "wide empty viewer must not render dummy tabs or file viewer controls"
+        );
+    }
+    let has_tabs_before = host
+        .read_with(&visual, |root, cx| {
+            root.peer_files
+                .bundles
+                .get(&PaneKey::new(&tab_id, &files_pane_id))
+                .unwrap()
+                .viewer
+                .read(cx)
+                .has_tabs()
+        })
+        .unwrap();
+    assert!(
+        !has_tabs_before,
+        "wide empty viewer must not auto-select a file"
+    );
+
+    // 2. Switching to Changes in wide empty mode keeps empty viewer + exact same right column.
+    let nav_on_files = visual.debug_bounds(nav_sel).unwrap();
+    click(&mut visual, "PEER_FILES_TAB_CHANGES");
+    wait_until(
+        &mut visual,
+        "Changes list resolves in wide empty mode",
+        |v| v.debug_bounds("CHANGES_ROW alpha.rs").is_some(),
+    );
+    let nav_on_changes = visual.debug_bounds(nav_sel).unwrap();
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+            && visual.debug_bounds(gutter_sel).is_some()
+            && visual.debug_bounds("FILE_VIEWER").is_none(),
+        "wide Changes navigator with no open diff must show the same empty viewer + draggable gutter"
+    );
+    assert!(
+        (f32::from(nav_on_changes.left()) - f32::from(nav_on_files.left())).abs() <= 0.5
+            && (f32::from(nav_on_changes.size.width) - f32::from(nav_on_files.size.width)).abs()
+                <= 0.5,
+        "switching Files <-> Changes in wide empty mode must not shift navigator: files={nav_on_files:?} changes={nav_on_changes:?}"
+    );
+    // Clicking the empty viewer area from an unfocused state routes focus to the active navigator
+    // (no focus stop on placeholder, no auto-open).
+    visual.update(|window, cx| window.blur(cx));
+    visual.run_until_parked();
+    click(&mut visual, "PEER_FILES_EMPTY_VIEWER");
+    let (changes_focused, tabs_after_click) = host
+        .update(&mut visual, |root, window, cx| {
+            let bundle = root
+                .peer_files
+                .bundles
+                .get(&PaneKey::new(&tab_id, &files_pane_id))
+                .unwrap();
+            (
+                bundle
+                    .changes
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .contains_focus(window, cx),
+                bundle.viewer.read(cx).has_tabs(),
+            )
+        })
+        .unwrap();
+    assert!(
+        changes_focused && !tabs_after_click,
+        "clicking empty viewer must focus the active navigator without opening a file"
+    );
+    click(&mut visual, "PEER_FILES_TAB_FILES");
+    wait_until(&mut visual, "Files tree returns", |v| {
+        v.debug_bounds("FILES_ROW alpha.rs").is_some()
+    });
+
+    // 3. Custom saved navigator width (300 pt) shifts breakpoint to 200 + 300 + 1 = 501 pt.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.file_tree_width = 300.;
+                true
+            },
+            true,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    // At win_w=506 -> pane ~490 pt (>= 441 but < 501): single-column narrow!
+    resize_and_settle(&mut visual, 506.);
+    let custom_narrow = visual.debug_bounds(pane_sel).unwrap();
+    assert!(
+        f32::from(custom_narrow.size.width) > 441. && f32::from(custom_narrow.size.width) < 501.,
+        "expected pane in (441, 501) at win_w=506, got {custom_narrow:?}"
+    );
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none(),
+        "saved 300 pt navigator must stay single-column below 501 pt"
+    );
+    // At win_w=530 -> pane ~514 pt (>= 501): two-column with 300 pt right column!
+    resize_and_settle(&mut visual, 530.);
+    let custom_wide_nav = visual
+        .debug_bounds(nav_sel)
+        .expect("saved 300 pt navigator enters two-column at >= 501 pt");
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+            && (f32::from(custom_wide_nav.size.width) - 300.).abs() <= 1.5,
+        "expected 300 pt right navigator above 501 pt, got {custom_wide_nav:?}"
+    );
+
+    // 4. Dragging PEER_FILE_TREE_GUTTER before any document opens resizes and persists file_tree_width.
+    resize_and_settle(&mut visual, 740.);
+    let drag_gutter = |visual: &mut VisualTestContext, sel: &'static str, dx: f32| {
+        let start = visual
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("missing gutter {sel}"))
+            .center();
+        let end = start + gpui::point(px(dx), px(0.));
+        visual.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+        for _ in 0..3 {
+            visual.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Modifiers::default());
+            visual.run_until_parked();
+        }
+        visual.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        visual.update(|w, _| w.refresh());
+        visual.run_until_parked();
+    };
+    drag_gutter(&mut visual, gutter_sel, 40.); // narrow tree from 300 -> ~260 pt
+    let dragged_width = store.read_with(&visual, |store, _| store.settings.file_tree_width);
+    let nav_after_drag = visual.debug_bounds(nav_sel).unwrap();
+    assert!(
+        (dragged_width - 260.).abs() <= 4.0
+            && (f32::from(nav_after_drag.size.width) - dragged_width).abs() <= 1.5,
+        "dragging divider before first open must resize navigator to ~260 pt: setting={dragged_width} nav={nav_after_drag:?}"
+    );
+    let persisted =
+        crate::app_settings::AppSettings::load(&temp.path().join("settings.json")).unwrap();
+    assert!(
+        (persisted.file_tree_width - dragged_width).abs() <= 0.5,
+        "divider drag before first open must persist file_tree_width"
+    );
+
+    // 5. Two side-by-side wide empty reviews (distinct checkouts) in the same tab:
+    //    dragging either gutter scopes resize to the initiating viewer only (no clobber from sibling)
+    //    and preserves outside-bounds dragging and shared persisted file_tree_width.
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo_b, &[("gamma.rs", "pub fn gamma() {}\n")]);
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.file_tree_width = 240.;
+                true
+            },
+            true,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    let right_pane_id = host
+        .update(&mut visual, |root, _, cx| {
+            let mut layout = root.tabs.active().unwrap().clone();
+            let right_id = layout.split(&files_pane_id, SplitOrientation::Row).unwrap();
+            let _ = layout.assign_app(
+                &right_id,
+                PaneApp::Files(FilesPaneState {
+                    root: repo_b.clone(),
+                    tree_filter: None,
+                    navigator: FilesPaneNavigator::Files,
+                }),
+            );
+            layout.focus_pane(&files_pane_id);
+            let _ = root.save_workspace_layout(layout, false, cx);
+            root.apply_tab_rows(cx);
+            cx.notify();
+            right_id
+        })
+        .unwrap();
+    let right_nav_sel: &'static str =
+        Box::leak(format!("PEER_FILES_NAV_COLUMN:{right_pane_id}").into_boxed_str());
+    let right_gutter_sel: &'static str =
+        Box::leak(format!("PEER_FILE_TREE_GUTTER:{right_pane_id}").into_boxed_str());
+    resize_and_settle(&mut visual, 1220.); // ~595 pt per side-by-side pane
+    wait_until(&mut visual, "second wide empty Files pane resolves", |v| {
+        v.debug_bounds("FILES_ROW gamma.rs").is_some()
+            && v.debug_bounds(gutter_sel).is_some()
+            && v.debug_bounds(right_gutter_sel).is_some()
+    });
+    // Drag left gutter +20 pt right (240 -> ~220 pt); sibling right pane must not overwrite to ~389 pt.
+    drag_gutter(&mut visual, gutter_sel, 20.);
+    let left_drag_width = store.read_with(&visual, |store, _| store.settings.file_tree_width);
+    let left_nav_b = visual.debug_bounds(nav_sel).unwrap();
+    let right_nav_b = visual.debug_bounds(right_nav_sel).unwrap();
+    let persisted_left =
+        crate::app_settings::AppSettings::load(&temp.path().join("settings.json")).unwrap();
+    assert!(
+        (left_drag_width - 220.).abs() <= 4.0
+            && (persisted_left.file_tree_width - left_drag_width).abs() <= 0.5
+            && (f32::from(left_nav_b.size.width) - left_drag_width).abs() <= 1.5
+            && (f32::from(right_nav_b.size.width) - left_drag_width).abs() <= 1.5,
+        "dragging left gutter in side-by-side reviews must set shared ~220 pt width without right pane clobber: setting={left_drag_width} persisted={} left={left_nav_b:?} right={right_nav_b:?}",
+        persisted_left.file_tree_width
+    );
+    // Drag right gutter -30 pt left (220 -> ~250 pt); saved width must follow right source.
+    drag_gutter(&mut visual, right_gutter_sel, -30.);
+    let right_drag_width = store.read_with(&visual, |store, _| store.settings.file_tree_width);
+    let left_nav_c = visual.debug_bounds(nav_sel).unwrap();
+    let right_nav_c = visual.debug_bounds(right_nav_sel).unwrap();
+    let persisted_right =
+        crate::app_settings::AppSettings::load(&temp.path().join("settings.json")).unwrap();
+    assert!(
+        (right_drag_width - 250.).abs() <= 4.0
+            && (persisted_right.file_tree_width - right_drag_width).abs() <= 0.5
+            && (f32::from(left_nav_c.size.width) - right_drag_width).abs() <= 1.5
+            && (f32::from(right_nav_c.size.width) - right_drag_width).abs() <= 1.5,
+        "dragging right gutter in side-by-side reviews must set shared ~250 pt width: setting={right_drag_width} persisted={} left={left_nav_c:?} right={right_nav_c:?}",
+        persisted_right.file_tree_width
+    );
+    // Drag left gutter far right outside its own pane bounds (into right pane) -> clamps cleanly to FILE_TREE_MIN (160 pt).
+    drag_gutter(&mut visual, gutter_sel, 320.);
+    let outside_drag_width = store.read_with(&visual, |store, _| store.settings.file_tree_width);
+    let persisted_outside =
+        crate::app_settings::AppSettings::load(&temp.path().join("settings.json")).unwrap();
+    assert!(
+        (outside_drag_width - crate::app_settings::FILE_TREE_MIN).abs() <= 1.0
+            && (persisted_outside.file_tree_width - outside_drag_width).abs() <= 0.5,
+        "outside-bounds drag on left gutter must clamp cleanly to FILE_TREE_MIN without right pane hijack: setting={outside_drag_width} persisted={}",
+        persisted_outside.file_tree_width
+    );
+
+    // 6. Grouped pane with collapsed macOS sidebar keeps drag grip at identical top-left position
+    //    before and after the first document opens.
+    let grip_sel: &'static str =
+        Box::leak(format!("PANE_DRAG_GRIP:{files_pane_id}").into_boxed_str());
+    let grip_before = visual
+        .debug_bounds(grip_sel)
+        .expect("grouped wide empty Files pane keeps drag grip in top-left strip");
+    let left_pane_bounds = visual.debug_bounds(pane_sel).unwrap();
+    assert!(
+        grip_before.left() >= left_pane_bounds.left()
+            && grip_before.right() <= left_pane_bounds.right()
+            && grip_before.top() >= left_pane_bounds.top()
+            && grip_before.bottom() <= left_pane_bounds.top() + px(36.),
+        "drag grip must sit in top-left 34 px strip of empty viewer: grip={grip_before:?} pane={left_pane_bounds:?}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let nav_spacer = visual
+            .debug_bounds("WINDOW_NAVIGATION_SPACE")
+            .expect("collapsed sidebar on macOS reserves titlebar spacer in wide empty viewer");
+        assert!(
+            grip_before.left() >= nav_spacer.right(),
+            "macOS collapsed-sidebar titlebar spacer must precede drag grip: spacer={nav_spacer:?} grip={grip_before:?}"
+        );
+    }
+    click(&mut visual, "FILES_ROW alpha.rs");
+    wait_until(&mut visual, "first document opens", |v| {
+        v.debug_bounds("FILE_VIEWER").is_some()
+    });
+    let grip_after = visual
+        .debug_bounds(grip_sel)
+        .expect("grouped Files pane keeps drag grip after first document opens");
+    assert!(
+        (f32::from(grip_after.left()) - f32::from(grip_before.left())).abs() <= 1.0
+            && (f32::from(grip_after.top()) - f32::from(grip_before.top())).abs() <= 1.0,
+        "drag grip must not jump when first document opens: before={grip_before:?} after={grip_after:?}"
+    );
+}
+
+#[test]
+fn peer_files_wide_empty_viewer_stable_open_hidden_nav_last_close_and_narrow_fallback() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let mut initial_files: Vec<(String, String)> = (1..=40)
+        .map(|i| {
+            (
+                format!("file_{i:02}.rs"),
+                format!("pub fn f_{i:02}() {{}}\n"),
+            )
+        })
+        .collect();
+    initial_files.push(("zeta.rs".into(), "pub fn zeta() {}\n".into()));
+    let refs: Vec<(&str, &str)> = initial_files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    init_git_repo(&repo, &refs);
+    // Dirty one file so Changes has an entry too.
+    std::fs::write(repo.join("file_01.rs"), "pub fn f_01() { let _ = 1; }\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_id, shell_pane_id, files_pane_id) = store.update(&mut cx, |store, cx| {
+        let proj = runner_daemon::ops::project::project_create(
+            &store.test_core,
+            "StableOpenProj".into(),
+            Some(repo.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let conn = store.test_core.db.get().unwrap();
+        let cwd_str = repo.to_string_lossy().into_owned();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('sess-shell', 'Shell', 'idle', 'shell', 'sh', ?1, ?1)",
+            [&cwd_str],
+        )
+        .unwrap();
+        let proj_node_id = runner_daemon::repo::node::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ref_id.as_deref() == Some(proj.id.as_str()))
+            .unwrap()
+            .id;
+        let mut layout = PaneLayout::single(Some("sess-shell"), &["sess-shell".into()]);
+        let shell_pane = layout.focused_pane_id.clone();
+        let files_pane = layout.split(&shell_pane, SplitOrientation::Row).unwrap();
+        let _ = layout.assign_app(
+            &files_pane,
+            PaneApp::Files(FilesPaneState {
+                root: repo.clone(),
+                tree_filter: None,
+                navigator: FilesPaneNavigator::Files,
+            }),
+        );
+        layout.focus_pane(&files_pane);
+        let tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            Some(&proj_node_id),
+            "MixedStableTab",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&store.test_core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (tab.id, shell_pane, files_pane)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "empty-viewer-lifecycle".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_id);
+        root.set_sidebar_collapsed(true, false, cx);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    let resize_and_settle = |visual: &mut VisualTestContext, win_w: f32| {
+        visual.simulate_resize(size(px(win_w), px(520.)));
+        visual.run_until_parked();
+        visual.update(|w, _| w.refresh());
+        visual.run_until_parked();
+    };
+    let key = PaneKey::new(&tab_id, &files_pane_id);
+    let nav_sel: &'static str =
+        Box::leak(format!("PEER_FILES_NAV_COLUMN:{files_pane_id}").into_boxed_str());
+    let gutter_sel: &'static str =
+        Box::leak(format!("PEER_FILE_TREE_GUTTER:{files_pane_id}").into_boxed_str());
+
+    // Wide 1200 px window -> Files pane is ~590 pt (>= 441 pt).
+    resize_and_settle(&mut visual, 1200.);
+    wait_until(&mut visual, "Files tree populates 40+ files", |v| {
+        v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+            && v.debug_bounds("FILES_ROW file_01.rs").is_some()
+    });
+
+    // 1. Scroll the tree down, focus the tree, and open a file -> zero tree shift,
+    //    zero scroll loss, and zero focus steal!
+    let scroll_before = host
+        .update(&mut visual, |root, window, cx| {
+            let files = root
+                .peer_files
+                .bundles
+                .get(&key)
+                .unwrap()
+                .files
+                .clone()
+                .unwrap();
+            files.update(cx, |v, cx| {
+                v.set_tree_scroll_offset_y(-130.);
+                v.focus_tree(window, cx);
+                cx.notify();
+            });
+            files.read(cx).tree_scroll_offset_y()
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.update(|w, _| w.refresh());
+    visual.run_until_parked();
+    assert!(
+        scroll_before < -50.,
+        "tree should be scrolled down before first open, got {scroll_before}"
+    );
+    let nav_before_open = visual.debug_bounds(nav_sel).unwrap();
+
+    // Find a currently visible scrolled row and click it.
+    let visible_row = (6..=20)
+        .find_map(|i| {
+            let sel: &'static str = Box::leak(format!("FILES_ROW file_{i:02}.rs").into_boxed_str());
+            visual.debug_bounds(sel).map(|_| sel)
+        })
+        .expect("expected a visible scrolled file row");
+    click(&mut visual, visible_row);
+    wait_until(&mut visual, "first document renders beside tree", |v| {
+        v.debug_bounds("FILE_VIEWER").is_some()
+            && v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+    });
+    let nav_after_open = visual.debug_bounds(nav_sel).unwrap();
+    let (scroll_after, files_still_focused) = host
+        .update(&mut visual, |root, window, cx| {
+            let files = root
+                .peer_files
+                .bundles
+                .get(&key)
+                .unwrap()
+                .files
+                .clone()
+                .unwrap();
+            (
+                files.read(cx).tree_scroll_offset_y(),
+                files.read(cx).contains_focus(window, cx),
+            )
+        })
+        .unwrap();
+    assert!(
+        (f32::from(nav_after_open.left()) - f32::from(nav_before_open.left())).abs() <= 0.5
+            && (f32::from(nav_after_open.size.width) - f32::from(nav_before_open.size.width)).abs()
+                <= 0.5,
+        "opening first document must not shift navigator: before={nav_before_open:?} after={nav_after_open:?}"
+    );
+    assert!(
+        (scroll_after - scroll_before).abs() <= 1.0,
+        "opening first document must preserve tree scroll: before={scroll_before} after={scroll_after}"
+    );
+    assert!(
+        files_still_focused,
+        "opening first document from the tree must not steal focus away from the tree"
+    );
+
+    // 2. Hide navigator while document is open (`tree_hidden = true`), then close the last
+    //    document via ⌘W (`close_tab`) -> restores navigator (`tree_hidden = false`),
+    //    restores focus to Files tree, and shows wide empty viewer again.
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_until(&mut visual, "navigator hides while doc stays open", |v| {
+        v.debug_bounds(nav_sel).is_none() && v.debug_bounds("FILE_VIEWER").is_some()
+    });
+    let (hidden_now, viewer_focused) = host
+        .update(&mut visual, |root, window, cx| {
+            let viewer = root.peer_files.bundles.get(&key).unwrap().viewer.clone();
+            (
+                viewer.read(cx).tree_hidden,
+                viewer.read(cx).contains_focus(window, cx),
+            )
+        })
+        .unwrap();
+    assert!(
+        hidden_now && viewer_focused,
+        "hiding navigator with an open doc must set tree_hidden and focus the viewer"
+    );
+    host.update(&mut visual, |root, window, cx| {
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "final document close restores hidden navigator + empty viewer",
+        |v| {
+            v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+                && v.debug_bounds(nav_sel).is_some()
+                && v.debug_bounds("FILE_VIEWER").is_none()
+        },
+    );
+    let (tree_hidden_after, has_tabs_after, files_regained_focus) = host
+        .update(&mut visual, |root, window, cx| {
+            let bundle = root.peer_files.bundles.get(&key).unwrap();
+            (
+                bundle.viewer.read(cx).tree_hidden,
+                bundle.viewer.read(cx).has_tabs(),
+                bundle
+                    .files
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .contains_focus(window, cx),
+            )
+        })
+        .unwrap();
+    assert!(
+        !tree_hidden_after && !has_tabs_after && files_regained_focus,
+        "closing last doc must clear tree_hidden and restore Files navigator focus: hidden={tree_hidden_after} tabs={has_tabs_after} focus={files_regained_focus}"
+    );
+
+    // 3. Same hidden-navigator + final-document-close restore on Changes navigator.
+    click(&mut visual, "PEER_FILES_TAB_CHANGES");
+    wait_until(&mut visual, "Changes list loads", |v| {
+        v.debug_bounds("CHANGES_ROW file_01.rs").is_some()
+    });
+    click(&mut visual, "CHANGES_ROW file_01.rs");
+    wait_until(&mut visual, "Changes diff opens", |v| {
+        v.debug_bounds("FILE_VIEWER").is_some()
+            && v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+    });
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_until(&mut visual, "Changes navigator hides", |v| {
+        v.debug_bounds(nav_sel).is_none()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "closing final Changes diff restores hidden Changes navigator + empty viewer",
+        |v| {
+            v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+                && v.debug_bounds(nav_sel).is_some()
+                && v.debug_bounds("FILE_VIEWER").is_none()
+        },
+    );
+    let (changes_hidden_after, changes_regained_focus) = host
+        .update(&mut visual, |root, window, cx| {
+            let bundle = root.peer_files.bundles.get(&key).unwrap();
+            (
+                bundle.viewer.read(cx).tree_hidden,
+                bundle
+                    .changes
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .contains_focus(window, cx),
+            )
+        })
+        .unwrap();
+    assert!(
+        !changes_hidden_after && changes_regained_focus,
+        "closing last Changes diff must clear tree_hidden and restore Changes focus: hidden={changes_hidden_after} focus={changes_regained_focus}"
+    );
+
+    // 4. Non-active Files pane closing its last document must NOT steal focus from the active shell pane.
+    click(&mut visual, "CHANGES_ROW file_01.rs");
+    wait_until(&mut visual, "diff reopens", |v| {
+        v.debug_bounds("FILE_VIEWER").is_some()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_pane(&shell_pane_id, cx);
+        root.chat_focus.focus(window, cx);
+        let viewer = root.peer_files.bundles.get(&key).unwrap().viewer.clone();
+        viewer.update(cx, |v, cx| {
+            v.tree_hidden = true;
+            v.close_tab(0, window, cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let (shell_still_focused, inactive_cleared_hidden) = host
+        .update(&mut visual, |root, window, cx| {
+            let viewer = root.peer_files.bundles.get(&key).unwrap().viewer.clone();
+            (
+                root.chat_focus.is_focused(window)
+                    && root.tabs.active().unwrap().focused_pane_id == shell_pane_id,
+                !viewer.read(cx).tree_hidden && !viewer.read(cx).has_tabs(),
+            )
+        })
+        .unwrap();
+    assert!(
+        shell_still_focused && inactive_cleared_hidden,
+        "inactive Files pane closing its last tab must clear tree_hidden without stealing active shell focus"
+    );
+
+    // 5. Narrow one-column fallback and widening back.
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_peer_files_pane(
+            &tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Files,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    click(&mut visual, "PEER_FILES_TAB_FILES");
+    wait_until(&mut visual, "back on Files", |v| {
+        v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+            && v.debug_bounds(visible_row).is_some()
+    });
+    // Narrow 760 px window -> each half of the 50/50 split is ~370 pt (< 441 pt).
+    resize_and_settle(&mut visual, 760.);
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+            && visual.debug_bounds(gutter_sel).is_none(),
+        "narrow split Files pane (< 441 pt) must switch to single-column navigator"
+    );
+    click(&mut visual, visible_row);
+    wait_until(&mut visual, "narrow document opens single-column", |v| {
+        v.debug_bounds("FILE_VIEWER").is_some() && v.debug_bounds(nav_sel).is_none()
+    });
+    // Step back to navigator in narrow mode, then close the last doc via ⌘W -> navigator keeps focus.
+    click(&mut visual, "PEER_FILES_TAB_FILES");
+    wait_until(
+        &mut visual,
+        "narrow back-to-navigator shows Files tree",
+        |v| {
+            v.debug_bounds("FILE_VIEWER").is_none()
+                && v.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+                && v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+        },
+    );
+    host.update(&mut visual, |root, window, cx| {
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.update(|w, _| w.refresh());
+    visual.run_until_parked();
+    let (narrow_has_tabs, narrow_files_focused) = host
+        .update(&mut visual, |root, window, cx| {
+            let bundle = root.peer_files.bundles.get(&key).unwrap();
+            (
+                bundle.viewer.read(cx).has_tabs(),
+                bundle
+                    .files
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .contains_focus(window, cx),
+            )
+        })
+        .unwrap();
+    assert!(
+        !narrow_has_tabs
+            && narrow_files_focused
+            && visual.debug_bounds("FILE_VIEWER").is_none()
+            && visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+            && visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+            && (visual.debug_bounds(visible_row).is_some()
+                || visual.debug_bounds("FILES_ROW file_01.rs").is_some()),
+        "closing last doc in narrow pane must return to focused single-column navigator: has_tabs={narrow_has_tabs} focused={narrow_files_focused}"
+    );
+    // Widen back >= 441 pt -> wide empty viewer + right navigator return.
+    resize_and_settle(&mut visual, 1200.);
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_some()
+            && visual.debug_bounds(nav_sel).is_some()
+            && visual.debug_bounds(gutter_sel).is_some(),
+        "widening back above breakpoint must restore wide empty viewer + draggable divider"
+    );
+
+    // 6. Unavailable & disabled states keep their existing full-pane presentation (no empty viewer).
+    host.update(&mut visual, |root, _, cx| {
+        let files = root
+            .peer_files
+            .bundles
+            .get(&key)
+            .unwrap()
+            .files
+            .clone()
+            .unwrap();
+        files.update(cx, |v, cx| {
+            v.set_wsl_stopped_for_test(repo.clone(), "Ubuntu", cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.update(|w, _| w.refresh());
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+            && visual.debug_bounds("FILES_WSL_STOPPED").is_some(),
+        "dormant WSL unavailable state must stay full-pane without empty viewer prompt"
+    );
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.files_view = false;
+                s.changes_view = false;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    visual.update(|w, _| w.refresh());
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("PEER_FILES_EMPTY_VIEWER").is_none()
+            && visual.debug_bounds("FILES_PANE_DISABLED").is_some(),
+        "disabled Files pane must stay full-pane without empty viewer prompt"
+    );
+}

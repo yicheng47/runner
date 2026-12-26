@@ -641,7 +641,7 @@ fn typing_finds_crews_after_agents_and_the_goal_step_shows_slots_and_steps_back(
             .position(|row| row.choice == Choice::Crew(alpha.clone()))
             .expect("a matching crew");
         assert_eq!(rows[crew].detail, "Crew · impl, review");
-        assert!(rows[crew + 1..].iter().all(|row| row.choice.pinned()));
+        assert!(rows[crew + 1..].iter().all(|row| row.pinned));
         launcher.update(cx, |launcher, cx| {
             launcher.start(Choice::Crew(alpha.clone()), false, window, cx)
         });

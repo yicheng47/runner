@@ -1179,6 +1179,46 @@ pub fn root_wake(core: &crate::AppCore, subject: &FilesSubject) -> Result<FilesR
     root(core, subject)
 }
 
+/// Resolves an explicit selected folder without a session or mission subject,
+/// through the bounded `PathLookupGate` and passive WSL2 dormancy check (#1817).
+pub fn root_path(
+    core: &crate::AppCore,
+    path: &Path,
+    record_recent: bool,
+) -> Result<FilesRootOutcome> {
+    if let Some(distro) = core.files.stopped_wsl_distro(path) {
+        return Ok(FilesRootOutcome::WslStopped {
+            path: path.to_path_buf(),
+            distro,
+        });
+    }
+    let files = Arc::clone(&core.files);
+    let selected = path.to_path_buf();
+    let outcome = core.files.path_lookup().run(path, move |_| {
+        let git = files.git_for(&selected);
+        root::resolve_path(git.as_ref(), &selected)
+    })?;
+    if record_recent && matches!(outcome, FilesRootOutcome::Root(_)) {
+        crate::db::push_files_recent_folder(&core.db, path)?;
+    }
+    Ok(outcome)
+}
+
+/// Explicitly wakes a stopped WSL2 distribution backing an explicit folder path
+/// and resolves it (#1817).
+pub fn root_wake_path(core: &crate::AppCore, path: &Path) -> Result<FilesRootOutcome> {
+    if let Some(unc) = runner_core::wsl_paths::parse_wsl_unc(&path.to_string_lossy()) {
+        let (_, already_notified) =
+            core.wsl
+                .ensure_distro_ready_reporting(&unc.distro, None, Some(&core.db))?;
+        if !already_notified {
+            core.wsl.invalidate_status_snapshot_cache();
+            core.events.emit("runtime/changed", &());
+        }
+    }
+    root_path(core, path, false)
+}
+
 /// Saves `path` as the subject's root and adds it to the recent folders;
 /// `None` returns the subject to its own checkout. Resolves the proposed
 /// selection before mutating SQLite so a timeout leaves the prior selection

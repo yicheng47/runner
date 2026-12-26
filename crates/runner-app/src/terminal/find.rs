@@ -107,6 +107,9 @@ fn find_seed_from_selection(text: String) -> Option<String> {
 }
 
 impl TerminalFind {
+    pub(crate) fn field_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.field.read(cx).focus_handle()
+    }
     pub(crate) fn new(
         terminal: Arc<TerminalMirror>,
         terminal_focus: FocusHandle,

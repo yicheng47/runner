@@ -1295,7 +1295,7 @@ impl ChatLauncher {
         cx.notify();
     }
 
-    pub(super) fn enter_new_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn enter_new_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.supports_new_worktree() {
             return;
         }
@@ -1359,6 +1359,7 @@ impl ChatLauncher {
         } else {
             None
         };
+        self.nav_gen = self.nav_gen.wrapping_add(1);
         self.new_worktree = Some(NewWorktreeState {
             form_gen,
             repo_dir: repo_dir.clone(),
@@ -1414,7 +1415,7 @@ impl ChatLauncher {
         cx.notify();
     }
 
-    pub(super) fn exit_new_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn exit_new_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_worktree = None;
         self.error = None;
         self.error_wsl_hint = false;

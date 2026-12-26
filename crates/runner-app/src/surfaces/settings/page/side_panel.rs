@@ -1,16 +1,14 @@
-//! Settings → Side panel: the Panel page, which shows the panel and offers its
-//! surfaces, and the Files page, which sets the tree and the viewer.
+//! Settings → Panes → Files: standalone Enable Files switch, independent
+//! File tree and Changes view switches, plus Tree and Viewer options shared
+//! across peer Files panes and Mission / archived rails (board `fSpSu` at
+//! `fe8a79f`: `akGO2` enabled, `X4Vb4` switch, `GIn9S` off).
 
 use super::*;
 
 use gpui::Div;
 
-use crate::app_settings::{MarkdownOpenAs, TerminalFontFamily};
+use crate::app_settings::{DiffViewMode, MarkdownOpenAs, TerminalFontFamily};
 use crate::file_icons::{self, IconSet};
-use crate::surfaces::side_panel as panel;
-
-/// The surfaces the Panel page dims while the panel is off.
-const DIMMED: f32 = 0.45;
 
 pub(super) fn file_icon_options() -> Vec<SelectOption> {
     IconSet::ALL
@@ -134,120 +132,88 @@ fn page_note(text: impl Into<SharedString>) -> Div {
 }
 
 impl NativeRoot {
-    pub(super) fn render_side_panel_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let settings = self.settings(cx).clone();
-        let shown = settings.show_side_panel;
-        let show_root = cx.entity();
-        let show_row = SettingsRow::new(
-            crate::i18n::text("side_panel.show"),
-            div()
-                .debug_selector(|| "SETTINGS_SHOW_SIDE_PANEL_TOGGLE".into())
-                .child(Toggle::new("settings-show-side-panel", shown).on_change(
-                    move |on, _, cx| {
-                        show_root.update(cx, |this, cx| {
-                            this.set_side_panel_setting(
-                                cx,
-                                |settings| &mut settings.show_side_panel,
-                                on,
-                            )
-                        });
-                    },
-                )),
-        )
-        .subtitle(crate::i18n::text("side_panel.show_description"));
-
-        let surface_row =
-            |id: &'static str,
-             view: &'static panel::PanelView,
-             description: &'static str,
-             on: bool,
-             field: fn(&mut AppSettings) -> &mut bool,
-             cx: &mut Context<Self>| {
-                let root = cx.entity();
+    fn render_enable_files_card(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
+        let enabled = settings.files_pane_enabled();
+        let subtitle = if enabled {
+            "side_panel.enable_files_on_description"
+        } else {
+            "side_panel.enable_files_off_description"
+        };
+        let root = cx.entity();
+        div()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(rems(12. / 16.))
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::panel())
+            .map(|card| snapshot("SETTINGS_ENABLE_FILES_CARD", card))
+            .child(
                 div()
-                    .debug_selector(move || id.to_uppercase().replace('-', "_"))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .pt_2()
-                    .pb_3()
+                    .debug_selector(|| "SETTINGS_ENABLE_FILES".into())
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .items_start()
-                            .gap_3()
-                            .when(!shown, |text| text.opacity(DIMMED))
-                            .child(
-                                svg()
-                                    .flex_none()
-                                    .mt(rems(2. / 16.))
-                                    .size(rems(1.))
-                                    .path(view.icon)
-                                    .text_color(theme::muted()),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(rems(2. / 16.))
-                                    .child(
-                                        div()
-                                            .text_size(theme::text_body())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text())
-                                            .child(view.label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme::text_meta())
-                                            .text_color(theme::muted())
-                                            .child(crate::i18n::text(description)),
-                                    ),
-                            ),
-                    )
-                    .child(
+                        SettingsRow::new(
+                            crate::i18n::text("side_panel.enable_files"),
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "SETTINGS_ENABLE_FILES_TOGGLE".into())
+                                .child(Toggle::new("settings-enable-files", enabled).on_change(
+                                    move |on, _, cx| {
+                                        root.update(cx, |this, cx| {
+                                            this.set_files_pane_enabled(on, cx);
+                                        });
+                                    },
+                                )),
+                        )
+                        .subtitle(crate::i18n::text(subtitle)),
+                    ),
+            )
+    }
+
+    fn render_views_section(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
+        let view_row = |id: &'static str,
+                        title: &'static str,
+                        description: &'static str,
+                        on: bool,
+                        apply: fn(&mut AppSettings, bool) -> bool,
+                        cx: &mut Context<Self>| {
+            let root = cx.entity();
+            div()
+                .debug_selector(move || id.to_uppercase().replace('-', "_"))
+                .child(
+                    SettingsRow::new(
+                        crate::i18n::text(title),
                         div()
                             .flex_none()
                             .debug_selector(move || {
                                 format!("{}_TOGGLE", id.to_uppercase().replace('-', "_"))
                             })
-                            .child(Toggle::new(id, on).disabled(!shown).on_change(
-                                move |on, _, cx| {
-                                    root.update(cx, |this, cx| {
-                                        this.set_side_panel_setting(cx, field, on)
-                                    });
-                                },
-                            )),
+                            .child(Toggle::new(id, on).on_change(move |on, _, cx| {
+                                root.update(cx, |this, cx| this.set_side_panel_view(cx, apply, on));
+                            })),
                     )
-                    .into_any_element()
-            };
-        let view = |id| {
-            panel::VIEWS
-                .iter()
-                .find(|view| view.id == id)
-                .expect("every surface has a view")
+                    .subtitle(crate::i18n::text(description)),
+                )
+                .into_any_element()
         };
-        let files_row = surface_row(
+        let files_row = view_row(
             "settings-files-view",
-            view(panel::PanelViewId::Files),
+            "side_panel.file_tree",
             "side_panel.files_description",
             settings.files_view,
-            |settings| &mut settings.files_view,
+            AppSettings::set_files_view_enabled,
             cx,
         );
-        let changes_row = surface_row(
+        let changes_row = view_row(
             "settings-changes-view",
-            view(panel::PanelViewId::Changes),
+            "ui.changes",
             "side_panel.changes_description",
             settings.changes_view,
-            |settings| &mut settings.changes_view,
+            AppSettings::set_changes_view_enabled,
             cx,
         );
-        let surfaces_card = div()
+        let views_card = div()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -263,106 +229,155 @@ impl NativeRoot {
                     .border_color(theme::border())
                     .child(changes_row),
             );
-        let info_binding =
-            crate::keymap::effective_binding("toggle-session-info", &settings.keymap_overrides);
-        let info_note_bound = info_binding.is_some();
-        let info_note = info_binding
-            .map(|combo| {
-                crate::i18n::tf(
-                    "side_panel.info_popover_note",
-                    &[("shortcut", crate::keymap::format_combo(&combo))],
-                )
-            })
-            .unwrap_or_else(|| {
-                crate::i18n::text("side_panel.info_popover_note_unbound").to_owned()
-            });
 
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .debug_selector(|| "SETTINGS_SIDE_PANEL_PANE".into())
-            .child(PaneHeader::new(
-                crate::i18n::text("side_panel.panel"),
-                crate::i18n::text("side_panel.panel_description"),
+            .gap(rems(14. / 16.))
+            .child(section_heading(
+                "side_panel.surfaces",
+                "SETTINGS_SIDE_PANEL_SURFACES_HEADING",
             ))
-            .child(SettingsCard::new(vec![show_row.into_any_element()]))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(14. / 16.))
-                    .child(
-                        section_heading(
-                            "side_panel.surfaces",
-                            "SETTINGS_SIDE_PANEL_SURFACES_HEADING",
-                        )
-                        .when(!shown, |heading| heading.opacity(DIMMED)),
-                    )
-                    .child(surfaces_card)
-                    .child(
-                        page_note(crate::i18n::text("side_panel.sessions_note"))
-                            .when(!shown, |note| note.opacity(DIMMED)),
-                    )
-                    .child(page_note(info_note).when(cfg!(test), |note| {
-                        note.debug_selector(move || {
-                            if info_note_bound {
-                                "SETTINGS_SIDE_PANEL_INFO_NOTE bound".into()
-                            } else {
-                                "SETTINGS_SIDE_PANEL_INFO_NOTE unbound".into()
-                            }
-                        })
-                    })),
-            )
-            .into_any_element()
+            .child(views_card)
     }
 
     pub(super) fn render_files_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.settings(cx).clone();
-        let size = settings.files_font_size();
-        let step = |delta: i32, cx: &mut Context<Self>| -> StepHandler {
-            let root = cx.entity();
-            Rc::new(move |_, cx| {
-                root.update(cx, |this, cx| {
-                    // The size now, which another window may have changed
-                    // since this page drew.
-                    let size = this.settings(cx).files_font_size();
-                    let size = (size as i32 + delta)
-                        .clamp(TERMINAL_FONT_SIZE_MIN as i32, TERMINAL_FONT_SIZE_MAX as i32)
-                        as u16;
-                    this.set_files_font_size(size, cx);
+        let files_enabled = settings.files_pane_enabled();
+        let enable_card = self.render_enable_files_card(&settings, cx);
+        let footnote = page_note(crate::i18n::text("side_panel.open_in_note"))
+            .debug_selector(|| "SETTINGS_FILES_OPEN_IN_NOTE".into());
+
+        let enabled_sections = files_enabled.then(|| {
+            let views_section = self.render_views_section(&settings, cx);
+            let size = settings.files_font_size();
+            let step = |delta: i32, cx: &mut Context<Self>| -> StepHandler {
+                let root = cx.entity();
+                Rc::new(move |_, cx| {
+                    root.update(cx, |this, cx| {
+                        // The size now, which another window may have changed
+                        // since this page drew.
+                        let size = this.settings(cx).files_font_size();
+                        let size = (size as i32 + delta)
+                            .clamp(TERMINAL_FONT_SIZE_MIN as i32, TERMINAL_FONT_SIZE_MAX as i32)
+                            as u16;
+                        this.set_files_font_size(size, cx);
+                    })
                 })
-            })
-        };
-        let stepper = Stepper::new(
-            "settings-files-font-size",
-            64.,
-            div()
-                .flex()
-                .items_center()
-                .gap(rems(3. / 16.))
-                .font_family(theme::UI_MONOSPACE_FONT)
-                .child(
-                    div()
-                        .debug_selector(move || format!("SETTINGS_FILES_FONT_SIZE_VALUE {size}"))
-                        .text_size(theme::text_ui())
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(size.to_string()),
+            };
+            let stepper = Stepper::new(
+                "settings-files-font-size",
+                64.,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(3. / 16.))
+                    .font_family(theme::UI_MONOSPACE_FONT)
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("SETTINGS_FILES_FONT_SIZE_VALUE {size}")
+                            })
+                            .text_size(theme::text_ui())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(size.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::text_caption())
+                            .text_color(theme::faint())
+                            .child("px"),
+                    ),
+                step(-1, cx),
+                step(1, cx),
+            )
+            .decrement_disabled(size <= TERMINAL_FONT_SIZE_MIN)
+            .increment_disabled(size >= TERMINAL_FONT_SIZE_MAX);
+            let size_control = div()
+                .debug_selector(|| "SETTINGS_FILES_FONT_SIZE".into())
+                .child(stepper);
+            let diff_mode = settings.changes_diff_mode;
+            let unified_root = cx.entity();
+            let split_root = unified_root.clone();
+            let diff_layout_control = SegmentedControl::new([
+                SegmentOption::new(
+                    "settings-files-diff-layout-unified",
+                    crate::i18n::text("changes.unified"),
+                    diff_mode == DiffViewMode::Unified,
+                    move |_, cx| {
+                        unified_root.update(cx, |this, cx| {
+                            this.set_changes_diff_mode(DiffViewMode::Unified, cx);
+                        });
+                    },
                 )
-                .child(
+                .debug_selector("SETTINGS_FILES_DIFF_LAYOUT_UNIFIED"),
+                SegmentOption::new(
+                    "settings-files-diff-layout-split",
+                    crate::i18n::text("changes.split"),
+                    diff_mode == DiffViewMode::Split,
+                    move |_, cx| {
+                        split_root.update(cx, |this, cx| {
+                            this.set_changes_diff_mode(DiffViewMode::Split, cx);
+                        });
+                    },
+                )
+                .debug_selector("SETTINGS_FILES_DIFF_LAYOUT_SPLIT"),
+            ])
+            .debug_selector("SETTINGS_FILES_DIFF_LAYOUT");
+
+            let tree_section = div()
+                .flex()
+                .flex_col()
+                .gap(rems(14. / 16.))
+                .child(section_heading(
+                    "side_panel.tree",
+                    "SETTINGS_FILES_TREE_HEADING",
+                ))
+                .child(SettingsCard::new(vec![SettingsRow::new(
+                    crate::i18n::text("side_panel.file_icons"),
                     div()
-                        .text_size(theme::text_caption())
-                        .text_color(theme::faint())
-                        .child("px"),
-                ),
-            step(-1, cx),
-            step(1, cx),
-        )
-        .decrement_disabled(size <= TERMINAL_FONT_SIZE_MIN)
-        .increment_disabled(size >= TERMINAL_FONT_SIZE_MAX);
-        let size_control = div()
-            .debug_selector(|| "SETTINGS_FILES_FONT_SIZE".into())
-            .child(stepper);
+                        .debug_selector(|| "SETTINGS_FILE_ICONS".into())
+                        .child(self.settings_page.file_icons.clone()),
+                )
+                .subtitle(crate::i18n::text("side_panel.file_icons_description"))
+                .into_any_element()]));
+            let viewer_section = div()
+                .flex()
+                .flex_col()
+                .gap(rems(14. / 16.))
+                .child(section_heading(
+                    "side_panel.viewer",
+                    "SETTINGS_FILES_VIEWER_HEADING",
+                ))
+                .child(SettingsCard::new(vec![
+                    SettingsRow::new(
+                        crate::i18n::text("side_panel.font"),
+                        div()
+                            .debug_selector(|| "SETTINGS_FILES_FONT".into())
+                            .child(self.settings_page.files_font.clone()),
+                    )
+                    .subtitle(crate::i18n::text("side_panel.font_description"))
+                    .into_any_element(),
+                    SettingsRow::new(crate::i18n::text("side_panel.font_size"), size_control)
+                        .subtitle(crate::i18n::text("side_panel.font_size_description"))
+                        .into_any_element(),
+                    SettingsRow::new(
+                        crate::i18n::text("side_panel.markdown_open_as"),
+                        div()
+                            .debug_selector(|| "SETTINGS_MARKDOWN_OPEN_AS".into())
+                            .child(self.settings_page.markdown_open_as.clone()),
+                    )
+                    .subtitle(crate::i18n::text("side_panel.markdown_open_as_description"))
+                    .into_any_element(),
+                    SettingsRow::new(
+                        crate::i18n::text("side_panel.diff_layout"),
+                        diff_layout_control,
+                    )
+                    .subtitle(crate::i18n::text("side_panel.diff_layout_description"))
+                    .into_any_element(),
+                ]));
+            [views_section, tree_section, viewer_section]
+        });
 
         div()
             .flex()
@@ -373,69 +388,27 @@ impl NativeRoot {
                 crate::i18n::text("ui.files"),
                 crate::i18n::text("side_panel.files_page_description"),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(14. / 16.))
-                    .child(section_heading(
-                        "side_panel.tree",
-                        "SETTINGS_FILES_TREE_HEADING",
-                    ))
-                    .child(SettingsCard::new(vec![SettingsRow::new(
-                        crate::i18n::text("side_panel.file_icons"),
-                        div()
-                            .debug_selector(|| "SETTINGS_FILE_ICONS".into())
-                            .child(self.settings_page.file_icons.clone()),
-                    )
-                    .subtitle(crate::i18n::text("side_panel.file_icons_description"))
-                    .into_any_element()])),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(14. / 16.))
-                    .child(section_heading(
-                        "side_panel.viewer",
-                        "SETTINGS_FILES_VIEWER_HEADING",
-                    ))
-                    .child(SettingsCard::new(vec![
-                        SettingsRow::new(
-                            crate::i18n::text("side_panel.font"),
-                            div()
-                                .debug_selector(|| "SETTINGS_FILES_FONT".into())
-                                .child(self.settings_page.files_font.clone()),
-                        )
-                        .subtitle(crate::i18n::text("side_panel.font_description"))
-                        .into_any_element(),
-                        SettingsRow::new(crate::i18n::text("side_panel.font_size"), size_control)
-                            .subtitle(crate::i18n::text("side_panel.font_size_description"))
-                            .into_any_element(),
-                        SettingsRow::new(
-                            crate::i18n::text("side_panel.markdown_open_as"),
-                            div()
-                                .debug_selector(|| "SETTINGS_MARKDOWN_OPEN_AS".into())
-                                .child(self.settings_page.markdown_open_as.clone()),
-                        )
-                        .subtitle(crate::i18n::text("side_panel.markdown_open_as_description"))
-                        .into_any_element(),
-                    ]))
-                    .child(page_note(crate::i18n::tf(
-                        "side_panel.open_in_note",
-                        &[("shortcut", crate::platform_ui::PRIMARY_MODIFIER.to_string())],
-                    ))),
-            )
+            .child(enable_card)
+            .when_some(enabled_sections, |pane, sections| pane.children(sections))
+            .child(footnote)
             .into_any_element()
     }
 
-    fn set_side_panel_setting(
+    pub(crate) fn set_files_pane_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.update_app_settings(cx, true, |settings| {
+            settings.set_files_pane_enabled(enabled)
+        }) {
+            cx.notify();
+        }
+    }
+
+    fn set_side_panel_view(
         &mut self,
         cx: &mut Context<Self>,
-        field: fn(&mut AppSettings) -> &mut bool,
+        apply: fn(&mut AppSettings, bool) -> bool,
         on: bool,
     ) {
-        if self.update_app_settings(cx, true, |settings| update_if_changed(field(settings), on)) {
+        if self.update_app_settings(cx, true, |settings| apply(settings, on)) {
             cx.notify();
         }
     }
@@ -443,6 +416,14 @@ impl NativeRoot {
     fn set_files_font_size(&mut self, size: u16, cx: &mut Context<Self>) {
         if self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.files_font_size, Some(size))
+        }) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_changes_diff_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
+        if self.update_app_settings(cx, true, |settings| {
+            update_if_changed(&mut settings.changes_diff_mode, mode)
         }) {
             cx.notify();
         }
@@ -527,29 +508,37 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_page_offers_the_surfaces_and_dims_them_while_off() {
+    fn the_files_page_offers_workspace_tool_toggles_without_global_sidebar_switch() {
         let _theme = ThemeGuard::new();
         for locale in [Locale::English, Locale::SimplifiedChinese] {
             with_locale(locale, || {
                 for intent in [ThemeIntent::Dark, ThemeIntent::Light] {
-                    let mut page = Page::new(SettingsPane::SidePanel, intent);
+                    let mut page = Page::new(SettingsPane::Files, intent);
                     assert_eq!(
-                        page.nav_label(SettingsPane::SidePanel),
+                        page.nav_label(SettingsPane::Files),
                         if locale == Locale::English {
-                            "Panel"
+                            "Files"
                         } else {
-                            "面板"
+                            "文件"
                         }
                     );
                     for selector in [
-                        "SETTINGS_SIDE_PANEL_PANE",
+                        "SETTINGS_FILES_PANE",
+                        "SETTINGS_ENABLE_FILES_CARD",
+                        "SETTINGS_ENABLE_FILES",
+                        "SETTINGS_ENABLE_FILES_TOGGLE",
                         "SETTINGS_SIDE_PANEL_SURFACES_HEADING",
                         "SETTINGS_FILES_VIEW_TOGGLE",
                         "SETTINGS_CHANGES_VIEW_TOGGLE",
+                        "SETTINGS_FILES_TREE_HEADING",
+                        "SETTINGS_FILES_VIEWER_HEADING",
+                        "SETTINGS_FILES_OPEN_IN_NOTE",
                     ] {
                         assert!(page.has(selector), "{selector}");
                     }
                     for absent in [
+                        "SETTINGS_SHOW_SIDE_PANEL_TOGGLE",
+                        "SETTINGS_SIDE_PANEL_PANE",
                         "SETTINGS_INFO_VIEW_TOGGLE",
                         "SETTINGS_INFO_VIEW_KEY",
                         "SETTINGS_FILES_VIEW_KEY",
@@ -559,27 +548,88 @@ mod tests {
                     }
                     assert_fill_color(
                         &mut page.visual,
+                        "SETTINGS_ENABLE_FILES_CARD",
+                        Some(theme::panel()),
+                    );
+                    assert_fill_color(
+                        &mut page.visual,
                         "SETTINGS_SIDE_PANEL_SURFACES",
                         Some(theme::panel()),
                     );
 
+                    // 1. Turning off File tree leaves Changes-only active (still enabled).
                     page.click("SETTINGS_FILES_VIEW_TOGGLE");
                     assert!(!page.settings().files_view);
-                    page.click("SETTINGS_CHANGES_VIEW_TOGGLE");
-                    assert!(!page.settings().changes_view);
-                    page.click("SETTINGS_FILES_VIEW_TOGGLE");
-                    page.click("SETTINGS_CHANGES_VIEW_TOGGLE");
-                    assert!(page.settings().files_view && page.settings().changes_view);
+                    assert!(page.settings().changes_view);
+                    assert!(page.settings().files_pane_enabled());
+                    assert!(page.has("SETTINGS_SIDE_PANEL_SURFACES"));
 
-                    // Off: the switches keep their values and stop answering.
-                    page.click("SETTINGS_SHOW_SIDE_PANEL_TOGGLE");
-                    assert!(!page.settings().show_side_panel);
+                    // 2. Turning off the final view (Changes) reflects in Enable Files,
+                    //    hides Views/Tree/Viewer, keeps Enable Files + footnote visible,
+                    //    and remembers Changes-only for re-enable.
+                    page.click("SETTINGS_CHANGES_VIEW_TOGGLE");
+                    assert!(!page.settings().files_view && !page.settings().changes_view);
+                    assert!(!page.settings().files_pane_enabled());
+                    assert!(page.has("SETTINGS_ENABLE_FILES_TOGGLE"));
+                    assert!(page.has("SETTINGS_FILES_OPEN_IN_NOTE"));
+                    for hidden in [
+                        "SETTINGS_SIDE_PANEL_SURFACES_HEADING",
+                        "SETTINGS_SIDE_PANEL_SURFACES",
+                        "SETTINGS_FILES_VIEW_TOGGLE",
+                        "SETTINGS_CHANGES_VIEW_TOGGLE",
+                        "SETTINGS_FILES_TREE_HEADING",
+                        "SETTINGS_FILES_VIEWER_HEADING",
+                    ] {
+                        assert!(!page.has(hidden), "{hidden} should hide when Files is off");
+                    }
+
+                    // 3. Turning Enable Files back on restores Changes-only and reveals sections.
+                    page.click("SETTINGS_ENABLE_FILES_TOGGLE");
+                    assert!(!page.settings().files_view && page.settings().changes_view);
+                    assert!(page.settings().files_pane_enabled());
+                    assert!(page.has("SETTINGS_SIDE_PANEL_SURFACES"));
+                    assert!(page.has("SETTINGS_FILES_TREE_HEADING"));
+                    assert!(page.has("SETTINGS_FILES_VIEWER_HEADING"));
+
+                    // 4. Master off/on round trip on File-tree-only preserves custom settings.
                     page.click("SETTINGS_FILES_VIEW_TOGGLE");
                     page.click("SETTINGS_CHANGES_VIEW_TOGGLE");
-                    let settings = page.settings();
-                    assert!(settings.files_view && settings.changes_view);
-                    page.click("SETTINGS_SHOW_SIDE_PANEL_TOGGLE");
-                    assert!(page.settings().show_side_panel);
+                    assert!(page.settings().files_view && !page.settings().changes_view);
+                    page.click("SETTINGS_FILES_DIFF_LAYOUT_SPLIT");
+                    page.host
+                        .update(&mut page.visual, |root, _, cx| {
+                            root.set_files_font_size(16, cx);
+                        })
+                        .unwrap();
+                    page.visual.run_until_parked();
+                    page.click("SETTINGS_ENABLE_FILES_TOGGLE");
+                    assert!(!page.settings().files_pane_enabled());
+                    assert!(!page.has("SETTINGS_FILES_VIEWER_HEADING"));
+                    assert!(page.has("SETTINGS_FILES_OPEN_IN_NOTE"));
+                    page.click("SETTINGS_ENABLE_FILES_TOGGLE");
+                    let restored = page.settings();
+                    assert!(restored.files_view && !restored.changes_view);
+                    assert_eq!(restored.changes_diff_mode, DiffViewMode::Split);
+                    assert_eq!(restored.files_font_size, Some(16));
+                    assert_eq!(restored.files_disabled_views, None);
+
+                    // 5. Turn both on, then verify default-to-both-on when disabled with no saved choice.
+                    page.store.update(&mut page.visual, |store, cx| {
+                        store.update_settings(
+                            |s| {
+                                s.files_view = false;
+                                s.changes_view = false;
+                                s.files_disabled_views = None;
+                                true
+                            },
+                            false,
+                            cx,
+                        );
+                    });
+                    page.visual.run_until_parked();
+                    assert!(!page.has("SETTINGS_SIDE_PANEL_SURFACES"));
+                    page.click("SETTINGS_ENABLE_FILES_TOGGLE");
+                    assert!(page.settings().files_view && page.settings().changes_view);
                 }
             });
         }
@@ -607,9 +657,17 @@ mod tests {
                         "SETTINGS_FILES_VIEWER_HEADING",
                         "SETTINGS_FILES_FONT",
                         "SETTINGS_MARKDOWN_OPEN_AS",
+                        "SETTINGS_FILES_DIFF_LAYOUT",
+                        "SETTINGS_FILES_DIFF_LAYOUT_UNIFIED",
+                        "SETTINGS_FILES_DIFF_LAYOUT_SPLIT",
                     ] {
                         assert!(page.has(selector), "{selector}");
                     }
+                    assert_eq!(page.settings().changes_diff_mode, DiffViewMode::Unified);
+                    page.click("SETTINGS_FILES_DIFF_LAYOUT_SPLIT");
+                    assert_eq!(page.settings().changes_diff_mode, DiffViewMode::Split);
+                    page.click("SETTINGS_FILES_DIFF_LAYOUT_UNIFIED");
+                    assert_eq!(page.settings().changes_diff_mode, DiffViewMode::Unified);
                     let icons = page.visual.debug_bounds("SETTINGS_FILE_ICONS").unwrap();
                     assert!(
                         icons.size.width >= px(199.),
@@ -708,10 +766,15 @@ mod tests {
                 root.apply_settings_selection(selection, value, window, cx);
             }
             root.set_files_font_size(15, cx);
+            root.set_changes_diff_mode(DiffViewMode::Split, cx);
         })
         .unwrap();
         here_visual.run_until_parked();
         there_visual.run_until_parked();
+        assert_eq!(
+            store.read_with(&there_visual, |store, _| store.settings.changes_diff_mode),
+            DiffViewMode::Split
+        );
 
         let values = there
             .read_with(&there_visual, |root, cx| {
@@ -798,32 +861,43 @@ mod tests {
     }
 
     #[test]
-    fn side_panel_settings_hides_unbound_info_shortcut_and_matches_search() {
-        let _theme = ThemeGuard::new();
-        let terms = SettingsPane::SidePanel.search_terms();
-        assert!(
-            terms.contains(&crate::i18n::text("side_panel.show"))
-                && terms.contains(&crate::i18n::text("side_panel.surfaces"))
-                && terms.contains(&crate::i18n::text("ui.files"))
-                && terms.contains(&crate::i18n::text("ui.changes"))
-                && terms.contains(&crate::i18n::text("ui.sessions")),
-            "Panel settings search terms should match visible toggles: {terms:?}"
-        );
-
-        let mut page = Page::new(SettingsPane::SidePanel, ThemeIntent::Dark);
-        assert!(page.has("SETTINGS_SIDE_PANEL_INFO_NOTE bound"));
-        assert!(!page.has("SETTINGS_SIDE_PANEL_INFO_NOTE unbound"));
-
-        page.store.update(&mut page.visual, |store, cx| {
-            store
-                .settings
-                .keymap_overrides
-                .insert("toggle-session-info".into(), None);
-            cx.notify();
-        });
-        page.visual.refresh().unwrap();
-        page.visual.run_until_parked();
-        assert!(page.has("SETTINGS_SIDE_PANEL_INFO_NOTE unbound"));
-        assert!(!page.has("SETTINGS_SIDE_PANEL_INFO_NOTE bound"));
+    fn files_settings_search_terms_cover_panes_enable_views_tree_and_viewer() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            with_locale(locale, || {
+                let terms = SettingsPane::Files.search_terms();
+                for key in [
+                    "ui.panes",
+                    "side_panel.enable_files",
+                    "side_panel.surfaces",
+                    "side_panel.file_tree",
+                    "ui.files",
+                    "ui.changes",
+                    "side_panel.file_icons",
+                    "side_panel.font",
+                    "side_panel.font_size",
+                    "side_panel.markdown_open_as",
+                    "side_panel.diff_layout",
+                    "changes.unified",
+                    "changes.split",
+                ] {
+                    assert!(
+                        terms.contains(&crate::i18n::text(key)),
+                        "{locale:?} Files settings search terms missing {key}: {terms:?}"
+                    );
+                }
+                let font_desc = crate::i18n::text("side_panel.font_description");
+                if locale == Locale::English {
+                    assert!(
+                        font_desc.contains("diffs"),
+                        "Viewer font description must mention diffs: {font_desc}"
+                    );
+                } else {
+                    assert!(
+                        font_desc.contains("差异"),
+                        "Chinese Viewer font description must mention 差异: {font_desc}"
+                    );
+                }
+            });
+        }
     }
 }

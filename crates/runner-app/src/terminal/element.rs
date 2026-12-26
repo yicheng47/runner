@@ -150,6 +150,7 @@ struct LinkTooltip {
     modifier_held: bool,
     decision: crate::file_links::FileLinkDecision,
     local: bool,
+    peer_pane: bool,
     #[cfg(test)]
     content: SharedString,
     view: AnyView,
@@ -426,22 +427,31 @@ impl TerminalInteraction {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn link_tooltip(
         &mut self,
         target: LinkTarget,
         modifier_held: bool,
         decision: crate::file_links::FileLinkDecision,
         local: bool,
+        peer_pane: bool,
         mouse_position: Point<Pixels>,
         cx: &mut App,
     ) -> Option<LinkTooltip> {
-        let content =
-            crate::file_links::link_tooltip_content(&target, modifier_held, decision, local, cx)?;
+        let content = crate::file_links::link_tooltip_content(
+            &target,
+            modifier_held,
+            decision,
+            local,
+            peer_pane,
+            cx,
+        )?;
         if let Some(cached) = self.link_tooltip.as_ref().filter(|cached| {
             cached.target == target
                 && cached.modifier_held == modifier_held
                 && cached.decision == decision
                 && cached.local == local
+                && cached.peer_pane == peer_pane
         }) {
             return Some(cached.clone());
         }
@@ -450,6 +460,7 @@ impl TerminalInteraction {
             modifier_held,
             decision,
             local,
+            peer_pane,
             #[cfg(test)]
             content: content.clone(),
             view: tooltip_view(content, cx),
@@ -2193,7 +2204,7 @@ impl Element for TerminalElement {
                         crate::file_links::FileLinkContent::Unknown,
                         false,
                         open_in,
-                        crate::file_links::FileLinkPanelState::PanelOff,
+                        crate::file_links::FileLinkPanelState::FilesOff,
                     );
                     Some((link, decision))
                 }
@@ -2208,12 +2219,17 @@ impl Element for TerminalElement {
                 .file_links
                 .as_ref()
                 .is_some_and(|route| route.is_local(cx));
+            let peer_pane = self
+                .file_links
+                .as_ref()
+                .is_some_and(FileLinkRoute::is_peer_pane);
             let tooltip = self.interaction.update(cx, |interaction, cx| {
                 match interaction.link_tooltip(
                     target,
                     link_modifier_held,
                     decision,
                     local,
+                    peer_pane,
                     mouse_position,
                     cx,
                 ) {

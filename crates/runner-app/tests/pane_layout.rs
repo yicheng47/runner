@@ -40,6 +40,7 @@ fn leaf(id: &str, session_id: Option<&str>) -> PaneNode {
     PaneNode::Leaf(PaneLeaf {
         id: id.to_owned(),
         session_id: session_id.map(str::to_owned),
+        app: None,
     })
 }
 

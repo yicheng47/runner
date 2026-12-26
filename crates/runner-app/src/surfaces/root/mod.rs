@@ -140,15 +140,6 @@ pub(crate) enum RuntimeLocation {
 
 pub(crate) const RUNTIME_NAVIGATION_HISTORY_LIMIT: usize = 64;
 
-#[derive(Clone)]
-pub(crate) struct ChatPanelResizeDrag;
-
-impl Render for ChatPanelResizeDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(1.)).h(px(1.))
-    }
-}
-
 impl SidebarVisibilityTransition {
     pub(crate) fn new(visible: bool) -> Self {
         Self::at(if visible { 1. } else { 0. })
@@ -261,6 +252,7 @@ pub(crate) struct NativeRoot {
     pub(crate) archived_session_key_copy: Entity<CopyValueButton>,
     pub(crate) archived_title_menu: Option<(String, Entity<PopoverMenu>)>,
     pub(crate) panes: surfaces::panes::PaneState,
+    pub(crate) peer_files: surfaces::panes::PeerFilesManager,
     pub(crate) pending_remote_archive_previews: HashMap<String, u64>,
     pub(crate) remote_archive_preview_seq: u64,
     #[cfg(test)]
@@ -574,7 +566,7 @@ impl NativeRoot {
     pub(crate) fn replace_tab_rows(
         &mut self,
         rows: &[runner_core::protocol::node::NodeRow],
-        cx: &App,
+        cx: &mut App,
     ) {
         let previous_active = self.tabs.active().cloned();
         let had_active = previous_active.is_some();
@@ -586,6 +578,7 @@ impl NativeRoot {
         self.tabs.replace_rows(rows);
         self.side_panel
             .retain_tabs(|id| rows.iter().any(|row| row.id == id));
+        self.peer_files.prune_for_tabs(self.tabs.tabs(), cx);
         if landing {
             self.land_on_recent_tab(cx);
         }
@@ -619,8 +612,8 @@ impl NativeRoot {
     }
 
     pub(crate) fn apply_tab_rows(&mut self, cx: &mut Context<Self>) {
-        let store = self.app_store.clone();
-        self.replace_tab_rows(&store.read(cx).nodes, cx);
+        let nodes = self.app_store.read(cx).nodes.clone();
+        self.replace_tab_rows(&nodes, cx);
         self.sync_active_project_from_active_tab(cx);
         self.prune_sidebar_collapse_state(cx);
     }

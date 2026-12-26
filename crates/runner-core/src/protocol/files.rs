@@ -230,6 +230,14 @@ pub struct GitStatus {
     /// deleted and the folders. A lower bound if git's output itself ran past
     /// what `runnerd` reads, 256 MB.
     pub changed: usize,
+    /// Distinct paths reported by Git status for review badges: staged,
+    /// unstaged, untracked, deleted and conflicted paths, counted before
+    /// `StatusBudget` trims `entries`. Excludes ignored files, untracked nested
+    /// directories ending in `/`, and dirty-only submodules; counts changed
+    /// submodule commits. `None` on a cut-off stream, non-Git root, or older
+    /// daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_count: Option<usize>,
     /// Ignored paths as git reports them with `--ignored=matching`: a wholly
     /// ignored folder once, ending in `/`, and ignored files one by one.
     pub ignored: Vec<String>,
@@ -301,9 +309,18 @@ impl GitStatus {
             .iter()
             .filter(|entry| entry.is_changed_file())
             .count();
+        let review_count = Some(
+            entries
+                .iter()
+                .filter(|entry| !entry.path.ends_with('/'))
+                .map(|entry| entry.path.as_str())
+                .collect::<HashSet<_>>()
+                .len(),
+        );
         Self {
             entries,
             changed,
+            review_count,
             ignored,
             root_ignored: false,
             truncated: false,

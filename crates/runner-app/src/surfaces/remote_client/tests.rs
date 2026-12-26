@@ -1815,27 +1815,12 @@ fn remote_chat_info_shows_host_worktree_on_open_and_tracks_connection() {
     wait(&mut visual, "remote chat pane header", |v| {
         v.debug_bounds("PANE_HEADER:s").is_some()
     });
-    // Remote chat starts with its right side panel collapsed by default.
+    // Remote chat tabs never show the right side panel or its toggle (#1817).
     assert!(!window
         .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
         .unwrap());
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    let toggle = visual
-        .debug_bounds("CHAT_PANEL_TOGGLE")
-        .expect("remote chat side panel toggle");
-    visual.simulate_click(toggle.center(), gpui::Modifiers::default());
-    // Opening the right side panel shows the Orca activity bar (Files / Changes) with compact unavailable notice.
-    wait(&mut visual, "opened remote chat side panel", |v| {
-        window
-            .read_with(v, |root, cx| {
-                root.chat_panel_is_open(cx) && root.side_panel.visibility.started_at.is_none()
-            })
-            .unwrap()
-            && v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
-            && v.debug_bounds("PANEL_ACTIVITY Changes").is_some()
-    });
-    assert!(visual.debug_bounds("PANEL_TAB Info").is_none());
-    assert!(visual.debug_bounds("PANEL_ADD_SURFACE").is_none());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
 
     // Dispatch the real ToggleSessionInfo action (⌘I / Ctrl+Shift+I) on a remote chat while the
     // local background route is Roles: must open the remote chat's S2 Title Info popover (#1403).
@@ -1987,18 +1972,11 @@ fn remote_chat_info_shows_host_worktree_on_open_and_tracks_connection() {
             root.toggle_focused_pane_info_popover(window, cx);
         })
         .unwrap();
-    wait(&mut visual, "S2 Info popover closed before collapse", |v| {
+    wait(&mut visual, "S2 Info popover closed", |v| {
         v.debug_bounds("S2_CHAT_INFO_CARD").is_none()
     });
-
-    let collapse = visual.debug_bounds("PANEL_COLLAPSE").unwrap();
-    visual.simulate_click(collapse.center(), gpui::Modifiers::default());
-    wait(&mut visual, "collapsed remote chat panel", |v| {
-        window
-            .read_with(v, |root, cx| !root.chat_panel_is_open(cx))
-            .unwrap()
-            && v.debug_bounds("CHAT_PANEL_TOGGLE").is_some()
-    });
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
 }
 
 #[test]
@@ -2153,39 +2131,13 @@ fn remote_panel_defaults_closed_isolates_from_open_archive_and_snaps_across_remo
             .unwrap(),
         (crate::AppRoute::ArchivedChat, false, Some(true), 0., true)
     );
+    // Remote chat tabs never render CHAT_SIDE_PANEL or CHAT_PANEL_TOGGLE (#1817),
+    // and switching across remote tabs leaves the local archived chat's open panel isolated.
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
     let full_pane_width = visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width;
 
-    // 3. Toggling remote tab A open within the same tab must NOT snap visibility (target stays
-    // at 0 until render drives the animation), and settles docked at 300 px on Files without
-    // affecting the local archive.
-    assert_eq!(
-        window
-            .update(&mut visual, |root, _, cx| {
-                root.set_chat_panel_open(true, cx);
-                root.sync_chat_panel(cx);
-                (
-                    root.chat_panel_is_open(cx),
-                    root.side_panel.visibility.target,
-                    root.side_panel.open,
-                )
-            })
-            .unwrap(),
-        (true, 0., Some(true)),
-        "toggling open within the same remote tab must leave prior visibility target unsnapped"
-    );
-    wait(&mut visual, "remote tab A panel finishes opening", |v| {
-        window
-            .read_with(v, |root, _| root.side_panel.visibility.started_at.is_none())
-            .unwrap()
-            && v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
-            && v.debug_bounds("CHAT_SIDE_PANEL")
-                .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.)
-    });
-
-    // 4. Switch to unopened remote tab B: first frame must snap straight to closed at full
-    // pane width with zero animation and zero terminal resize.
+    // 4. Switch to remote tab B: full pane width, no side panel, no toggle.
     window
         .update(&mut visual, |root, _, cx| {
             root.select_remote_item(RemoteItem::Tab("remote-tab-b".into()), cx);
@@ -2196,26 +2148,15 @@ fn remote_panel_defaults_closed_isolates_from_open_archive_and_snaps_across_remo
         visual.debug_bounds("PANE_HEADER:sb").is_some(),
         "first frame must show remote tab B"
     );
-    assert_eq!(
-        window
-            .read_with(&visual, |root, cx| (
-                root.chat_panel_is_open(cx),
-                root.side_panel.visibility.target,
-                root.side_panel.visibility.started_at.is_none(),
-            ))
-            .unwrap(),
-        (false, 0., true),
-        "switching to unopened remote tab B must snap closed on frame 0"
-    );
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
     assert_eq!(
         visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width,
         full_pane_width,
         "remote tab B must keep full pane width on its first frame"
     );
 
-    // 5. Switch back to remote tab A: first frame must snap straight back to open at 300 px.
+    // 5. Switch back to remote tab A: still no side panel or toggle, and local archive untouched.
     window
         .update(&mut visual, |root, _, cx| {
             root.select_remote_item(RemoteItem::Tab("remote-tab-a".into()), cx);
@@ -2223,46 +2164,15 @@ fn remote_panel_defaults_closed_isolates_from_open_archive_and_snaps_across_remo
         .unwrap();
     visual.refresh().unwrap();
     assert!(visual.debug_bounds("PANE_HEADER:sa").is_some());
-    assert_eq!(
-        window
-            .read_with(&visual, |root, cx| (
-                root.chat_panel_is_open(cx),
-                root.side_panel.visibility.target,
-                root.side_panel.visibility.started_at.is_none(),
-            ))
-            .unwrap(),
-        (true, 1., true),
-        "switching back to open remote tab A must snap open on frame 0"
-    );
-    assert!(visual
-        .debug_bounds("CHAT_SIDE_PANEL")
-        .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.));
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
     assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
-
-    // Collapsing within the same remote tab must NOT snap visibility (target stays at 1 until
-    // render drives the collapse animation) and never overwrites the local archive.
     assert_eq!(
         window
-            .update(&mut visual, |root, _, cx| {
-                root.set_chat_panel_open(false, cx);
-                root.sync_chat_panel(cx);
-                (
-                    root.chat_panel_is_open(cx),
-                    root.side_panel.visibility.target,
-                    root.side_panel.open,
-                )
-            })
+            .read_with(&visual, |root, _| root.side_panel.open)
             .unwrap(),
-        (false, 1., Some(true)),
-        "collapsing within the same remote tab must leave prior visibility target unsnapped"
+        Some(true),
+        "remote tab switches must not overwrite local archived chat panel state"
     );
-    wait(&mut visual, "remote tab A collapses", |v| {
-        window
-            .read_with(v, |root, _| root.side_panel.visibility.started_at.is_none())
-            .unwrap()
-            && v.debug_bounds("CHAT_SIDE_PANEL").is_none()
-            && v.debug_bounds("CHAT_PANEL_TOGGLE").is_some()
-    });
 
     // 6. Return to This computer: the local archive still has its panel open on Changes
     // and snaps straight back to open without animating from remote tab A's collapsed state.
@@ -16784,6 +16694,7 @@ fn remote_delete_prompts_for_unhydrated_tab_and_unknown_older_host_emptiness() {
             session: Some("unhydrated-session".into()),
         },
         shells: Vec::new(),
+        has_local_files: false,
     });
     with_unhydrated.sidebar = Some(vec![
         runner_core::companion::SidebarNode {
@@ -20358,28 +20269,7 @@ fn remote_raw_osc2_titles_isolate_sibling_panes_skip_agent_spinners_and_coalesce
 
     // Open the right side panel and settle layout/bounds before attaching render counters so
     // `side-panel == 0` assertions are backed by a seeded counter.
-    window
-        .update(&mut visual, |root, _, cx| {
-            root.set_chat_panel_open(true, cx);
-            root.side_panel.visibility =
-                crate::surfaces::root::SidebarVisibilityTransition::new(true);
-            cx.notify();
-        })
-        .unwrap();
-    wait_until(
-        &mut visual,
-        "remote side panel opened and settled",
-        |visual| {
-            visual.executor().advance_clock(Duration::from_millis(30));
-            visual.run_until_parked();
-            window
-                .read_with(visual, |root, _| {
-                    root.side_panel.visibility.started_at.is_none()
-                })
-                .unwrap()
-                && visual.debug_bounds("CHAT_SIDE_PANEL").is_some()
-        },
-    );
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
     for _ in 0..4 {
         visual.run_until_parked();
         visual.executor().advance_clock(Duration::from_millis(30));
@@ -20401,10 +20291,6 @@ fn remote_raw_osc2_titles_isolate_sibling_panes_skip_agent_spinners_and_coalesce
         assert!(seeded.get(&shell_terminal_key).copied().unwrap_or(0) > 0);
         assert!(seeded.get(&agent_terminal_key).copied().unwrap_or(0) > 0);
         assert!(seeded.get("sidebar").copied().unwrap_or(0) > 0);
-        assert!(
-            seeded.get("side-panel").copied().unwrap_or(0) > 0,
-            "side-panel counter must be seeded: {seeded:?}"
-        );
     }
 
     // 1. Raw OSC 2 spinner ticks on a remote AGENT pane must never notify NativeRoot, sidebar,
@@ -24327,4 +24213,223 @@ fn paused_hidden_remote_shell_tab_surfaces_fresh_overview_titles() {
                 && visual.debug_bounds("SIDEBAR_ITEM_TITLE:less").is_some()
         },
     );
+}
+
+#[test]
+fn remote_mixed_tab_locks_drag_and_gated_fill_and_skips_layout_on_close_and_archive() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let mut data = overview();
+    let mut shell_sess = data.sessions["s"].clone();
+    shell_sess.runtime = Some("shell".into());
+    data.sessions.insert("remote-shell".into(), shell_sess);
+    let mut chat_sess = data.sessions["s"].clone();
+    chat_sess.runtime = Some("codex".into());
+    chat_sess.status.status = runner_core::companion::Status::Stopped;
+    data.sessions
+        .insert("remote-chat".into(), chat_sess.clone());
+    data.sessions.insert("remote-chat-2".into(), chat_sess);
+    data.tabs[0].id = "remote-mixed".into();
+    data.tabs[0].has_local_files = true;
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.25, 0.75],
+        "a": {"session": "remote-shell"},
+        "b": {
+            "split": "row",
+            "sizes": [0.34, 0.66],
+            "a": {"session": "remote-chat"},
+            "b": {
+                "split": "row",
+                "sizes": [0.5, 0.5],
+                "a": {"session": "remote-chat-2"},
+                "b": {"session": null}
+            }
+        }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-mixed-lock");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.update(|window, _| window.activate_window());
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // 1. Flagged mixed tab locks drag grip (no drag handler attached) and refuses move_pane with
+    //    host explanation and ZERO `layout` requests!
+    let (shell_pane, chat_pane, empty_pane) = window
+        .read_with(&visual, |root, _| {
+            let layout = root.front_page_layout().unwrap();
+            let s = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some("remote-shell"))
+                .unwrap()
+                .id
+                .clone();
+            let c = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some("remote-chat"))
+                .unwrap()
+                .id
+                .clone();
+            let e = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.is_none())
+                .unwrap()
+                .id
+                .clone();
+            (s, c, e)
+        })
+        .unwrap();
+    let locked_grip_selector: &'static str =
+        Box::leak(format!("PANE_DRAG_GRIP_LOCKED:{shell_pane}").into_boxed_str());
+    assert!(
+        visual.debug_bounds(locked_grip_selector).is_some(),
+        "remote mixed tab must lock the pane drag grip"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.move_pane(
+                &shell_pane,
+                &chat_pane,
+                runner_core::pane_layout::DropSide::Left,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("layout"), 0);
+
+    // 2. Filling an empty leaf on a flagged mixed tab with a GATED runtime refuses with
+    //    host explanation BEFORE reserving a pane or starting a runtime update!
+    let updates_before = fake.request_count("updateRuntime");
+    let launcher = window
+        .update(&mut visual, |root, window, cx| {
+            root.test_start_gated_codex_in_pane(
+                crate::surfaces::panes::PaneKey::new("remote-mixed", &empty_pane),
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        fake.request_count("updateRuntime"),
+        updates_before,
+        "locked mixed tab must reject gated fill BEFORE starting a runtime update"
+    );
+    assert_eq!(fake.request_count("layout"), 0);
+    launcher.read_with(&visual, |l, _| {
+        assert!(
+            !l.test_has_update_retry(),
+            "locked mixed tab must not reserve/stage an update retry"
+        );
+        assert_eq!(
+            l.test_error(),
+            Some(crate::i18n::text("ui.remote_mixed_tab_layout_locked"))
+        );
+    });
+
+    // 3. `WorkspaceAction::close_session` on `remote-shell` in flagged mixed tab sends `close`,
+    //    sends ZERO `layout` requests, and reconciles the surviving two-session host tree!
+    let mut after_close = data.clone();
+    after_close.sessions.remove("remote-shell");
+    after_close.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "remote-chat"},
+        "b": {"session": "remote-chat-2"}
+    }))
+    .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.close_terminal_pane(&shell_pane, "remote-shell", window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "remote close RPC sent", |_| {
+        fake.request_count("close") == 1
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        fake.request_count("layout"),
+        0,
+        "closing a shell on a has_local_files mixed tab must skip the follow-up layout write"
+    );
+    fake.set_overview(after_close.clone());
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            let layout = root.front_page_layout().unwrap();
+            assert_eq!(layout.session_ids(), vec!["remote-chat", "remote-chat-2"]);
+        })
+        .unwrap();
+
+    // 4. `WorkspaceAction::archive` on `remote-chat` while `remote-chat-2` STILL survives on the
+    //    flagged mixed tab sends `archive`, sends ZERO `layout` requests (proving `has_local_files`
+    //    suppresses the follow-up layout write that non-final archive otherwise emits), and
+    //    reconciles the surviving host tree!
+    let mut after_archive = after_close.clone();
+    after_archive.sessions.remove("remote-chat");
+    after_archive.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "session": "remote-chat-2"
+    }))
+    .unwrap();
+    window
+        .update(&mut visual, |root, window, cx| {
+            let chat_pane_now = root
+                .front_page_layout()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some("remote-chat"))
+                .unwrap()
+                .id
+                .clone();
+            root.archive_ended_chat_pane("remote-mixed", &chat_pane_now, "remote-chat", window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "remote archive RPC sent", |_| {
+        fake.request_count("archive") == 1
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        fake.request_count("layout"),
+        0,
+        "archiving a chat with another surviving session on a has_local_files mixed tab must skip the follow-up layout write"
+    );
+    fake.set_overview(after_archive);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            let layout = root.front_page_layout().unwrap();
+            assert_eq!(layout.id, "remote-mixed");
+            assert_eq!(
+                layout.session_ids(),
+                vec!["remote-chat-2"],
+                "host overview reconciliation must keep surviving remote-chat-2 cleanly"
+            );
+        })
+        .unwrap();
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }

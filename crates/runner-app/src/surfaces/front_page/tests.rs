@@ -360,6 +360,7 @@ fn reconciliation_preserves_surviving_ids_focus_and_drawer_and_uses_only_matchin
         pinned: false,
         panes: pane,
         shells: vec!["shell".into()],
+        has_local_files: false,
     };
     let pushed = model::reconcile_tab(&tab, Some(&layout), None);
     assert_eq!(pushed.root.leaves()[0].id, "p1");

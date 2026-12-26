@@ -2114,11 +2114,15 @@ fn remote_worktree_failed_launch_downgrade_and_stale_delayed_replies_never_fall_
                 .cwd
                 .update(cx, |f, cx| f.reset(r"C:\Users\dev\repo-a", cx));
             launcher.refresh_checkout_state(cx);
+            gate
+        });
+        visual.run_until_parked();
+        assert!(stale_checkout_gate.is_entered());
+        view.update(&mut visual, |launcher, cx| {
             launcher
                 .cwd
                 .update(cx, |f, cx| f.reset(r"C:\Users\dev\repo-b", cx));
             launcher.refresh_checkout_state(cx);
-            gate
         });
         visual.run_until_parked();
         stale_checkout_gate.release();
@@ -2440,6 +2444,7 @@ fn remote_staged_placement_retry_scopes_to_original_choice_for_shell_and_chat() 
             pinned: false,
             panes: runner_core::companion::Pane::Leaf { session: None },
             shells: Vec::new(),
+            has_local_files: false,
         }];
         fake.set_overview(empty_overview);
         visual.run_until_parked();

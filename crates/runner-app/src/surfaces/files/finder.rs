@@ -220,7 +220,8 @@ impl FilesView {
 
     pub(super) fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(finder) = self.finder.take() {
-            match finder.return_focus {
+            let returned_focus = finder.return_focus;
+            match &returned_focus {
                 Some(focus) => focus.focus(window, cx),
                 None if !self.shown => {
                     self.viewer
@@ -230,6 +231,11 @@ impl FilesView {
             }
             self.notify_finder_host(cx);
             self.notify_owner(cx);
+            if let (Some(focus), Some(cb)) =
+                (returned_focus, self.peer_finder_return_callback.clone())
+            {
+                cb(focus, window, cx);
+            }
             cx.notify();
         }
     }

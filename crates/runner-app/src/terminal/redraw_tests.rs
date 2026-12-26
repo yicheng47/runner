@@ -100,7 +100,7 @@ fn terminal_output_reuses_split_siblings_and_title_changes_update_sidebar() {
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(50));
     cx.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
     assert!(visual.debug_bounds("APP_SIDEBAR").is_some());
     assert_eq!(
         host.read_with(&cx, |root, _| root.route.clone()).unwrap(),
@@ -115,7 +115,6 @@ fn terminal_output_reuses_split_siblings_and_title_changes_update_sidebar() {
     let initial = counts.0.borrow().clone();
     for key in [
         "sidebar",
-        "side-panel",
         "pane:p1",
         &format!("pane:{idle_pane}"),
         "terminal:busy-shell",
@@ -424,7 +423,7 @@ fn working_sidebar_spinner_does_not_invalidate_sidebar_or_terminals() {
     // Seed the counters with one real frame so a missing surface cannot pass as zero renders.
     host.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
     settle(&mut cx, &store, &counts);
-    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
     assert!(visual.debug_bounds("APP_SIDEBAR").is_some());
     assert!(
         visual.debug_bounds("STATUS_ROLLUP:Working").is_some(),
@@ -437,7 +436,6 @@ fn working_sidebar_spinner_does_not_invalidate_sidebar_or_terminals() {
     for key in [
         "sidebar",
         row_key.as_str(),
-        "side-panel",
         "pane:p1",
         idle_pane_key.as_str(),
         "terminal:busy-shell",
@@ -569,7 +567,7 @@ fn rapid_raw_shell_osc2_title_updates_do_not_rerender_sibling_panes_or_side_pane
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(50));
     cx.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
     assert!(visual.debug_bounds("APP_SIDEBAR").is_some());
 
     let counts = RenderCounts::default();
@@ -582,7 +580,6 @@ fn rapid_raw_shell_osc2_title_updates_do_not_rerender_sibling_panes_or_side_pane
     for key in [
         "sidebar",
         row_key.as_str(),
-        "side-panel",
         "pane:p1",
         idle_pane_key.as_str(),
         "terminal:busy-shell",
@@ -1138,8 +1135,8 @@ impl UiWorkFixture {
             "sidebar must be visible on the 1440x900 fixture"
         );
         assert!(
-            visual.debug_bounds("CHAT_SIDE_PANEL").is_some(),
-            "side panel must be open on the 1440x900 fixture"
+            visual.debug_bounds("CHAT_SIDE_PANEL").is_none(),
+            "live chat tabs no longer render CHAT_SIDE_PANEL (#1817)"
         );
         assert!(
             visual.debug_bounds("STATUS_ROLLUP:Working").is_none(),
@@ -1250,7 +1247,6 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         other_row.as_str(),
         split_row_layout.as_str(),
         other_row_layout.as_str(),
-        "side-panel",
         "pane:p1",
         idle_pane.as_str(),
         "layout:pane:p1",
@@ -1292,7 +1288,6 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         other_row.as_str(),
         split_row_layout.as_str(),
         other_row_layout.as_str(),
-        "side-panel",
         "pane:p1",
         idle_pane.as_str(),
         "layout:pane:p1",
@@ -1731,8 +1726,6 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
     f.counts.assert_budget("tab_switch_away", &split_row, 1, 9);
     f.counts
         .assert_budget("tab_switch_away", &split_row_layout, 1, 9);
-    f.counts
-        .assert_budget("tab_switch_away", "side-panel", 1, 9);
     f.counts.assert_budget("tab_switch_away", "pane:p1", 1, 10);
     f.counts
         .assert_budget("tab_switch_away", "layout:pane:p1", 1, 10);
@@ -1867,7 +1860,6 @@ fn deterministic_ui_work_counts_cover_wakes_status_tab_switches_and_fixed_layout
         split_row_layout.as_str(),
         other_row.as_str(),
         other_row_layout.as_str(),
-        "side-panel",
         split_key.as_str(),
         split_layout_key.as_str(),
         "pane:p1",
@@ -2385,7 +2377,6 @@ fn open_chat_info_and_split_badge_follow_displayed_checkout() {
         .unwrap();
     settle(&mut f.cx, &f.store, &f.counts);
     assert!(f.visual.debug_bounds("S2_CHAT_INFO_CARD").is_some());
-    assert!(f.visual.debug_bounds("CHAT_PANEL_META previous").is_some());
     f.counts.clear();
     f.set_checkout(&other, "unrelated");
     settle(&mut f.cx, &f.store, &f.counts);
@@ -2396,30 +2387,8 @@ fn open_chat_info_and_split_badge_follow_displayed_checkout() {
     f.counts.clear();
     f.set_checkout(&path, "displayed");
     settle(&mut f.cx, &f.store, &f.counts);
-    assert!(f.visual.debug_bounds("CHAT_PANEL_META displayed").is_some());
-    assert!(f
-        .host
-        .read_with(&f.cx, |root, _| root
-            .side_panel
-            .rendered_following
-            .as_deref()
-            .is_some_and(|label| label.contains("displayed")))
-        .unwrap());
-    f.counts
-        .assert_budget("displayed_checkout", "side-panel", 1, 1);
+    assert!(f.visual.debug_bounds("S2_CHAT_INFO_CARD").is_some());
     f.counts.assert_no_attachment_scans("displayed_checkout");
-    f.counts.clear();
-    // The files view receives its new context during the panel render.
-    // Deliver the next frame so that work stays with the branch change.
-    f.host
-        .update(&mut f.cx, |root, _, cx| {
-            root.composition.update(cx, |_, cx| cx.notify());
-        })
-        .unwrap();
-    settle(&mut f.cx, &f.store, &f.counts);
-    f.counts
-        .assert_budget("following_settle", "side-panel", 0, 1);
-    f.counts.assert_zero("following_settle", "pane:p3");
     f.counts.clear();
     f.set_checkout(&other, "another");
     settle(&mut f.cx, &f.store, &f.counts);

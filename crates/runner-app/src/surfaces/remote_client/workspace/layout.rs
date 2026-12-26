@@ -290,6 +290,18 @@ impl RemoteClient {
         self.workspace.as_ref()?.layouts.get(id)
     }
 
+    pub(crate) fn tab_has_local_files(&self, id: &str, cx: &App) -> bool {
+        let Some(remote) = self.workspace.as_ref() else {
+            return false;
+        };
+        let state = self.app_store.read(cx).remote_clients.read(cx);
+        state
+            .overviews
+            .get(&remote.computer.id)
+            .and_then(|overview| overview.tabs.iter().find(|tab| tab.id == id))
+            .is_some_and(|tab| tab.has_local_files)
+    }
+
     pub(crate) fn pane_closing(&self, pane: &PaneKey) -> bool {
         self.workspace
             .as_ref()

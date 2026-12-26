@@ -278,6 +278,7 @@ fn mission_ctx(id: &str) -> PanelContext {
         project: Some("runner".into()),
         remote: false,
         following: None,
+        peer_root: None,
     }
 }
 
@@ -289,6 +290,7 @@ fn chat_ctx(id: &str, project: Option<&str>, remote: bool) -> PanelContext {
         project: project.map(str::to_owned),
         remote,
         following: None,
+        peer_root: None,
     }
 }
 

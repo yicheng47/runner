@@ -2069,6 +2069,7 @@ mod tests {
                         }),
                     },
                     shells: vec!["01S_SHELL_TAB".into(), "01S_SHELL_BOTH".into()],
+                    has_local_files: false,
                 },
                 Tab {
                     id: "tab-recents".into(),
@@ -2079,6 +2080,7 @@ mod tests {
                         session: Some("01S_CHAT_STOPPED".into()),
                     },
                     shells: vec![],
+                    has_local_files: false,
                 },
                 Tab {
                     id: "tab-unknown".into(),
@@ -2087,6 +2089,7 @@ mod tests {
                     pinned: false,
                     panes: Pane::Unknown(json!({"kind": "grid", "cells": ["01S_CHAT_ORPHAN"]})),
                     shells: vec![],
+                    has_local_files: false,
                 },
                 Tab {
                     id: "tab-dup-1".into(),
@@ -2097,6 +2100,7 @@ mod tests {
                         session: Some("01S_CHAT_DUPTAB".into()),
                     },
                     shells: vec![],
+                    has_local_files: false,
                 },
                 Tab {
                     id: "tab-dup-2".into(),
@@ -2107,6 +2111,7 @@ mod tests {
                         session: Some("01S_CHAT_DUPTAB".into()),
                     },
                     shells: vec![],
+                    has_local_files: false,
                 },
             ],
             missions: vec![

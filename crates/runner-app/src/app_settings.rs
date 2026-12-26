@@ -1344,6 +1344,15 @@ impl RemoteSidebarSettings {
     }
 }
 
+/// Nonempty `(files_view, changes_view)` selection remembered while Files is
+/// disabled so re-enabling restores the user's prior view choice across restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedFilesViews {
+    pub files_view: bool,
+    pub changes_view: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1403,12 +1412,13 @@ pub struct AppSettings {
     pub file_viewer_width: f32,
     /// The right rail's width on the outer edge of a panel widened by an open file or diff.
     pub file_tree_width: f32,
-    /// Settings → Side panel → Panel: off hides every tab's panel and its
-    /// toggle, keeping the view switches below.
-    pub show_side_panel: bool,
-    /// Whether the activity bar offers Files and Changes.
+    /// Whether the activity bar and peer Files panes offer Files and Changes.
     pub files_view: bool,
     pub changes_view: bool,
+    /// Nonempty view selection remembered while both `files_view` and
+    /// `changes_view` are off, restored when Enable Files is turned back on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_disabled_views: Option<SavedFilesViews>,
     pub changes_tree_view: bool,
     pub changes_diff_mode: DiffViewMode,
     #[serde(alias = "changes_bases")]
@@ -1489,9 +1499,9 @@ impl Default for AppSettings {
             mission_rail_width: MISSION_RAIL_DEFAULT,
             file_viewer_width: FILE_VIEWER_DEFAULT,
             file_tree_width: FILE_TREE_DEFAULT,
-            show_side_panel: true,
             files_view: true,
             changes_view: true,
+            files_disabled_views: None,
             changes_tree_view: false,
             changes_diff_mode: DiffViewMode::Unified,
             changes_bases: BTreeMap::new(),
@@ -1538,6 +1548,67 @@ impl AppSettings {
         {
             keymap::TerminalCtrlKeys::RunnerFirst
         }
+    }
+
+    pub fn files_pane_enabled(&self) -> bool {
+        self.files_view || self.changes_view
+    }
+
+    pub fn set_files_pane_enabled(&mut self, enabled: bool) -> bool {
+        if enabled {
+            if self.files_pane_enabled() {
+                return false;
+            }
+            let restored = self
+                .files_disabled_views
+                .take()
+                .filter(|saved| saved.files_view || saved.changes_view)
+                .unwrap_or(SavedFilesViews {
+                    files_view: true,
+                    changes_view: true,
+                });
+            self.files_view = restored.files_view;
+            self.changes_view = restored.changes_view;
+            true
+        } else {
+            if !self.files_pane_enabled() {
+                return false;
+            }
+            self.files_disabled_views = Some(SavedFilesViews {
+                files_view: self.files_view,
+                changes_view: self.changes_view,
+            });
+            self.files_view = false;
+            self.changes_view = false;
+            true
+        }
+    }
+
+    pub fn set_files_view_enabled(&mut self, files_view: bool) -> bool {
+        self.set_individual_files_view(files_view, self.changes_view)
+    }
+
+    pub fn set_changes_view_enabled(&mut self, changes_view: bool) -> bool {
+        self.set_individual_files_view(self.files_view, changes_view)
+    }
+
+    fn set_individual_files_view(&mut self, next_files: bool, next_changes: bool) -> bool {
+        if self.files_view == next_files && self.changes_view == next_changes {
+            return false;
+        }
+        let was_enabled = self.files_pane_enabled();
+        let prev = SavedFilesViews {
+            files_view: self.files_view,
+            changes_view: self.changes_view,
+        };
+        self.files_view = next_files;
+        self.changes_view = next_changes;
+        if next_files || next_changes {
+            self.files_disabled_views = None;
+        } else if was_enabled {
+            self.files_disabled_views = Some(prev);
+        }
+        true
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -1594,6 +1665,14 @@ impl AppSettings {
         self.mission_rail_width = normalize_mission_rail_width(self.mission_rail_width);
         self.file_viewer_width = normalize_file_viewer_width(self.file_viewer_width);
         self.file_tree_width = normalize_file_tree_width(self.file_tree_width);
+        if self.files_view
+            || self.changes_view
+            || self
+                .files_disabled_views
+                .is_some_and(|saved| !saved.files_view && !saved.changes_view)
+        {
+            self.files_disabled_views = None;
+        }
         self.terminal_fallback_font_families = normalize_terminal_fallback_font_families(
             std::mem::take(&mut self.terminal_fallback_font_families),
         );
@@ -2110,6 +2189,7 @@ pub fn normalize_chat_panel_width(value: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 pub fn clamp_chat_panel_width(value: f32) -> f32 {
     value.clamp(CHAT_PANEL_MIN, CHAT_PANEL_MAX)
 }

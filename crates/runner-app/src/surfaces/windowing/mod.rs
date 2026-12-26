@@ -548,6 +548,8 @@ impl NativeRoot {
         self.all_hosts_follows.clear();
         self.remote_client.disconnect();
         self.side_panel.files.release(cx);
+        self.peer_files
+            .release_all(window.window_handle().window_id(), cx);
         self.mission_workspace
             .update(cx, |workspace, workspace_cx| {
                 workspace.release_window(workspace_cx)

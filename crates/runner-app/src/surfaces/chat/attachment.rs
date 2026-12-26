@@ -180,20 +180,7 @@ impl NativeRoot {
             self.front_page_sidebar_width(cx) * self.settings(cx).app_zoom
         };
         let settings = self.settings(cx);
-        let available_px = (f32::from(bounds.width) - sidebar_width).max(0.) / settings.app_zoom;
-        let split_columns =
-            side_panel::split_columns_for_layout(Some(layout), self.panes.is_maximized(layout));
-        let (_, panel_available) = self.active_chat_panel_surface(cx);
-        let chat_panel_width = if panel_available
-            && self.chat_panel_is_open(cx)
-            && !side_panel::is_narrow(available_px, settings.chat_panel_width, split_columns)
-        {
-            settings.chat_panel_width * settings.app_zoom
-        } else {
-            0.
-        };
-        let pane_width =
-            (f32::from(bounds.width) - sidebar_width - chat_panel_width).max(200.) * width_fraction;
+        let pane_width = (f32::from(bounds.width) - sidebar_width).max(200.) * width_fraction;
         let island_area_height = f32::from(bounds.height)
             - (platform_ui::ISLAND_AREA_TOP + runner_app::ui::work_card::ISLAND_MARGIN)
                 * settings.app_zoom;
@@ -228,20 +215,7 @@ impl NativeRoot {
         } else {
             self.front_page_sidebar_width(cx) * self.settings(cx).app_zoom
         };
-        let settings = self.settings(cx);
-        let available_px = (f32::from(bounds.width) - sidebar_width).max(0.) / settings.app_zoom;
-        let split_columns =
-            side_panel::split_columns_for_layout(Some(layout), self.panes.is_maximized(layout));
-        let (_, panel_available) = self.active_chat_panel_surface(cx);
-        let chat_panel_width = if panel_available
-            && self.chat_panel_is_open(cx)
-            && !side_panel::is_narrow(available_px, settings.chat_panel_width, split_columns)
-        {
-            settings.chat_panel_width * settings.app_zoom
-        } else {
-            0.
-        };
-        let width = (f32::from(bounds.width) - sidebar_width - chat_panel_width).max(200.);
+        let width = (f32::from(bounds.width) - sidebar_width).max(200.);
         let border = 2. * f32::from(runner_app::ui::work_card::island_hairline(window));
         let height = ((layout.drawer_height()
             - (crate::surfaces::panes::TERMINAL_DRAWER_HEADER_HEIGHT
@@ -515,6 +489,21 @@ impl NativeRoot {
             return;
         }
 
+        if let Some(layout) = self.tabs.active()
+            && let Some(leaf) = layout.focused_leaf()
+            && let Some(files) = leaf.files_app()
+        {
+            if !self.peer_files.focus_pane_contents(
+                &layout.id,
+                &leaf.id,
+                files.navigator,
+                window,
+                cx,
+            ) {
+                self.chat_focus.focus(window, cx);
+            }
+            return;
+        }
         let Some(session_id) = self.active_focused_session_id() else {
             self.chat_focus.focus(window, cx);
             return;
@@ -580,23 +569,30 @@ impl NativeRoot {
             return;
         }
 
-        let role_id = self.tabs.active().and_then(|layout| {
-            layout
-                .root
-                .leaves()
-                .into_iter()
-                .find(|leaf| leaf.id == pane_id)
-                .and_then(|leaf| leaf.session_id.as_deref())
-                .map(|session_id| {
+        let (tab_id, focused_session, role_id) = self
+            .tabs
+            .active()
+            .map(|layout| {
+                let session_id = layout
+                    .leaf(pane_id)
+                    .and_then(|leaf| leaf.session_id.clone());
+                let role_id = session_id.as_deref().map(|session_id| {
                     self.session_entry(session_id, cx)
                         .and_then(|entry| entry.role_id.clone())
-                })
-        });
+                });
+                (Some(layout.id.clone()), session_id, role_id)
+            })
+            .unwrap_or((None, None, None));
         if self
             .tabs
             .active_mut()
             .is_some_and(|layout| layout.focus_pane(pane_id))
         {
+            if let (Some(tab_id), Some(session_id)) =
+                (tab_id.as_deref(), focused_session.as_deref())
+            {
+                self.peer_files.record_active_session(tab_id, session_id);
+            }
             if let Some(role_id) = role_id {
                 self.last_focused_role_id = role_id;
             }
@@ -642,24 +638,35 @@ impl NativeRoot {
             .root
             .leaves()
             .into_iter()
-            .map(|leaf| (leaf.id.clone(), leaf.session_id.clone()))
+            .map(|leaf| {
+                (
+                    leaf.id.clone(),
+                    leaf.session_id.clone(),
+                    leaf.files_app().map(|state| state.navigator),
+                )
+            })
             .collect::<Vec<_>>();
+        let tab_id = layout.id.clone();
         if leaves.len() < 2 {
             return;
         }
         let current = leaves
             .iter()
-            .position(|(pane_id, _)| pane_id == &layout.focused_pane_id)
+            .position(|(pane_id, _, _)| pane_id == &layout.focused_pane_id)
             .unwrap_or(0);
         let Some(next) = adjacent_pane_index(current, leaves.len(), direction) else {
             return;
         };
-        let (pane_id, session_id) = &leaves[next];
+        let (pane_id, session_id, files_nav) = &leaves[next];
         self.side_panel.maximized = false;
         if let Some(session_id) = session_id {
             self.focus_terminal(pane_id, session_id, window, cx);
+        } else if let Some(nav) = files_nav {
+            self.focus_pane(pane_id, cx);
+            self.focus_peer_files_pane(&tab_id, pane_id, *nav, window, cx);
         } else {
             self.focus_pane(pane_id, cx);
+            self.focus_visible_launcher(window, cx);
         }
     }
 
@@ -682,6 +689,9 @@ impl NativeRoot {
         }
 
         self.focus_pane(pane_id, cx);
+        if let Some(tab_id) = self.tabs.active_tab_id().map(str::to_owned) {
+            self.peer_files.record_active_session(&tab_id, session_id);
+        }
         self.last_focused_role_id = self
             .session_entry(session_id, cx)
             .and_then(|entry| entry.role_id.clone());

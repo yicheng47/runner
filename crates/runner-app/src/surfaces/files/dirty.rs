@@ -303,6 +303,7 @@ impl DirtyTracker {
         let files_subject = match subject {
             PanelSubject::Session(id) => FilesSubject::Session(id),
             PanelSubject::Mission(id) => FilesSubject::Mission(id),
+            PanelSubject::PeerPane { .. } => return,
         };
         let work = cx.background_spawn(async move {
             #[cfg(test)]
@@ -459,6 +460,7 @@ impl DirtyTracker {
         let files_subject = match subject {
             PanelSubject::Session(id) => FilesSubject::Session(id),
             PanelSubject::Mission(id) => FilesSubject::Mission(id),
+            PanelSubject::PeerPane { .. } => return,
         };
         let work = cx.background_spawn(async move {
             let outcome = client.files_root(&files_subject).ok()?;
@@ -788,6 +790,7 @@ mod tests {
             project: Some("p".into()),
             remote: false,
             following: None,
+            peer_root: None,
         };
         let tracker = cx.new(DirtyTracker::new);
 

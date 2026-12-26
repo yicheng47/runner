@@ -102,7 +102,7 @@ impl MissionWorkspace {
     ) -> Self {
         let settings = &app_store.read(cx).settings;
         let sidebar_collapsed = settings.sidebar_collapsed;
-        let rail_visibility = SidebarVisibilityTransition::new(settings.show_side_panel);
+        let rail_visibility = SidebarVisibilityTransition::new(true);
         let root_focus = cx.focus_handle();
         let drawer_focus = cx.focus_handle();
         let drawer_focus_subscriptions = vec![
@@ -1129,15 +1129,6 @@ impl MissionWorkspace {
         self.store_revisions = revisions;
         if revisions.settings != previous.settings || revisions.locale != previous.locale {
             self.presentation.refresh_settings(&self.app_store, cx);
-            let settings = self.settings(cx).clone();
-            if !settings.show_side_panel {
-                self.rail_maximized = false;
-            }
-            for panel in self.rails_by_mission.values_mut() {
-                if !settings.show_side_panel {
-                    panel.maximized = false;
-                }
-            }
             let count = self.feed_list.item_count();
             self.feed_empty_panel_min_height.set(px(0.));
             self.splice_feed_items(0..count, count);

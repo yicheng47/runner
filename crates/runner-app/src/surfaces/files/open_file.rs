@@ -104,6 +104,8 @@ pub(crate) struct OpenChangesRequest {
     pub(crate) has_head: bool,
 }
 
+pub(crate) type PeerViewerHook = Rc<dyn Fn(&mut App)>;
+
 /// Ephemeral per-frame chrome passed by `FilesPanel` when composing the
 /// unified viewer beside the right rail.
 #[derive(Default)]
@@ -115,6 +117,11 @@ pub(crate) struct ViewerChrome {
     pub(crate) collapse_when_rail_hidden: Option<AnyElement>,
     pub(crate) macos_titlebar_inset: Option<(f32, Option<AnyElement>)>,
     pub(crate) wrap_titlebar: Option<TitlebarWrapper>,
+    pub(crate) peer_leading: Option<AnyElement>,
+    pub(crate) peer_trailing: Option<AnyElement>,
+    pub(crate) hide_rail_toggle: bool,
+    pub(crate) peer_toggle_navigator: Option<PeerViewerHook>,
+    pub(crate) on_document_opened: Option<PeerViewerHook>,
     pub(crate) on_escape_to_rail: Option<PanelCallback>,
     pub(crate) on_diff_focus_in: Option<PanelCallback>,
     pub(crate) on_tab_activated: Option<TabActivatedCallback>,
@@ -701,10 +708,11 @@ struct Find {
     _observe: Subscription,
 }
 
-fn subject_protocol(context: &PanelContext) -> FilesSubject {
+fn subject_protocol(context: &PanelContext) -> Option<FilesSubject> {
     match &context.subject {
-        PanelSubject::Session(id) => FilesSubject::Session(id.clone()),
-        PanelSubject::Mission(id) => FilesSubject::Mission(id.clone()),
+        PanelSubject::Session(id) => Some(FilesSubject::Session(id.clone())),
+        PanelSubject::Mission(id) => Some(FilesSubject::Mission(id.clone())),
+        PanelSubject::PeerPane { .. } => None,
     }
 }
 
@@ -769,6 +777,8 @@ pub(crate) struct UnifiedViewer {
     pub(crate) tree_hidden: bool,
     pub(crate) narrow_rail_override: bool,
     pub(crate) widened: Option<Widened>,
+    /// Actual measured unzoomed available document width when rendered inside a peer Files pane (#1817).
+    pub(crate) peer_doc_width: Option<f32>,
     pub(crate) maximized: bool,
     pub(crate) on_request_maximize: Option<PanelMaximizeCallback>,
     pub(super) diff_mode_pref: DiffViewMode,
@@ -894,6 +904,7 @@ impl UnifiedViewer {
             tree_hidden: false,
             narrow_rail_override: false,
             widened: None,
+            peer_doc_width: None,
             maximized: false,
             on_request_maximize: None,
             diff_mode_pref: super::settings(cx)
@@ -976,13 +987,33 @@ impl UnifiedViewer {
         if self.context == context {
             return;
         }
-        let moved =
-            self.context.remote != context.remote || self.context.project != context.project;
+        let peer_root_changed = match (self.context.peer_root.as_ref(), context.peer_root.as_ref())
+        {
+            (Some(a), Some(b)) => !runner_core::app_paths::same_checkout_path(&a.root, &b.root),
+            (None, None) => false,
+            _ => true,
+        };
+        let moved = self.context.remote != context.remote
+            || self.context.project != context.project
+            || peer_root_changed;
         self.context = context;
         if moved {
             self.resolve(cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn set_peer_doc_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        let changed = match (self.peer_doc_width, width) {
+            (Some(a), Some(b)) => (a - b).abs() > 0.5,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.peer_doc_width = width;
+            self.sync_effective_diff_mode(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_owner(&mut self, owner: Option<EntityId>) {
@@ -1076,6 +1107,18 @@ impl UnifiedViewer {
             Some(root) if root.git.is_some() => self.status.as_ref().map(|s| s.status.changed > 0),
             Some(_) => Some(false),
             None => None,
+        }
+    }
+
+    pub(crate) fn fresh_review_count(&self) -> Option<usize> {
+        if !self.shown || self.status_stale {
+            return None;
+        }
+        match &self.root {
+            Some(root) if root.git.is_some() => {
+                self.status.as_ref().and_then(|s| s.status.review_count)
+            }
+            _ => None,
         }
     }
 
