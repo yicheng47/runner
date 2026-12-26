@@ -69,12 +69,14 @@ jobs:
       matrix:
         include:
           - arch: arm64
+            runner: macos-26
             target: aarch64-apple-darwin
             appcast: appcast.xml
           - arch: x64
+            runner: macos-26-intel
             target: x86_64-apple-darwin
             appcast: appcast-x64.xml
-    runs-on: macos-26
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer

@@ -19,6 +19,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/nightly.yml').read_text())
+RELEASE_WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
 JOBS = WORKFLOW['jobs']
 PREVIEW_PATH = ROOT / '.github/workflows/preview-nightly.yml'
 ON_MERGE = yaml.safe_load((ROOT / '.github/workflows/nightly-on-merge.yml').read_text())
@@ -513,12 +514,18 @@ gh() {
                     continue
                 self.assertIn('${{ needs.prepare.outputs.short_sha }}', upload['with']['path'])
 
-    def test_each_macos_architecture_builds_with_its_own_feed(self):
+    def test_each_macos_architecture_uses_its_native_runner_and_feed(self):
+        for workflow in (WORKFLOW, RELEASE_WORKFLOW):
+            with self.subTest(workflow=workflow['name']):
+                job = workflow['jobs']['build-macos']
+                self.assertEqual(job['runs-on'], '${{ matrix.runner }}')
+                self.assertEqual(job['strategy']['matrix']['include'], [
+                    {'arch': 'arm64', 'runner': 'macos-26', 'target': 'aarch64-apple-darwin', 'appcast': 'appcast.xml'},
+                    {'arch': 'x64', 'runner': 'macos-26-intel', 'target': 'x86_64-apple-darwin', 'appcast': 'appcast-x64.xml'},
+                ])
+
+    def test_macos_build_and_upload_use_the_selected_architecture(self):
         job = JOBS['build-macos']
-        self.assertEqual(job['strategy']['matrix']['include'], [
-            {'arch': 'arm64', 'target': 'aarch64-apple-darwin', 'appcast': 'appcast.xml'},
-            {'arch': 'x64', 'target': 'x86_64-apple-darwin', 'appcast': 'appcast-x64.xml'},
-        ])
         build = next(step for step in job['steps'] if 'RUNNER_BUILD_STAMP' in step.get('env', {}))
         self.assertIn('--arch ${{ matrix.arch }}', build['run'])
         upload = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/upload-artifact@'))
@@ -533,9 +540,8 @@ gh() {
         self.assertIn('-Lframework=$SPARKLE_FRAMEWORK_DIR', bundle_mac)
         self.assertNotIn('SPARKLE_WORK_DIR', bundle_mac)
 
-        release_workflow = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
         nightly_key_step = next(step for step in JOBS['build-macos']['steps'] if step.get('id') == 'cache-key')
-        release_key_step = next(step for step in release_workflow['jobs']['build-macos']['steps'] if step.get('id') == 'cache-key')
+        release_key_step = next(step for step in RELEASE_WORKFLOW['jobs']['build-macos']['steps'] if step.get('id') == 'cache-key')
         self.assertEqual(nightly_key_step['run'], release_key_step['run'])
         self.assertIn('script/bundle-mac', nightly_key_step['run'])
         self.assertIn('SPARKLE_FRAMEWORK_DIR=', nightly_key_step['run'])
