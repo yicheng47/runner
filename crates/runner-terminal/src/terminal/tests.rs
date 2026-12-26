@@ -1640,6 +1640,14 @@ fn windows_drive_paths_and_file_uris_resolve_in_terminal() {
 }
 
 fn snapshot_mirror(seq: u64, chunks: &[&[u8]]) -> Arc<TerminalMirror> {
+    snapshot_mirror_with_waker(seq, chunks, Arc::new(|| {}))
+}
+
+fn snapshot_mirror_with_waker(
+    seq: u64,
+    chunks: &[&[u8]],
+    waker: Arc<dyn Fn() + Send + Sync>,
+) -> Arc<TerminalMirror> {
     use runner_core::protocol::terminal::{
         TerminalAttachment, TerminalSnapshot, TerminalSubscription,
     };
@@ -1699,7 +1707,7 @@ fn snapshot_mirror(seq: u64, chunks: &[&[u8]]) -> Arc<TerminalMirror> {
     let host = Arc::new(SnapshotHost {
         snapshot: Mutex::new(Some(snapshot)),
     });
-    TerminalMirror::attach(DaemonClient::new(host), "snapshot".into(), Arc::new(|| {})).unwrap()
+    TerminalMirror::attach(DaemonClient::new(host), "snapshot".into(), waker).unwrap()
 }
 
 #[test]
@@ -11606,4 +11614,137 @@ fn per_pane_selections_stay_isolated_from_primary_typing_and_preserve_across_han
     assert!(mirror.clear_selection_for(pane_b));
     assert_eq!(mirror.selection_text_for(pane_b), None);
     assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("second"));
+}
+
+#[test]
+fn sync_pane_selection_owner_suppresses_noop_wakes_and_wakes_on_selection_handoff() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker_count = Arc::clone(&wakes);
+    let mirror = snapshot_mirror_with_waker(
+        1,
+        &[b"hello world\r\nsecond line"],
+        Arc::new(move || {
+            waker_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let _view = mirror.view();
+    wakes.store(0, Ordering::SeqCst);
+
+    let pane_a = 101;
+    let pane_b = 202;
+    let pane_c = 303;
+
+    // Negative 1: Initial selection-free registration updates owner & published
+    // snapshot synchronously without waking viewers.
+    mirror.sync_pane_selection_owner(pane_a, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_a));
+    assert_eq!(
+        mirror.viewport_snapshot().primary_selection_owner(),
+        Some(pane_a)
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // Negative 2: Selection-free passive sync and idempotent primary sync are no-ops.
+    mirror.sync_pane_selection_owner(pane_b, false);
+    mirror.sync_pane_selection_owner(pane_a, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_a));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // Negative 3: Selection-free handoff A -> B (even while unrelated passive C
+    // holds a selection) updates owner & published snapshot with zero wakes and
+    // leaves C's selection intact.
+    mirror.start_selection_for(
+        pane_c,
+        SelectionKind::Simple,
+        GridPoint::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    assert!(mirror.update_selection_for(pane_c, GridPoint::new(Line(1), Column(5)), Side::Right));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some("second"));
+    wakes.store(0, Ordering::SeqCst);
+
+    mirror.sync_pane_selection_owner(pane_b, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_b));
+    assert_eq!(
+        mirror.viewport_snapshot().primary_selection_owner(),
+        Some(pane_b)
+    );
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some("second"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // Negative 4: Selection-free demotion clears owner synchronously with zero wakes.
+    mirror.sync_pane_selection_owner(pane_b, false);
+    assert_eq!(mirror.primary_selection_owner(), None);
+    assert_eq!(mirror.viewport_snapshot().primary_selection_owner(), None);
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some("second"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // Positive 1: Promoting pane A with no selection, selecting "hello", then
+    // handing off to pane B saves A's selection and wakes viewers.
+    mirror.sync_pane_selection_owner(pane_a, true);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    assert!(mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(4)), Side::Right));
+    wakes.store(0, Ordering::SeqCst);
+
+    // Negative 5: Idempotent syncs while A has an active selection still emit zero wakes.
+    mirror.sync_pane_selection_owner(pane_a, true);
+    mirror.sync_pane_selection_owner(pane_b, false);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // Promoting B while A has an active primary selection must wake viewers.
+    mirror.sync_pane_selection_owner(pane_b, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_b));
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("hello"));
+    assert_eq!(mirror.selection_text_for(pane_b), None);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Positive 2: Promoting A back when A has a saved passive selection (and B has
+    // none) restores A's selection to primary and wakes viewers.
+    wakes.store(0, Ordering::SeqCst);
+    mirror.sync_pane_selection_owner(pane_a, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_a));
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("hello"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Positive 3: Demoting A while A holds an active primary selection saves it
+    // to passive storage and wakes viewers.
+    wakes.store(0, Ordering::SeqCst);
+    mirror.sync_pane_selection_owner(pane_a, false);
+    assert_eq!(mirror.primary_selection_owner(), None);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("hello"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Positive 4: Under a DEC 2026 synchronized-update hold with deferred
+    // primary selection ops, handoff still preserves held-state clearing and wakes.
+    assert!(mirror.clear_selection_for(pane_a));
+    mirror.sync_pane_selection_owner(pane_a, true);
+    let t0 = Instant::now() + Duration::from_secs(10);
+    mirror.test_feed_at(2, b"\x1b[?2026hheld update", t0);
+    assert!(mirror.is_sync_open());
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    assert!(!mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(4)), Side::Right,));
+    wakes.store(0, Ordering::SeqCst);
+
+    mirror.sync_pane_selection_owner(pane_b, true);
+    assert_eq!(mirror.primary_selection_owner(), Some(pane_b));
+    assert!(mirror.is_sync_open());
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Release hold: deferred drag ops cleared during handoff must not materialize on B.
+    mirror.test_feed_at(3, b"\x1b[?2026l", t0 + Duration::from_millis(40));
+    assert!(!mirror.is_sync_open());
+    assert_eq!(mirror.selection_type_for(pane_b), None);
+    assert_eq!(mirror.selection_text_for(pane_b), None);
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some("second"));
 }

@@ -539,7 +539,7 @@ impl NativeRoot {
             self.panes.clear_transition();
         }
         self.sync_active_project_from_active_tab(cx);
-        match self.ensure_active_tab_attached(window, cx) {
+        match self.ensure_owned_active_tab_attached(window, cx) {
             Ok(()) => {
                 self.reclaim_active_tab_if_free(cx);
                 self.chat_restore_fallback = None;
@@ -552,7 +552,10 @@ impl NativeRoot {
                     self.focus_active_terminal(window, cx);
                 }
             }
-            Err(error) => self.show_chat_error(error.to_string(), cx),
+            Err(error) => {
+                self.report_current_subjects(cx);
+                self.show_chat_error(error.to_string(), cx);
+            }
         }
         cx.notify();
     }

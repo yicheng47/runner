@@ -797,7 +797,7 @@ enum MirrorCommand {
     SyncPaneSelectionOwner {
         pane_id: u64,
         interactive: bool,
-        reply: Sender<()>,
+        reply: Sender<bool>,
     },
     CellIsWhitespace {
         point: GridPoint,
@@ -4605,19 +4605,32 @@ impl MirrorActor {
                 interactive,
                 reply,
             } => {
+                let mut wake = false;
                 if interactive {
                     if self.primary_selection_owner != Some(pane_id) {
                         let had_previous_owner = self.primary_selection_owner.is_some();
+                        let had_primary_state = self.selection.is_some()
+                            || self.term.selection().is_some()
+                            || !self.deferred_selection_ops.is_empty()
+                            || self
+                                .hold_state
+                                .as_ref()
+                                .is_some_and(|hold| hold.frozen_viewport.selection().is_some());
+                        let had_old_passive = self
+                            .primary_selection_owner
+                            .is_some_and(|old| self.pane_selections.contains_key(&old));
                         if let Some(old_owner) = self.primary_selection_owner {
                             self.save_primary_selection_to_pane(old_owner);
                         }
                         if let Some(promoted) = self.pane_selections.remove(&pane_id) {
+                            wake = true;
                             self.restore_pane_selection_to_primary(promoted);
                         } else if had_previous_owner {
                             let _ = self.term.clear_selection();
                             self.selection = None;
                             self.deferred_selection_ops.clear();
                         }
+                        wake |= had_primary_state || had_old_passive;
                         self.primary_selection_owner = Some(pane_id);
                         self.shared
                             .primary_selection_owner
@@ -4626,6 +4639,14 @@ impl MirrorActor {
                         self.publish_live_viewport(false);
                     }
                 } else if self.primary_selection_owner == Some(pane_id) {
+                    wake = self.selection.is_some()
+                        || self.term.selection().is_some()
+                        || !self.deferred_selection_ops.is_empty()
+                        || self
+                            .hold_state
+                            .as_ref()
+                            .is_some_and(|hold| hold.frozen_viewport.selection().is_some())
+                        || self.pane_selections.contains_key(&pane_id);
                     self.save_primary_selection_to_pane(pane_id);
                     self.primary_selection_owner = None;
                     self.shared
@@ -4634,7 +4655,7 @@ impl MirrorActor {
                     self.sync_pane_selection_kinds();
                     self.publish_live_viewport(false);
                 }
-                let _ = reply.send(());
+                let _ = reply.send(wake);
             }
             MirrorCommand::CellIsWhitespace { point, reply } => {
                 if let Some(hold) = self.hold_state.as_ref() {
@@ -6233,7 +6254,7 @@ impl TerminalMirror {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        if self
+        let wake = self
             .cmd_tx
             .send(MirrorCommand::SyncPaneSelectionOwner {
                 pane_id,
@@ -6241,10 +6262,10 @@ impl TerminalMirror {
                 reply: tx,
             })
             .is_ok()
-        {
-            let _ = rx.recv();
+            && rx.recv().unwrap_or(false);
+        if wake {
+            (self.shared.waker)();
         }
-        (self.shared.waker)();
     }
 
     pub fn demote_primary_selection(&self, pane_id: u64) {

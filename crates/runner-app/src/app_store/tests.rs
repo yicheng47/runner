@@ -3305,3 +3305,337 @@ fn wake_task_notifies_on_new_mirror_with_empty_labels_and_respawn_1626() {
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn activate_tab_coalesces_window_reporting_for_active_inactive_and_error_paths() {
+    use gpui::TestAppContext;
+    use runner_core::protocol::window::Subject;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+
+    let (tab_a, tab_b, tab_broken) = {
+        let conn = core.db.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command)
+             VALUES ('chat-a', 'stopped', 'codex', 'codex'),
+                    ('chat-b', 'stopped', 'codex', 'codex');",
+        )
+        .unwrap();
+        let tab_a = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Tab A",
+            0,
+            &crate::pane_layout::PaneLayout::single(Some("chat-a"), &[])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap()
+        .id;
+        let tab_b = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Tab B",
+            1,
+            &crate::pane_layout::PaneLayout::single(Some("chat-b"), &[])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap()
+        .id;
+        let tab_broken = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Broken Tab",
+            2,
+            &crate::pane_layout::PaneLayout::single(Some("missing-session"), &[])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap()
+        .id;
+        (tab_a, tab_b, tab_broken)
+    };
+
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::All, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        crate::notifications::install(cx);
+    });
+
+    core.windows.register("win-switch");
+    let win = cx.add_window(|window, cx| {
+        let mut root = crate::surfaces::root::NativeRoot::new(
+            "win-switch".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        assert!(root.tabs.activate(&tab_a));
+        root.route = crate::AppRoute::Chat;
+        root
+    });
+    cx.run_until_parked();
+
+    // 1. Inactive window tab switch enqueues a single WindowCoordinator batch (no second queued batch).
+    let (gate_inactive, release_inactive) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut cx, |store, _| {
+        store
+            .window_coordinator
+            .batch_gates
+            .push_back(gate_inactive);
+    });
+    win.update(&mut cx, |root, window, cx| {
+        assert!(!window.is_window_active());
+        root.activate_tab(&tab_b, window, cx);
+    })
+    .unwrap();
+    store.read_with(&cx, |store, _| {
+        assert!(
+            store.window_coordinator.in_flight,
+            "inactive activate_tab must start a WindowCoordinator batch"
+        );
+        assert!(
+            !store.window_coordinator.has_pending_work(),
+            "inactive activate_tab must coalesce subject and blur reporting into one batch"
+        );
+    });
+    release_inactive.release();
+    cx.run_until_parked();
+    let snap_inactive = core
+        .windows
+        .snapshot()
+        .into_iter()
+        .find(|entry| entry.label == "win-switch")
+        .unwrap();
+    assert_eq!(
+        snap_inactive.subjects,
+        vec![Subject::DirectChat("chat-b".into())]
+    );
+    assert!(!snap_inactive.focused);
+
+    // 2. Active window tab switch also enqueues a single WindowCoordinator batch and preserves
+    // viewed/focus bookkeeping.
+    win.update(&mut cx, |_, window, _| {
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (gate_active, release_active) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut cx, |store, _| {
+        store.window_coordinator.batch_gates.push_back(gate_active);
+    });
+    win.update(&mut cx, |root, window, cx| {
+        assert!(window.is_window_active());
+        root.activate_tab(&tab_a, window, cx);
+    })
+    .unwrap();
+    store.read_with(&cx, |store, _| {
+        assert!(
+            store.window_coordinator.in_flight,
+            "active activate_tab must start a WindowCoordinator batch"
+        );
+        assert!(
+            !store.window_coordinator.has_pending_work(),
+            "active activate_tab must coalesce subject, focus, and tab-viewed reporting into one batch"
+        );
+        assert_eq!(
+            store.settings.chat_view_history_for(None).first().map(String::as_str),
+            Some("chat-a"),
+            "active activate_tab must still record chat view history"
+        );
+    });
+    release_active.release();
+    cx.run_until_parked();
+    let snap_active = core
+        .windows
+        .snapshot()
+        .into_iter()
+        .find(|entry| entry.label == "win-switch")
+        .unwrap();
+    assert_eq!(
+        snap_active.subjects,
+        vec![Subject::DirectChat("chat-a".into())]
+    );
+    assert!(snap_active.focused);
+    store.read_with(&cx, |store, _| {
+        let node_a = store.nodes.iter().find(|n| n.id == tab_a).unwrap();
+        assert!(
+            node_a.last_viewed_at.is_some(),
+            "active activate_tab must persist node_mark_viewed"
+        );
+    });
+
+    // 3. Attachment error still reports subjects and surfaces the error toast.
+    let (gate_err, release_err) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut cx, |store, _| {
+        store.window_coordinator.batch_gates.push_back(gate_err);
+    });
+    win.update(&mut cx, |root, window, cx| {
+        root.activate_tab(&tab_broken, window, cx);
+        assert!(
+            root.toasts.active().is_some(),
+            "attachment failure must still display an error toast"
+        );
+    })
+    .unwrap();
+    store.read_with(&cx, |store, _| {
+        assert!(
+            store.window_coordinator.in_flight,
+            "attachment error must still report current subjects"
+        );
+        assert!(!store.window_coordinator.has_pending_work());
+    });
+    release_err.release();
+    cx.run_until_parked();
+    let snap_err = core
+        .windows
+        .snapshot()
+        .into_iter()
+        .find(|entry| entry.label == "win-switch")
+        .unwrap();
+    assert_eq!(
+        snap_err.subjects,
+        vec![Subject::DirectChat("missing-session".into())]
+    );
+}
+
+#[test]
+fn discarded_stale_windows_refresh_skips_activity_wake_and_advances_queue() {
+    use gpui::TestAppContext;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    cx.run_until_parked();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_sub = Arc::clone(&wakes);
+    let _observer = cx.update(|cx| {
+        cx.observe(&store, move |_, _| {
+            wakes_sub.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+
+    // 1. Positive: when WindowCoordinator is idle and epoch matches, StoreRefreshKind::Windows
+    // applies the snapshot, bumps revisions.activity, and wakes observers.
+    let activity_before = store.read_with(&cx, |s, _| s.revisions.activity);
+    wakes.store(0, Ordering::SeqCst);
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::Windows, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.revisions.activity),
+        activity_before + 1
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // 2a. Negative (coordinator in-flight): a StoreRefreshKind::Windows response discarded while
+    // WindowCoordinator is active must not bump revisions.activity or fire a wake, and must clear
+    // refresh_in_flight.
+    let (gate, release) = crate::test_support::StagedReplyGate::pair();
+    store.update(&mut cx, |store, cx| {
+        store.window_coordinator.batch_gates.push_back(gate);
+        store.enqueue_window_focus_event("win-gated", false, cx);
+        assert!(store.window_coordinator.in_flight);
+    });
+    let activity_gated = store.read_with(&cx, |s, _| s.revisions.activity);
+    wakes.store(0, Ordering::SeqCst);
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::Windows, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(
+            store.window_coordinator.in_flight,
+            "gated coordinator batch should still be held"
+        );
+        assert!(
+            !store.refresh_in_flight && store.pending_refresh.is_none(),
+            "discarded Windows refresh must still clear refresh_in_flight"
+        );
+        assert_eq!(
+            store.revisions.activity, activity_gated,
+            "discarded Windows refresh must not bump revisions.activity"
+        );
+    });
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "discarded Windows refresh must emit zero wakes"
+    );
+
+    // 2b. Negative (coordinator in-flight with queued follow-up refresh): a discarded Windows
+    // refresh must still advance pending_refresh so queued refreshes complete without a Windows wake.
+    let missions_gated = store.read_with(&cx, |s, _| s.revisions.missions);
+    wakes.store(0, Ordering::SeqCst);
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::Windows, cx);
+        store.refresh(StoreRefreshKind::Missions, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(
+            store.window_coordinator.in_flight,
+            "gated coordinator batch should still be held"
+        );
+        assert!(
+            !store.refresh_in_flight && store.pending_refresh.is_none(),
+            "discarded Windows refresh must still clear refresh_in_flight and advance pending queue"
+        );
+        assert_eq!(
+            store.revisions.activity, activity_gated,
+            "discarded Windows refresh must not bump revisions.activity"
+        );
+        assert_eq!(
+            store.revisions.missions,
+            missions_gated + 1,
+            "queued Missions refresh behind discarded Windows refresh must still complete"
+        );
+    });
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "only the queued Missions refresh should notify observers, not the discarded Windows refresh"
+    );
+
+    release.release();
+    cx.run_until_parked();
+    store.read_with(&cx, |store, _| {
+        assert!(!store.window_coordinator.in_flight);
+        assert!(store.revisions.activity > activity_gated);
+    });
+
+    // 3. Negative (epoch moved while Windows fetch is in flight): set_window_entries advances
+    // window_entries_epoch before the Windows fetch finishes, so the stale Windows fetch discards
+    // without an extra activity bump or wake.
+    let activity_before_epoch = store.read_with(&cx, |s, _| s.revisions.activity);
+    wakes.store(0, Ordering::SeqCst);
+    store.update(&mut cx, |store, cx| {
+        store.refresh(StoreRefreshKind::Windows, cx);
+        store.set_window_entries(Vec::new(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.revisions.activity),
+        activity_before_epoch + 1,
+        "only set_window_entries should bump revisions.activity, not the stale Windows refresh"
+    );
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "stale Windows refresh after epoch advance must not emit a second wake"
+    );
+}

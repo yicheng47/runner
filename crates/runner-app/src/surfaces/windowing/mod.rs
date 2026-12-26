@@ -122,6 +122,12 @@ impl NativeRoot {
         if self.closing {
             return;
         }
+        let subjects = member_ids
+            .iter()
+            .cloned()
+            .map(Subject::DirectChat)
+            .collect();
+        self.remote_client.record_reported_subjects(subjects);
         let label = self.window_label.clone();
         self.app_store.update(cx, |store, store_cx| {
             store.enqueue_window_tab_viewed(
