@@ -328,8 +328,8 @@ impl ChangesView {
     }
 
     /// Explicitly selects the Uncommitted row, overriding any prior commit selection
-    /// or initial-target fallback to `All changes` (used by dirty chip and launcher
-    /// `changes`/`diff` search).
+    /// or initial-target fallback to `All changes` (used by launcher `changes`/`diff`
+    /// search).
     pub(crate) fn select_uncommitted_target(&mut self, cx: &mut Context<Self>) {
         self.pending_restore = None;
         match &mut self.body {

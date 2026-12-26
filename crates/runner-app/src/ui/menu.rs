@@ -651,6 +651,14 @@ impl PopoverMenu {
     }
 
     #[cfg(test)]
+    pub fn badge_for_label(&self, label: &str) -> Option<&str> {
+        self.items
+            .iter()
+            .find(|item| item.label.as_ref() == label)
+            .and_then(|item| item.badge.as_deref())
+    }
+
+    #[cfg(test)]
     pub fn activate_label(
         &mut self,
         label: &str,

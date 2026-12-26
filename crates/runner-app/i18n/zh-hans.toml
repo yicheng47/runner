@@ -2748,8 +2748,6 @@
 "markdown.image_remote_host_local" = "工作区图片位于远程电脑上"
 "ui.toggle_files_pane" = "切换文件窗格"
 "ui.remote_mixed_tab_layout_locked" = "此标签页包含主机上的本地文件面板，需在主机端调整布局。"
-"format.dirty_chip_changed" = "{count} 处更改"
-"format.open_changes_uncommitted" = "打开更改 · {count} 项未提交"
 "format.open_in_files_pane" = "在文件面板中打开 · {name}"
 "format.open_in_files_pane_at_line" = "在文件面板中打开 · {name}:{line}"
 "ui.files_pane_destination" = "文件面板"

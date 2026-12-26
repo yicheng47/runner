@@ -229,6 +229,8 @@ fn window_navigation_stays_fixed_when_sidebar_animates() {
             .unwrap();
         store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
     });
+    #[cfg(target_os = "macos")]
+    let mut chat_header_centers: Vec<(f32, Pixels)> = Vec::new();
     for path in [
         "/chats/direct-agent",
         "/missions/test-mission",
@@ -264,17 +266,7 @@ fn window_navigation_stays_fixed_when_sidebar_animates() {
                 "WINDOW_NEXT_PAGE",
             ];
             let original = selectors.map(|selector| visual.debug_bounds(selector).unwrap());
-            let controls_center = if cfg!(any(windows, target_os = "linux")) {
-                16.
-            } else {
-                30.
-            } * zoom;
             for bounds in original {
-                assert_eq!(
-                    bounds.center().y,
-                    px(controls_center),
-                    "{path} at {zoom}: {bounds:?}"
-                );
                 assert_eq!(
                     bounds.size,
                     size(px(28. * zoom), px(28. * zoom)),
@@ -282,6 +274,13 @@ fn window_navigation_stays_fixed_when_sidebar_animates() {
                 );
             }
             if cfg!(any(windows, target_os = "linux")) {
+                for bounds in original {
+                    assert_eq!(
+                        bounds.center().y,
+                        px(16. * zoom),
+                        "{path} at {zoom}: {bounds:?}"
+                    );
+                }
                 let caption = visual.debug_bounds("WINDOW_CAPTION_BAR").unwrap();
                 let buttons = visual.debug_bounds("WINDOW_CAPTION_CONTROLS").unwrap();
                 assert_eq!(caption.size.height, px(32. * zoom));
@@ -323,6 +322,43 @@ fn window_navigation_stays_fixed_when_sidebar_animates() {
                     "{path} at {zoom}: {header:?} vs expected center {expected_center:?} (nav {:?})",
                     original[0]
                 );
+                #[cfg(target_os = "macos")]
+                if path.starts_with("/chats/") {
+                    chat_header_centers.push((zoom, header.center().y));
+                    for bounds in original {
+                        assert_eq!(
+                            bounds.center().y,
+                            header.center().y,
+                            "{path} at {zoom}: nav {bounds:?} must match pane header {header:?}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        header.size.height,
+                        px(runner_app::ui::WORKSPACE_HEADER_HEIGHT * zoom),
+                        "{path} at {zoom}: preserve 44 pt mission header"
+                    );
+                    for bounds in original {
+                        assert!(
+                            bounds.top() >= header.top() && bounds.bottom() <= header.bottom(),
+                            "{path} at {zoom}: nav {bounds:?} must fit inside mission header {header:?}"
+                        );
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let pane_center = chat_header_centers
+                    .iter()
+                    .find_map(|(z, center)| (*z == zoom).then_some(*center))
+                    .expect("chat route checked first");
+                for bounds in original {
+                    assert_eq!(
+                        bounds.center().y,
+                        pane_center,
+                        "{path} at {zoom}: nav {bounds:?} must stay at pane header center {pane_center:?}"
+                    );
+                }
             }
             visual.simulate_click(original[0].center(), Modifiers::default());
             visual.run_until_parked();
@@ -387,6 +423,407 @@ fn window_navigation_stays_fixed_when_sidebar_animates() {
         host.update(&mut visual, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_window_controls_align_with_pane_headers_across_splits_zoom_and_scales() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{size, Modifiers, TestAppContext, VisualTestContext};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (single_tab_id, split_tab_id) = store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let conn = store.test_core.db.get().unwrap();
+        let single_layout = runner_app::pane_layout::PaneLayout::single(
+            Some("direct-agent"),
+            &["direct-agent".into()],
+        );
+        let single_tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            0,
+            &single_layout.serialize().unwrap(),
+        )
+        .unwrap();
+        let mut split_layout = runner_app::pane_layout::PaneLayout::single(
+            Some("direct-agent"),
+            &["direct-agent".into()],
+        );
+        let first_pane = split_layout.focused_pane_id.clone();
+        split_layout
+            .split(&first_pane, runner_app::pane_layout::SplitOrientation::Row)
+            .unwrap();
+        let second_pane = split_layout.focused_pane_id.clone();
+        split_layout
+            .assign_session(&second_pane, "busy-shell")
+            .unwrap();
+        split_layout.focus_pane(&first_pane);
+        let split_tab = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            1,
+            &split_layout.serialize().unwrap(),
+        )
+        .unwrap();
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        (single_tab.id, split_tab.id)
+    });
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "macos-pane-header-alignment".into(),
+            temp.path().join("logs"),
+            Some("/chats/direct-agent".into()),
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.set_sidebar_collapsed(false, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(900.)));
+    visual.run_until_parked();
+
+    let nav_selectors = [
+        "WINDOW_SIDEBAR_TOGGLE",
+        "WINDOW_PREVIOUS_PAGE",
+        "WINDOW_NEXT_PAGE",
+    ];
+    let assert_aligned = |visual: &mut VisualTestContext,
+                          label: &str,
+                          zoom: f32,
+                          scale: f32,
+                          pane_control_selectors: &[&'static str]| {
+        let header = visual.debug_bounds("PANE_HEADER:direct-agent").unwrap();
+        let expected_button = visual.update(|window, _| window.pixel_snap(px(28. * zoom)));
+        let shared_center =
+            visual.update(|window, _| crate::platform_ui::pane_header_center_y(window, zoom));
+        assert!(
+            (header.center().y - shared_center).abs() <= px(1e-3),
+            "{label}: rendered header {header:?} vs shared center {shared_center:?}"
+        );
+        // Half a device pixel is the mathematical floor when snapped header and control
+        // heights have opposite device-pixel parity; equal parity must agree exactly.
+        let header_dp = (f32::from(header.size.height) * scale).round() as i32;
+        let nav_dp = (f32::from(expected_button) * scale).round() as i32;
+        let nav_tolerance = if (header_dp - nav_dp).abs() % 2 == 0 {
+            px(1e-3)
+        } else {
+            px(0.5 / scale + 1e-3)
+        };
+        let nav_bounds = nav_selectors.map(|selector| visual.debug_bounds(selector).unwrap());
+        for (selector, bounds) in nav_selectors.into_iter().zip(nav_bounds) {
+            assert_eq!(
+                bounds.size,
+                size(expected_button, expected_button),
+                "{label}: {selector} target size"
+            );
+            assert!(
+                (bounds.center().y - header.center().y).abs() <= nav_tolerance,
+                "{label}: {selector} center {:?} vs pane header center {:?} (tol {nav_tolerance:?})",
+                bounds.center().y,
+                header.center().y
+            );
+        }
+        let cluster = visual.debug_bounds("WINDOW_TITLEBAR_CONTROLS").unwrap();
+        assert_eq!(cluster.center().y, nav_bounds[0].center().y, "{label}");
+
+        for &selector in pane_control_selectors {
+            let pane_control = visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{label}: missing {selector}"));
+            let control_dp = (f32::from(pane_control.size.height) * scale).round() as i32;
+            let control_tolerance = if (nav_dp - control_dp).abs() % 2 == 0 {
+                px(1e-3)
+            } else {
+                px(0.5 / scale + 1e-3)
+            };
+            assert!(
+                (nav_bounds[0].center().y - pane_control.center().y).abs() <= control_tolerance,
+                "{label}: nav {:?} vs {selector} {:?} (tol {control_tolerance:?})",
+                nav_bounds[0].center().y,
+                pane_control.center().y
+            );
+        }
+
+        // Native traffic lights share `titlebar_control_top_y` with GPUI navigation; verify
+        // their computed centerline matches the rendered pane header and nav buttons directly.
+        for button_height in [12., 14., 16.] {
+            let tl_top = visual.update(|window, _| {
+                crate::platform_ui::titlebar_control_top_y(window, zoom, px(button_height))
+            });
+            assert!(
+                tl_top > px(0.),
+                "{label}: traffic light ({button_height}pt) clipped at top: {tl_top:?}"
+            );
+            let native_frames = crate::platform_ui::native_traffic_light_frames(
+                900.,
+                f64::from(button_height),
+                f64::from(f32::from(tl_top)),
+            );
+            assert!(
+                (native_frames.titlebar_origin_y + native_frames.titlebar_height - 900.).abs()
+                    < 1e-6,
+                "{label}: titlebar container must sit flush at window top: {native_frames:?}"
+            );
+            assert!(
+                native_frames.button_origin_y >= 0.
+                    && native_frames.button_origin_y + f64::from(button_height)
+                        <= native_frames.titlebar_height,
+                "{label}: native traffic light ({button_height}pt) clipped inside container: {native_frames:?}"
+            );
+            let native_top_down_y = native_frames.titlebar_height
+                - (native_frames.button_origin_y + f64::from(button_height));
+            assert!(
+                (native_top_down_y - f64::from(f32::from(tl_top))).abs() < 1e-6,
+                "{label}: native top-down y {native_top_down_y} != tl_top {tl_top:?}"
+            );
+            let tl_center = tl_top + px(button_height / 2.);
+            let button_dp_f = button_height * scale;
+            let button_dp_exact = (button_dp_f - button_dp_f.round()).abs() < 1e-3;
+            let button_dp = button_dp_f.round() as i32;
+            let tl_tolerance = if button_dp_exact && (header_dp - button_dp).abs() % 2 == 0 {
+                px(1e-3)
+            } else {
+                px(0.5 / scale + 1e-3)
+            };
+            assert!(
+                (tl_center - header.center().y).abs() <= tl_tolerance,
+                "{label}: traffic light ({button_height}pt) center {tl_center:?} vs pane header {:?} (tol {tl_tolerance:?})",
+                header.center().y
+            );
+            let tl_nav_tolerance = if !button_dp_exact {
+                px(1.0 / scale + 1e-3)
+            } else if (nav_dp - button_dp).abs() % 2 == 0 {
+                px(1e-3)
+            } else {
+                px(0.5 / scale + 1e-3)
+            };
+            assert!(
+                (tl_center - nav_bounds[0].center().y).abs() <= tl_nav_tolerance,
+                "{label}: traffic light ({button_height}pt) center {tl_center:?} vs nav {:?} (tol {tl_nav_tolerance:?})",
+                nav_bounds[0].center().y
+            );
+        }
+        nav_bounds
+    };
+
+    // 1. Single pane and 2-pane horizontal split across zoom, collapse and expansion.
+    for (tab_label, tab_id, pane_controls) in [
+        ("single", single_tab_id.as_str(), &["PANE_CLOSE:p1"][..]),
+        (
+            "split",
+            split_tab_id.as_str(),
+            &[
+                "PANE_DRAG_GRIP:p1",
+                "PANE_MAXIMIZE:p1",
+                "PANE_CLOSE:p1",
+                "PANE_HEADER:busy-shell",
+                "PANE_DRAG_GRIP:p3",
+                "PANE_CLOSE:p3",
+            ][..],
+        ),
+    ] {
+        host.update(&mut visual, |root, _, cx| {
+            root.route = AppRoute::Chat;
+            assert!(root.tabs.activate(tab_id));
+            root.set_sidebar_collapsed(false, false, cx);
+            root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        for zoom in [1.0, 1.3, 1.5] {
+            host.update(&mut visual, |root, window, cx| {
+                root.set_zoom(zoom, window, cx)
+            })
+            .unwrap();
+            visual.run_until_parked();
+
+            let expanded = assert_aligned(
+                &mut visual,
+                &format!("{tab_label} expanded zoom={zoom}"),
+                zoom,
+                2.0,
+                pane_controls,
+            );
+
+            // Collapse by clicking the real sidebar toggle target, then settle the transition.
+            visual.simulate_click(expanded[0].center(), Modifiers::default());
+            visual.run_until_parked();
+            let animating = assert_aligned(
+                &mut visual,
+                &format!("{tab_label} collapsing zoom={zoom}"),
+                zoom,
+                2.0,
+                pane_controls,
+            );
+            assert_eq!(
+                animating, expanded,
+                "{tab_label} zoom={zoom}: collapse moved nav"
+            );
+
+            host.update(&mut visual, |root, _, cx| {
+                root.sidebar_visibility = SidebarVisibilityTransition::new(false);
+                cx.notify();
+            })
+            .unwrap();
+            visual.run_until_parked();
+            let collapsed = assert_aligned(
+                &mut visual,
+                &format!("{tab_label} collapsed zoom={zoom}"),
+                zoom,
+                2.0,
+                pane_controls,
+            );
+            assert_eq!(
+                collapsed, expanded,
+                "{tab_label} zoom={zoom}: settled collapse moved nav"
+            );
+            let reserved = visual.debug_bounds("WINDOW_NAVIGATION_SPACE").unwrap();
+            assert!(
+                (reserved.left() - collapsed[0].left()).abs() <= px(1.),
+                "{tab_label} zoom={zoom}: spacer {reserved:?} vs toggle {:?}",
+                collapsed[0]
+            );
+            assert!(
+                reserved.right() >= collapsed[2].right(),
+                "{tab_label} zoom={zoom}: spacer {reserved:?} overlaps next button {:?}",
+                collapsed[2]
+            );
+            if tab_label == "split" {
+                let grip = visual.debug_bounds("PANE_DRAG_GRIP:p1").unwrap();
+                assert!(
+                    grip.left() >= collapsed[2].right(),
+                    "split zoom={zoom}: grip {grip:?} overlaps nav {:?}",
+                    collapsed[2]
+                );
+            }
+
+            // Expand again by clicking the real sidebar toggle target.
+            visual.simulate_click(collapsed[0].center(), Modifiers::default());
+            visual.run_until_parked();
+            host.update(&mut visual, |root, _, cx| {
+                root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+                cx.notify();
+            })
+            .unwrap();
+            visual.run_until_parked();
+            let reexpanded = assert_aligned(
+                &mut visual,
+                &format!("{tab_label} reexpanded zoom={zoom}"),
+                zoom,
+                2.0,
+                pane_controls,
+            );
+            assert_eq!(
+                reexpanded, expanded,
+                "{tab_label} zoom={zoom}: expand moved nav"
+            );
+        }
+    }
+
+    // 2. Display scale rounding on the reported collapsed 2-pane split across scales and zooms.
+    host.update(&mut visual, |root, _, cx| {
+        root.route = AppRoute::Chat;
+        assert!(root.tabs.activate(&split_tab_id));
+        root.set_sidebar_collapsed(true, false, cx);
+        root.sidebar_visibility = SidebarVisibilityTransition::new(false);
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+        visual.simulate_scale_factor_change(scale);
+        visual.run_until_parked();
+        for zoom in [0.6_f32, 1.0, 1.1, 1.3, 1.4, 1.5, 2.0] {
+            host.update(&mut visual, |root, window, cx| {
+                root.set_zoom(zoom, window, cx)
+            })
+            .unwrap();
+            visual.run_until_parked();
+            assert_aligned(
+                &mut visual,
+                &format!("split collapsed scale={scale} zoom={zoom}"),
+                zoom,
+                scale,
+                &["PANE_DRAG_GRIP:p1", "PANE_MAXIMIZE:p1", "PANE_CLOSE:p1"],
+            );
+        }
+    }
+
+    // 3. Route switches between the split pane, 44 pt Mission header, and Settings keep
+    // window controls fixed at the pane centerline without disturbing non-pane layouts.
+    visual.simulate_scale_factor_change(2.0);
+    visual.run_until_parked();
+    for zoom in [1.0_f32, 1.5] {
+        host.update(&mut visual, |root, window, cx| {
+            root.route = AppRoute::Chat;
+            assert!(root.tabs.activate(&split_tab_id));
+            root.set_sidebar_collapsed(true, false, cx);
+            root.sidebar_visibility = SidebarVisibilityTransition::new(false);
+            root.set_zoom(zoom, window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        let pane_nav = nav_selectors.map(|selector| visual.debug_bounds(selector).unwrap());
+
+        host.update(&mut visual, |root, window, cx| {
+            root.open_mission("test-mission".into(), window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        let mission_nav = nav_selectors.map(|selector| visual.debug_bounds(selector).unwrap());
+        assert_eq!(
+            mission_nav, pane_nav,
+            "zoom={zoom}: switching to mission moved window controls"
+        );
+        let mission_header = visual.debug_bounds("MISSION_HEADER_ROW").unwrap();
+        assert_eq!(
+            mission_header.size.height,
+            px(runner_app::ui::WORKSPACE_HEADER_HEIGHT * zoom),
+            "zoom={zoom}: mission header height changed"
+        );
+        assert!(
+            mission_nav[0].top() >= mission_header.top()
+                && mission_nav[0].bottom() <= mission_header.bottom(),
+            "zoom={zoom}: nav {:?} must sit inside 44 pt mission header {mission_header:?}",
+            mission_nav[0]
+        );
+
+        host.update(&mut visual, |root, window, cx| {
+            root.enter_settings_pane(crate::SettingsPane::General, window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        let settings_nav = nav_selectors.map(|selector| visual.debug_bounds(selector).unwrap());
+        assert_eq!(
+            settings_nav, pane_nav,
+            "zoom={zoom}: switching to settings moved window controls"
+        );
+        let settings_back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+        assert!(
+            settings_back.top() >= settings_nav[0].bottom(),
+            "zoom={zoom}: SETTINGS_BACK {settings_back:?} overlaps nav {:?}",
+            settings_nav[0]
+        );
+    }
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 struct RetryService {

@@ -931,18 +931,6 @@ impl NativeRoot {
         })
     }
 
-    /// Zero-filesystem-I/O paint-time lookup against a normalized checkout top.
-    pub(crate) fn find_open_files_pane_for_checkout_normalized<'a>(
-        layout: &'a PaneLayout,
-        normalized_checkout_top: &Path,
-    ) -> Option<&'a PaneLeaf> {
-        layout.root.leaves().into_iter().find(|leaf| {
-            leaf.files_app().is_some_and(|state| {
-                same_lexical_checkout_path(&state.root, normalized_checkout_top)
-            })
-        })
-    }
-
     /// Synchronizes all visible local badge consumers (visible session & Files
     /// panes on active tab + visible launchers, respecting maximized siblings)
     /// with the shared per-app `CheckoutBadgeService`, with zero FS I/O in paint.
@@ -999,34 +987,6 @@ impl NativeRoot {
         badges.update(cx, |service, cx| {
             service.sync_window_consumers(window_id, changes_enabled, active, cx);
         });
-    }
-
-    /// Pure memory lookup during paint for a session pane's amber dirty chip:
-    /// returns `Some((count, checkout_top))` only when Changes is enabled,
-    /// `count > 0`, and no open Files pane for that checkout exists in `layout`.
-    pub(crate) fn session_pane_dirty_chip(
-        &self,
-        layout: &PaneLayout,
-        pane_id: &str,
-        window: &Window,
-        cx: &App,
-    ) -> Option<(usize, PathBuf)> {
-        if !self.remote_client.is_local() || !self.settings(cx).changes_view {
-            return None;
-        }
-        let badges = try_checkout_badges(cx)?;
-        let service = badges.read(cx);
-        let key = BadgeConsumerKey::Pane {
-            window_id: window.window_handle().window_id(),
-            tab_id: layout.id.clone(),
-            pane_id: pane_id.to_owned(),
-        };
-        let checkout_top = service.checkout_top(&key)?;
-        if Self::find_open_files_pane_for_checkout_normalized(layout, checkout_top).is_some() {
-            return None;
-        }
-        let count = service.review_count(&key).filter(|&n| n > 0)?;
-        Some((count, checkout_top.to_path_buf()))
     }
 
     /// Pure memory lookup for a pane's known dirty review count (used by the

@@ -138,7 +138,9 @@ impl NativeRoot {
         let background =
             runner_app::appearance::effective(self.settings(cx).window_material, cx).background();
         window.set_background_appearance(background);
-        window.set_rem_size(px(16. * self.settings(cx).app_zoom));
+        let app_zoom = self.settings(cx).app_zoom;
+        window.set_rem_size(px(16. * app_zoom));
+        platform_ui::sync_traffic_lights(window, app_zoom);
         if let Some(error) = self.error.take() {
             // A store refresh may repeat the drawer failure without its mission owner.
             let reported = self.toasts.active().is_some_and(|toast| {

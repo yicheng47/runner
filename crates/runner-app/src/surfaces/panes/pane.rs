@@ -260,31 +260,6 @@ impl NativeRoot {
                     .as_ref()
                     .and_then(|entry| self.claude_account_details(entry, cx))
                     .map(|(name, _, _)| name);
-                let dirty_chip = self
-                    .session_pane_dirty_chip(layout, &pane_id, window, cx)
-                    .map(|(count, _)| {
-                        let tooltip_base = crate::i18n::tf(
-                            "format.open_changes_uncommitted",
-                            &[("count", count.to_string())],
-                        );
-                        let tooltip = keymap::effective_binding(
-                            "show-changes",
-                            &self.settings(cx).keymap_overrides,
-                        )
-                        .map_or_else(
-                            || tooltip_base.clone(),
-                            |combo| format!("{tooltip_base} · {}", keymap::format_combo(&combo)),
-                        );
-                        let full_label = crate::i18n::tf(
-                            "format.dirty_chip_changed",
-                            &[("count", count.to_string())],
-                        );
-                        let compact_label = count.to_string();
-                        (count, full_label, compact_label, tooltip)
-                    });
-                let chip_root = cx.entity();
-                let chip_tab_id = layout.id.clone();
-                let chip_pane_id = pane_id.clone();
                 let lifecycle = status
                     .as_ref()
                     .and_then(|status| {
@@ -377,14 +352,6 @@ impl NativeRoot {
                         text_width(&format!("· {account}"), 11., FontWeight::NORMAL)
                             .min(160. * zoom)
                     });
-                    // Chip chrome: 6 px left + 11 px icon + 4 px gap + text + 6 px right + 2 px border = 29 px.
-                    let chip_full_width = dirty_chip.as_ref().map_or(0., |(_, full, _, _)| {
-                        text_width(full, 11., FontWeight::MEDIUM) + 29. * zoom
-                    });
-                    let chip_compact_width =
-                        dirty_chip.as_ref().map_or(0., |(_, _, compact, _)| {
-                            text_width(compact, 11., FontWeight::MEDIUM) + 29. * zoom
-                        });
                     let fixed = (15.
                         + if grouped { 18. } else { 0. }
                         + 8.
@@ -400,15 +367,7 @@ impl NativeRoot {
                         && status
                             .as_ref()
                             .is_some_and(|status| status.has_island_detail())
-                        && budget
-                            >= name_preferred
-                                + account_preferred
-                                + if dirty_chip.is_some() {
-                                    chip_full_width + 6. * zoom
-                                } else {
-                                    0.
-                                }
-                                + 180. * zoom;
+                        && budget >= name_preferred + account_preferred + 180. * zoom;
                     let status_width = if detail_visible {
                         180. * zoom
                     } else if label_visible {
@@ -419,30 +378,10 @@ impl NativeRoot {
                         0.
                     };
                     let remaining_after_min = (budget - status_width - min_name).max(0.);
-                    // Share the responsive detail budget between dirty chip and account chip:
-                    // full chip -> compact chip -> drop before sacrificing title or controls.
-                    let chip_mode = if dirty_chip.is_some() && !renaming {
-                        if remaining_after_min >= chip_full_width + 6. * zoom {
-                            Some(true)
-                        } else if remaining_after_min >= chip_compact_width + 6. * zoom {
-                            Some(false)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let chip_reserved = match chip_mode {
-                        Some(true) => chip_full_width + 6. * zoom,
-                        Some(false) => chip_compact_width + 6. * zoom,
-                        None => 0.,
-                    };
-                    let account_visible = account.is_some()
-                        && !renaming
-                        && (remaining_after_min - chip_reserved) >= 32. * zoom;
+                    let account_visible =
+                        account.is_some() && !renaming && remaining_after_min >= 32. * zoom;
                     let account_width = if account_visible {
-                        account_preferred
-                            .min((remaining_after_min - chip_reserved - 8. * zoom).max(16. * zoom))
+                        account_preferred.min((remaining_after_min - 8. * zoom).max(16. * zoom))
                     } else {
                         0.
                     };
@@ -451,103 +390,8 @@ impl NativeRoot {
                     } else {
                         0.
                     };
-                    let name_width = name_preferred
-                        .min((budget - status_width - chip_reserved - account_reserved).max(0.));
-                    let dirty_chip_el = dirty_chip.as_ref().zip(chip_mode).map(
-                        |((_, full, compact, tooltip), show_full)| {
-                            let text = if show_full {
-                                full.clone()
-                            } else {
-                                compact.clone()
-                            };
-                            let tooltip = tooltip.clone();
-                            let root = chip_root.clone();
-                            let tab_id = chip_tab_id.clone();
-                            let pane_id = chip_pane_id.clone();
-                            let selector_pane = pane_id.clone();
-                            let text_selector_pane = pane_id.clone();
-                            let text_for_selector = text.clone();
-                            let tip_selector_pane = pane_id.clone();
-                            let tip_for_selector = tooltip.clone();
-                            div()
-                                .id(SharedString::from(format!("pane-dirty-chip-{pane_id}")))
-                                .debug_selector(move || format!("PANE_DIRTY_CHIP:{selector_pane}"))
-                                .when(cfg!(test), move |el| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .size(px(0.))
-                                            .debug_selector(move || {
-                                                format!(
-                                                    "PANE_DIRTY_CHIP_TEXT:{text_selector_pane}:{text_for_selector}"
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .size(px(0.))
-                                            .debug_selector(move || {
-                                                format!(
-                                                    "PANE_DIRTY_CHIP_TIP:{tip_selector_pane}:{tip_for_selector}"
-                                                )
-                                            }),
-                                    )
-                                })
-                                .flex_none()
-                                .ml(rems(6. / 16.))
-                                .h(rems(20. / 16.))
-                                .px(rems(6. / 16.))
-                                .flex()
-                                .items_center()
-                                .gap(rems(4. / 16.))
-                                .rounded(rems(5. / 16.))
-                                .bg(theme::with_alpha(theme::warning(), 0.14))
-                                .border_1()
-                                .border_color(theme::with_alpha(theme::warning(), 0.35))
-                                .cursor_pointer()
-                                .hover(|chip| chip.bg(theme::with_alpha(theme::warning(), 0.22)))
-                                .tooltip(move |_, cx| {
-                                    runner_app::ui::tooltip::tooltip_view(tooltip.clone(), cx)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    let tab_id = tab_id.clone();
-                                    let pane_id = pane_id.clone();
-                                    root.update(cx, |this, cx| {
-                                        this.open_peer_files(
-                                            PeerFilesOrigin::TabPane {
-                                                tab_id,
-                                                source_pane_id: pane_id,
-                                                from_click: true,
-                                            },
-                                            PeerFilesIntent::ShowChanges {
-                                                force_uncommitted: true,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(
-                                    svg()
-                                        .path("git-compare.svg")
-                                        .size(rems(11. / 16.))
-                                        .flex_none()
-                                        .text_color(theme::warning()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(11. / 16.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::warning())
-                                        .child(text),
-                                )
-                        },
-                    );
+                    let name_width =
+                        name_preferred.min((budget - status_width - account_reserved).max(0.));
                     div()
                         .debug_selector(|| "ISLAND_HEADER_IDENTITY".into())
                         .size_full()
@@ -564,7 +408,6 @@ impl NativeRoot {
                                 .overflow_hidden()
                                 .child(name),
                         )
-                        .children(dirty_chip_el)
                         .children(account.filter(|_| account_visible).map(|account| {
                             account_chip(account)
                                 .ml_2()

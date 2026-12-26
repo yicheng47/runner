@@ -139,7 +139,10 @@ pub(crate) use desktop::titlebar_mouse_down;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::titlebar_mouse_down;
 #[cfg(all(target_os = "macos", test))]
-pub(crate) use macos::{take_titlebar_actions, TitlebarAction};
+pub(crate) use macos::{
+    native_traffic_light_frames, pane_header_center_y, take_titlebar_actions,
+    titlebar_control_top_y, TitlebarAction,
+};
 
 #[cfg(target_os = "linux")]
 pub mod fonts_linux;

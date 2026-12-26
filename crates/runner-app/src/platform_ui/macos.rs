@@ -5,6 +5,10 @@ use crate::surfaces::app_shell::{SIDEBAR_TOGGLE_GLYPH_INSET, SIDEBAR_TOGGLE_GLYP
 use crate::*;
 
 const TITLEBAR_HEIGHT: f32 = 52.;
+#[cfg(not(test))]
+const TRAFFIC_LIGHT_LEFT: f64 = 24.;
+const MIN_NATIVE_TITLEBAR_HEIGHT: f64 = 32.;
+const WINDOW_NAVIGATION_BUTTON_SIZE: f32 = 28.;
 
 /// How far below the window's top edge the island area starts, before zoom.
 pub(crate) const ISLAND_AREA_TOP: f32 = runner_app::ui::work_card::ISLAND_TOP_MARGIN;
@@ -15,6 +19,69 @@ pub(crate) const SETTINGS_CONTENT_TOP: f32 = 56.;
 pub(crate) const PRIMARY_MODIFIER: &str = "⌘";
 pub(crate) const SHORTCUT_REQUIREMENTS_KEY: &str =
     "ui.shortcuts_must_include_control_or_option_function_keys_can_be_used_alone";
+
+fn round_half_toward_zero(value: f32) -> f32 {
+    (value.abs() - 0.5).ceil().copysign(value)
+}
+
+fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
+    round_half_toward_zero(logical * scale_factor)
+}
+
+fn pane_header_center_dp(scale_factor: f32, zoom: f32) -> f32 {
+    let top_margin_dp = round_to_device_pixel(ISLAND_AREA_TOP * zoom, scale_factor);
+    let hairline_dp = round_to_device_pixel(
+        f32::from(runner_app::ui::work_card::island_hairline_for_scale(
+            scale_factor,
+        )),
+        scale_factor,
+    )
+    .max(1.);
+    let header_height_dp = round_to_device_pixel(
+        crate::surfaces::root::PANE_HEADER_HEIGHT * zoom,
+        scale_factor,
+    );
+    top_margin_dp + hairline_dp + header_height_dp / 2.
+}
+
+fn titlebar_control_top_dp(scale_factor: f32, zoom: f32, height_dp: f32) -> f32 {
+    round_half_toward_zero(pane_header_center_dp(scale_factor, zoom) - height_dp / 2.)
+}
+
+/// Vertical centerline of the top pane header row in window coordinates,
+/// matching GPUI's snapped island top margin, 1 dp hairline and 34 pt header.
+#[cfg(test)]
+pub(crate) fn pane_header_center_y(window: &gpui::Window, zoom: f32) -> Pixels {
+    let scale = window.scale_factor();
+    px(pane_header_center_dp(scale, zoom) / scale)
+}
+
+/// Top edge in window coordinates that centers a control of `height` on the
+/// top pane header centerline, snapped to the display scale in top-down space.
+pub(crate) fn titlebar_control_top_y(window: &gpui::Window, zoom: f32, height: Pixels) -> Pixels {
+    let scale = window.scale_factor();
+    px(titlebar_control_top_dp(scale, zoom, f32::from(height) * scale) / scale)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NativeTrafficLightFrames {
+    pub(crate) titlebar_height: f64,
+    pub(crate) titlebar_origin_y: f64,
+    pub(crate) button_origin_y: f64,
+}
+
+pub(crate) fn native_traffic_light_frames(
+    window_height: f64,
+    button_height: f64,
+    top_y: f64,
+) -> NativeTrafficLightFrames {
+    let titlebar_height = (button_height + 2. * top_y).max(MIN_NATIVE_TITLEBAR_HEIGHT);
+    NativeTrafficLightFrames {
+        titlebar_height,
+        titlebar_origin_y: window_height - titlebar_height,
+        button_origin_y: titlebar_height - top_y - button_height,
+    }
+}
 
 #[cfg(not(test))]
 pub(crate) fn sync_traffic_lights(window: &gpui::Window, zoom: f32) {
@@ -32,19 +99,22 @@ pub(crate) fn sync_traffic_lights(window: &gpui::Window, zoom: f32) {
     let Some(view) = (unsafe { Retained::retain(view_ptr) }) else {
         return;
     };
-    let Some(window) = view.window() else {
+    let Some(ns_window) = view.window() else {
         return;
     };
-    if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+    if ns_window
+        .styleMask()
+        .contains(NSWindowStyleMask::FullScreen)
+    {
         return;
     }
-    let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else {
+    let Some(close) = ns_window.standardWindowButton(NSWindowButton::CloseButton) else {
         return;
     };
-    let Some(minimize) = window.standardWindowButton(NSWindowButton::MiniaturizeButton) else {
+    let Some(minimize) = ns_window.standardWindowButton(NSWindowButton::MiniaturizeButton) else {
         return;
     };
-    let Some(maximize) = window.standardWindowButton(NSWindowButton::ZoomButton) else {
+    let Some(maximize) = ns_window.standardWindowButton(NSWindowButton::ZoomButton) else {
         return;
     };
     let Some(button_group) = (unsafe { close.superview() }) else {
@@ -53,22 +123,63 @@ pub(crate) fn sync_traffic_lights(window: &gpui::Window, zoom: f32) {
     let Some(titlebar_container) = (unsafe { button_group.superview() }) else {
         return;
     };
+    // During fullscreen transitions AppKit temporarily hosts the titlebar in
+    // NSToolbarFullScreenWindow; only adjust frames while attached to this window.
+    if titlebar_container.window().is_none_or(|container_window| {
+        Retained::as_ptr(&container_window) != Retained::as_ptr(&ns_window)
+    }) {
+        return;
+    }
 
-    let titlebar_height = 52. * zoom as f64;
+    let window_height = ns_window.frame().size.height;
     let close_frame = close.frame();
-    let button_height = close_frame.size.height;
-    let spacing = minimize.frame().origin.x - close_frame.origin.x;
-    let mut titlebar_frame = titlebar_container.frame();
-    titlebar_frame.size.height = titlebar_height;
-    titlebar_frame.origin.y = window.frame().size.height - titlebar_height;
+    let minimize_frame = minimize.frame();
+    let maximize_frame = maximize.frame();
+    let button_height = close_frame.size.height as f32;
+    let spacing = minimize_frame.origin.x - close_frame.origin.x;
+    if !window_height.is_finite()
+        || window_height <= 0.
+        || !button_height.is_finite()
+        || button_height <= 0.
+        || !spacing.is_finite()
+        || spacing <= 0.
+    {
+        return;
+    }
+
+    let top_y = f64::from(f32::from(
+        titlebar_control_top_y(window, zoom, px(button_height)).max(px(0.)),
+    ));
+    let expected = native_traffic_light_frames(window_height, f64::from(button_height), top_y);
+    let current_titlebar = titlebar_container.frame();
+    let titlebar_matches = (current_titlebar.size.height - expected.titlebar_height).abs() < 0.25
+        && (current_titlebar.origin.y - expected.titlebar_origin_y).abs() < 0.25;
+    let buttons_match = (close_frame.origin.x - TRAFFIC_LIGHT_LEFT).abs() < 0.25
+        && (minimize_frame.origin.x - (TRAFFIC_LIGHT_LEFT + spacing)).abs() < 0.25
+        && (maximize_frame.origin.x - (TRAFFIC_LIGHT_LEFT + 2. * spacing)).abs() < 0.25
+        && (close_frame.origin.y - expected.button_origin_y).abs() < 0.25
+        && (minimize_frame.origin.y - expected.button_origin_y).abs() < 0.25
+        && (maximize_frame.origin.y - expected.button_origin_y).abs() < 0.25;
+    if titlebar_matches && buttons_match {
+        return;
+    }
+
+    let mut titlebar_frame = current_titlebar;
+    titlebar_frame.size.height = expected.titlebar_height;
+    titlebar_frame.origin.y = expected.titlebar_origin_y;
     titlebar_container.setFrame(titlebar_frame);
 
-    for (index, button) in [close, minimize, maximize].into_iter().enumerate() {
-        let mut frame = button.frame();
-        frame.origin.x = 24. + index as f64 * spacing;
-        frame.origin.y = titlebar_height - 30. * zoom as f64 - button_height / 2.;
-        button.setFrameOrigin(frame.origin);
+    for (index, button) in [&close, &minimize, &maximize].into_iter().enumerate() {
+        let mut origin = button.frame().origin;
+        origin.x = TRAFFIC_LIGHT_LEFT + index as f64 * spacing;
+        origin.y = expected.button_origin_y;
+        button.setFrameOrigin(origin);
     }
+
+    titlebar_container.updateTrackingAreas();
+    close.updateTrackingAreas();
+    minimize.updateTrackingAreas();
+    maximize.updateTrackingAreas();
 }
 
 #[cfg(test)]
@@ -268,7 +379,11 @@ impl NativeRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let titlebar_padding = navigation_left(window, self.settings(cx).app_zoom);
+        let zoom = self.settings(cx).app_zoom;
+        let scale = window.scale_factor();
+        let titlebar_padding = navigation_left(window, zoom);
+        let control_height_dp = round_to_device_pixel(WINDOW_NAVIGATION_BUTTON_SIZE * zoom, scale);
+        let top = px(titlebar_control_top_dp(scale, zoom, control_height_dp) / scale);
         let in_settings = self.route == AppRoute::Settings;
         let panel_path = if self.sidebar_collapsed {
             "panel-left-hidden.svg"
@@ -281,9 +396,9 @@ impl NativeRoot {
             div()
                 .flex_none()
                 .absolute()
-                .top(px(16. * self.settings(cx).app_zoom))
+                .top(top)
                 .left(px(titlebar_padding))
-                .h(px(28. * self.settings(cx).app_zoom))
+                .h(px(WINDOW_NAVIGATION_BUTTON_SIZE * zoom))
                 .flex()
                 .items_center()
                 .child(
@@ -295,8 +410,8 @@ impl NativeRoot {
                                 .debug_selector(|| "WINDOW_SIDEBAR_TOGGLE".into())
                                 .group("sidebar-toggle")
                                 .flex_none()
-                                .w(px(28. * self.settings(cx).app_zoom))
-                                .h(px(28. * self.settings(cx).app_zoom))
+                                .w(px(WINDOW_NAVIGATION_BUTTON_SIZE * zoom))
+                                .h(px(WINDOW_NAVIGATION_BUTTON_SIZE * zoom))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -316,8 +431,8 @@ impl NativeRoot {
                                 .child(
                                     svg()
                                         .path(panel_path)
-                                        .w(px(14. * self.settings(cx).app_zoom))
-                                        .h(px(14. * self.settings(cx).app_zoom))
+                                        .w(px(14. * zoom))
+                                        .h(px(14. * zoom))
                                         .flex_none()
                                         .text_color(theme::muted())
                                         .group_hover("sidebar-toggle", |icon| {

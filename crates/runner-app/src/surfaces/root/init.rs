@@ -662,6 +662,7 @@ impl NativeRoot {
         }));
         root._activation_subscription =
             Some(cx.observe_window_activation(window, |this, window, cx| {
+                platform_ui::sync_traffic_lights(window, this.settings(cx).app_zoom);
                 if window.is_window_active() {
                     platform_ui::sync_system_reduce_motion(cx);
                     this.app_store.update(cx, |store, cx| store.sync_locale(cx));
