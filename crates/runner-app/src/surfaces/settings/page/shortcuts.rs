@@ -129,7 +129,7 @@ pub(super) fn shortcut_rows(query: &str, overrides: &keymap::KeymapOverrides) ->
 pub(super) enum ShortcutSection {
     Navigation,
     Panes,
-    RightSidebar,
+    Files,
     Missions,
     Terminal,
     RemoteAccess,
@@ -140,7 +140,7 @@ impl ShortcutSection {
     pub(super) const ALL: [Self; 7] = [
         Self::Navigation,
         Self::Panes,
-        Self::RightSidebar,
+        Self::Files,
         Self::Missions,
         Self::Terminal,
         Self::RemoteAccess,
@@ -151,7 +151,7 @@ impl ShortcutSection {
         crate::i18n::text(match self {
             Self::Navigation => "keymap.section.navigation",
             Self::Panes => "keymap.section.panes",
-            Self::RightSidebar => "keymap.section.right-sidebar",
+            Self::Files => "keymap.section.files",
             Self::Missions => "keymap.section.missions",
             Self::Terminal => "keymap.section.terminal",
             Self::RemoteAccess => "keymap.section.remote-access",
@@ -163,7 +163,7 @@ impl ShortcutSection {
         match self {
             Self::Navigation => "navigation",
             Self::Panes => "panes",
-            Self::RightSidebar => "right-sidebar",
+            Self::Files => "files",
             Self::Missions => "missions",
             Self::Terminal => "terminal",
             Self::RemoteAccess => "remote-access",
@@ -181,14 +181,12 @@ impl ShortcutSection {
             | "close-pane"
             | "stop-session"
             | "resume-session" => Self::Panes,
+            "show-files" | "show-changes" | "search-files" => Self::Files,
             "toggle-right-sidebar"
-            | "show-files"
-            | "show-changes"
             | "show-sessions"
-            | "search-files" => Self::RightSidebar,
-            "toggle-terminal-drawer" | "mission-tab-previous" | "mission-tab-next" => {
-                Self::Missions
-            }
+            | "toggle-terminal-drawer"
+            | "mission-tab-previous"
+            | "mission-tab-next" => Self::Missions,
             "find-in-terminal" | "copy" | "system-paste" => Self::Terminal,
             "switch-computer" | "return-to-this-computer" | "reconnect-computer" => {
                 Self::RemoteAccess
@@ -199,6 +197,17 @@ impl ShortcutSection {
             | "system-toggle-fullscreen"
             | "system-close-window" => Self::ZoomAndWindow,
             _ => Self::Navigation,
+        }
+    }
+
+    fn mission_row_order(row: ShortcutRow) -> usize {
+        match row.id() {
+            "toggle-right-sidebar" => 0,
+            "show-sessions" => 1,
+            "toggle-terminal-drawer" => 2,
+            "mission-tab-previous" => 3,
+            "mission-tab-next" => 4,
+            _ => usize::MAX,
         }
     }
 }
@@ -226,11 +235,14 @@ pub(super) fn shortcut_sections(
     ShortcutSection::ALL
         .into_iter()
         .map(|section| {
-            let rows = rows
+            let mut rows = rows
                 .iter()
                 .copied()
                 .filter(|row| ShortcutSection::of(*row) == section)
                 .collect::<Vec<_>>();
+            if section == ShortcutSection::Missions {
+                rows.sort_by_key(|row| ShortcutSection::mission_row_order(*row));
+            }
             (section, rows)
         })
         .filter(|(section, rows)| {

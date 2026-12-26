@@ -1380,7 +1380,12 @@ fn terminal_first_frees_bare_ctrl_defaults_only_inside_terminals() {
             ("ctrl-n", TERMINAL, SIDEBAR, &NewTab),
             ("ctrl-b", TERMINAL, SIDEBAR, &ToggleSidebar),
             ("ctrl-.", TERMINAL, SIDEBAR, &SwitchSidebarView),
-            ("ctrl-/", TERMINAL, SIDEBAR, &ToggleRightSidebar),
+            (
+                "ctrl-/",
+                &["Root RightSidebar", "Mission", "Terminal"],
+                &["Root RightSidebar"],
+                &ToggleRightSidebar,
+            ),
             (
                 "ctrl-[",
                 TERMINAL,
@@ -1676,8 +1681,37 @@ fn right_sidebar_pin_and_remote_defaults_have_no_conflicts_and_honor_contexts() 
     cx.update(|cx| {
         install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false);
 
-        assert_fires(cx, &toggle_key, TERMINAL, Some(&ToggleRightSidebar));
+        assert_fires(cx, &toggle_key, TERMINAL, None);
+        assert_fires(cx, &toggle_key, &["Root", "Terminal"], None);
+        assert_fires(cx, &toggle_key, &["Root", "FileViewer"], None);
+        assert_fires(cx, &toggle_key, &["Root", "ChatSplit", "FileViewer"], None);
+        assert_fires(cx, &toggle_key, SIDEBAR, None);
+        assert_fires(
+            cx,
+            &toggle_key,
+            &["Root RightSidebar", "Mission", "Terminal"],
+            Some(&ToggleRightSidebar),
+        );
+        assert_fires(
+            cx,
+            &toggle_key,
+            &["Root RightSidebar"],
+            Some(&ToggleRightSidebar),
+        );
+        assert_fires(
+            cx,
+            &toggle_key,
+            &["Root RightSidebar", "SidebarTeamFilter", "TextInput"],
+            Some(&ToggleRightSidebar),
+        );
+        assert_fires(
+            cx,
+            &toggle_key,
+            &["Root RightSidebar", "FileViewer"],
+            Some(&ToggleRightSidebar),
+        );
         assert_fires(cx, &toggle_key, &["Root", "Settings"], None);
+        assert_fires(cx, &toggle_key, &["Root RightSidebar", "Settings"], None);
         assert_fires(cx, &files_key, TERMINAL, Some(&ShowFiles));
         assert_fires(cx, &files_key, &["Root", "Settings"], None);
 
@@ -1746,9 +1780,188 @@ fn right_sidebar_pin_and_remote_defaults_have_no_conflicts_and_honor_contexts() 
             assert_fires(
                 cx,
                 key,
-                &["Root", "Mission", "CommandPalette", "TextInput"],
+                &["Root RightSidebar", "CommandPalette", "TextInput"],
                 None,
             );
+            assert_fires(
+                cx,
+                key,
+                &[
+                    "Root RightSidebar",
+                    "Mission",
+                    "CommandPalette",
+                    "TextInput",
+                ],
+                None,
+            );
+        }
+    });
+}
+
+#[test]
+fn toggle_right_sidebar_binding_scopes_to_missions_and_archived_chats_only() {
+    let default_key =
+        binding_strings(default_of(entry("toggle-right-sidebar").unwrap()))[0].clone();
+    let custom_alt = key_combo("KeyR", false, false, true, true, None, false);
+    let custom_alt_key = binding_strings(&custom_alt)[0].clone();
+    let custom_ctrl = key_combo("Slash", false, true, false, false, None, false);
+    let custom_ctrl_key = binding_strings(&custom_ctrl)[0].clone();
+
+    let live_stacks: &[&[&str]] = &[
+        &["Root", "Terminal"],
+        TERMINAL,
+        &["Root", "FileViewer"],
+        &["Root", "ChatSplit", "FileViewer"],
+        &["Root", "FileViewer", "FileFind", "TextInput"],
+        &["Root", "LauncherSearch", "TextInput"],
+        &["Root", "SidebarTeamFilter", "TextInput"],
+        SIDEBAR,
+        &["Root", "Settings"],
+        &["Root RightSidebar", "Settings"],
+        &["Root", "CommandPalette", "TextInput"],
+        &["Root RightSidebar", "CommandPalette", "TextInput"],
+        &[
+            "Root RightSidebar",
+            "Mission",
+            "CommandPalette",
+            "TextInput",
+        ],
+    ];
+    let sidebar_non_terminal_stacks: &[&[&str]] = &[
+        &["Root RightSidebar"],
+        &["Root RightSidebar", "SidebarTeamFilter", "TextInput"],
+        &["Root RightSidebar", "Mission"],
+        &["Root RightSidebar", "Mission", "MissionFeed"],
+        &[
+            "Root RightSidebar",
+            "Mission",
+            "MissionComposer",
+            "TextInput",
+        ],
+        &["Root RightSidebar", "Mission", "FileViewer"],
+        &["Root RightSidebar", "FileViewer"],
+        &["Root RightSidebar", "FileViewer", "FileFind", "TextInput"],
+    ];
+    const SIDEBAR_MISSION_TERMINAL: &[&str] = &["Root RightSidebar", "Mission", "Terminal"];
+
+    let cx = gpui::TestAppContext::single();
+    cx.update(|cx| {
+        // 1. Default binding in both RunnerFirst and TerminalFirst.
+        for mode in [
+            TerminalCtrlKeys::RunnerFirst,
+            TerminalCtrlKeys::TerminalFirst,
+        ] {
+            install_bindings(cx, &KeymapOverrides::new(), mode, false);
+            for stack in live_stacks {
+                assert_fires(cx, &default_key, stack, None);
+            }
+            for stack in sidebar_non_terminal_stacks {
+                assert_fires(cx, &default_key, stack, Some(&ToggleRightSidebar));
+            }
+            let expected_mission_terminal = if cfg!(any(windows, target_os = "linux"))
+                && mode == TerminalCtrlKeys::TerminalFirst
+            {
+                None
+            } else {
+                Some(&ToggleRightSidebar as &dyn gpui::Action)
+            };
+            assert_fires(
+                cx,
+                &default_key,
+                SIDEBAR_MISSION_TERMINAL,
+                expected_mission_terminal,
+            );
+
+            // RightSidebar on Root must NOT extend Mission-only shortcuts onto root/sidebar focus.
+            for id in [
+                "show-sessions",
+                "toggle-terminal-drawer",
+                "mission-tab-previous",
+                "mission-tab-next",
+            ] {
+                let key = binding_strings(default_of(entry(id).unwrap()))[0].clone();
+                assert_fires(cx, &key, &["Root RightSidebar"], None);
+                assert_fires(
+                    cx,
+                    &key,
+                    &["Root RightSidebar", "SidebarTeamFilter", "TextInput"],
+                    None,
+                );
+            }
+        }
+
+        // 2. Custom non-bare-Ctrl binding follows the exact same scope.
+        let custom_alt_overrides =
+            KeymapOverrides::from([("toggle-right-sidebar".into(), Some(custom_alt))]);
+        for mode in [
+            TerminalCtrlKeys::RunnerFirst,
+            TerminalCtrlKeys::TerminalFirst,
+        ] {
+            install_bindings(cx, &custom_alt_overrides, mode, false);
+            for stack in live_stacks {
+                assert_fires(cx, &custom_alt_key, stack, None);
+                assert_fires(cx, &default_key, stack, None);
+            }
+            for stack in sidebar_non_terminal_stacks {
+                assert_fires(cx, &custom_alt_key, stack, Some(&ToggleRightSidebar));
+                assert_fires(cx, &default_key, stack, None);
+            }
+            assert_fires(
+                cx,
+                &custom_alt_key,
+                SIDEBAR_MISSION_TERMINAL,
+                Some(&ToggleRightSidebar),
+            );
+        }
+
+        // 3. Custom bare-Ctrl binding (Ctrl+/) stays unbound in live terminals even in RunnerFirst,
+        //    and honors TerminalFirst in mission terminals while keeping mission/archived non-terminals.
+        let custom_ctrl_overrides =
+            KeymapOverrides::from([("toggle-right-sidebar".into(), Some(custom_ctrl))]);
+        install_bindings(
+            cx,
+            &custom_ctrl_overrides,
+            TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+        for stack in live_stacks {
+            assert_fires(cx, &custom_ctrl_key, stack, None);
+        }
+        for stack in sidebar_non_terminal_stacks {
+            assert_fires(cx, &custom_ctrl_key, stack, Some(&ToggleRightSidebar));
+        }
+        assert_fires(
+            cx,
+            &custom_ctrl_key,
+            SIDEBAR_MISSION_TERMINAL,
+            Some(&ToggleRightSidebar),
+        );
+
+        install_bindings(
+            cx,
+            &custom_ctrl_overrides,
+            TerminalCtrlKeys::TerminalFirst,
+            false,
+        );
+        for stack in live_stacks {
+            assert_fires(cx, &custom_ctrl_key, stack, None);
+        }
+        for stack in sidebar_non_terminal_stacks {
+            assert_fires(cx, &custom_ctrl_key, stack, Some(&ToggleRightSidebar));
+        }
+        assert_fires(cx, &custom_ctrl_key, SIDEBAR_MISSION_TERMINAL, None);
+
+        // 4. Unbound toggle-right-sidebar fires nowhere.
+        let unbound = KeymapOverrides::from([("toggle-right-sidebar".into(), None)]);
+        install_bindings(cx, &unbound, TerminalCtrlKeys::RunnerFirst, false);
+        for stack in live_stacks
+            .iter()
+            .chain(sidebar_non_terminal_stacks)
+            .chain(std::iter::once(&SIDEBAR_MISSION_TERMINAL))
+        {
+            assert_fires(cx, &default_key, stack, None);
+            assert_fires(cx, &custom_alt_key, stack, None);
+            assert_fires(cx, &custom_ctrl_key, stack, None);
         }
     });
 }

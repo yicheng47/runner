@@ -6,6 +6,27 @@ use runner_core::wsl_paths::ExecutionTarget;
 use runner_core::Runtime;
 use runner_terminal::terminal::TerminalMirror;
 
+fn bare_ctrl_slash_bytes(terminal: &TerminalMirror, key: &Keystroke) -> Option<&'static [u8]> {
+    if key.key == "/"
+        && key.modifiers.control
+        && !key.modifiers.alt
+        && !key.modifiers.shift
+        && !key.modifiers.platform
+        && !key.modifiers.function
+    {
+        if terminal
+            .mode()
+            .contains(runner_terminal::TerminalModeFlags::DISAMBIGUATE_ESC_CODES)
+        {
+            Some(b"\x1b[47;5u")
+        } else {
+            Some(b"\x1f")
+        }
+    } else {
+        None
+    }
+}
+
 pub(crate) fn handle_key(
     terminal: &TerminalMirror,
     composing: bool,
@@ -22,6 +43,9 @@ pub(crate) fn handle_key(
     }
     let sent = if let Some(editing) = terminal_ime::macos_editing_key(key) {
         terminal.send_key_bytes(editing.bytes, editing.kind)?;
+        true
+    } else if let Some(bytes) = bare_ctrl_slash_bytes(terminal, key) {
+        terminal.send_key_bytes(bytes, runner_core::protocol::terminal::InputKind::Navigate)?;
         true
     } else {
         terminal.send_key(
@@ -211,24 +235,32 @@ mod tests {
 
     struct ShortcutTerminal {
         terminal: Arc<TerminalMirror>,
+        has_right_sidebar: bool,
         root_focus: gpui::FocusHandle,
         terminal_focus: gpui::FocusHandle,
+        mission_terminal_focus: gpui::FocusHandle,
+        sidebar_filter_focus: gpui::FocusHandle,
         start_chat_focus: gpui::FocusHandle,
         switches: usize,
         maximizes: usize,
         confirmed_start_chat: usize,
+        toggle_right_sidebar: usize,
     }
 
     impl ShortcutTerminal {
         fn new(terminal: Arc<TerminalMirror>, cx: &mut gpui::Context<Self>) -> Self {
             Self {
                 terminal,
+                has_right_sidebar: false,
                 root_focus: cx.focus_handle(),
                 terminal_focus: cx.focus_handle(),
+                mission_terminal_focus: cx.focus_handle(),
+                sidebar_filter_focus: cx.focus_handle(),
                 start_chat_focus: cx.focus_handle(),
                 switches: 0,
                 maximizes: 0,
                 confirmed_start_chat: 0,
+                toggle_right_sidebar: 0,
             }
         }
     }
@@ -240,8 +272,13 @@ mod tests {
             cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
             use gpui::prelude::*;
+            let root_context = if self.has_right_sidebar {
+                "Root RightSidebar"
+            } else {
+                "Root"
+            };
             gpui::div()
-                .key_context("Root")
+                .key_context(root_context)
                 .track_focus(&self.root_focus)
                 .on_action(
                     cx.listener(|this, _: &crate::SwitchSidebarView, _, _| this.switches += 1),
@@ -249,6 +286,9 @@ mod tests {
                 .on_action(
                     cx.listener(|this, _: &crate::ToggleMaximizePane, _, _| this.maximizes += 1),
                 )
+                .on_action(cx.listener(|this, _: &crate::ToggleRightSidebar, _, _| {
+                    this.toggle_right_sidebar += 1
+                }))
                 .child(
                     gpui::div()
                         .key_context("Terminal")
@@ -267,6 +307,24 @@ mod tests {
                         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                             handle_key(&this.terminal, false, &event.keystroke, false, cx).unwrap();
                         })),
+                )
+                .child(
+                    gpui::div().key_context("Mission").child(
+                        gpui::div()
+                            .key_context("Terminal")
+                            .track_focus(&self.mission_terminal_focus)
+                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                handle_key(&this.terminal, false, &event.keystroke, false, cx)
+                                    .unwrap();
+                            })),
+                    ),
+                )
+                .child(
+                    gpui::div().key_context("SidebarTeamFilter").child(
+                        gpui::div()
+                            .key_context("TextInput")
+                            .track_focus(&self.sidebar_filter_focus),
+                    ),
                 )
                 .child(
                     gpui::div()
@@ -374,6 +432,436 @@ mod tests {
                 assert!(host.observed.lock().unwrap().is_empty());
             }
         }
+    }
+
+    #[gpui::test]
+    fn toggle_right_sidebar_chord_reaches_live_terminals_and_keeps_mission_and_archived_scope(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::keymap::{self, KeyCombo, KeymapOverrides, TerminalCtrlKeys};
+
+        let (host, terminal) = fixture();
+        let window = cx.add_window(|_, cx| ShortcutTerminal::new(terminal.clone(), cx));
+
+        // 1. Bare Ctrl+/ (Windows/Linux default; custom binding on macOS) emits legacy 0x1f
+        //    or Kitty ESC[47;5u into live terminals in BOTH Ctrl modes, and into mission
+        //    terminals under TerminalFirst, with zero bytes when handled by Mission under
+        //    RunnerFirst. Root and left-sidebar focus toggle ONLY when RightSidebar is active.
+        let default_combo = keymap::entry("toggle-right-sidebar")
+            .unwrap()
+            .default
+            .clone()
+            .unwrap();
+        let default_key = keymap::binding_strings(&default_combo)[0].clone();
+        let ctrl_slash = KeyCombo {
+            meta: false,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            code: "Slash".into(),
+            label: None,
+            shift_optional: false,
+        };
+        let ctrl_slash_overrides =
+            KeymapOverrides::from([("toggle-right-sidebar".into(), Some(ctrl_slash))]);
+
+        for (seq, output, expected_ctrl_slash) in [
+            (1, b"\x1b[>1u".as_slice(), b"\x1b[47;5u".as_slice()),
+            (2, b"\x1b[<u".as_slice(), b"\x1f".as_slice()),
+        ] {
+            terminal.test_feed(seq, output);
+            for mode in [
+                TerminalCtrlKeys::RunnerFirst,
+                TerminalCtrlKeys::TerminalFirst,
+            ] {
+                cx.update(|cx| {
+                    keymap::install_bindings(cx, &ctrl_slash_overrides, mode, false);
+                });
+
+                // Live route (Root without RightSidebar): terminal receives Ctrl+/ bytes;
+                // root and sidebar filter focus do not dispatch ToggleRightSidebar.
+                window
+                    .update(cx, |view, window, cx| {
+                        view.has_right_sidebar = false;
+                        view.terminal_focus.focus(window, cx);
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let before = window
+                    .read_with(cx, |view, _| view.toggle_right_sidebar)
+                    .unwrap();
+                host.inputs.lock().unwrap().clear();
+                cx.simulate_keystrokes(window.into(), "ctrl-/");
+                cx.run_until_parked();
+                assert_eq!(
+                    window
+                        .read_with(cx, |view, _| view.toggle_right_sidebar)
+                        .unwrap(),
+                    before,
+                    "live terminal must not dispatch ToggleRightSidebar ({mode:?})"
+                );
+                assert_eq!(
+                    *host.inputs.lock().unwrap(),
+                    [expected_ctrl_slash.to_vec()],
+                    "live terminal must emit Ctrl+/ PTY bytes ({mode:?}, seq={seq})"
+                );
+
+                for focus_sidebar in [false, true] {
+                    window
+                        .update(cx, |view, window, cx| {
+                            if focus_sidebar {
+                                view.sidebar_filter_focus.focus(window, cx);
+                            } else {
+                                view.root_focus.focus(window, cx);
+                            }
+                        })
+                        .unwrap();
+                    cx.run_until_parked();
+                    host.inputs.lock().unwrap().clear();
+                    cx.simulate_keystrokes(window.into(), "ctrl-/");
+                    cx.run_until_parked();
+                    assert_eq!(
+                        window
+                            .read_with(cx, |view, _| view.toggle_right_sidebar)
+                            .unwrap(),
+                        before,
+                        "live root/sidebar focus must not dispatch ToggleRightSidebar"
+                    );
+                    assert!(host.inputs.lock().unwrap().is_empty());
+                }
+
+                // Mission/Archive route (Root RightSidebar): mission terminal handles in
+                // RunnerFirst (zero PTY bytes) and emits Ctrl+/ bytes in TerminalFirst;
+                // root and sidebar filter focus toggle in BOTH modes.
+                window
+                    .update(cx, |view, window, cx| {
+                        view.has_right_sidebar = true;
+                        view.mission_terminal_focus.focus(window, cx);
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let before = window
+                    .read_with(cx, |view, _| view.toggle_right_sidebar)
+                    .unwrap();
+                host.inputs.lock().unwrap().clear();
+                cx.simulate_keystrokes(window.into(), "ctrl-/");
+                cx.run_until_parked();
+                if mode == TerminalCtrlKeys::RunnerFirst {
+                    assert_eq!(
+                        window
+                            .read_with(cx, |view, _| view.toggle_right_sidebar)
+                            .unwrap(),
+                        before + 1
+                    );
+                    assert!(host.inputs.lock().unwrap().is_empty());
+                } else {
+                    assert_eq!(
+                        window
+                            .read_with(cx, |view, _| view.toggle_right_sidebar)
+                            .unwrap(),
+                        before
+                    );
+                    assert_eq!(
+                        *host.inputs.lock().unwrap(),
+                        [expected_ctrl_slash.to_vec()],
+                        "mission terminal under TerminalFirst must emit Ctrl+/ bytes (seq={seq})"
+                    );
+                }
+
+                for focus_sidebar in [false, true] {
+                    window
+                        .update(cx, |view, window, cx| {
+                            if focus_sidebar {
+                                view.sidebar_filter_focus.focus(window, cx);
+                            } else {
+                                view.root_focus.focus(window, cx);
+                            }
+                        })
+                        .unwrap();
+                    cx.run_until_parked();
+                    let before = window
+                        .read_with(cx, |view, _| view.toggle_right_sidebar)
+                        .unwrap();
+                    host.inputs.lock().unwrap().clear();
+                    cx.simulate_keystrokes(window.into(), "ctrl-/");
+                    cx.run_until_parked();
+                    assert_eq!(
+                        window
+                            .read_with(cx, |view, _| view.toggle_right_sidebar)
+                            .unwrap(),
+                        before + 1,
+                        "sidebar/root focus on RightSidebar route must toggle ({mode:?})"
+                    );
+                    assert!(host.inputs.lock().unwrap().is_empty());
+                }
+            }
+        }
+
+        // 2. Modified Ctrl+/ variants, Cmd+/, and composing IME are left untouched by the
+        //    bare Ctrl+/ path.
+        terminal.test_feed(3, b"\x1b[<u");
+        cx.update(|cx| {
+            for (composing, keystroke) in [
+                (true, "ctrl-/"),
+                (false, "ctrl-shift-/"),
+                (false, "ctrl-alt-/"),
+                (false, "cmd-/"),
+            ] {
+                host.inputs.lock().unwrap().clear();
+                let ks = Keystroke::parse(keystroke).unwrap();
+                assert!(
+                    !handle_key(&terminal, composing, &ks, false, cx).unwrap(),
+                    "{keystroke} (composing={composing}) must not be handled by bare Ctrl+/"
+                );
+                assert!(host.inputs.lock().unwrap().is_empty());
+            }
+        });
+
+        // 3. A custom bare-Ctrl binding (Ctrl+J) emits PTY bytes in live terminals in BOTH modes,
+        //    toggles Mission under RunnerFirst, emits in Mission under TerminalFirst, and toggles
+        //    root focus on a RightSidebar route in both modes.
+        let ctrl_j = KeyCombo {
+            meta: false,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            code: "KeyJ".into(),
+            label: None,
+            shift_optional: false,
+        };
+        let ctrl_j_overrides =
+            KeymapOverrides::from([("toggle-right-sidebar".into(), Some(ctrl_j))]);
+
+        for (seq, output, expected_ctrl_j) in [
+            (4, b"\x1b[>1u".as_slice(), b"\x1b[106;5u".as_slice()),
+            (5, b"\x1b[<u".as_slice(), b"\x0a".as_slice()),
+        ] {
+            terminal.test_feed(seq, output);
+            for mode in [
+                TerminalCtrlKeys::RunnerFirst,
+                TerminalCtrlKeys::TerminalFirst,
+            ] {
+                cx.update(|cx| {
+                    keymap::install_bindings(cx, &ctrl_j_overrides, mode, false);
+                });
+
+                window
+                    .update(cx, |view, window, cx| {
+                        view.has_right_sidebar = false;
+                        view.terminal_focus.focus(window, cx);
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let before = window
+                    .read_with(cx, |view, _| view.toggle_right_sidebar)
+                    .unwrap();
+                host.inputs.lock().unwrap().clear();
+                cx.simulate_keystrokes(window.into(), "ctrl-j");
+                cx.run_until_parked();
+                assert_eq!(
+                    window
+                        .read_with(cx, |view, _| view.toggle_right_sidebar)
+                        .unwrap(),
+                    before,
+                    "live terminal must not dispatch ToggleRightSidebar ({mode:?})"
+                );
+                assert_eq!(
+                    *host.inputs.lock().unwrap(),
+                    [expected_ctrl_j.to_vec()],
+                    "live terminal must receive Ctrl+J PTY bytes ({mode:?}, seq={seq})"
+                );
+
+                window
+                    .update(cx, |view, window, cx| {
+                        view.has_right_sidebar = true;
+                        view.mission_terminal_focus.focus(window, cx);
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                let before = window
+                    .read_with(cx, |view, _| view.toggle_right_sidebar)
+                    .unwrap();
+                host.inputs.lock().unwrap().clear();
+                cx.simulate_keystrokes(window.into(), "ctrl-j");
+                cx.run_until_parked();
+                if mode == TerminalCtrlKeys::RunnerFirst {
+                    assert_eq!(
+                        window
+                            .read_with(cx, |view, _| view.toggle_right_sidebar)
+                            .unwrap(),
+                        before + 1
+                    );
+                    assert!(host.inputs.lock().unwrap().is_empty());
+                } else {
+                    assert_eq!(
+                        window
+                            .read_with(cx, |view, _| view.toggle_right_sidebar)
+                            .unwrap(),
+                        before
+                    );
+                    assert_eq!(*host.inputs.lock().unwrap(), [expected_ctrl_j.to_vec()]);
+                }
+
+                window
+                    .update(cx, |view, window, cx| view.root_focus.focus(window, cx))
+                    .unwrap();
+                cx.run_until_parked();
+                let before = window
+                    .read_with(cx, |view, _| view.toggle_right_sidebar)
+                    .unwrap();
+                cx.simulate_keystrokes(window.into(), "ctrl-j");
+                cx.run_until_parked();
+                assert_eq!(
+                    window
+                        .read_with(cx, |view, _| view.toggle_right_sidebar)
+                        .unwrap(),
+                    before + 1
+                );
+            }
+        }
+
+        // 4. Platform default binding and macOS line-editing rebind:
+        //    on macOS, default Cmd+/ is not consumed and emits no bytes in live terminals,
+        //    while custom Cmd+Left still reaches a live terminal as ^A and toggles RightSidebar.
+        cx.update(|cx| {
+            keymap::install_bindings(
+                cx,
+                &KeymapOverrides::new(),
+                TerminalCtrlKeys::RunnerFirst,
+                false,
+            );
+        });
+        window
+            .update(cx, |view, window, cx| {
+                view.has_right_sidebar = false;
+                view.terminal_focus.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let before = window
+            .read_with(cx, |view, _| view.toggle_right_sidebar)
+            .unwrap();
+        host.inputs.lock().unwrap().clear();
+        cx.simulate_keystrokes(window.into(), &default_key);
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.toggle_right_sidebar)
+                .unwrap(),
+            before
+        );
+        #[cfg(target_os = "macos")]
+        assert!(host.inputs.lock().unwrap().is_empty());
+        #[cfg(any(windows, target_os = "linux"))]
+        assert_eq!(*host.inputs.lock().unwrap(), [b"\x1f".to_vec()]);
+
+        window
+            .update(cx, |view, window, cx| {
+                view.has_right_sidebar = true;
+                view.root_focus.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), &default_key);
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.toggle_right_sidebar)
+                .unwrap(),
+            before + 1
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let cmd_left = KeyCombo {
+                meta: true,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                code: "ArrowLeft".into(),
+                label: None,
+                shift_optional: false,
+            };
+            let cmd_left_overrides =
+                KeymapOverrides::from([("toggle-right-sidebar".into(), Some(cmd_left))]);
+            cx.update(|cx| {
+                keymap::install_bindings(
+                    cx,
+                    &cmd_left_overrides,
+                    TerminalCtrlKeys::RunnerFirst,
+                    false,
+                );
+            });
+            window
+                .update(cx, |view, window, cx| {
+                    view.has_right_sidebar = false;
+                    view.terminal_focus.focus(window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let before = window
+                .read_with(cx, |view, _| view.toggle_right_sidebar)
+                .unwrap();
+            host.inputs.lock().unwrap().clear();
+            cx.simulate_keystrokes(window.into(), "cmd-left");
+            cx.run_until_parked();
+            assert_eq!(
+                window
+                    .read_with(cx, |view, _| view.toggle_right_sidebar)
+                    .unwrap(),
+                before
+            );
+            assert_eq!(*host.inputs.lock().unwrap(), [b"\x01".to_vec()]);
+
+            window
+                .update(cx, |view, window, cx| {
+                    view.has_right_sidebar = true;
+                    view.root_focus.focus(window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_keystrokes(window.into(), "cmd-left");
+            cx.run_until_parked();
+            assert_eq!(
+                window
+                    .read_with(cx, |view, _| view.toggle_right_sidebar)
+                    .unwrap(),
+                before + 1
+            );
+        }
+
+        // 5. Unbound toggle-right-sidebar fires nowhere.
+        let unbound = KeymapOverrides::from([("toggle-right-sidebar".into(), None)]);
+        cx.update(|cx| {
+            keymap::install_bindings(cx, &unbound, TerminalCtrlKeys::RunnerFirst, false);
+        });
+        window
+            .update(cx, |view, window, cx| {
+                view.has_right_sidebar = true;
+                view.root_focus.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let before = window
+            .read_with(cx, |view, _| view.toggle_right_sidebar)
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), &default_key);
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.toggle_right_sidebar)
+                .unwrap(),
+            before
+        );
     }
 
     #[gpui::test]

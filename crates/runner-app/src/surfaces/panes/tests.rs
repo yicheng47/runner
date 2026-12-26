@@ -9368,3 +9368,633 @@ fn local_chat_pane_ctrl_insert_copies_scrollback_selection_without_scrolling_on_
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn toggle_right_sidebar_keystroke_stays_unbound_in_live_tabs_and_works_in_archived_chat() {
+    use runner_core::protocol::files::FilesSubject;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    fn wait_until(
+        visual: &mut gpui::VisualTestContext,
+        what: &str,
+        mut pred: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            visual.run_until_parked();
+            if pred(visual) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            visual.update(|window, _| window.refresh());
+            std::thread::yield_now();
+        }
+    }
+
+    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+    for args in [&["add", "lib.rs"][..], &["commit", "-q", "-m", "init"]] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let client = store.read_with(&visual, |store, _| store.client.clone());
+    client
+        .files_set_root(&FilesSubject::Session("direct-agent".into()), Some(&repo))
+        .unwrap();
+    store.update(&mut visual, |store, cx| {
+        store.settings.sidebar_collapsed = false;
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE id = 'direct-agent'",
+                [repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    visual.run_until_parked();
+
+    let default_toggle_key = crate::keymap::binding_strings(
+        crate::keymap::entry("toggle-right-sidebar")
+            .unwrap()
+            .default
+            .as_ref()
+            .unwrap(),
+    )[0]
+    .clone();
+    let show_files_key = crate::keymap::binding_strings(
+        crate::keymap::entry("show-files")
+            .unwrap()
+            .default
+            .as_ref()
+            .unwrap(),
+    )[0]
+    .clone();
+    let switch_view_key = crate::keymap::binding_strings(
+        crate::keymap::entry("switch-sidebar-view")
+            .unwrap()
+            .default
+            .as_ref()
+            .unwrap(),
+    )[0]
+    .clone();
+    let custom_combo = crate::keymap::KeyCombo {
+        meta: false,
+        ctrl: false,
+        alt: true,
+        shift: true,
+        code: "KeyR".into(),
+        label: None,
+        shift_optional: false,
+    };
+    let custom_key = crate::keymap::binding_strings(&custom_combo)[0].clone();
+    let custom_label = crate::keymap::format_combo(&custom_combo);
+
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &Default::default(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+
+    // 1. Live chat tab: default toggle-right-sidebar keystroke neither opens nor hides Files
+    //    from chat focus, root_focus, or left-sidebar Roles filter focus (and after ⌘.).
+    let has_files_pane = |v: &mut gpui::VisualTestContext| {
+        host.read_with(v, |root, _| {
+            root.tabs.active().is_some_and(|tab| {
+                tab.root
+                    .leaves()
+                    .into_iter()
+                    .any(|leaf| leaf.files_app().is_some())
+            })
+        })
+        .unwrap()
+    };
+    let peer_files_focused = |v: &mut gpui::VisualTestContext| {
+        host.update(v, |root, window, cx| {
+            root.tabs.active().is_some_and(|tab| {
+                tab.root
+                    .leaves()
+                    .into_iter()
+                    .find(|leaf| leaf.files_app().is_some())
+                    .is_some_and(|leaf| {
+                        root.peer_files
+                            .contains_focus(&tab.id, &leaf.id, window, cx)
+                    })
+            })
+        })
+        .unwrap()
+    };
+    assert!(!has_files_pane(&mut visual));
+    for focus_root in [false, true] {
+        host.update(&mut visual, |root, window, cx| {
+            if focus_root {
+                root.root_focus.focus(window, cx);
+            } else {
+                root.chat_focus.focus(window, cx);
+            }
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes(&default_toggle_key);
+        visual.run_until_parked();
+        assert!(
+            !has_files_pane(&mut visual),
+            "{default_toggle_key} must not open peer Files in a live tab (focus_root={focus_root})"
+        );
+    }
+
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_to_sidebar_team_view(crate::app_settings::SidebarSelection::Roles, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let filter_bounds = visual
+        .debug_bounds("SIDEBAR_TEAM_FILTER")
+        .expect("Roles sidebar filter on live tab");
+    visual.simulate_click(filter_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(
+        !has_files_pane(&mut visual),
+        "{default_toggle_key} must not open peer Files from Roles filter on a live tab"
+    );
+    visual.simulate_keystrokes(&switch_view_key);
+    visual.run_until_parked();
+    assert!(
+        host.update(&mut visual, |root, window, _| root
+            .root_focus
+            .is_focused(window))
+            .unwrap(),
+        "cycling away from focused Roles filter must restore root_focus"
+    );
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(
+        !has_files_pane(&mut visual),
+        "{default_toggle_key} must not open peer Files from root_focus after ⌘. on a live tab"
+    );
+
+    // 2. ShowFiles keystroke opens and focuses peer Files; pressing default or custom
+    //    toggle-right-sidebar keystroke while the peer Files pane has focus must NOT hide it.
+    host.update(&mut visual, |root, window, cx| {
+        root.chat_focus.focus(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&show_files_key);
+    wait_until(
+        &mut visual,
+        "ShowFiles opens and focuses peer Files pane",
+        |v| has_files_pane(v) && peer_files_focused(v),
+    );
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(
+        has_files_pane(&mut visual),
+        "{default_toggle_key} must not hide focused peer Files pane"
+    );
+
+    let custom_overrides =
+        crate::keymap::KeymapOverrides::from([("toggle-right-sidebar".into(), Some(custom_combo))]);
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.keymap_overrides = custom_overrides.clone();
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &custom_overrides,
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(
+        has_files_pane(&mut visual),
+        "custom rebind {custom_key} must stay unbound in live tabs"
+    );
+
+    // 3. Command palette still lists Toggle Files pane WITHOUT a shortcut hint, and running it
+    //    hides and restores the peer Files pane.
+    host.update(&mut visual, |root, window, cx| {
+        root.show_command_palette_root(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, cx| {
+            let palette = root.command_palette.read(cx);
+            (
+                palette.item_label_for_test("toggle-right-sidebar"),
+                palette.item_shortcut_for_test("toggle-right-sidebar"),
+            )
+        })
+        .unwrap(),
+        (Some(crate::i18n::text("ui.toggle_files_pane").into()), None)
+    );
+    visual.simulate_input("Toggle Files pane");
+    visual.run_until_parked();
+    visual.simulate_keystrokes("enter");
+    wait_until(
+        &mut visual,
+        "palette Toggle Files pane hides peer Files",
+        |v| !has_files_pane(v),
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.show_command_palette_root(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.simulate_input("Toggle Files pane");
+    visual.run_until_parked();
+    visual.simulate_keystrokes("enter");
+    wait_until(
+        &mut visual,
+        "palette Toggle Files pane restores peer Files",
+        |v| has_files_pane(v),
+    );
+
+    // 4. Split -> Files displays the effective Show Files binding (distinct override and unbound).
+    let custom_show_files = crate::keymap::KeyCombo {
+        meta: false,
+        ctrl: false,
+        alt: true,
+        shift: true,
+        code: "KeyE".into(),
+        label: None,
+        shift_optional: false,
+    };
+    let show_files_overrides = crate::keymap::KeymapOverrides::from([(
+        "show-files".into(),
+        Some(custom_show_files.clone()),
+    )]);
+    let split_items = split_menu_items(None, 1., &show_files_overrides);
+    let files_item = split_items
+        .iter()
+        .find(|item| item.label.as_ref() == crate::i18n::text("ui.files"))
+        .expect("Split -> Files item");
+    assert_eq!(
+        files_item.shortcut.as_deref(),
+        Some(crate::keymap::format_combo(&custom_show_files).as_str())
+    );
+    let unbound_show_files = crate::keymap::KeymapOverrides::from([("show-files".into(), None)]);
+    let unbound_split_items = split_menu_items(None, 1., &unbound_show_files);
+    let unbound_files_item = unbound_split_items
+        .iter()
+        .find(|item| item.label.as_ref() == crate::i18n::text("ui.files"))
+        .expect("Split -> Files item when unbound");
+    assert_eq!(unbound_files_item.shortcut, None);
+
+    // 5. Archived chat keeps the rebindable Toggle right sidebar binding (including from
+    //    left-sidebar Roles filter and root_focus after ⌘.), focus return, and palette hint.
+    let archived_detail = store
+        .read_with(&visual, |store, _| {
+            store
+                .sessions
+                .iter()
+                .find(|entry| entry.session_id == "direct-agent")
+                .cloned()
+        })
+        .expect("seeded session");
+    host.update(&mut visual, |root, window, cx| {
+        root.open_archived_chat(archived_detail, window, cx);
+        root.set_chat_panel_open(false, cx);
+        root.chat_focus.focus(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(!host
+        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
+        .unwrap());
+
+    // Custom key toggles open and focuses the archived right sidebar, then collapses back to chat_focus.
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(host
+        .update(&mut visual, |root, window, cx| {
+            root.chat_panel_is_open(cx) && root.chat_panel_contains_focus(window, cx)
+        })
+        .unwrap());
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(host
+        .update(&mut visual, |root, window, cx| {
+            !root.chat_panel_is_open(cx) && root.chat_focus.is_focused(window)
+        })
+        .unwrap());
+
+    // Archived chat also toggles from left-sidebar Roles filter and from root_focus after ⌘..
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_to_sidebar_team_view(crate::app_settings::SidebarSelection::Roles, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let filter_bounds = visual
+        .debug_bounds("SIDEBAR_TEAM_FILTER")
+        .expect("Roles sidebar filter on archived chat");
+    visual.simulate_click(filter_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(
+        host.read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
+            .unwrap(),
+        "Toggle right sidebar must open archived chat sidebar from Roles filter"
+    );
+    visual.simulate_click(filter_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&switch_view_key);
+    visual.run_until_parked();
+    assert!(
+        host.update(&mut visual, |root, window, _| root
+            .root_focus
+            .is_focused(window))
+            .unwrap(),
+        "cycling away from focused Roles filter on archived chat must restore root_focus"
+    );
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(
+        !host
+            .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
+            .unwrap(),
+        "Toggle right sidebar must collapse archived chat sidebar from root_focus after ⌘."
+    );
+    host.update(&mut visual, |root, window, cx| {
+        root.chat_focus.focus(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // Palette in archived chat shows Toggle right sidebar with the custom binding hint.
+    host.update(&mut visual, |root, window, cx| {
+        root.show_command_palette_root(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |root, cx| {
+            let palette = root.command_palette.read(cx);
+            (
+                palette.item_label_for_test("toggle-right-sidebar"),
+                palette.item_shortcut_for_test("toggle-right-sidebar"),
+            )
+        })
+        .unwrap(),
+        (
+            Some(
+                crate::keymap::entry("toggle-right-sidebar")
+                    .unwrap()
+                    .title()
+                    .into()
+            ),
+            Some(custom_label),
+        )
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // Unbound toggle-right-sidebar does nothing in archived chat.
+    let unbound = crate::keymap::KeymapOverrides::from([("toggle-right-sidebar".into(), None)]);
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &unbound,
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(!host
+        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
+        .unwrap());
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn live_chat_and_terminal_header_actions_use_4pt_gaps_and_preserve_targets_across_zoom() {
+    use crate::surfaces::panes::{SplitMenuKey, SplitMenuSurface};
+    use gpui::{TestAppContext, VisualTestContext};
+    use runner_app::pane_layout::TabSet;
+    use runner_core::pane_layout::{PaneLayout, SplitOrientation};
+    use runner_core::protocol::node::{NodeRow, NodeType};
+    use runner_core::protocol::status::{Activity, AgentObservation, AgentStatus, Lifecycle};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.sidebar_collapsed = false;
+        store.session_statuses.insert(
+            "direct-agent".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    activity: Activity::Ready,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let mut single_chat = PaneLayout::single(Some("direct-agent"), &[]);
+    single_chat.id = "tab-chat".into();
+    let mut single_shell = PaneLayout::single(Some("busy-shell"), &[]);
+    single_shell.id = "tab-shell".into();
+    let mut grouped_tab = PaneLayout::single(Some("direct-agent"), &[]);
+    grouped_tab.id = "tab-grouped".into();
+    let shell_pane_id = grouped_tab.split("p1", SplitOrientation::Row).unwrap();
+    grouped_tab
+        .assign_session(&shell_pane_id, "busy-shell")
+        .unwrap();
+    let single_chat_id = single_chat.id.clone();
+    let single_shell_id = single_shell.id.clone();
+    let grouped_tab_id = grouped_tab.id.clone();
+
+    let tab_row = |position: i64, layout: &PaneLayout| NodeRow {
+        id: layout.id.clone(),
+        parent_id: None,
+        position,
+        node_type: NodeType::Tab,
+        name: None,
+        ref_id: None,
+        layout: Some(layout.serialize().unwrap()),
+        pinned_position: None,
+        last_completed_at: None,
+        last_viewed_at: None,
+        created_at: String::new(),
+    };
+    let rows = vec![
+        tab_row(0, &single_chat),
+        tab_row(1, &single_shell),
+        tab_row(2, &grouped_tab),
+    ];
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "header-spacing".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.tabs = TabSet::from_rows(&rows);
+        root.route = crate::AppRoute::Chat;
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+
+    let split_bounds = |v: &mut VisualTestContext, tab_id: &str, pane_id: &str| {
+        host.read_with(v, |root, cx| {
+            root.panes.split_menus[&SplitMenuKey {
+                surface: SplitMenuSurface::Pane,
+                tab_id: tab_id.into(),
+                pane_id: pane_id.into(),
+            }]
+                .read(cx)
+                .anchor_bounds()
+                .unwrap()
+        })
+        .unwrap()
+    };
+
+    for (zoom, width) in [(1., 1200.), (1.3, 1400.), (1., 760.)] {
+        host.update(&mut visual, |root, window, cx| {
+            root.set_zoom(zoom, window, cx)
+        })
+        .unwrap();
+        visual.simulate_resize(size(px(width), px(800.)));
+        visual.run_until_parked();
+
+        // Single chat and single terminal headers: [Split] --4pt-- [Close] --8pt-- right edge.
+        for (tab_id, session_id, has_divider) in [
+            (single_chat_id.as_str(), "direct-agent", true),
+            (single_shell_id.as_str(), "busy-shell", false),
+        ] {
+            host.update(&mut visual, |root, _, cx| {
+                assert!(root.tabs.activate(tab_id));
+                root.sync_active_chat_detail(cx);
+                cx.notify();
+            })
+            .unwrap();
+            visual.run_until_parked();
+            let header_sel: &'static str =
+                Box::leak(format!("PANE_HEADER:{session_id}").into_boxed_str());
+            let header = visual.debug_bounds(header_sel).unwrap();
+            let split = split_bounds(&mut visual, tab_id, "p1");
+            let close = visual.debug_bounds("PANE_CLOSE:p1").unwrap();
+            assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_none());
+            assert!((header.size.height - px(34. * zoom)).abs() < px(0.5));
+            for button in [split, close] {
+                assert!((button.size.width - px(24. * zoom)).abs() < px(0.5));
+                assert!((button.size.height - px(24. * zoom)).abs() < px(0.5));
+            }
+            assert!(
+                (close.left() - split.right() - px(4. * zoom)).abs() < px(0.5),
+                "single {tab_id} zoom={zoom}: split={split:?} close={close:?}"
+            );
+            assert!(
+                (header.right() - close.right() - px(8. * zoom)).abs() < px(0.5),
+                "single {tab_id} right inset zoom={zoom}: header={header:?} close={close:?}"
+            );
+            if has_divider {
+                let divider = visual.debug_bounds("PANE_LIFECYCLE_DIVIDER").unwrap();
+                assert!(
+                    (split.left() - divider.right() - px(4. * zoom)).abs() < px(0.5),
+                    "single chat divider gap zoom={zoom}: divider={divider:?} split={split:?}"
+                );
+            }
+        }
+
+        // Grouped chat + terminal tab: [Split] --4pt-- [Maximize] --4pt-- [Close] --8pt-- right edge.
+        host.update(&mut visual, |root, _, cx| {
+            assert!(root.tabs.activate(&grouped_tab_id));
+            root.sync_active_chat_detail(cx);
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        for (pane_id, session_id) in [
+            ("p1", "direct-agent"),
+            (shell_pane_id.as_str(), "busy-shell"),
+        ] {
+            let header_sel: &'static str =
+                Box::leak(format!("PANE_HEADER:{session_id}").into_boxed_str());
+            let max_sel: &'static str =
+                Box::leak(format!("PANE_MAXIMIZE:{pane_id}").into_boxed_str());
+            let close_sel: &'static str =
+                Box::leak(format!("PANE_CLOSE:{pane_id}").into_boxed_str());
+            let header = visual.debug_bounds(header_sel).unwrap();
+            let split = split_bounds(&mut visual, &grouped_tab_id, pane_id);
+            let maximize = visual.debug_bounds(max_sel).unwrap();
+            let close = visual.debug_bounds(close_sel).unwrap();
+            assert!((header.size.height - px(34. * zoom)).abs() < px(0.5));
+            for button in [split, maximize, close] {
+                assert!((button.size.width - px(24. * zoom)).abs() < px(0.5));
+                assert!((button.size.height - px(24. * zoom)).abs() < px(0.5));
+            }
+            assert!(
+                (maximize.left() - split.right() - px(4. * zoom)).abs() < px(0.5),
+                "grouped {pane_id} zoom={zoom}: split={split:?} maximize={maximize:?}"
+            );
+            assert!(
+                (close.left() - maximize.right() - px(4. * zoom)).abs() < px(0.5),
+                "grouped {pane_id} zoom={zoom}: maximize={maximize:?} close={close:?}"
+            );
+            assert!(
+                (header.right() - close.right() - px(8. * zoom)).abs() < px(0.5),
+                "grouped {pane_id} right inset zoom={zoom}: header={header:?} close={close:?}"
+            );
+        }
+    }
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}

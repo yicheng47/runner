@@ -3632,13 +3632,14 @@ fn peer_files_discovery_settings_matrix_chat_vs_mission_and_find_precedence() {
     visual.run_until_parked();
     assert_eq!(
         host.read_with(&visual, |root, cx| {
-            root.command_palette
-                .read(cx)
-                .item_label_for_test("toggle-right-sidebar")
+            let palette = root.command_palette.read(cx);
+            (
+                palette.item_label_for_test("toggle-right-sidebar"),
+                palette.item_shortcut_for_test("toggle-right-sidebar"),
+            )
         })
-        .unwrap()
-        .as_deref(),
-        Some(crate::i18n::text("ui.toggle_files_pane"))
+        .unwrap(),
+        (Some(crate::i18n::text("ui.toggle_files_pane").into()), None)
     );
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
@@ -3769,6 +3770,7 @@ fn peer_files_discovery_launcher_ranking_keys_short_card_and_translations() {
         "format.open_changes_uncommitted",
         "format.open_in_files_pane",
         "format.open_in_files_pane_at_line",
+        "keymap.section.files",
         "keymap.toggle-right-sidebar.description",
         "keymap.show-files.description",
         "keymap.show-changes.description",
@@ -3782,6 +3784,20 @@ fn peer_files_discovery_launcher_ranking_keys_short_card_and_translations() {
                     !value.trim().is_empty() && value != key,
                     "missing or untranslated key {key} in {locale:?}"
                 );
+            }
+            if locale == Locale::SimplifiedChinese {
+                assert_eq!(crate::i18n::text("ui.toggle_files_pane"), "切换文件窗格");
+                for key in [
+                    "keymap.show-files.description",
+                    "keymap.show-changes.description",
+                    "keymap.search-files.description",
+                ] {
+                    let copy = crate::i18n::text(key);
+                    assert!(
+                        copy.contains("文件窗格") && !copy.contains("文件面板"),
+                        "{key} must use 文件窗格: {copy}"
+                    );
+                }
             }
             for key in [
                 "ui.files_pane_disabled_body",

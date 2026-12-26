@@ -59,20 +59,20 @@ On Windows and Linux, **Ctrl+C** copies when terminal text is selected and clear
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
-| Toggle Files pane (in live local tabs) or Toggle right sidebar (in missions and archived chats) | ⌘/ | Ctrl+/ |
+| Toggle right sidebar (in missions and archived chats) | ⌘/ | Ctrl+/ |
 | Show Files | ⇧⌘E | Ctrl+Shift+E |
 | Show Changes | ⇧⌘G | Ctrl+Shift+G |
 | Show Sessions (in a mission) | ⇧⌘S | Ctrl+Shift+S |
 | Search files by name in the active checkout or folder | ⇧⌘O | Ctrl+Shift+O |
 
-In live local chat and terminal tabs, **⌘/** / **Ctrl+/** hides an open peer **Files** pane (preserving its open tabs and last view) or restores it; **⇧⌘E** / **Ctrl+Shift+E** opens or focuses the peer **Files** pane on **Files**, and **⇧⌘G** / **Ctrl+Shift+G** opens or focuses it on **Changes** (both also work directly from a local launcher or empty split pane, except while drafting a **New worktree…**). Pressing **⇧⌘E** or **⇧⌘G** again while that navigator already has focus returns focus to the last session pane. In missions and archived chats, **⌘/** / **Ctrl+/** toggles the docked right sidebar (or narrow overlay sheet); in missions, **⇧⌘S** / **Ctrl+Shift+S** also focuses **Sessions**. When a tool is turned off in Settings, **Changes** is unavailable outside a Git repository, or the window shows a remote computer, unavailable shortcuts do nothing and their commands leave the command palette. While a terminal or file find bar has focus, **⇧⌘G** stays **Previous match**.
+In live local chat and terminal tabs, **⇧⌘E** / **Ctrl+Shift+E** opens or focuses the peer **Files** pane on **Files**, and **⇧⌘G** / **Ctrl+Shift+G** opens or focuses it on **Changes** (both also work directly from a local launcher or empty split pane, except while drafting a **New worktree…**); **Toggle Files pane** remains available in the command palette without a keyboard shortcut to hide an open **Files** pane (preserving its open tabs and last view) or restore it, while **⌘/** and **Ctrl+/** stay unbound on live tabs so **Ctrl+/** reaches terminal programs. Pressing **⇧⌘E** or **⇧⌘G** again while that navigator already has focus returns focus to the last session pane. In missions and archived chats, **⌘/** / **Ctrl+/** toggles the docked right sidebar (or narrow overlay sheet); in missions, **⇧⌘S** / **Ctrl+Shift+S** also focuses **Sessions**. When a tool is turned off in Settings, **Changes** is unavailable outside a Git repository, or the window shows a remote computer, unavailable shortcuts do nothing and their commands leave the command palette. While a terminal or file find bar has focus, **⇧⌘G** stays **Previous match**.
 
 ## Ctrl keys in terminals
 
 On Windows and Linux, **Settings → Keyboard shortcuts → Ctrl keys in terminals** decides which side gets a bare Ctrl key while a terminal has focus: a chat pane, terminal tab, mission slot, mission drawer or remote terminal.
 
 - **Runner first** (the default) keeps every Runner shortcut working, including in a focused terminal.
-- **Terminal first** sends a shortcut made of Ctrl and one key, without Shift or Alt, to the focused terminal instead. With the default keys this frees **Ctrl+N**, **Ctrl+B**, **Ctrl+.**, **Ctrl+/**, **Ctrl+[** / **Ctrl+]**, **Ctrl+1–9** and **Ctrl+,**; a shortcut you changed to a bare Ctrl key is freed too. Those rows show an **Outside terminals** tag, and the shortcuts still work everywhere else, such as from the left sidebar.
+- **Terminal first** sends a shortcut made of Ctrl and one key, without Shift or Alt, to the focused terminal instead. With the default keys this frees **Ctrl+N**, **Ctrl+B**, **Ctrl+.**, **Ctrl+/** (in mission terminals; it is already unbound in live tabs), **Ctrl+[** / **Ctrl+]**, **Ctrl+1–9** and **Ctrl+,**; a shortcut you changed to a bare Ctrl key is freed too. Those rows show an **Outside terminals** tag, and the shortcuts still work everywhere else, such as from the left sidebar.
 
 With Terminal first, Ctrl+. sends a plain period in legacy terminal programs. Programs that enable Kitty keyboard disambiguation receive Ctrl+. as a distinct key.
 
@@ -180,7 +180,7 @@ These Settings keys are fixed. Re-pressing **⌘F** / **Ctrl+F** selects the exi
 
 ## Customize
 
-**Settings → Keyboard shortcuts** groups shortcuts into **Navigation and creation**, **Panes and sessions**, **Right sidebar**, **Missions**, **Terminal**, **Remote access** and **Zoom and window**; search filters the rows within each section and hides a section with no match. Select an editable shortcut and press the new combination. Runner checks conflicts within overlapping contexts. Fixed window and system bindings cannot be reassigned; the tab-selection group can be unbound as a group. Use **Reset all to defaults** to restore the standard map.
+**Settings → Keyboard shortcuts** groups shortcuts into **Navigation and creation**, **Panes and sessions**, **Files**, **Missions**, **Terminal**, **Remote access** and **Zoom and window**; search filters the rows within each section and hides a section with no match. Select an editable shortcut and press the new combination. Runner checks conflicts within overlapping contexts. Fixed window and system bindings cannot be reassigned; the tab-selection group can be unbound as a group. Use **Reset all to defaults** to restore the standard map.
 
 These tables follow Runner's shared keymap and its Windows/Linux Ctrl defaults. Agent commands such as slash commands and terminal editing keys belong to the agent itself.
 

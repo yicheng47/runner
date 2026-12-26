@@ -12872,3 +12872,284 @@ fn local_mission_feed_image_cache_settles_under_tight_budget_and_oversize_entrie
     assert!(visual.debug_bounds("COMPACT_MD_IMAGE").is_none());
     assert!(visual.debug_bounds("COMPACT_MD_IMAGE_CHIP").is_some());
 }
+
+#[test]
+fn mission_toggle_right_sidebar_keystroke_follows_defaults_custom_rebinds_and_unbound() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    let core = store.read_with(&cx, |store, _| store.test_core.clone());
+    cx.run_until_parked();
+
+    let default_toggle_key = crate::keymap::binding_strings(
+        crate::keymap::entry("toggle-right-sidebar")
+            .unwrap()
+            .default
+            .as_ref()
+            .unwrap(),
+    )[0]
+    .clone();
+    let custom_combo = crate::keymap::KeyCombo {
+        meta: false,
+        ctrl: false,
+        alt: true,
+        shift: true,
+        code: "KeyR".into(),
+        label: None,
+        shift_optional: false,
+    };
+    let custom_key = crate::keymap::binding_strings(&custom_combo)[0].clone();
+    let custom_label = crate::keymap::format_combo(&custom_combo);
+    let custom_overrides =
+        crate::keymap::KeymapOverrides::from([("toggle-right-sidebar".into(), Some(custom_combo))]);
+    let unbound = crate::keymap::KeymapOverrides::from([("toggle-right-sidebar".into(), None)]);
+
+    let window = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "mission-toggle-right-sidebar-keystrokes".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.route = AppRoute::Mission("test-mission".into());
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.active = true;
+            workspace.mission_id = Some("test-mission".into());
+            workspace.mission =
+                Some(runner_daemon::ops::mission::mission_get(&core, "test-mission").unwrap());
+            workspace.roster =
+                runner_daemon::ops::mission::mission_roster(&core, "test-mission").unwrap();
+            workspace.sessions =
+                runner_daemon::ops::session::session_list(&core, "test-mission").unwrap();
+            workspace.rail_open = Some(false);
+            workspace
+                .composer_input
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+        });
+        root
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &Default::default(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    visual.run_until_parked();
+
+    // 1. Default keystroke opens/focuses the mission right sidebar and collapses back to composer.
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            ws.rail_is_open(cx) && ws.rail_contains_focus(window, cx)
+        })
+        .unwrap());
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            !ws.rail_is_open(cx) && ws.composer_input.read(cx).focus_handle().is_focused(window)
+        })
+        .unwrap());
+
+    // 1b. Focusing the left Roles filter and cycling away via ⌘. (restoring root_focus) keeps
+    //     Toggle right sidebar working without extending Mission-only ShowSessions onto root_focus.
+    let switch_view_key = crate::keymap::binding_strings(
+        crate::keymap::entry("switch-sidebar-view")
+            .unwrap()
+            .default
+            .as_ref()
+            .unwrap(),
+    )[0]
+    .clone();
+    let show_sessions_key = crate::keymap::binding_strings(
+        crate::keymap::entry("show-sessions")
+            .unwrap()
+            .default
+            .as_ref()
+            .unwrap(),
+    )[0]
+    .clone();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.switch_to_sidebar_team_view(
+                crate::app_settings::SidebarSelection::Roles,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let filter_bounds = visual
+        .debug_bounds("SIDEBAR_TEAM_FILTER")
+        .expect("Roles sidebar filter on mission route");
+    visual.simulate_click(filter_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |root, cx| {
+                root.mission_workspace.read(cx).rail_is_open(cx)
+            })
+            .unwrap(),
+        "Toggle right sidebar must work from left Roles filter on mission route"
+    );
+    // Cycle away from focused Roles filter with ⌘. -> app_shell/switcher.rs restores root_focus.
+    visual.simulate_click(filter_bounds.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&switch_view_key);
+    visual.run_until_parked();
+    assert!(
+        window
+            .update(&mut visual, |root, window, _| root
+                .root_focus
+                .is_focused(window))
+            .unwrap(),
+        "cycling away from focused Roles filter on mission route must restore root_focus"
+    );
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |root, cx| {
+                !root.mission_workspace.read(cx).rail_is_open(cx)
+            })
+            .unwrap(),
+        "Toggle right sidebar must work from root_focus after ⌘. on mission route"
+    );
+    // Mission-only ShowSessions must NOT fire from root_focus outside MissionWorkspace.
+    visual.simulate_keystrokes(&show_sessions_key);
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |root, cx| {
+                !root.mission_workspace.read(cx).rail_is_open(cx)
+            })
+            .unwrap(),
+        "ShowSessions must stay Mission-scoped and not fire from root_focus"
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .read(cx)
+                .composer_input
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // 2. Custom rebind toggles the mission right sidebar and updates the palette shortcut hint.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.keymap_overrides = custom_overrides.clone();
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &custom_overrides,
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.run_until_parked();
+    assert!(window
+        .read_with(&visual, |root, cx| {
+            !root.mission_workspace.read(cx).rail_is_open(cx)
+        })
+        .unwrap());
+
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            ws.rail_is_open(cx) && ws.rail_contains_focus(window, cx)
+        })
+        .unwrap());
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.mission_workspace.read(cx);
+            !ws.rail_is_open(cx) && ws.composer_input.read(cx).focus_handle().is_focused(window)
+        })
+        .unwrap());
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_root(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        window
+            .read_with(&visual, |root, cx| {
+                let palette = root.command_palette.read(cx);
+                (
+                    palette.item_label_for_test("toggle-right-sidebar"),
+                    palette.item_shortcut_for_test("toggle-right-sidebar"),
+                )
+            })
+            .unwrap(),
+        (
+            Some(
+                crate::keymap::entry("toggle-right-sidebar")
+                    .unwrap()
+                    .title()
+                    .into()
+            ),
+            Some(custom_label),
+        )
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // 3. Unbound toggle-right-sidebar fires nothing.
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &unbound,
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        );
+    });
+    visual.simulate_keystrokes(&default_toggle_key);
+    visual.simulate_keystrokes(&custom_key);
+    visual.run_until_parked();
+    assert!(window
+        .read_with(&visual, |root, cx| {
+            !root.mission_workspace.read(cx).rail_is_open(cx)
+        })
+        .unwrap());
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
