@@ -396,6 +396,11 @@ fn a_maximized_pane_fills_the_tab_and_its_toggle_restores_the_split() {
         .update(&mut visual, |root, window, cx| {
             root.toggle_maximize_pane("p1", window, cx);
             root.split_pane("p1", SplitOrientation::Column, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.maximized.is_empty());
         })
         .unwrap();
@@ -612,6 +617,11 @@ fn title_clicks_select_their_pane_and_maximize_respects_split_floors_and_disconn
     window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, _| {
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 3);
             assert!(root.panes.maximized.is_empty());
         })
@@ -7829,9 +7839,14 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
     host_mirror.inputs.lock().unwrap().clear();
 
     // --- Split right ---
-    let incoming_id = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let incoming_id = window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.transition.is_some());
             root.tabs.active().unwrap().focused_pane_id.clone()
         })
@@ -8060,6 +8075,11 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
     window
         .update(&mut visual, |root, window, cx| {
             root.close_pane(&incoming_id, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, _| {
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 1);
             assert!(
                 root.attached["direct-agent"]
@@ -8250,17 +8270,27 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     visual.run_until_parked();
 
     // Rapid split -> split mid-animation snaps first and animates only nested branch.
-    let second = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let second = window
+        .update(&mut visual, |root, _, _| {
             root.tabs.active().unwrap().focused_pane_id.clone()
         })
         .unwrap();
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(50));
-    let third = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane(&second, SplitOrientation::Column, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let third = window
+        .update(&mut visual, |root, _, _| {
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 3);
             assert!(matches!(
                 root.panes.transition.as_ref().map(|t| &t.kind),
@@ -8280,6 +8310,11 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     window
         .update(&mut visual, |root, window, cx| {
             root.close_pane(&third, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, _| {
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 2);
             assert!(matches!(
                 root.panes.transition.as_ref().map(|t| &t.kind),
@@ -8312,6 +8347,11 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     window
         .update(&mut visual, |root, window, cx| {
             root.close_pane(&second, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, _| {
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 1);
             assert!(
                 root.panes.transition.is_none(),
@@ -8323,9 +8363,14 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     assert!(visual.debug_bounds("CLOSING_PANE_GHOST").is_none());
 
     // Tab switch cancels an in-flight split transition cleanly.
-    let second_again = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let second_again = window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.transition.is_some());
             root.tabs.active().unwrap().focused_pane_id.clone()
         })
@@ -8345,6 +8390,11 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     window
         .update(&mut visual, |root, window, cx| {
             root.split_pane(&second_again, SplitOrientation::Column, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
             assert!(root.panes.transition.is_some());
             root.move_pane(&second_again, "p1", DropSide::Left, window, cx);
             assert!(root.panes.transition.is_none());
@@ -8353,9 +8403,14 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     visual.run_until_parked();
 
     // Divider drag (resize_split) cancels an in-flight split transition cleanly.
-    let col_pane = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Column, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let col_pane = window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.transition.is_some());
             root.tabs.active().unwrap().focused_pane_id.clone()
         })
@@ -8401,6 +8456,11 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     window
         .update(&mut visual, |root, window, cx| {
             root.close_pane(&col_pane, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, cx| {
             assert!(root.panes.transition.is_some());
             root.set_route(crate::AppRoute::Settings, cx);
             assert!(root.panes.transition.is_none());
@@ -8492,9 +8552,14 @@ fn pane_split_and_close_skip_animation_under_reduce_motion() {
     visual.run_until_parked();
     host_mirror.sizes.lock().unwrap().clear();
 
-    let incoming = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let incoming = window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.transition.is_none());
             root.tabs.active().unwrap().focused_pane_id.clone()
         })
@@ -8545,6 +8610,11 @@ fn pane_split_and_close_skip_animation_under_reduce_motion() {
     window
         .update(&mut visual, |root, window, cx| {
             root.close_pane(&incoming, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.transition.is_none());
         })
         .unwrap();
@@ -8716,9 +8786,14 @@ fn native_os_reduce_motion_preference_settles_split_on_first_frame() {
     );
     let initial_p1 = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
 
-    let incoming = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let incoming = window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.transition.is_none());
             root.tabs.active().unwrap().focused_pane_id.clone()
         })
@@ -8737,6 +8812,11 @@ fn native_os_reduce_motion_preference_settles_split_on_first_frame() {
     window
         .update(&mut visual, |root, window, cx| {
             root.close_pane(&incoming, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, _| {
             assert!(root.panes.transition.is_none());
         })
         .unwrap();
@@ -9000,9 +9080,14 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
         "expected ~800 px single pane, got {narrow_width:?}"
     );
 
-    let second = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let second = window
+        .update(&mut visual, |root, _, _| {
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 2);
             assert!(root.panes.transition.is_some());
             root.tabs.active().unwrap().focused_pane_id.clone()
@@ -9039,6 +9124,11 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
         .update(&mut visual, |root, window, cx| {
             root.finish_pane_transition(cx);
             root.close_pane(&second, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, cx| {
             root.finish_pane_transition(cx);
         })
         .unwrap();
@@ -9054,9 +9144,14 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
 
     // 2. Permitted rapid right -> right on the newly created incoming pane before 200 ms:
     // incoming_target_size must be Some(settled quarter size), matching post-settle layout.
-    let second_wide = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane("p1", SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let second_wide = window
+        .update(&mut visual, |root, _, _| {
             root.tabs.active().unwrap().focused_pane_id.clone()
         })
         .unwrap();
@@ -9065,9 +9160,14 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
     visual.update(|window, cx| window.simulate_next_frame(cx));
     visual.run_until_parked();
 
-    let (third_wide, planned_size) = window
+    window
         .update(&mut visual, |root, window, cx| {
             root.split_pane(&second_wide, SplitOrientation::Row, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let (third_wide, planned_size) = window
+        .update(&mut visual, |root, _, _| {
             assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 3);
             let target_size = match root.panes.transition.as_ref().map(|t| &t.kind) {
                 Some(super::PaneTransitionKind::Split {

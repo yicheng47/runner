@@ -46,6 +46,7 @@ use crate::surfaces::files::{
     PeerRootCommit, PeerRootRequest, PeerRootSelectCallback, PeerTreeFilterCallback, ShowPreview,
     TabActivatedCallback, UnifiedViewer, ViewedErrorCallback, ViewedToggledCallback, ViewerChrome,
 };
+use crate::surfaces::front_page::tab_write::{TabEdit, TabWrite};
 use crate::surfaces::side_panel::{
     PanelCallback, PanelContext, PanelMaximizeCallback, PanelSubject, PanelSurface, PeerRootSpec,
 };
@@ -196,13 +197,17 @@ impl PeerFilesBundle {
         changes
     }
 
-    fn update_context(&self, context: &PanelContext, cx: &mut App) {
+    fn update_context(&self, context: &PanelContext, accepting: Option<EntityId>, cx: &mut App) {
         self.viewer
             .update(cx, |v, cx| v.set_context(context.clone(), cx));
-        if let Some(files) = &self.files {
+        if let Some(files) = &self.files
+            && Some(files.entity_id()) != accepting
+        {
             files.update(cx, |v, cx| v.set_context(context.clone(), cx));
         }
-        if let Some(changes) = &self.changes {
+        if let Some(changes) = &self.changes
+            && Some(changes.entity_id()) != accepting
+        {
             changes.update(cx, |v, cx| v.set_context(context.clone(), cx));
         }
     }
@@ -363,7 +368,12 @@ pub(crate) struct PeerFilesManager {
     pub(crate) last_active_session_by_tab: HashMap<String, String>,
     pub(crate) invoking_session_by_pane: HashMap<PaneKey, String>,
     pub(crate) open_seq: u64,
-    pub(super) pending_root_focus_pane: Option<(u64, String)>,
+    pub(crate) committing_tab: Option<String>,
+    pending_root_focus_pane: Option<(
+        u64,
+        String,
+        crate::surfaces::front_page::client::LocalPlacement,
+    )>,
     link_hover: Option<PeerLinkHover>,
     link_waiter: Option<ShowPreview>,
     #[cfg(test)]
@@ -474,7 +484,9 @@ impl PeerFilesManager {
         let stale_keys: Vec<PaneKey> = self
             .bundles
             .keys()
-            .filter(|key| !live_files_keys.contains(*key))
+            .filter(|key| {
+                self.committing_tab.as_ref() != Some(&key.tab_id) && !live_files_keys.contains(*key)
+            })
             .cloned()
             .collect();
         for key in stale_keys {
@@ -1093,10 +1105,11 @@ enum OpenOriginCheck {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct OpenPeerGuard {
     seq: u64,
     host_epoch: u64,
+    connection: crate::surfaces::front_page::client::LocalPlacement,
     check: OpenOriginCheck,
 }
 
@@ -1732,12 +1745,19 @@ impl NativeRoot {
         OpenPeerGuard {
             seq,
             host_epoch: self.remote_client.ui.epoch,
+            connection: crate::surfaces::front_page::client::LocalPlacement::capture(
+                self.app_store.read(cx),
+                None,
+            ),
             check,
         }
     }
 
     fn open_peer_guard_valid(&self, guard: &OpenPeerGuard, cx: &App) -> bool {
-        if self.peer_files.open_seq != guard.seq
+        if self.closing
+            || guard.connection.check_connection().is_err()
+            || self.app_store.read(cx).daemon_disconnected
+            || self.peer_files.open_seq != guard.seq
             || self.remote_client.ui.epoch != guard.host_epoch
             || !self.remote_client.is_local()
             || self.route == AppRoute::Settings
@@ -1756,7 +1776,7 @@ impl NativeRoot {
                     return false;
                 }
                 let pane_key = if let Some(tid) = empty_tab_id {
-                    if self.route != AppRoute::Chat || self.launcher_tab_pending(tid, cx) {
+                    if self.route != AppRoute::Chat {
                         return false;
                     }
                     let Some(active) = self.tabs.active() else {
@@ -1795,7 +1815,7 @@ impl NativeRoot {
                 expected_nav_gen,
                 expected_cwd,
             } => {
-                if self.route != AppRoute::Chat || self.launcher_tab_pending(tab_id, cx) {
+                if self.route != AppRoute::Chat {
                     return false;
                 }
                 let Some(active) = self.tabs.active() else {
@@ -1831,7 +1851,7 @@ impl NativeRoot {
                 expected_files_root,
                 expected_source,
             } => {
-                if self.route != AppRoute::Chat || self.launcher_tab_pending(tab_id, cx) {
+                if self.route != AppRoute::Chat {
                     return false;
                 }
                 let Some(active) = self.tabs.active() else {
@@ -1880,6 +1900,34 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = match &origin {
+            PeerFilesOrigin::TabPane {
+                tab_id,
+                source_pane_id,
+                ..
+            } if !matches!(intent, PeerFilesIntent::Toggle)
+                && self.tabs.active().is_some_and(|tab| {
+                    tab.id == *tab_id
+                        && tab
+                            .leaf(source_pane_id)
+                            .and_then(PaneLeaf::files_app)
+                            .is_some()
+                }) =>
+            {
+                None
+            }
+            PeerFilesOrigin::TabPane { tab_id, .. }
+            | PeerFilesOrigin::SplitLauncher { tab_id, .. } => Some(tab_id),
+            PeerFilesOrigin::NewTabLauncher { empty_tab_id, .. } => {
+                if empty_tab_id.is_none() && self.reject_pending_files_launch(cx) {
+                    return;
+                }
+                empty_tab_id.as_ref()
+            }
+        };
+        if tab.is_some_and(|tab| self.reject_pending_tab(tab, cx)) {
+            return;
+        }
         let seq = self.peer_files.bump_open_seq();
         let guard = self.capture_open_peer_guard(&origin, seq, false, None, cx);
         self.open_peer_files_with_guard(origin, intent, guard, window, cx);
@@ -2489,7 +2537,7 @@ impl NativeRoot {
             }
         };
 
-        self.apply_placement_decision(decision, &dest, &intent, window, cx);
+        self.apply_placement_decision(decision, &dest, &intent, Some(guard.clone()), window, cx);
     }
 
     fn apply_placement_decision(
@@ -2497,276 +2545,195 @@ impl NativeRoot {
         decision: FilesPlacementDecision,
         dest: &ResolvedDestination,
         intent: &PeerFilesIntent,
+        guard: Option<OpenPeerGuard>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match decision {
-            FilesPlacementDecision::Noop => {}
-            FilesPlacementDecision::FillEmptyNewTab {
-                tab_id,
-                pane_id,
-                project_id,
-                draft,
-                navigator,
-            } => {
-                if let Err(error) = self
-                    .front_page_client(cx)
-                    .place_launch(&draft, project_id, None)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|_| self.reload_tabs(cx))
-                {
-                    self.show_chat_error(error.to_string(), cx);
-                    return;
-                }
-                self.tabs.activate(&tab_id);
-                self.set_route(AppRoute::Chat, cx);
-                self.sync_active_project_from_active_tab(cx);
-                self.apply_post_open_intent(&tab_id, &pane_id, navigator, dest, intent, window, cx);
-                cx.notify();
-            }
-            FilesPlacementDecision::CreateStandaloneTab {
-                mut draft,
-                navigator,
-            } => {
-                draft.id = runner_core::event_log::UlidGen::new()
-                    .next()
-                    .expect("new files tab ULID");
-                let tab_id = draft.id.clone();
-                let pane_id = draft.focused_pane_id.clone();
-                if let Err(error) = self
-                    .save_workspace_layout(draft, false, cx)
-                    .and_then(|_| self.reload_tabs(cx))
-                {
-                    self.show_chat_error(error.to_string(), cx);
-                    return;
-                }
-                self.tabs.activate(&tab_id);
-                self.set_route(AppRoute::Chat, cx);
-                self.sync_active_project_from_active_tab(cx);
-                self.apply_post_open_intent(&tab_id, &pane_id, navigator, dest, intent, window, cx);
-                cx.notify();
-            }
-            FilesPlacementDecision::HideExistingPane {
+        use FilesPlacementDecision::*;
+        let mut decision = decision;
+        let (write, source) = match &mut decision {
+            Noop => return,
+            HideExistingPane {
                 tab_id,
                 pane_id,
                 return_focus_to_session,
             } => {
-                self.hide_peer_files_pane(&tab_id, &pane_id, return_focus_to_session, window, cx);
+                self.hide_peer_files_pane(tab_id, pane_id, *return_focus_to_session, window, cx);
+                return;
             }
-            FilesPlacementDecision::ReuseExistingPane {
+            FillEmptyNewTab {
+                draft, project_id, ..
+            } => (TabWrite::Place(draft.clone(), project_id.clone()), None),
+            CreateStandaloneTab { draft, .. } | CreateFallbackTab { draft, .. } => {
+                draft.id = runner_core::event_log::UlidGen::new()
+                    .next()
+                    .expect("new files tab ULID");
+                let write = TabWrite::Create(draft.clone());
+                let source = match &decision {
+                    CreateFallbackTab { source_tab_id, .. } => Some(source_tab_id.clone()),
+                    _ => None,
+                };
+                (write, source)
+            }
+            ReuseExistingPane { draft_to_save, .. } | ReuseFallbackTab { draft_to_save, .. } => {
+                let Some(draft) = draft_to_save.take() else {
+                    self.finish_files_placement(decision, dest, intent, true, window, cx);
+                    return;
+                };
+                let source = match &decision {
+                    ReuseFallbackTab { source_tab_id, .. } => Some(source_tab_id.clone()),
+                    _ => None,
+                };
+                (TabWrite::Save(draft), source)
+            }
+            FillEmptySplitLeaf { draft, .. } | SplitTabPane { draft, .. } => {
+                (TabWrite::Save(draft.clone()), None)
+            }
+        };
+        let dest = dest.clone();
+        let intent = intent.clone();
+        let seq = self.peer_files.open_seq;
+        self.write_checked_tab(
+            write,
+            source,
+            Some(window),
+            move |root, cx| {
+                root.peer_files.open_seq == seq
+                    && guard
+                        .as_ref()
+                        .is_none_or(|guard| root.open_peer_guard_valid(guard, cx))
+            },
+            move |root, window, focus, cx| {
+                root.finish_files_placement(decision, &dest, &intent, focus, window, cx);
+            },
+            cx,
+        );
+    }
+
+    fn finish_files_placement(
+        &mut self,
+        decision: FilesPlacementDecision,
+        dest: &ResolvedDestination,
+        intent: &PeerFilesIntent,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use FilesPlacementDecision::*;
+        let mut restore_from = None;
+        let (tab_id, pane_id, navigator) = match decision {
+            Noop | HideExistingPane { .. } => return,
+            FillEmptyNewTab {
                 tab_id,
                 pane_id,
                 navigator,
-                draft_to_save,
+                ..
+            }
+            | ReuseFallbackTab {
+                tab_id,
+                pane_id,
+                navigator,
+                ..
+            } => (tab_id, pane_id, navigator),
+            CreateStandaloneTab { draft, navigator } => {
+                (draft.id, draft.focused_pane_id, navigator)
+            }
+            ReuseExistingPane {
+                tab_id,
+                pane_id,
+                navigator,
                 clear_maximized,
                 record_active_session_id,
+                ..
             } => {
-                if let Some(sid) = record_active_session_id {
-                    self.peer_files.record_active_session(&tab_id, &sid);
-                }
-                if clear_maximized {
-                    self.panes.clear_maximized_tab(&tab_id);
-                }
-                if let Some(draft) = draft_to_save {
-                    if let Err(error) = self
-                        .save_workspace_layout(draft, false, cx)
-                        .and_then(|_| self.reload_tabs(cx))
-                    {
-                        self.show_chat_error(error.to_string(), cx);
-                        return;
+                if focus {
+                    if let Some(sid) = record_active_session_id {
+                        self.peer_files.record_active_session(&tab_id, &sid);
                     }
-                } else if let Some(active) = self.tabs.active_mut()
-                    && active.id == tab_id
-                {
-                    active.focus_pane(&pane_id);
+                    if clear_maximized {
+                        self.panes.clear_maximized_tab(&tab_id);
+                    }
                 }
-                self.tabs.activate(&tab_id);
-                self.set_route(AppRoute::Chat, cx);
-                self.apply_post_open_intent(&tab_id, &pane_id, navigator, dest, intent, window, cx);
-                cx.notify();
+                (tab_id, pane_id, navigator)
             }
-            FilesPlacementDecision::FillEmptySplitLeaf {
+            FillEmptySplitLeaf {
                 tab_id,
                 pane_id,
                 state,
-                draft,
                 restore_hidden,
+                ..
             } => {
-                let project_id = self
-                    .tabs
-                    .tabs()
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .and_then(|t| self.tab_project_id(t, cx));
-                if let Err(error) = self
-                    .save_workspace_layout(draft, false, cx)
-                    .and_then(|_| self.reload_tabs(cx))
-                {
-                    self.show_chat_error(error.to_string(), cx);
-                    return;
-                }
-                if restore_hidden
-                    && let Some(hidden) = self.peer_files.take_hidden(&tab_id, &dest.key)
-                {
-                    self.restore_hidden_bundle(
-                        &tab_id, &pane_id, project_id, &state, dest, hidden, cx,
-                    );
-                }
-                self.tabs.activate(&tab_id);
-                self.set_route(AppRoute::Chat, cx);
-                self.apply_post_open_intent(
-                    &tab_id,
-                    &pane_id,
-                    state.navigator,
-                    dest,
-                    intent,
-                    window,
-                    cx,
-                );
-                cx.notify();
+                restore_from = restore_hidden.then(|| tab_id.clone());
+                (tab_id, pane_id, state.navigator)
             }
-            FilesPlacementDecision::SplitTabPane {
+            SplitTabPane {
                 tab_id,
                 new_pane_id,
-                split_target_id,
                 state,
-                draft,
                 restore_hidden,
                 invoking_session_id,
                 clear_maximized,
                 restore_maximized_target_bounds,
+                split_target_id,
                 ..
             } => {
-                let layout_before = self.tabs.tabs().iter().find(|t| t.id == tab_id).cloned();
-                let zoom = self.settings(cx).app_zoom;
-                if clear_maximized
-                    && self.panes.clear_maximized_tab(&tab_id)
-                    && restore_maximized_target_bounds
-                    && let Some(layout) = layout_before.as_ref()
-                {
-                    crate::surfaces::panes::restore_maximized_pane_bounds(
-                        self.front_page_pane_bounds_mut(),
-                        layout,
-                        &split_target_id,
-                        zoom,
-                        runner_app::ui::work_card::island_hairline(window),
-                    );
-                }
-                self.panes.clear_transition();
-                if let Err(error) = self
-                    .save_workspace_layout(draft, false, cx)
-                    .and_then(|_| self.reload_tabs(cx))
-                {
-                    self.show_chat_error(error.to_string(), cx);
-                    return;
+                let cleared = clear_maximized && self.panes.clear_maximized_tab(&tab_id);
+                if focus {
+                    if cleared
+                        && restore_maximized_target_bounds
+                        && let Some(layout) = self.tabs.active().cloned()
+                    {
+                        let zoom = self.settings(cx).app_zoom;
+                        crate::surfaces::panes::restore_maximized_pane_bounds(
+                            self.front_page_pane_bounds_mut(),
+                            &layout,
+                            &split_target_id,
+                            zoom,
+                            runner_app::ui::work_card::island_hairline(window),
+                        );
+                    }
+                    self.panes.clear_transition();
                 }
                 if let Some(session_id) = invoking_session_id {
                     self.peer_files
                         .invoking_session_by_pane
                         .insert(PaneKey::new(&tab_id, &new_pane_id), session_id);
                 }
-                if restore_hidden
-                    && let Some(hidden) = self.peer_files.take_hidden(&tab_id, &dest.key)
-                {
-                    let project_id = layout_before
-                        .as_ref()
-                        .and_then(|layout| self.tab_project_id(layout, cx));
-                    self.restore_hidden_bundle(
-                        &tab_id,
-                        &new_pane_id,
-                        project_id,
-                        &state,
-                        dest,
-                        hidden,
-                        cx,
-                    );
-                }
-                self.tabs.activate(&tab_id);
-                self.set_route(AppRoute::Chat, cx);
-                self.apply_post_open_intent(
-                    &tab_id,
-                    &new_pane_id,
-                    state.navigator,
-                    dest,
-                    intent,
-                    window,
-                    cx,
-                );
-                cx.notify();
+                restore_from = restore_hidden.then(|| tab_id.clone());
+                (tab_id, new_pane_id, state.navigator)
             }
-            FilesPlacementDecision::ReuseFallbackTab {
-                tab_id,
-                pane_id,
-                navigator,
-                draft_to_save,
-                ..
-            } => {
-                if let Some(draft) = draft_to_save {
-                    let _ = self
-                        .save_workspace_layout(draft, false, cx)
-                        .and_then(|_| self.reload_tabs(cx));
-                }
-                self.tabs.activate(&tab_id);
-                self.set_route(AppRoute::Chat, cx);
-                self.sync_active_project_from_active_tab(cx);
-                self.apply_post_open_intent(&tab_id, &pane_id, navigator, dest, intent, window, cx);
-                cx.notify();
-            }
-            FilesPlacementDecision::CreateFallbackTab {
+            CreateFallbackTab {
                 source_tab_id,
                 state,
-                mut draft,
+                draft,
                 restore_hidden,
             } => {
-                draft.id = runner_core::event_log::UlidGen::new()
-                    .next()
-                    .expect("new files tab ULID");
-                let new_tab_id = draft.id.clone();
-                let pane_id = draft.focused_pane_id.clone();
-                if let Err(error) = self
-                    .save_workspace_layout(draft, false, cx)
-                    .and_then(|_| self.reload_tabs(cx))
-                {
-                    self.show_chat_error(error.to_string(), cx);
-                    return;
-                }
-                if restore_hidden
-                    && let Some(hidden) = self.peer_files.take_hidden(&source_tab_id, &dest.key)
-                {
-                    let resolved_project_id = self
-                        .tabs
-                        .tabs()
-                        .iter()
-                        .find(|t| t.id == new_tab_id)
-                        .and_then(|t| self.tab_project_id(t, cx));
-                    self.restore_hidden_bundle(
-                        &new_tab_id,
-                        &pane_id,
-                        resolved_project_id,
-                        &state,
-                        dest,
-                        hidden,
-                        cx,
-                    );
-                }
+                restore_from = restore_hidden.then(|| source_tab_id.clone());
                 self.peer_files
                     .fallback_tabs
-                    .insert((source_tab_id, dest.key.clone()), new_tab_id.clone());
-                self.tabs.activate(&new_tab_id);
-                self.set_route(AppRoute::Chat, cx);
-                self.sync_active_project_from_active_tab(cx);
-                self.apply_post_open_intent(
-                    &new_tab_id,
-                    &pane_id,
-                    state.navigator,
-                    dest,
-                    intent,
-                    window,
-                    cx,
-                );
-                cx.notify();
+                    .insert((source_tab_id, dest.key.clone()), draft.id.clone());
+                (draft.id, draft.focused_pane_id, state.navigator)
             }
+        };
+        let Some(layout) = self.tabs.tabs().iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(state) = layout.leaf(&pane_id).and_then(PaneLeaf::files_app).cloned() else {
+            return;
+        };
+        if let Some(source) = restore_from
+            && let Some(hidden) = self.peer_files.take_hidden(&source, &dest.key)
+        {
+            let project = self.tab_project_id(layout, cx);
+            self.restore_hidden_bundle(&tab_id, &pane_id, project, &state, dest, hidden, cx);
         }
+        if focus {
+            self.tabs.activate(&tab_id);
+            self.set_route(AppRoute::Chat, cx);
+            self.sync_active_project_from_active_tab(cx);
+            self.apply_post_open_intent(&tab_id, &pane_id, navigator, dest, intent, window, cx);
+        }
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2788,7 +2755,7 @@ impl NativeRoot {
             .set_resolved_root(state.root.clone(), dest.root.clone(), dest.key.clone());
         let context =
             self.peer_files_context(tab_id, pane_id, parent_id, state, Some(dest.root.clone()));
-        hidden.bundle.update_context(&context, cx);
+        hidden.bundle.update_context(&context, None, cx);
         self.peer_files
             .bundles
             .insert(PaneKey::new(tab_id, pane_id), hidden.bundle);
@@ -2921,6 +2888,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_tab(tab_id, cx) {
+            return;
+        }
         self.peer_files.bump_open_seq();
         let Some(layout) = self.tabs.tabs().iter().find(|t| t.id == tab_id).cloned() else {
             return;
@@ -2936,24 +2906,6 @@ impl NativeRoot {
         };
         let anchor = find_sibling_anchor(&layout.root, pane_id);
         let key = PaneKey::new(tab_id, pane_id);
-        if let Some(bundle) = self.peer_files.bundles.remove(&key) {
-            let hidden_key = match bundle.resolved_key_for(&state.root, cx) {
-                Some(key) => HiddenCheckoutKey::Resolved(key),
-                None => HiddenCheckoutKey::Provisional(checkout_alias_lookup_key(&state.root)),
-            };
-            bundle.deactivate(cx);
-            self.peer_files.hidden.insert(
-                (tab_id.to_owned(), hidden_key),
-                HiddenPeerFiles {
-                    root: state.root.clone(),
-                    tree_filter: state.tree_filter.clone(),
-                    navigator: state.navigator,
-                    bundle,
-                    anchor,
-                },
-            );
-        }
-        self.peer_files.invoking_session_by_pane.remove(&key);
         let mut draft = layout.clone();
         if !draft.close_pane(pane_id) {
             return;
@@ -2964,23 +2916,47 @@ impl NativeRoot {
                 draft.focus_pane(&layout.focused_pane_id);
             }
         }
-        self.panes.clear_transition();
-        if self.panes.is_pane_maximized(&layout, pane_id) {
-            self.panes.clear_maximized_tab(tab_id);
-        }
-        if let Err(error) = self
-            .save_workspace_layout(draft, false, cx)
-            .and_then(|_| self.reload_tabs(cx))
-        {
-            self.show_chat_error(error.to_string(), cx);
-            return;
-        }
-        if return_focus_to_session {
-            if !self.focus_last_active_session_in_tab(tab_id, window, cx) {
-                self.focus_active_terminal(window, cx);
-            }
-        }
-        cx.notify();
+        let tab_id = tab_id.to_owned();
+        self.write_local_tab(
+            TabWrite::Save(draft),
+            Some(window),
+            move |root, window, current, cx| {
+                if let Some(bundle) = root.peer_files.bundles.remove(&key) {
+                    let hidden_key = match bundle.resolved_key_for(&state.root, cx) {
+                        Some(key) => HiddenCheckoutKey::Resolved(key),
+                        None => {
+                            HiddenCheckoutKey::Provisional(checkout_alias_lookup_key(&state.root))
+                        }
+                    };
+                    bundle.deactivate(cx);
+                    root.peer_files.hidden.insert(
+                        (tab_id.to_owned(), hidden_key),
+                        HiddenPeerFiles {
+                            root: state.root.clone(),
+                            tree_filter: state.tree_filter.clone(),
+                            navigator: state.navigator,
+                            bundle,
+                            anchor,
+                        },
+                    );
+                }
+                root.peer_files.invoking_session_by_pane.remove(&key);
+
+                if root.panes.is_pane_maximized(&layout, &key.pane_id) {
+                    root.panes.clear_maximized_tab(&tab_id);
+                }
+                if !current {
+                    return;
+                }
+                root.panes.clear_transition();
+                if return_focus_to_session
+                    && !root.focus_last_active_session_in_tab(&tab_id, window, cx)
+                {
+                    root.focus_active_terminal(window, cx);
+                }
+            },
+            cx,
+        );
     }
 
     /// Closes a standalone Files-only tab (or the Files remainder of an
@@ -2992,6 +2968,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_tab(tab_id, cx) {
+            return;
+        }
         self.peer_files.bump_open_seq();
         if !self.remote_client.is_local() {
             return;
@@ -3008,41 +2987,29 @@ impl NativeRoot {
         if self.is_passive_local_tab(&layout, cx) {
             return;
         }
-        for leaf in layout.root.leaves() {
-            let pane_key = PaneKey::new(tab_id, &leaf.id);
-            let removed_bundle = self.peer_files.bundles.remove(&pane_key);
-            if let Some(files) = leaf.files_app() {
-                let resolved_key = removed_bundle
-                    .as_ref()
-                    .and_then(|bundle| bundle.resolved_key_for(&files.root, cx));
-                self.peer_files.forget_hidden_by_key(
-                    tab_id,
-                    resolved_key.as_ref(),
-                    &files.root,
-                    cx,
-                );
-            }
-            if let Some(bundle) = removed_bundle {
-                bundle.deactivate(cx);
-            }
-        }
-        self.panes.set_pending_tab_close(tab_id.to_owned());
-        let result = self
-            .front_page_client(cx)
-            .archive(runner_core::companion::ActionTarget {
-                kind: runner_core::companion::ActionKind::Tab,
-                id: tab_id.to_owned(),
-            })
-            .map_err(anyhow::Error::from)
-            .and_then(|_| self.reload_tabs(cx))
-            .and_then(|_| self.ensure_active_tab_attached(window, cx));
-        self.panes.clear_pending_tab_close();
-        if let Err(error) = result {
-            self.show_chat_error(error.to_string(), cx);
-        } else {
-            self.settle_active_tab(window, cx);
-        }
-        cx.notify();
+        self.archive_local_tab(tab_id, window, cx);
+    }
+
+    pub(crate) fn archive_local_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.write_local_tab(
+            TabWrite::Archive(tab_id.to_owned()),
+            Some(window),
+            move |root, window, current, cx| {
+                root.land_on_recent_tab(cx);
+                root.sync_active_project_from_active_tab(cx);
+                if let Err(error) = root.ensure_active_tab_attached(window, cx) {
+                    root.show_chat_error(error.to_string(), cx);
+                } else if current {
+                    root.settle_active_tab(window, cx);
+                }
+            },
+            cx,
+        );
     }
 
     pub(crate) fn close_peer_files_pane(
@@ -3052,6 +3019,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_pending_tab(tab_id, cx) {
+            return;
+        }
         self.peer_files.bump_open_seq();
         let Some(layout) = self.tabs.tabs().iter().find(|t| t.id == tab_id).cloned() else {
             return;
@@ -3062,18 +3032,8 @@ impl NativeRoot {
         let Some(state) = layout.leaf(pane_id).and_then(PaneLeaf::files_app).cloned() else {
             return;
         };
-        // Forget hidden state cache and release live watches immediately.
         let key = PaneKey::new(tab_id, pane_id);
-        let removed_bundle = self.peer_files.bundles.remove(&key);
-        let resolved_key = removed_bundle
-            .as_ref()
-            .and_then(|bundle| bundle.resolved_key_for(&state.root, cx));
-        self.peer_files
-            .forget_hidden_by_key(tab_id, resolved_key.as_ref(), &state.root, cx);
-        if let Some(bundle) = removed_bundle {
-            bundle.deactivate(cx);
-        }
-        let invoking_session = self.peer_files.invoking_session_by_pane.remove(&key);
+        let invoking_session = self.peer_files.invoking_session_by_pane.get(&key).cloned();
 
         let other_occupied_remains = layout
             .root
@@ -3083,24 +3043,7 @@ impl NativeRoot {
             || !layout.drawer_shells().is_empty();
 
         if !other_occupied_remains {
-            // Closing Files when no other occupied pane would remain deletes the tab.
-            self.panes.set_pending_tab_close(tab_id.to_owned());
-            let result = self
-                .front_page_client(cx)
-                .archive(runner_core::companion::ActionTarget {
-                    kind: runner_core::companion::ActionKind::Tab,
-                    id: tab_id.to_owned(),
-                })
-                .map_err(anyhow::Error::from)
-                .and_then(|_| self.reload_tabs(cx))
-                .and_then(|_| self.ensure_active_tab_attached(window, cx));
-            self.panes.clear_pending_tab_close();
-            if let Err(error) = result {
-                self.show_chat_error(error.to_string(), cx);
-            } else {
-                self.settle_active_tab(window, cx);
-            }
-            cx.notify();
+            self.archive_local_tab(tab_id, window, cx);
             return;
         }
 
@@ -3137,19 +3080,31 @@ impl NativeRoot {
             .or_else(|| adjacent_pane_id.filter(|id| draft.leaf(id).is_some()))
             .unwrap_or_else(|| draft.focused_pane_id.clone());
         draft.focus_pane(&target_pane_id);
-        self.panes.clear_transition();
-        if self.panes.is_pane_maximized(&layout, pane_id) {
-            self.panes.clear_maximized_tab(tab_id);
-        }
-        if let Err(error) = self
-            .save_workspace_layout(draft, false, cx)
-            .and_then(|_| self.reload_tabs(cx))
-        {
-            self.show_chat_error(error.to_string(), cx);
-            return;
-        }
-        self.focus_pane_by_kind(tab_id, &target_pane_id, window, cx);
-        cx.notify();
+        self.write_local_tab(
+            TabWrite::Save(draft),
+            Some(window),
+            move |root, window, current, cx| {
+                let tab_id = key.tab_id.as_str();
+                let resolved_key =
+                    root.peer_files
+                        .resolved_key_for_pane(tab_id, &key.pane_id, &state.root, cx);
+                root.peer_files.forget_hidden_by_key(
+                    tab_id,
+                    resolved_key.as_ref(),
+                    &state.root,
+                    cx,
+                );
+                if root.panes.is_pane_maximized(&layout, &key.pane_id) {
+                    root.panes.clear_maximized_tab(tab_id);
+                }
+                if !current {
+                    return;
+                }
+                root.panes.clear_transition();
+                root.focus_pane_by_kind(tab_id, &target_pane_id, window, cx);
+            },
+            cx,
+        );
     }
 
     pub(crate) fn focus_pane_by_kind(
@@ -3269,17 +3224,17 @@ impl NativeRoot {
         };
         let changed = state.navigator != navigator;
         state.navigator = navigator;
-        if changed {
-            let mut draft = layout.clone();
-            let _ = draft.update_app(pane_id, PaneApp::Files(state.clone()));
+        if changed || self.launcher_tab_pending(tab_id, cx) {
             if let Some(active) = self.tabs.active_mut()
                 && active.id == tab_id
             {
                 let _ = active.update_app(pane_id, PaneApp::Files(state.clone()));
             }
-            if let Err(error) = self.save_workspace_layout(draft, false, cx) {
-                self.show_chat_error(error.to_string(), cx);
-            }
+            self.edit_local_tab(
+                tab_id,
+                TabEdit::Navigator(pane_id.into(), state.root.clone(), navigator),
+                cx,
+            );
         }
         let project_id = self.tab_project_id(&layout, cx);
         let normalized_root =
@@ -3463,9 +3418,12 @@ impl NativeRoot {
         &mut self,
         tab_id: &str,
         pane_id: &str,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Option<PeerRootRequest> {
-        if !self.remote_client.is_local() || self.route != AppRoute::Chat {
+        if !self.remote_client.is_local()
+            || self.route != AppRoute::Chat
+            || self.reject_pending_tab(tab_id, cx)
+        {
             return None;
         }
         let active = self.tabs.active()?;
@@ -3474,7 +3432,14 @@ impl NativeRoot {
         }
         let focused_pane_id = active.focused_pane_id.clone();
         let seq = self.peer_files.bump_open_seq();
-        self.peer_files.pending_root_focus_pane = Some((seq, focused_pane_id));
+        self.peer_files.pending_root_focus_pane = Some((
+            seq,
+            focused_pane_id,
+            crate::surfaces::front_page::client::LocalPlacement::capture(
+                self.app_store.read(cx),
+                Some(tab_id),
+            ),
+        ));
         let batch = self
             .peer_files
             .collect_resolution_batch(self.tabs.tabs(), Some(tab_id), cx);
@@ -3498,7 +3463,7 @@ impl NativeRoot {
         self.peer_files
             .pending_root_focus_pane
             .as_ref()
-            .is_some_and(|(seq, expected_focused)| {
+            .is_some_and(|(seq, expected_focused, _)| {
                 *seq == token.0
                     && self.tabs.active().is_some_and(|active| {
                         active.id == tab_id && active.focused_pane_id == *expected_focused
@@ -3512,7 +3477,7 @@ impl NativeRoot {
         pane_id: &str,
         commit: &PeerRootCommit,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> gpui::Task<bool> {
         #[cfg(test)]
         if self.peer_files.assert_no_foreground_fs {
             return runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
@@ -3528,9 +3493,25 @@ impl NativeRoot {
         pane_id: &str,
         commit: &PeerRootCommit,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.peer_files_root_token_valid(tab_id, pane_id, commit.token) {
-            return false;
+    ) -> gpui::Task<bool> {
+        if !self.peer_files_root_token_valid(tab_id, pane_id, commit.token)
+            || !self
+                .peer_files
+                .pending_root_focus_pane
+                .as_ref()
+                .is_some_and(|(_, _, expected)| {
+                    expected
+                        .check(
+                            self.app_store
+                                .read(cx)
+                                .nodes
+                                .iter()
+                                .find(|row| row.id == tab_id),
+                        )
+                        .is_ok()
+                })
+        {
+            return gpui::Task::ready(false);
         }
         let (resolved_root, resolved_key, tree_filter, is_git) = match &commit.outcome {
             FilesRootOutcome::Root(root) => {
@@ -3555,10 +3536,12 @@ impl NativeRoot {
                 (norm_root, key, None, true)
             }
             // Failed/missing selection preserves the current valid root intact.
-            FilesRootOutcome::Missing { .. } | FilesRootOutcome::ChooseFolder => return false,
+            FilesRootOutcome::Missing { .. } | FilesRootOutcome::ChooseFolder => {
+                return gpui::Task::ready(false)
+            }
         };
         let Some(layout) = self.tabs.active().filter(|t| t.id == tab_id).cloned() else {
-            return false;
+            return gpui::Task::ready(false);
         };
         let calling_pane = PaneKey::new(tab_id, pane_id);
         self.peer_files
@@ -3600,13 +3583,13 @@ impl NativeRoot {
             fallback_tab,
         });
         match decision {
-            PeerRootSelectionDecision::Noop => false,
+            PeerRootSelectionDecision::Noop => gpui::Task::ready(false),
             PeerRootSelectionDecision::Fallback {
                 decision: fallback_decision,
                 navigator,
             } => {
                 if !self.peer_files_root_focus_unchanged(tab_id, commit.token) {
-                    return false;
+                    return gpui::Task::ready(false);
                 }
                 // Passive mirror window must NEVER mutate the shared layout; open the
                 // selected destination in a standalone fallback tab in this window instead.
@@ -3637,6 +3620,7 @@ impl NativeRoot {
                                     fallback_decision,
                                     &dest,
                                     &intent,
+                                    None,
                                     window,
                                     cx,
                                 );
@@ -3644,7 +3628,7 @@ impl NativeRoot {
                         });
                     });
                 }
-                false
+                gpui::Task::ready(false)
             }
             PeerRootSelectionDecision::FocusExistingPeer {
                 pane_id: other_id,
@@ -3653,7 +3637,7 @@ impl NativeRoot {
                 ..
             } => {
                 if !self.peer_files_root_focus_unchanged(tab_id, commit.token) {
-                    return false;
+                    return gpui::Task::ready(false);
                 }
                 if clear_maximized {
                     self.panes.clear_maximized_tab(tab_id);
@@ -3695,28 +3679,10 @@ impl NativeRoot {
                     });
                 }
                 cx.notify();
-                false
+                gpui::Task::ready(false)
             }
             PeerRootSelectionDecision::UpdatePaneRoot { state, draft, .. } => {
-                if let Some(active) = self.tabs.active_mut()
-                    && active.id == tab_id
-                {
-                    let _ = active.update_app(pane_id, PaneApp::Files(state.clone()));
-                }
-                if let Err(error) = self.save_workspace_layout(draft, false, cx) {
-                    self.show_chat_error(error.to_string(), cx);
-                    return false;
-                }
                 let key = PaneKey::new(tab_id, pane_id);
-                if let Some(bundle) = self.peer_files.bundles.get_mut(&key) {
-                    bundle.set_resolved_root(
-                        state.root.clone(),
-                        dest.root.clone(),
-                        resolved_key.clone(),
-                    );
-                }
-                // Defer bundle context sync so we never re-entrantly lease the calling
-                // `FilesView` or `ChangesView` while it is already inside `this.update`.
                 let project_id = self.tab_project_id(&layout, cx);
                 let context = self.peer_files_context(
                     tab_id,
@@ -3726,22 +3692,37 @@ impl NativeRoot {
                     Some(dest.root.clone()),
                 );
                 let token = commit.token;
-                let sync_tab = tab_id.to_owned();
-                let sync_pane = pane_id.to_owned();
-                let weak = cx.weak_entity();
-                cx.defer(move |cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if !this.peer_files_root_token_valid(&sync_tab, &sync_pane, token) {
+                let origin = commit.origin;
+                let (send, receive) = futures::channel::oneshot::channel();
+                let source = key.clone();
+                self.write_checked_tab(
+                    TabWrite::Save(draft),
+                    None,
+                    None,
+                    move |root, _| {
+                        root.peer_files_root_token_valid(&source.tab_id, &source.pane_id, token)
+                    },
+                    move |root, _, _, cx| {
+                        let saved = root
+                            .tabs
+                            .tabs()
+                            .iter()
+                            .find(|tab| tab.id == key.tab_id)
+                            .and_then(|tab| tab.leaf(&key.pane_id))
+                            .and_then(PaneLeaf::files_app);
+                        if !saved.is_some_and(|app| app.root == state.root) {
                             return;
                         }
-                        if let Some(bundle) = this.peer_files.bundles.get(&key) {
-                            bundle.update_context(&context, cx);
+                        // The requesting navigator already has the resolved outcome.
+                        let accepting = send.send(true).is_ok().then_some(origin);
+                        if let Some(bundle) = root.peer_files.bundles.get_mut(&key) {
+                            bundle.set_resolved_root(state.root, dest.root, resolved_key);
+                            bundle.update_context(&context, accepting, cx);
                         }
-                        cx.notify();
-                    });
-                });
-                cx.notify();
-                true
+                    },
+                    cx,
+                );
+                cx.spawn(async move |_, _| receive.await.unwrap_or(false))
             }
         }
     }
@@ -3765,20 +3746,21 @@ impl NativeRoot {
         let Some(mut state) = layout.leaf(pane_id).and_then(PaneLeaf::files_app).cloned() else {
             return;
         };
-        if state.tree_filter == tree_filter {
+        if state.tree_filter == tree_filter && !self.launcher_tab_pending(tab_id, cx) {
             return;
         }
         state.tree_filter = tree_filter;
-        let mut draft = layout.clone();
-        let _ = draft.update_app(pane_id, PaneApp::Files(state.clone()));
+
         if let Some(active) = self.tabs.active_mut()
             && active.id == tab_id
         {
             let _ = active.update_app(pane_id, PaneApp::Files(state.clone()));
         }
-        if let Err(error) = self.save_workspace_layout(draft, false, cx) {
-            self.show_chat_error(error.to_string(), cx);
-        }
+        self.edit_local_tab(
+            tab_id,
+            TabEdit::Filter(pane_id.into(), state.root, state.tree_filter),
+            cx,
+        );
         cx.notify();
     }
 
@@ -3942,7 +3924,6 @@ impl NativeRoot {
             open_local_non_preview(target, settings.file_link_open_in, panel, cx);
             return;
         }
-        let seq = self.peer_files.bump_open_seq();
         // Capture source tab/pane identity at click time so a switched tab,
         // replaced session, or newer shortcut invalidates the link probe cleanly.
         let source = self
@@ -3966,6 +3947,10 @@ impl NativeRoot {
             open_local_non_preview(target, settings.file_link_open_in, panel, cx);
             return;
         };
+        if self.reject_pending_tab(&tab_id, cx) {
+            return;
+        }
+        let seq = self.peer_files.bump_open_seq();
         let origin = PeerFilesOrigin::TabPane {
             tab_id,
             source_pane_id,
@@ -4108,7 +4093,7 @@ impl NativeRoot {
             .bundles
             .entry(key.clone())
             .or_insert_with(|| PeerFilesBundle::new(context.clone(), cx));
-        bundle.update_context(&context, cx);
+        bundle.update_context(&context, None, cx);
         let pane_bounds = bundle.pane_bounds.clone();
 
         let mut grip_element: Option<AnyElement> = grouped.then(|| {
@@ -4403,7 +4388,7 @@ impl NativeRoot {
                     .update(cx, |this, cx| {
                         this.handle_peer_files_root_selected(&t, &p, commit, cx)
                     })
-                    .unwrap_or(false)
+                    .unwrap_or_else(|_| gpui::Task::ready(false))
             }),
         };
         let filter_weak = cx.weak_entity();

@@ -403,14 +403,16 @@ fn peer_files_routing_source_vs_focus_aliases_worktrees_and_outside_tree_filter(
         v.apply_peer_tree_filter(Some("sub".into()), cx)
     });
     wait_until(&mut visual, "tree_filter persisted as sub", |v| {
-        host.read_with(v, |root, _| {
-            root.tabs
-                .active()
-                .unwrap()
-                .leaf(&files_a_pane)
-                .and_then(|l| l.files_app())
-                .and_then(|st| st.tree_filter.as_deref())
-                == Some("sub")
+        host.read_with(v, |root, cx| {
+            !root.launcher_tab_pending(&tab_id, cx)
+                && root
+                    .tabs
+                    .active()
+                    .unwrap()
+                    .leaf(&files_a_pane)
+                    .and_then(|l| l.files_app())
+                    .and_then(|st| st.tree_filter.as_deref())
+                    == Some("sub")
         })
         .unwrap()
     });
@@ -852,11 +854,10 @@ fn peer_files_routing_chooser_cancel_duplicate_requests_and_late_replies() {
     host.update(&mut visual, |root, _, cx| {
         let mut draft = root.tabs.active().unwrap().clone();
         draft.remove_session("dup-a");
-        let _ = root
-            .save_workspace_layout(draft, false, cx)
-            .and_then(|_| root.reload_tabs(cx));
+        root.save_workspace_layout(draft, false, cx).unwrap();
     })
     .unwrap();
+    visual.run_until_parked();
     gate_replace.release();
     wait_until(
         &mut visual,
@@ -1691,7 +1692,9 @@ fn peer_files_routing_launchers_pending_worktree_split_fill_fallback_and_cmd_t()
             let mut draft = root.tabs.active().unwrap().clone();
             let empty_down = draft.split("p1", SplitOrientation::Column).unwrap();
             draft.focus_pane(&empty_down);
-            root.save_workspace_layout(draft, false, cx).unwrap();
+            root.front_page_client(cx)
+                .save_local_layout(&draft)
+                .unwrap();
             root.reload_tabs(cx).unwrap();
             root.focus_active_terminal(window, cx);
             empty_down
@@ -1748,7 +1751,9 @@ fn peer_files_routing_launchers_pending_worktree_split_fill_fallback_and_cmd_t()
             let mut draft = root.tabs.active().unwrap().clone();
             let empty_right = draft.split("p1", SplitOrientation::Row).unwrap();
             draft.focus_pane(&empty_right);
-            root.save_workspace_layout(draft, false, cx).unwrap();
+            root.front_page_client(cx)
+                .save_local_layout(&draft)
+                .unwrap();
             root.reload_tabs(cx).unwrap();
             root.focus_active_terminal(window, cx);
             empty_right
@@ -2386,7 +2391,9 @@ fn peer_files_lifecycle_focus_close_order_empty_launcher_and_hide_restore() {
         draft.assign_session(&s2, "sess-2").unwrap();
         draft.move_to(&s2, "p1", DropSide::Left).unwrap();
         draft.focus_pane("p1");
-        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.front_page_client(cx)
+            .save_local_layout(&draft)
+            .unwrap();
         root.reload_tabs(cx).unwrap();
         root.focus_active_terminal(window, cx);
     })
@@ -3236,7 +3243,9 @@ fn peer_files_lifecycle_watch_release_and_narrow_split_diff_maximize() {
     win1.update(&mut visual1, |root, window, cx| {
         let mut draft = root.tabs.active().unwrap().clone();
         draft.move_to(&files_pane, "p1", DropSide::Left).unwrap();
-        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.front_page_client(cx)
+            .save_local_layout(&draft)
+            .unwrap();
         root.reload_tabs(cx).unwrap();
         root.set_sidebar_collapsed(true, false, cx);
         root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(false);
@@ -3267,7 +3276,9 @@ fn peer_files_lifecycle_watch_release_and_narrow_split_diff_maximize() {
         root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(true);
         let mut draft = root.tabs.active().unwrap().clone();
         draft.move_to(&files_pane, "p1", DropSide::Right).unwrap();
-        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.front_page_client(cx)
+            .save_local_layout(&draft)
+            .unwrap();
         root.reload_tabs(cx).unwrap();
     })
     .unwrap();
@@ -4055,9 +4066,13 @@ fn peer_files_review_picker_missing_duplicate_focus_split_location_and_project()
 
     // Split from Files (`repo_c`), mount its launcher, and close that empty split so step 2
     // exercises reusing the exact same split pane ID from a different source folder (`repo_b/sub`)!
+    host.update(&mut visual, |root, window, cx| {
+        root.split_pane(&files_pane_id, SplitOrientation::Row, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
     let first_split_pane = host
-        .update(&mut visual, |root, window, cx| {
-            root.split_pane(&files_pane_id, SplitOrientation::Row, window, cx);
+        .read_with(&visual, |root, _| {
             let layout = root.tabs.active().unwrap();
             let leaf = layout.focused_leaf().unwrap();
             assert!(leaf.is_empty());
@@ -4092,12 +4107,17 @@ fn peer_files_review_picker_missing_duplicate_focus_split_location_and_project()
         );
     })
     .unwrap();
-    wait_until(&mut visual, "ChangesView mounts", |v| {
-        host.read_with(v, |r, _| {
-            r.peer_files.changes_view(&tab_id, &files_pane_id).is_some()
-        })
-        .unwrap()
-    });
+    wait_until(
+        &mut visual,
+        "ChangesView mounts and its navigator is saved",
+        |v| {
+            host.read_with(v, |r, cx| {
+                !r.launcher_tab_pending(&tab_id, cx)
+                    && r.peer_files.changes_view(&tab_id, &files_pane_id).is_some()
+            })
+            .unwrap()
+        },
+    );
     let changes_view = host
         .read_with(&visual, |r, _| {
             r.peer_files.changes_view(&tab_id, &files_pane_id).unwrap()
@@ -4917,7 +4937,7 @@ fn peer_files_wsl_wake_rejected_callback_clears_waking() {
             }),
             commit: std::rc::Rc::new(move |_, _| {
                 commits.store(true, Ordering::SeqCst);
-                false
+                gpui::Task::ready(false)
             }),
         };
     let reject_commit_cb = |committed: Arc<AtomicBool>| PeerRootSelectCallback {
@@ -4929,7 +4949,7 @@ fn peer_files_wsl_wake_rejected_callback_clears_waking() {
         }),
         commit: std::rc::Rc::new(move |_, _| {
             committed.store(true, Ordering::SeqCst);
-            false
+            gpui::Task::ready(false)
         }),
     };
 
@@ -8621,52 +8641,61 @@ fn peer_files_hidden_identity_survives_alias_retarget_and_symlink_parent_close()
     // MUST preserve hidden `nested/target`!
     #[cfg(unix)]
     if let Some(tab_sp) = tab_symlink_parent {
+        let via_pane = host
+            .update(&mut visual, |root, window, cx| {
+                let sp_layout = root
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == tab_sp)
+                    .unwrap()
+                    .clone();
+                let nested_pane = sp_layout
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| l.files_app().is_some_and(|s| s.root == nested_target))
+                    .unwrap()
+                    .id
+                    .clone();
+                let via_pane = sp_layout
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| l.files_app().is_some_and(|s| s.root == via_symlink_parent))
+                    .unwrap()
+                    .id
+                    .clone();
+                // Ensure bundles exist with unresolved provisional state before hiding/closing.
+                for (pid, path) in [
+                    (&nested_pane, &nested_target),
+                    (&via_pane, &via_symlink_parent),
+                ] {
+                    let state = FilesPaneState {
+                        root: path.clone(),
+                        tree_filter: None,
+                        navigator: FilesPaneNavigator::Files,
+                    };
+                    let ctx = root.peer_files_context(&tab_sp, pid, None, &state, None);
+                    root.peer_files.bundles.insert(
+                        PaneKey::new(&tab_sp, pid),
+                        crate::surfaces::panes::files_pane::PeerFilesBundle::new(ctx, cx),
+                    );
+                }
+                assert_no_fs_syscalls(|| {
+                    root.hide_peer_files_pane(&tab_sp, &nested_pane, false, window, cx);
+                });
+                via_pane
+            })
+            .unwrap();
+        visual.run_until_parked();
         host.update(&mut visual, |root, window, cx| {
-            let sp_layout = root
-                .tabs
-                .tabs()
-                .iter()
-                .find(|t| t.id == tab_sp)
-                .unwrap()
-                .clone();
-            let nested_pane = sp_layout
-                .root
-                .leaves()
-                .into_iter()
-                .find(|l| l.files_app().is_some_and(|s| s.root == nested_target))
-                .unwrap()
-                .id
-                .clone();
-            let via_pane = sp_layout
-                .root
-                .leaves()
-                .into_iter()
-                .find(|l| l.files_app().is_some_and(|s| s.root == via_symlink_parent))
-                .unwrap()
-                .id
-                .clone();
-            // Ensure bundles exist with unresolved provisional state before hiding/closing.
-            for (pid, path) in [
-                (&nested_pane, &nested_target),
-                (&via_pane, &via_symlink_parent),
-            ] {
-                let state = FilesPaneState {
-                    root: path.clone(),
-                    tree_filter: None,
-                    navigator: FilesPaneNavigator::Files,
-                };
-                let ctx = root.peer_files_context(&tab_sp, pid, None, &state, None);
-                root.peer_files.bundles.insert(
-                    PaneKey::new(&tab_sp, pid),
-                    crate::surfaces::panes::files_pane::PeerFilesBundle::new(ctx, cx),
-                );
-            }
             assert_no_fs_syscalls(|| {
-                root.hide_peer_files_pane(&tab_sp, &nested_pane, false, window, cx);
                 root.close_peer_files_pane(&tab_sp, &via_pane, window, cx);
             });
         })
         .unwrap();
+        visual.run_until_parked();
         let hidden_in_sp = host
             .read_with(&visual, |r, _| {
                 r.peer_files
@@ -8852,3 +8881,5 @@ fn peer_files_live_dir_source_spec_falls_back_off_thread_when_deleted() {
         FilesRootOutcome::ChooseFolder
     ));
 }
+
+mod tab_writes;

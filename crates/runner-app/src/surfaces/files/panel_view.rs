@@ -108,6 +108,7 @@ pub(crate) struct PeerRootRequest {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PeerRootCommit {
+    pub(crate) origin: gpui::EntityId,
     pub(crate) token: (u64, u64),
     pub(crate) outcome: FilesRootOutcome,
     pub(crate) resolved_root: Option<PathBuf>,
@@ -115,13 +116,39 @@ pub(crate) struct PeerRootCommit {
 }
 
 pub(crate) type PeerRootBeginFn = Rc<dyn Fn(&mut App) -> Option<PeerRootRequest>>;
-pub(crate) type PeerRootCommitFn = Rc<dyn Fn(&PeerRootCommit, &mut App) -> bool>;
+pub(crate) type PeerRootCommitFn = Rc<dyn Fn(&PeerRootCommit, &mut App) -> gpui::Task<bool>>;
 
 #[derive(Clone)]
 pub(crate) struct PeerRootSelectCallback {
     pub(crate) begin: PeerRootBeginFn,
     pub(crate) commit: PeerRootCommitFn,
 }
+impl PeerRootSelectCallback {
+    pub(crate) fn accept<T: 'static>(
+        callback: Option<&Self>,
+        token: Option<(u64, u64)>,
+        outcome: &FilesRootOutcome,
+        resolved_root: &Option<PathBuf>,
+        resolved_batch: crate::surfaces::panes::ResolvedPathBatch,
+        cx: &mut Context<T>,
+    ) -> gpui::Task<bool> {
+        match (callback, token) {
+            (Some(cb), Some(token)) => (cb.commit)(
+                &PeerRootCommit {
+                    origin: cx.entity_id(),
+                    token,
+                    outcome: outcome.clone(),
+                    resolved_root: resolved_root.clone(),
+                    resolved_batch,
+                },
+                cx,
+            ),
+            (None, None) => gpui::Task::ready(true),
+            _ => gpui::Task::ready(false),
+        }
+    }
+}
+
 pub(crate) type PeerTreeFilterCallback = Rc<dyn Fn(Option<String>, &mut App)>;
 pub(crate) type PeerFinderReturnCallback = Rc<dyn Fn(FocusHandle, &mut Window, &mut App)>;
 

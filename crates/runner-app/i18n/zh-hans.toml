@@ -1084,6 +1084,7 @@
 "ui.system" = "系统"
 "ui.system_prompt" = "系统提示词"
 "ui.system_prompt_override" = "覆盖系统提示词"
+"ui.tab_change_pending" = "此标签页正在保存更改，请稍后重试。"
 "ui.tab_name" = "标签页名称"
 "ui.target_tab_moved_or_unavailable" = "目标标签页已移动或不再可用。"
 "ui.task" = "工作内容"

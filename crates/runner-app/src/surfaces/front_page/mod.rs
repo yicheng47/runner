@@ -4,6 +4,7 @@ pub(crate) mod folder_picker;
 mod library;
 mod local;
 pub(crate) mod model;
+pub(crate) mod tab_write;
 #[cfg(test)]
 mod tests;
 
@@ -146,9 +147,12 @@ impl crate::NativeRoot {
             .unwrap_or(&mut self.panes.bounds)
     }
     pub(crate) fn front_page_resizing_split(&self) -> Option<&str> {
-        self.remote_client
-            .resizing_split()
-            .unwrap_or(self.panes.resizing_split.as_deref())
+        self.remote_client.resizing_split().unwrap_or(
+            self.panes
+                .resizing_split
+                .as_ref()
+                .map(|drag| drag.split_id.as_str()),
+        )
     }
 }
 

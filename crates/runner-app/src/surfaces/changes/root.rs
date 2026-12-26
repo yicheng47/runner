@@ -144,25 +144,33 @@ impl ChangesView {
                 else {
                     return;
                 };
+                let accepted = if let Ok(outcome) = &result {
+                    let task = this.update(cx, |this, cx| {
+                        if this.root_change != change {
+                            return gpui::Task::ready(false);
+                        }
+                        files::PeerRootSelectCallback::accept(
+                            this.peer_root_callback.as_ref(),
+                            peer_token,
+                            outcome,
+                            &resolved_root,
+                            resolved_batch,
+                            cx,
+                        )
+                    });
+                    match task {
+                        Ok(task) => task.await,
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
                 let _ = this.update(cx, |this, cx| {
                     if this.root_change != change {
                         return;
                     }
                     match result {
                         Ok(outcome) => {
-                            let accepted = match (this.peer_root_callback.clone(), peer_token) {
-                                (Some(cb), Some(token)) => {
-                                    let commit = files::PeerRootCommit {
-                                        token,
-                                        outcome: outcome.clone(),
-                                        resolved_root: resolved_root.clone(),
-                                        resolved_batch,
-                                    };
-                                    (cb.commit)(&commit, cx)
-                                }
-                                (Some(_), None) => false,
-                                (None, _) => true,
-                            };
                             if !accepted {
                                 if matches!(&outcome, FilesRootOutcome::Missing { .. }) {
                                     this.error = Some(
@@ -511,47 +519,65 @@ impl ChangesView {
             move |this, result, cx| match result {
                 Ok((outcome, peer_token, resolved_root, chosen_base, resolved_batch)) => {
                     let woke_root = matches!(&outcome, FilesRootOutcome::Root(_));
-                    if peer_pane && woke_root {
-                        let accepted = match (this.peer_root_callback.clone(), peer_token) {
-                            (Some(cb), Some(token)) => {
-                                let commit = files::PeerRootCommit {
-                                    token,
-                                    outcome: outcome.clone(),
-                                    resolved_root: resolved_root.clone(),
-                                    resolved_batch,
-                                };
-                                (cb.commit)(&commit, cx)
+                    let accepted = (peer_pane && woke_root).then(|| {
+                        files::PeerRootSelectCallback::accept(
+                            this.peer_root_callback.as_ref(),
+                            peer_token,
+                            &outcome,
+                            &resolved_root,
+                            resolved_batch,
+                            cx,
+                        )
+                    });
+                    let finish = move |this: &mut Self, accepted: bool, cx: &mut Context<Self>| {
+                        if peer_pane && woke_root {
+                            if !accepted {
+                                if let Body::WslStopped { waking, .. } = &mut this.body {
+                                    *waking = false;
+                                }
+                                cx.notify();
+                                return;
                             }
-                            (Some(_), None) => false,
-                            (None, _) => true,
-                        };
-                        if !accepted {
-                            if let Body::WslStopped { waking, .. } = &mut this.body {
-                                *waking = false;
+                            if let FilesRootOutcome::Root(root) = &outcome {
+                                this.context.peer_root =
+                                    Some(crate::surfaces::side_panel::PeerRootSpec {
+                                        root: resolved_root
+                                            .clone()
+                                            .unwrap_or_else(|| root.path.clone()),
+                                        tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                        normalized_root: resolved_root.clone(),
+                                    });
                             }
-                            cx.notify();
-                            return;
                         }
-                        if let FilesRootOutcome::Root(root) = &outcome {
-                            this.context.peer_root =
-                                Some(crate::surfaces::side_panel::PeerRootSpec {
-                                    root: resolved_root
-                                        .clone()
-                                        .unwrap_or_else(|| root.path.clone()),
-                                    tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
-                                    normalized_root: resolved_root.clone(),
+                        let client = this.client.clone();
+                        this.apply_outcome_resolved(
+                            Ok(outcome),
+                            resolved_root,
+                            Some(chosen_base),
+                            cx,
+                        );
+                        if woke_root {
+                            files::hub(&client, cx).update(cx, |_, cx| {
+                                cx.emit(FilesEvent::RootChanged {
+                                    subject: panel_subject,
+                                    origin,
                                 });
-                        }
-                    }
-                    let client = this.client.clone();
-                    this.apply_outcome_resolved(Ok(outcome), resolved_root, Some(chosen_base), cx);
-                    if woke_root {
-                        files::hub(&client, cx).update(cx, |_, cx| {
-                            cx.emit(FilesEvent::RootChanged {
-                                subject: panel_subject,
-                                origin,
                             });
-                        });
+                        }
+                    };
+                    if let Some(accepted) = accepted {
+                        let change = this.root_change;
+                        cx.spawn(async move |this, cx| {
+                            let accepted = accepted.await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.root_change == change {
+                                    finish(this, accepted, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    } else {
+                        finish(this, true, cx);
                     }
                 }
                 Err(wake_error) => {

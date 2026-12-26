@@ -397,6 +397,9 @@ impl NativeRoot {
             let Some(tab_id) = drawer_tab_id else {
                 return false;
             };
+            if self.reject_pending_tab(&tab_id, cx) {
+                return true;
+            }
             if !self.tabs.activate(&tab_id) {
                 return false;
             }

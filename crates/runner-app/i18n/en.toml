@@ -1084,6 +1084,7 @@
 "ui.system" = "System"
 "ui.system_prompt" = "System prompt"
 "ui.system_prompt_override" = "System prompt override"
+"ui.tab_change_pending" = "A change is already in progress in this tab. Try again in a moment."
 "ui.tab_name" = "Tab name"
 "ui.target_tab_moved_or_unavailable" = "The target tab moved or is no longer available."
 "ui.task" = "Task"
