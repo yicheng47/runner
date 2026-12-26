@@ -303,14 +303,18 @@ fn launcher_directory(
 pub(crate) type PendingLauncherTabs =
     std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Option<PaneLayout>>>>;
 
-struct TabStart {
+pub(crate) struct TabStart {
     pending: PendingLauncherTabs,
     key: String,
     retained: bool,
     before: PaneLayout,
 }
 impl TabStart {
-    fn begin(pending: PendingLauncherTabs, key: String, before: PaneLayout) -> Option<Self> {
+    pub(crate) fn begin(
+        pending: PendingLauncherTabs,
+        key: String,
+        before: PaneLayout,
+    ) -> Option<Self> {
         let mut entries = pending.lock().unwrap();
         if entries.contains_key(&key) {
             return None;

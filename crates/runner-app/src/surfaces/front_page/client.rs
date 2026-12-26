@@ -633,12 +633,23 @@ impl FrontPageClient {
         expected: Option<&LocalPlacement>,
     ) -> ClientResult<()> {
         let nodes = self.daemon.node_list()?;
+        self.place_launch_in(layout, project, expected, &nodes)
+            .map(drop)
+    }
+
+    pub(crate) fn place_launch_in(
+        &self,
+        layout: &runner_app::pane_layout::PaneLayout,
+        project: Option<String>,
+        expected: Option<&LocalPlacement>,
+        nodes: &[runner_core::protocol::node::NodeRow],
+    ) -> ClientResult<runner_core::protocol::node::NodeRow> {
         let existing = nodes.iter().find(|node| node.id == layout.id);
         if let Some(expected) = expected {
             expected.check(existing)?;
         }
         let existing_project =
-            existing.and_then(|node| crate::surfaces::sidebar::node_project_id(&nodes, node));
+            existing.and_then(|node| crate::surfaces::sidebar::node_project_id(nodes, node));
         let parent = if existing.is_some() && existing_project == project {
             existing.and_then(|node| node.parent_id.clone())
         } else {
@@ -677,7 +688,17 @@ impl FrontPageClient {
         }
         let mut draft = layout.clone();
         draft.parent_id = parent;
-        self.layout(&draft, project)
+        self.save_local_layout(&draft)
+    }
+
+    pub(crate) fn save_local_layout(
+        &self,
+        layout: &runner_app::pane_layout::PaneLayout,
+    ) -> ClientResult<runner_core::protocol::node::NodeRow> {
+        let input = layout
+            .upsert_input()
+            .map_err(|e| ClientError::msg(e.to_string()))?;
+        self.daemon.node_tab_upsert(input)
     }
 
     pub(crate) fn start_shell(
@@ -760,10 +781,7 @@ impl FrontPageClient {
         project: Option<String>,
     ) -> ClientResult<()> {
         if !self.is_remote() {
-            let input = layout
-                .upsert_input()
-                .map_err(|e| ClientError::msg(e.to_string()))?;
-            return self.daemon.node_tab_upsert(input).map(drop);
+            return self.save_local_layout(layout).map(drop);
         }
         self.action::<serde_json::Value>(
             "layout",
