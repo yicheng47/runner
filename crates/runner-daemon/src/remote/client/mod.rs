@@ -4192,7 +4192,8 @@ impl Client {
                 request.set_id(id);
                 request
             })
-            .await?;
+            .await
+            .map_err(|(_, error)| error)?;
         let features = route.features.lock().unwrap().clone();
         Ok(remote::RemoteResult {
             result,
@@ -4423,7 +4424,7 @@ impl Client {
             })
             .await
             .map(|_| ())
-            .map_err(|error| error.message)
+            .map_err(|(_, error)| error.message)
     }
 
     #[allow(clippy::too_many_arguments)]

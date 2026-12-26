@@ -60,6 +60,8 @@ Paste screenshots (**⌘V** on macOS, **Ctrl+V** on Windows and Linux, or **Edit
 
 From a remote desktop window you can start, split, stop, resume, fork, rename, and archive chats; open and close shells; browse the host's folders; start and steer crew missions; link or unlink missions; answer or dismiss feed questions; and add or remove mission roles. The remote desktop launcher uses a saved crew, while the CLI (`runner --node <node> mission start`) supports both saved crews and crewless missions on hosts that advertise support.
 
+If a remote change such as a tab rename times out, check the host before trying again. Runner discards changes that timed out while still waiting to be sent. If sending had already started, the host may have applied the change even if you received no reply. Runner won’t repeat it on reconnect.
+
 On a capable host, the launcher also exposes **Checkout** inside Git repositories so you can pick an existing worktree or create **New worktree…** remotely, and archiving offers clean worktree removal while keeping the branch. Creating or editing roles and crews, **Settings**, **Archived**, **Files**, and **Changes** stay on the host computer: standalone Files tabs are omitted from remote windows, remote chat and terminal tabs have no right sidebar, and mixed tabs containing a host-only Files pane lock remote layout edits (split, fill, drag, and resize) while keeping session stop, resume, archive, and shell close available.
 
 ## Operate remote missions and sessions from the CLI
