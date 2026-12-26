@@ -1814,7 +1814,7 @@ fn enabled_runtimes_and_usage_sidebar_runtimes_follow_settings() {
 
 #[test]
 fn app_font_is_inter_with_the_platform_fallback_chain() {
-    let inter = app_font();
+    let inter = app_font(&AppSettings::default());
     assert_eq!(inter.family.as_ref(), "Inter");
     #[cfg(windows)]
     assert_eq!(
@@ -1836,6 +1836,86 @@ fn app_font_is_inter_with_the_platform_fallback_chain() {
             "sans-serif"
         ]
     );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn app_font_smoothing_is_part_of_the_font_identity() {
+    let enabled = app_font(&AppSettings {
+        ui_font_smoothing: true,
+        ..AppSettings::default()
+    });
+    let disabled = app_font(&AppSettings {
+        ui_font_smoothing: false,
+        ..AppSettings::default()
+    });
+    assert_ne!(
+        enabled.features.tag_value_list(),
+        disabled.features.tag_value_list()
+    );
+    assert_eq!(enabled.features.tag_value_list()[0].0, "zzzz");
+    assert_eq!(enabled.features.tag_value_list()[0].1, 1);
+    assert_eq!(disabled.features.tag_value_list()[0].1, 0);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn app_font_smoothing_persists_and_defaults_to_enabled() {
+    let defaults = AppSettings::default();
+    assert!(defaults.ui_font_smoothing);
+
+    let settings = AppSettings {
+        ui_font_smoothing: false,
+        ..defaults
+    };
+    let json = serde_json::to_string(&settings).unwrap();
+    let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+    assert!(!loaded.ui_font_smoothing);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn app_font_smoothing_survives_core_text_fallback_runs() {
+    use gpui::{font, px, FontFeatures, FontRun, PlatformTextSystem};
+    use gpui_platform_apple::AppleTextSystem;
+
+    let fonts = AppleTextSystem::new();
+    let text = "A中";
+    let layout = |font: &gpui::Font| {
+        let font_id = fonts.font_id(font).unwrap();
+        let line = fonts.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        (font_id, line)
+    };
+    let fallback_id = |layout: &gpui::LineLayout, source: gpui::FontId| {
+        layout
+            .runs
+            .iter()
+            .map(|run| run.font_id)
+            .find(|font_id| *font_id != source)
+            .expect("expected a fallback run for 中")
+    };
+
+    let mut smoothing_off = font("Helvetica");
+    smoothing_off.features = FontFeatures(std::sync::Arc::new(vec![("zzzz".into(), 0)]));
+    let (off_id, off_layout) = layout(&smoothing_off);
+    assert!(off_layout.runs.len() > 1);
+    let off_fallback = fallback_id(&off_layout, off_id);
+
+    let mut smoothing_on = font("Helvetica");
+    smoothing_on.features = FontFeatures(std::sync::Arc::new(vec![("zzzz".into(), 1)]));
+    let (on_id, on_layout) = layout(&smoothing_on);
+    let on_fallback = fallback_id(&on_layout, on_id);
+    assert_ne!(on_fallback, off_fallback);
+
+    let (repeat_id, repeat_layout) = layout(&smoothing_off);
+    assert_eq!(fallback_id(&repeat_layout, repeat_id), off_fallback);
 }
 
 #[test]

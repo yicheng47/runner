@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+#[cfg(target_os = "macos")]
+use gpui::FontFeatures;
 use gpui::{font, Font, FontFallbacks};
 use runner_terminal::palette::TerminalPalette;
 use serde::{Deserialize, Serialize};
@@ -63,8 +65,18 @@ pub fn configure_terminal(
 
 /// The UI typeface is pinned to the bundled Inter (`assets/fonts/Inter-*.ttf`);
 /// a legacy `appFontFamily` key in `ui-settings.json` is ignored on load.
-pub fn app_font() -> Font {
+pub fn app_font(settings: &AppSettings) -> Font {
     let mut font = font(crate::terminal::fonts::BUNDLED_UI_FONT);
+    #[cfg(target_os = "macos")]
+    {
+        // GPUI's Apple text system uses this private feature tag to keep the
+        // smoothing choice in the font identity and rasterize each run with
+        // the selected policy. It does not affect terminal fonts.
+        font.features = FontFeatures(std::sync::Arc::new(vec![(
+            "zzzz".to_owned(),
+            settings.ui_font_smoothing.into(),
+        )]));
+    }
     font.fallbacks = Some(FontFallbacks::from_fonts(
         runner_app::platform_fonts::APP_FONT_FALLBACKS
             .iter()
@@ -1364,6 +1376,8 @@ pub struct AppSettings {
     pub light_app_theme: LightTheme,
     pub dark_app_theme: DarkTheme,
     pub app_zoom: f32,
+    #[cfg(target_os = "macos")]
+    pub ui_font_smoothing: bool,
     pub terminal_font_family: TerminalFontFamily,
     /// Ordered fallback font families tried for characters missing from the
     /// primary font before platform defaults. Empty uses platform defaults
@@ -1472,6 +1486,8 @@ impl Default for AppSettings {
             light_app_theme: LightTheme::RunnerLight,
             dark_app_theme: DarkTheme::Runner,
             app_zoom: 1.,
+            #[cfg(target_os = "macos")]
+            ui_font_smoothing: true,
             terminal_font_family: TerminalFontFamily::default(),
             terminal_fallback_font_families: Vec::new(),
             terminal_font_size: TERMINAL_FONT_SIZE_DEFAULT,

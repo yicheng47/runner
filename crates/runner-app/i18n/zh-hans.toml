@@ -2295,6 +2295,8 @@
 "appearance.used_while_light" = "Runner 为浅色时使用"
 "appearance.used_while_dark" = "Runner 为深色时使用"
 "appearance.active_now" = "当前生效"
+"appearance.font_smoothing" = "字体平滑"
+"appearance.font_smoothing_description" = "默认遵循 macOS 的界面文字平滑策略。关闭后禁用平滑，不改变图标、图片或分隔线。"
 "info.copy_worktree_path" = "复制工作树路径"
 "ui.collapse_all_folders" = "全部折叠"
 "ui.find_files" = "查找文件"
