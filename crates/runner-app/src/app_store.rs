@@ -1423,9 +1423,9 @@ impl AppStore {
                                 .should_exclude_from_snapshot(&entry.label)
                         });
                         this.replace_window_entries(entries);
+                        this.revisions.activity = this.revisions.activity.wrapping_add(1);
+                        cx.notify();
                     }
-                    this.revisions.activity = this.revisions.activity.wrapping_add(1);
-                    cx.notify();
                     this.refresh_in_flight = false;
                     this.start_next_refresh(cx);
                 });
