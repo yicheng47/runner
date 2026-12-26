@@ -294,7 +294,7 @@ impl Sidebar {
         cx: &App,
     ) -> Option<runner_core::protocol::LinkedChat> {
         if self.front_page.is_remote() {
-            let overview = self.remote_overview(cx)?;
+            let overview = self.remote_overview_ref(cx)?;
             let has_mission_node = match &overview.sidebar {
                 Some(nodes) => nodes.iter().any(|node| {
                     node.id == node_id
@@ -561,6 +561,8 @@ impl Sidebar {
         index: &SidebarProjectionIndex,
         cx: &App,
     ) -> WorkspaceProjection {
+        #[cfg(test)]
+        super::projection_index::metrics::record_workspace_projection_build();
         let all_rows = self.project_projects_rows(all_rows, view, cx);
         let groups = super::link::LinkGroups::of(&all_rows);
         let tree = if self.front_page.is_remote() {

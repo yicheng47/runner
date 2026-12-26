@@ -643,6 +643,13 @@ fn mission_tab_in_direction(
     Some(tabs[next].clone())
 }
 
+#[cfg(test)]
+impl MissionWorkspace {
+    pub(crate) fn test_composer_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.composer_input.read(cx).focus_handle().clone()
+    }
+}
+
 impl Render for MissionWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]

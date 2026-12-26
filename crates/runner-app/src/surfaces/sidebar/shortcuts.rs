@@ -11,95 +11,170 @@ use crate::*;
 
 impl Sidebar {
     pub(crate) fn refresh_shortcut_rows(&mut self, tabs: &TabSet, cx: &App) {
+        self.refresh_shortcut_rows_with_all_hosts(tabs, None, cx);
+    }
+
+    pub(crate) fn refresh_shortcut_rows_with_all_hosts(
+        &mut self,
+        tabs: &TabSet,
+        all_hosts_inputs: Option<&super::all_hosts::AllHostsWindowSnapshot>,
+        cx: &App,
+    ) {
         let view = self.active_session_view(cx);
-        let settings = self.settings(cx);
-        let collapsed_links = &settings.sidebar_collapsed_link_groups;
-        let collapsed_roles = &settings.sidebar_collapsed_roles;
         let index = self.projection_index(cx);
-        let walk = if view.preset == crate::app_settings::PresetKind::AllHosts {
-            self.all_hosts_shortcut_walk(tabs, &view, cx)
-        } else if view.preset == crate::app_settings::PresetKind::Active {
-            let collapsed = &settings.sidebar_collapsed_active_groups;
+        if view.preset == crate::app_settings::PresetKind::AllHosts {
+            let default_inputs = super::all_hosts::AllHostsWindowSnapshot::default();
+            let inputs = all_hosts_inputs.unwrap_or(&default_inputs);
+            let projection = self.build_all_hosts_projection_with_index(
+                tabs,
+                &view,
+                inputs.active_remote.as_ref(),
+                |id| inputs.local_live_title(id),
+                &index,
+                cx,
+            );
+            self.apply_all_hosts_shortcut_rows(&projection, cx);
+            return;
+        }
+        if view.preset == crate::app_settings::PresetKind::Active {
             let projection =
                 self.resolved_active_projection_for_tabs_with_index(tabs, &view, &index, cx);
-            let activatable = |row: &super::active::ActiveSidebarRow| {
-                #[cfg(test)]
-                super::projection_index::metrics::record_shortcut_row_walked();
-                VisibleSidebarRow::Activatable(row.shortcut_row_with_index(&index))
-            };
-            let push_items =
-                |walk: &mut Vec<VisibleSidebarRow>, items: &[super::active::ActiveGroupItem]| {
-                    for item in items {
-                        walk.push(activatable(&item.head));
-                        if collapsed_links.contains(&item.head.source.node().id) {
-                            continue;
-                        }
-                        for child in &item.missions {
-                            walk.push(activatable(child));
-                        }
-                    }
-                };
-            // Each heading in the order it draws, skipping section and role headers.
-            let mut walk = Vec::new();
-            if !projection.pinned.is_empty() && !collapsed.contains("pinned") {
-                push_items(&mut walk, &projection.pinned);
-            }
-            if !projection.roles.is_empty() && !collapsed.contains("roles") {
-                for role in &projection.roles {
-                    if !role.is_collapsed(collapsed_roles) {
-                        push_items(&mut walk, &role.visible_items);
-                    }
-                }
-            }
-            for group in [
-                super::active::ActiveGroup::Sessions,
-                super::active::ActiveGroup::Missions,
-            ] {
-                if collapsed.contains(group.key()) {
-                    continue;
-                }
-                push_items(&mut walk, projection.items(group));
-            }
-            walk
+            self.apply_active_shortcut_rows(&projection, &index, None, cx);
         } else {
             let projection =
                 self.resolved_workspace_projection_for_tabs_with_index(tabs, &view, &index, cx);
-            let activatable = |row: &SidebarRow| {
+            self.apply_workspace_shortcut_rows(&projection, &index, None, cx);
+        }
+    }
+
+    pub(super) fn apply_active_shortcut_rows(
+        &mut self,
+        projection: &super::active::ActiveProjection,
+        index: &SidebarProjectionIndex,
+        limit: Option<usize>,
+        cx: &App,
+    ) {
+        let settings = self.settings(cx);
+        let collapsed = &settings.sidebar_collapsed_active_groups;
+        let collapsed_links = &settings.sidebar_collapsed_link_groups;
+        let collapsed_roles = &settings.sidebar_collapsed_roles;
+        let mut walk = Vec::new();
+        let push_items = |walk: &mut Vec<VisibleSidebarRow>,
+                          items: &[super::active::ActiveGroupItem]| {
+            for item in items {
+                if limit.is_some_and(|max| walk.len() >= max) {
+                    return;
+                }
                 #[cfg(test)]
                 super::projection_index::metrics::record_shortcut_row_walked();
-                VisibleSidebarRow::Activatable(row.shortcut_row_with_index(&index))
-            };
-            let push_items =
-                |walk: &mut Vec<VisibleSidebarRow>,
-                 items: &[super::roles::ProjectedItem<SidebarRow>]| {
-                    for item in items {
-                        walk.push(activatable(&item.head));
-                        if collapsed_links.contains(&item.head.node().id) {
-                            continue;
-                        }
-                        for child in &item.missions {
-                            walk.push(activatable(child));
-                        }
+                walk.push(VisibleSidebarRow::Activatable(
+                    item.head.shortcut_row_with_index(index),
+                ));
+                if collapsed_links.contains(&item.head.source.node().id) {
+                    continue;
+                }
+                for child in &item.missions {
+                    if limit.is_some_and(|max| walk.len() >= max) {
+                        return;
                     }
-                };
-            let mut walk = Vec::new();
-            push_items(&mut walk, &projection.pinned);
-            if settings.sidebar_projects_open {
-                for project_group in &projection.projects {
-                    if !settings
-                        .sidebar_collapsed_projects
-                        .contains(&project_group.project.id)
-                    {
-                        push_items(&mut walk, &project_group.items);
-                    }
+                    #[cfg(test)]
+                    super::projection_index::metrics::record_shortcut_row_walked();
+                    walk.push(VisibleSidebarRow::Activatable(
+                        child.shortcut_row_with_index(index),
+                    ));
                 }
             }
-            if settings.sidebar_chats_open {
-                push_items(&mut walk, &projection.recents);
-            }
-            walk
         };
-        let numbered_shortcut_rows = numbered_sidebar_rows(walk);
+        // Each heading in the order it draws, skipping section and role headers.
+        if !projection.pinned.is_empty() && !collapsed.contains("pinned") {
+            push_items(&mut walk, &projection.pinned);
+        }
+        if !projection.roles.is_empty() && !collapsed.contains("roles") {
+            for role in &projection.roles {
+                if limit.is_some_and(|max| walk.len() >= max) {
+                    break;
+                }
+                if !role.is_collapsed(collapsed_roles) {
+                    push_items(&mut walk, &role.visible_items);
+                }
+            }
+        }
+        for group in [
+            super::active::ActiveGroup::Sessions,
+            super::active::ActiveGroup::Missions,
+        ] {
+            if limit.is_some_and(|max| walk.len() >= max) {
+                break;
+            }
+            if collapsed.contains(group.key()) {
+                continue;
+            }
+            push_items(&mut walk, projection.items(group));
+        }
+        self.set_numbered_shortcut_rows(numbered_sidebar_rows(walk));
+    }
+
+    pub(super) fn apply_workspace_shortcut_rows(
+        &mut self,
+        projection: &super::roles::WorkspaceProjection,
+        index: &SidebarProjectionIndex,
+        limit: Option<usize>,
+        cx: &App,
+    ) {
+        let settings = self.settings(cx);
+        let collapsed_links = &settings.sidebar_collapsed_link_groups;
+        let mut walk = Vec::new();
+        let push_items =
+            |walk: &mut Vec<VisibleSidebarRow>,
+             items: &[super::roles::ProjectedItem<SidebarRow>]| {
+                for item in items {
+                    if limit.is_some_and(|max| walk.len() >= max) {
+                        return;
+                    }
+                    #[cfg(test)]
+                    super::projection_index::metrics::record_shortcut_row_walked();
+                    walk.push(VisibleSidebarRow::Activatable(
+                        item.head.shortcut_row_with_index(index),
+                    ));
+                    if collapsed_links.contains(&item.head.node().id) {
+                        continue;
+                    }
+                    for child in &item.missions {
+                        if limit.is_some_and(|max| walk.len() >= max) {
+                            return;
+                        }
+                        #[cfg(test)]
+                        super::projection_index::metrics::record_shortcut_row_walked();
+                        walk.push(VisibleSidebarRow::Activatable(
+                            child.shortcut_row_with_index(index),
+                        ));
+                    }
+                }
+            };
+        push_items(&mut walk, &projection.pinned);
+        if settings.sidebar_projects_open {
+            for project_group in &projection.projects {
+                if limit.is_some_and(|max| walk.len() >= max) {
+                    break;
+                }
+                if !settings
+                    .sidebar_collapsed_projects
+                    .contains(&project_group.project.id)
+                {
+                    push_items(&mut walk, &project_group.items);
+                }
+            }
+        }
+        if settings.sidebar_chats_open {
+            push_items(&mut walk, &projection.recents);
+        }
+        self.set_numbered_shortcut_rows(numbered_sidebar_rows(walk));
+    }
+
+    pub(super) fn set_numbered_shortcut_rows(
+        &mut self,
+        numbered_shortcut_rows: Vec<NumberedSidebarRow>,
+    ) {
         self.tab_index_by_node = numbered_shortcut_rows
             .iter()
             .map(|row| (row.node_id.clone(), row.index))

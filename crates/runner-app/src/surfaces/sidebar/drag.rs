@@ -468,7 +468,7 @@ impl Sidebar {
         let already_linked =
             |session_id: &str| chats.iter().any(|(session, _)| session == session_id);
         if self.front_page.is_remote() {
-            return self.remote_overview(cx).is_some_and(|overview| {
+            return self.remote_overview_ref(cx).is_some_and(|overview| {
                 overview
                     .missions
                     .iter()

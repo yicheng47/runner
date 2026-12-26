@@ -469,6 +469,7 @@ impl RemoteClient {
                                             }
                                         }
                                     }
+                                    root.remote_client.sync_focused_layout_to_sidebar(cx);
                                     root.remote_client.focus_terminal_and_clear_dropped(
                                         &drop_session,
                                         window,

@@ -451,6 +451,19 @@ pub(super) fn sidebar_tab_target<'a>(
         .or_else(|| members.first())
 }
 
+pub(super) fn resolve_tab_activation_session(
+    layout: &PaneLayout,
+    members: &[SessionDisplay],
+    rollup: Option<&runner_app::ui::agent_status::StatusRollup>,
+) -> String {
+    if let Some(target) = rollup.and_then(|rollup| rollup.target()) {
+        return target.to_owned();
+    }
+    sidebar_tab_target(layout, members)
+        .map(|target| target.session_id.clone())
+        .unwrap_or_default()
+}
+
 pub(super) fn sidebar_fork_menu_target(
     layout: &PaneLayout,
     members: &[impl Clone + Into<SessionDisplay>],

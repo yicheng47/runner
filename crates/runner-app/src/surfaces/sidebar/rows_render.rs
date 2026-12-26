@@ -4,11 +4,11 @@ use super::elements::attention_indicator;
 use super::elements::empty_sidebar_label;
 use super::elements::project_row_action;
 use super::elements::project_row_label;
+use super::elements::resolve_tab_activation_session;
 use super::elements::sidebar_icon;
 use super::elements::sidebar_row_chevron;
 use super::elements::sidebar_row_shell;
 use super::elements::sidebar_row_trailing_slot;
-use super::elements::sidebar_tab_target;
 use super::elements::tab_label_live;
 use super::elements::tab_label_live_with_project;
 use super::elements::tab_shortcut_pill;
@@ -201,10 +201,13 @@ pub(crate) fn project_header_icon(collapsed: bool) -> ChatIcon {
 
 impl Sidebar {
     pub(super) fn live_title(&self, session_id: &str, cx: &App) -> Option<String> {
-        self.shell
-            .upgrade()?
-            .read(cx)
-            .attached_title(session_id, cx)
+        let shell = self.shell.upgrade()?;
+        let shell = shell.read(cx);
+        if self.front_page.is_remote() {
+            shell.remote_client.attached_title(session_id)
+        } else {
+            shell.local_attached_title(session_id, cx)
+        }
     }
 
     /// A hovered row swaps its status for the "more" button in the same slot.
@@ -229,6 +232,7 @@ impl Sidebar {
         layout: PaneLayout,
         members: Vec<SessionDisplay>,
         attention: AttentionState,
+        rollup: runner_app::ui::agent_status::StatusRollup,
         shortcut_index: Option<u8>,
         drop_kind: DropKind,
         parent_id: Option<String>,
@@ -252,13 +256,9 @@ impl Sidebar {
         let pane_count = layout.root.leaves().len();
         let project_name = files_only
             .then(|| {
-                let project_id = index.node_project_id(&node)?;
-                self.app_store
-                    .read(cx)
-                    .projects
-                    .iter()
-                    .find(|project| project.id == project_id)
-                    .map(|project| project.name.clone())
+                index
+                    .parent_project_name(node.parent_id.as_deref())
+                    .map(str::to_owned)
             })
             .flatten();
         let label = tab_label_live_with_project(&layout, &members, project_name.as_deref(), |id| {
@@ -270,9 +270,7 @@ impl Sidebar {
             .is_some_and(|rename| rename.target.matches(NodeType::Tab, &node.id));
 
         let click_tab = node.id.clone();
-        let click_session = sidebar_tab_target(&layout, &members)
-            .map(|target| target.session_id.clone())
-            .unwrap_or_default();
+        let click_session = resolve_tab_activation_session(&layout, &members, None);
         let single_identity = (pane_count == 1)
             .then(|| members.first().map(|member| &member.identity))
             .flatten();
@@ -340,7 +338,7 @@ impl Sidebar {
             } else {
                 sidebar_row_trailing_slot().child(
                     self.render_rollup_attention(
-                        self.tab_status_rollup(&members, cx),
+                        rollup,
                         Some(node.id.clone()),
                         members
                             .iter()
