@@ -468,7 +468,7 @@ impl UnifiedViewer {
         let status_seq = self.watch_status_seq;
         self.watch_status_in_flight = Some(status_seq);
         #[cfg(test)]
-        let hold_gate = self.hold_watched_status.then(|| {
+        let mut hold_gate = self.hold_watched_status.then(|| {
             let (tx, rx) = futures::channel::oneshot::channel();
             let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.held_watched_status
@@ -501,11 +501,15 @@ impl UnifiedViewer {
                 return;
             };
             #[cfg(test)]
-            if let Some((rx, ready)) = hold_gate {
+            if let Some((rx, ready)) = &mut hold_gate {
                 ready.store(true, std::sync::atomic::Ordering::Release);
                 let _ = rx.await;
             }
             let _ = this.update(cx, |this, cx| {
+                #[cfg(test)]
+                if hold_gate.is_some() {
+                    this.delivered_watched_status = Some(status.clone());
+                }
                 this.finish_watch_status_request(status_seq);
                 if this.generation == generation
                     && this.watch.is_confirmed()

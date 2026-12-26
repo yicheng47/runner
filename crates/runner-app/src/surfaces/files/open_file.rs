@@ -813,6 +813,8 @@ pub(crate) struct UnifiedViewer {
     #[cfg(test)]
     pub(super) held_hunks: Vec<futures::channel::oneshot::Sender<()>>,
     #[cfg(test)]
+    pub(super) delivered_watched_status: Option<Arc<PreparedStatus>>,
+    #[cfg(test)]
     pub(super) hold_watched_status: bool,
     #[cfg(test)]
     pub(super) held_watched_status: Vec<(
@@ -943,6 +945,8 @@ impl UnifiedViewer {
             hold_hunks: false,
             #[cfg(test)]
             held_hunks: Vec::new(),
+            #[cfg(test)]
+            delivered_watched_status: None,
             #[cfg(test)]
             hold_watched_status: false,
             #[cfg(test)]
