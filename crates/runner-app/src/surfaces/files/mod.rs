@@ -37,14 +37,14 @@ use gpui::{
 };
 use runner_app::ui::resize::{resize_strip, resize_strip_inset, ResizeAxis};
 use runner_core::protocol::changes::ChangesViewed;
-use runner_core::protocol::files::FilesChanged;
+use runner_core::protocol::files::{FilesChanged, FilesRootOutcome};
 
 use crate::surfaces::changes::{ChangesView, SavedChangesState};
 use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelViewId, Widened};
 use crate::theme;
 use dirty::DirtyTracker;
 pub(crate) use hub::{hub, FilesHub};
-pub(crate) use links::{relative_in, ShowPreview};
+pub(crate) use links::{relative_in, relative_in_canonical, ShowPreview};
 #[cfg(not(windows))]
 pub(crate) use open_file::reveal;
 #[cfg(windows)]
@@ -57,9 +57,23 @@ pub(crate) use open_file::{
 };
 pub(crate) use panel_view::{
     absolute, compact_missing_path, FileTreeResizeDrag, FilesView, PeerFinderReturnCallback,
-    PeerRootSelectCallback, PeerTreeFilterCallback, SavedFilesState,
+    PeerRootCommit, PeerRootRequest, PeerRootSelectCallback, PeerTreeFilterCallback,
+    SavedFilesState,
 };
 use tree::PreparedStatus;
+
+/// Normalizes a daemon `FilesRootOutcome`'s path off the GPUI foreground thread.
+pub(crate) fn normalize_root_outcome(outcome: &FilesRootOutcome) -> Option<PathBuf> {
+    match outcome {
+        FilesRootOutcome::Root(root) => {
+            Some(runner_core::app_paths::normalize_checkout_path(&root.path))
+        }
+        FilesRootOutcome::WslStopped { path, .. } => {
+            Some(runner_core::app_paths::normalize_checkout_path(path))
+        }
+        FilesRootOutcome::ChooseFolder | FilesRootOutcome::Missing { .. } => None,
+    }
+}
 
 /// The app's settings; `None` in a test that runs without a store.
 pub(crate) fn settings(cx: &App) -> Option<&crate::app_settings::AppSettings> {

@@ -1,5 +1,18 @@
 use super::*;
 
+fn resolve_chosen_base_off_thread(
+    settings_snapshot: Option<&crate::app_settings::AppSettings>,
+    outcome: &FilesRootOutcome,
+) -> Option<String> {
+    let FilesRootOutcome::Root(root) = outcome else {
+        return None;
+    };
+    let git = root.git.as_ref()?;
+    settings_snapshot?
+        .changes_base(&git.top, git.branch.as_deref())
+        .map(str::to_owned)
+}
+
 impl ChangesView {
     pub(super) fn request<T: Send + 'static>(
         &self,
@@ -38,23 +51,47 @@ impl ChangesView {
         }
         if self.context.is_peer_pane() {
             let Some(path) = self.context.peer_root_path().map(Path::to_path_buf) else {
-                self.apply_outcome(Ok(FilesRootOutcome::ChooseFolder), cx);
+                self.apply_outcome_resolved(Ok(FilesRootOutcome::ChooseFolder), None, None, cx);
                 return;
             };
+            let settings_snapshot = files::settings(cx).cloned();
             self.request(
                 cx,
-                move |client| client.files_root_path(&path, false),
-                |this, result, cx| this.apply_outcome(result, cx),
+                move |client| {
+                    let outcome = client.files_root_path(&path, false)?;
+                    let normalized = files::normalize_root_outcome(&outcome);
+                    let chosen_base =
+                        resolve_chosen_base_off_thread(settings_snapshot.as_ref(), &outcome);
+                    Ok((outcome, normalized, chosen_base))
+                },
+                |this, result, cx| match result {
+                    Ok((outcome, normalized, chosen_base)) => {
+                        this.apply_outcome_resolved(Ok(outcome), normalized, Some(chosen_base), cx)
+                    }
+                    Err(error) => this.apply_outcome_resolved(Err(error), None, None, cx),
+                },
             );
             return;
         }
         let Some(subject) = subject(&self.context) else {
             return;
         };
+        let settings_snapshot = files::settings(cx).cloned();
         self.request(
             cx,
-            move |client| client.files_root(&subject),
-            |this, result, cx| this.apply_outcome(result, cx),
+            move |client| {
+                let outcome = client.files_root(&subject)?;
+                let normalized = files::normalize_root_outcome(&outcome);
+                let chosen_base =
+                    resolve_chosen_base_off_thread(settings_snapshot.as_ref(), &outcome);
+                Ok((outcome, normalized, chosen_base))
+            },
+            |this, result, cx| match result {
+                Ok((outcome, normalized, chosen_base)) => {
+                    this.apply_outcome_resolved(Ok(outcome), normalized, Some(chosen_base), cx)
+                }
+                Err(error) => this.apply_outcome_resolved(Err(error), None, None, cx),
+            },
         );
     }
 
@@ -69,28 +106,44 @@ impl ChangesView {
             let Some(chosen) = path else {
                 return;
             };
-            let peer_token = match &self.peer_root_callback {
+            let peer_req = match &self.peer_root_callback {
                 Some(cb) => {
-                    let Some(token) = (cb.begin)(cx) else {
+                    let Some(req) = (cb.begin)(cx) else {
                         return;
                     };
-                    Some(token)
+                    Some(req)
                 }
                 None => None,
             };
             self.root_change += 1;
             let change = self.root_change;
             let client = self.client.clone();
+            let settings_snapshot = files::settings(cx).cloned();
             let previous = self.root_chain.take();
             let (reply, result) = futures::channel::oneshot::channel();
             self.root_chain = Some(cx.background_spawn(async move {
                 if let Some(previous) = previous {
                     previous.await;
                 }
-                let _ = reply.send(client.files_root_path(&chosen, true));
+                let res = client.files_root_path(&chosen, true);
+                let resolved_root = res.as_ref().ok().and_then(files::normalize_root_outcome);
+                let chosen_base = res
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| resolve_chosen_base_off_thread(settings_snapshot.as_ref(), o));
+                let resolved_batch = peer_req
+                    .as_ref()
+                    .map(|req| req.batch.clone().resolve())
+                    .unwrap_or_default();
+                let peer_token = peer_req.map(|req| req.token);
+                let _ = reply.send((res, peer_token, resolved_root, chosen_base, resolved_batch));
             }));
             cx.spawn(async move |this, cx| {
-                let Ok(result) = result.await else { return };
+                let Ok((result, peer_token, resolved_root, chosen_base, resolved_batch)) =
+                    result.await
+                else {
+                    return;
+                };
                 let _ = this.update(cx, |this, cx| {
                     if this.root_change != change {
                         return;
@@ -98,7 +151,15 @@ impl ChangesView {
                     match result {
                         Ok(outcome) => {
                             let accepted = match (this.peer_root_callback.clone(), peer_token) {
-                                (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                                (Some(cb), Some(token)) => {
+                                    let commit = files::PeerRootCommit {
+                                        token,
+                                        outcome: outcome.clone(),
+                                        resolved_root: resolved_root.clone(),
+                                        resolved_batch,
+                                    };
+                                    (cb.commit)(&commit, cx)
+                                }
                                 (Some(_), None) => false,
                                 (None, _) => true,
                             };
@@ -115,16 +176,22 @@ impl ChangesView {
                                 FilesRootOutcome::Root(root) => {
                                     this.context.peer_root =
                                         Some(crate::surfaces::side_panel::PeerRootSpec {
-                                            root: root.path.clone(),
+                                            root: resolved_root
+                                                .clone()
+                                                .unwrap_or_else(|| root.path.clone()),
                                             tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                            normalized_root: resolved_root.clone(),
                                         });
                                 }
                                 FilesRootOutcome::Missing { path }
                                 | FilesRootOutcome::WslStopped { path, .. } => {
                                     this.context.peer_root =
                                         Some(crate::surfaces::side_panel::PeerRootSpec {
-                                            root: path.clone(),
+                                            root: resolved_root
+                                                .clone()
+                                                .unwrap_or_else(|| path.clone()),
                                             tree_filter: None,
+                                            normalized_root: resolved_root.clone(),
                                         });
                                 }
                                 FilesRootOutcome::ChooseFolder => {}
@@ -132,7 +199,12 @@ impl ChangesView {
                             let panel_subject = this.context.subject.clone();
                             let origin = cx.entity_id();
                             let client = this.client.clone();
-                            this.apply_outcome(Ok(outcome), cx);
+                            this.apply_outcome_resolved(
+                                Ok(outcome),
+                                resolved_root,
+                                Some(chosen_base),
+                                cx,
+                            );
                             files::hub(&client, cx).update(cx, |_, cx| {
                                 cx.emit(FilesEvent::RootChanged {
                                     subject: panel_subject,
@@ -157,16 +229,25 @@ impl ChangesView {
             return;
         };
         let client = self.client.clone();
+        let settings_snapshot = files::settings(cx).cloned();
         let previous = self.root_chain.take();
         let (reply, result) = futures::channel::oneshot::channel();
         self.root_chain = Some(cx.background_spawn(async move {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let _ = reply.send(client.files_set_root(&subject, path.as_deref()));
+            let res = client.files_set_root(&subject, path.as_deref());
+            let normalized = res.as_ref().ok().and_then(files::normalize_root_outcome);
+            let chosen_base = res
+                .as_ref()
+                .ok()
+                .and_then(|o| resolve_chosen_base_off_thread(settings_snapshot.as_ref(), o));
+            let _ = reply.send((res, normalized, chosen_base));
         }));
         cx.spawn(async move |this, cx| {
-            let Ok(result) = result.await else { return };
+            let Ok((result, normalized, chosen_base)) = result.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.root_change != change {
                     return;
@@ -176,7 +257,7 @@ impl ChangesView {
                         let panel_subject = this.context.subject.clone();
                         let origin = cx.entity_id();
                         let client = this.client.clone();
-                        this.apply_outcome(Ok(outcome), cx);
+                        this.apply_outcome_resolved(Ok(outcome), normalized, Some(chosen_base), cx);
                         files::hub(&client, cx).update(cx, |_, cx| {
                             cx.emit(FilesEvent::RootChanged {
                                 subject: panel_subject,
@@ -195,11 +276,34 @@ impl ChangesView {
         cx.notify();
     }
 
-    fn apply_outcome(
+    fn apply_outcome_resolved(
         &mut self,
         outcome: Result<FilesRootOutcome, ClientError>,
+        normalized_root: Option<PathBuf>,
+        pre_resolved_base: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        let same = if self.assert_no_foreground_canon {
+            runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
+                self.apply_outcome_body(outcome, normalized_root, pre_resolved_base, cx)
+            })
+        } else {
+            self.apply_outcome_body(outcome, normalized_root, pre_resolved_base, cx)
+        };
+        #[cfg(not(test))]
+        let same = self.apply_outcome_body(outcome, normalized_root, pre_resolved_base, cx);
+        self.watched_root_changed_with_refresh(same, cx);
+        cx.notify();
+    }
+
+    fn apply_outcome_body(
+        &mut self,
+        outcome: Result<FilesRootOutcome, ClientError>,
+        normalized_root: Option<PathBuf>,
+        pre_resolved_base: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let old_removed_other: Option<String> = if self.context.is_peer_pane() {
             None
         } else {
@@ -269,10 +373,12 @@ impl ChangesView {
                     let base = self.files_scroll.0.borrow().base_handle.clone();
                     self.files_scrollbar = cx.new(|_| Scrollbar::app(base, entity_id));
                     self.commits_scroll = ScrollHandle::new();
-                    let chosen_base = root.git.as_ref().and_then(|git| {
-                        files::settings(cx)?
-                            .changes_base(&git.top, git.branch.as_deref())
-                            .map(str::to_owned)
+                    let chosen_base = pre_resolved_base.unwrap_or_else(|| {
+                        root.git.as_ref().and_then(|git| {
+                            files::settings(cx)?
+                                .changes_base_normalized(&git.top, git.branch.as_deref())
+                                .map(str::to_owned)
+                        })
                     });
                     self.body = Body::Root(Box::new(RootChanges {
                         root,
@@ -334,11 +440,11 @@ impl ChangesView {
             }
         }
         if let Some(root_outcome) = sync_outcome {
-            self.viewer
-                .update(cx, |viewer, cx| viewer.sync_root(root_outcome, cx));
+            self.viewer.update(cx, |viewer, cx| {
+                viewer.sync_root_resolved(root_outcome, normalized_root, cx)
+            });
         }
-        self.watched_root_changed_with_refresh(same, cx);
-        cx.notify();
+        same
     }
 
     pub(super) fn wake_wsl_root(&mut self, cx: &mut Context<Self>) {
@@ -351,13 +457,13 @@ impl ChangesView {
             _ => return,
         };
         let peer_pane = self.context.is_peer_pane();
-        let peer_token = if peer_pane {
+        let peer_req = if peer_pane {
             match &self.peer_root_callback {
                 Some(cb) => {
-                    let Some(token) = (cb.begin)(cx) else {
+                    let Some(req) = (cb.begin)(cx) else {
                         return;
                     };
-                    Some(token)
+                    Some(req)
                 }
                 None => None,
             }
@@ -374,24 +480,48 @@ impl ChangesView {
         let subject = subject(&self.context);
         let panel_subject = self.context.subject.clone();
         let origin = cx.entity_id();
+        let settings_snapshot = files::settings(cx).cloned();
         self.request(
             cx,
             move |client| {
-                if peer_pane {
-                    client.files_root_wake_path(&wake_path)
+                let outcome = if peer_pane {
+                    client.files_root_wake_path(&wake_path)?
                 } else {
                     match subject {
-                        Some(subject) => client.files_root_wake(&subject),
-                        None => client.files_root_wake_path(&wake_path),
+                        Some(subject) => client.files_root_wake(&subject)?,
+                        None => client.files_root_wake_path(&wake_path)?,
                     }
-                }
+                };
+                let resolved_root = files::normalize_root_outcome(&outcome);
+                let chosen_base =
+                    resolve_chosen_base_off_thread(settings_snapshot.as_ref(), &outcome);
+                let resolved_batch = peer_req
+                    .as_ref()
+                    .map(|req| req.batch.clone().resolve())
+                    .unwrap_or_default();
+                let peer_token = peer_req.map(|req| req.token);
+                Ok((
+                    outcome,
+                    peer_token,
+                    resolved_root,
+                    chosen_base,
+                    resolved_batch,
+                ))
             },
             move |this, result, cx| match result {
-                Ok(outcome) => {
+                Ok((outcome, peer_token, resolved_root, chosen_base, resolved_batch)) => {
                     let woke_root = matches!(&outcome, FilesRootOutcome::Root(_));
                     if peer_pane && woke_root {
                         let accepted = match (this.peer_root_callback.clone(), peer_token) {
-                            (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                            (Some(cb), Some(token)) => {
+                                let commit = files::PeerRootCommit {
+                                    token,
+                                    outcome: outcome.clone(),
+                                    resolved_root: resolved_root.clone(),
+                                    resolved_batch,
+                                };
+                                (cb.commit)(&commit, cx)
+                            }
                             (Some(_), None) => false,
                             (None, _) => true,
                         };
@@ -405,13 +535,16 @@ impl ChangesView {
                         if let FilesRootOutcome::Root(root) = &outcome {
                             this.context.peer_root =
                                 Some(crate::surfaces::side_panel::PeerRootSpec {
-                                    root: root.path.clone(),
+                                    root: resolved_root
+                                        .clone()
+                                        .unwrap_or_else(|| root.path.clone()),
                                     tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                    normalized_root: resolved_root.clone(),
                                 });
                         }
                     }
                     let client = this.client.clone();
-                    this.apply_outcome(Ok(outcome), cx);
+                    this.apply_outcome_resolved(Ok(outcome), resolved_root, Some(chosen_base), cx);
                     if woke_root {
                         files::hub(&client, cx).update(cx, |_, cx| {
                             cx.emit(FilesEvent::RootChanged {
@@ -427,7 +560,7 @@ impl ChangesView {
                         *error = Some(wake_error.to_string().into());
                         cx.notify();
                     } else {
-                        this.apply_outcome(Err(wake_error), cx);
+                        this.apply_outcome_resolved(Err(wake_error), None, None, cx);
                     }
                 }
             },

@@ -100,8 +100,22 @@ pub(super) struct Picker {
     _observe: Subscription,
 }
 
-pub(crate) type PeerRootBeginFn = Rc<dyn Fn(&mut App) -> Option<(u64, u64)>>;
-pub(crate) type PeerRootCommitFn = Rc<dyn Fn((u64, u64), &FilesRootOutcome, &mut App) -> bool>;
+#[derive(Clone, Debug)]
+pub(crate) struct PeerRootRequest {
+    pub(crate) token: (u64, u64),
+    pub(crate) batch: crate::surfaces::panes::PathResolutionBatch,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PeerRootCommit {
+    pub(crate) token: (u64, u64),
+    pub(crate) outcome: FilesRootOutcome,
+    pub(crate) resolved_root: Option<PathBuf>,
+    pub(crate) resolved_batch: crate::surfaces::panes::ResolvedPathBatch,
+}
+
+pub(crate) type PeerRootBeginFn = Rc<dyn Fn(&mut App) -> Option<PeerRootRequest>>;
+pub(crate) type PeerRootCommitFn = Rc<dyn Fn(&PeerRootCommit, &mut App) -> bool>;
 
 #[derive(Clone)]
 pub(crate) struct PeerRootSelectCallback {
@@ -354,13 +368,19 @@ impl FilesView {
         view
     }
 
+    pub(crate) fn stamp_peer_root_normalized(&mut self, raw_root: &Path, normalized_root: &Path) {
+        if let Some(peer_root) = &mut self.context.peer_root {
+            peer_root.stamp_normalized_root(raw_root, normalized_root);
+        }
+    }
+
     pub(crate) fn set_context(&mut self, context: PanelContext, cx: &mut Context<Self>) {
         if self.context == context {
             return;
         }
         let peer_root_changed = match (self.context.peer_root.as_ref(), context.peer_root.as_ref())
         {
-            (Some(a), Some(b)) => !picker::same_checkout_path(&a.root, &b.root),
+            (Some(a), Some(b)) => !a.same_root(b),
             (None, None) => false,
             _ => true,
         };

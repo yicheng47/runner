@@ -87,8 +87,24 @@ pub(crate) fn relative_in_canonical(root: &Path, canonical_path: &Path) -> Optio
             if !a.distro.eq_ignore_ascii_case(&b.distro) {
                 return None;
             }
-            // Pure lexical comparison for WSL UNC paths so reconciling open
-            // outside tabs never invokes `canonicalize()` over P9NP (#988).
+            // Pure lexical, case-sensitive Linux suffix comparison for WSL UNC
+            // paths so reconciling outside tabs and previewing links preserve
+            // server/distro aliases without touching P9NP I/O or folding Linux
+            // ext4 path case on Windows (#988).
+            let root_segs: Vec<&str> = a
+                .linux_path
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .collect();
+            let path_segs: Vec<&str> = b
+                .linux_path
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .collect();
+            if path_segs.len() <= root_segs.len() || !path_segs.starts_with(&root_segs) {
+                return None;
+            }
+            return Some(path_segs[root_segs.len()..].join("/"));
         }
         (Some(_), None) | (None, Some(_)) => return None,
         (None, None) => {

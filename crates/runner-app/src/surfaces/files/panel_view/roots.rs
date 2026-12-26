@@ -85,13 +85,22 @@ impl FilesView {
         }
         if self.context.is_peer_pane() {
             let Some(path) = self.context.peer_root_path().map(Path::to_path_buf) else {
-                self.apply_outcome(Ok(FilesRootOutcome::ChooseFolder), cx);
+                self.apply_outcome_resolved(Ok(FilesRootOutcome::ChooseFolder), None, cx);
                 return;
             };
             self.request(
                 cx,
-                move |client| client.files_root_path(&path, false),
-                |this, result, cx| this.apply_outcome(result, cx),
+                move |client| {
+                    let outcome = client.files_root_path(&path, false)?;
+                    let normalized = super::super::normalize_root_outcome(&outcome);
+                    Ok((outcome, normalized))
+                },
+                |this, result, cx| match result {
+                    Ok((outcome, normalized)) => {
+                        this.apply_outcome_resolved(Ok(outcome), normalized, cx)
+                    }
+                    Err(error) => this.apply_outcome_resolved(Err(error), None, cx),
+                },
             );
             return;
         }
@@ -104,13 +113,20 @@ impl FilesView {
             let generation = self.generation;
             let task = cx.background_spawn(async move {
                 let _ = gate.await;
-                client.files_root(&subject)
+                let outcome = client.files_root(&subject)?;
+                let normalized = super::super::normalize_root_outcome(&outcome);
+                Ok::<_, ClientError>((outcome, normalized))
             });
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |this, cx| {
                     if this.generation == generation {
-                        this.apply_outcome(result, cx);
+                        match result {
+                            Ok((outcome, normalized)) => {
+                                this.apply_outcome_resolved(Ok(outcome), normalized, cx);
+                            }
+                            Err(error) => this.apply_outcome_resolved(Err(error), None, cx),
+                        }
                     }
                 });
             })
@@ -119,8 +135,17 @@ impl FilesView {
         }
         self.request(
             cx,
-            move |client| client.files_root(&subject),
-            |this, result, cx| this.apply_outcome(result, cx),
+            move |client| {
+                let outcome = client.files_root(&subject)?;
+                let normalized = super::super::normalize_root_outcome(&outcome);
+                Ok((outcome, normalized))
+            },
+            |this, result, cx| match result {
+                Ok((outcome, normalized)) => {
+                    this.apply_outcome_resolved(Ok(outcome), normalized, cx)
+                }
+                Err(error) => this.apply_outcome_resolved(Err(error), None, cx),
+            },
         );
     }
 
@@ -135,12 +160,12 @@ impl FilesView {
             let Some(chosen) = path else {
                 return;
             };
-            let peer_token = match &self.peer_root_callback {
+            let peer_req = match &self.peer_root_callback {
                 Some(cb) => {
-                    let Some(token) = (cb.begin)(cx) else {
+                    let Some(req) = (cb.begin)(cx) else {
                         return;
                     };
-                    Some(token)
+                    Some(req)
                 }
                 None => None,
             };
@@ -158,16 +183,25 @@ impl FilesView {
                     previous.await;
                 }
                 let res = client.files_root_path(&chosen, true);
+                let resolved_root = res
+                    .as_ref()
+                    .ok()
+                    .and_then(super::super::normalize_root_outcome);
+                let resolved_batch = peer_req
+                    .as_ref()
+                    .map(|req| req.batch.clone().resolve())
+                    .unwrap_or_default();
+                let peer_token = peer_req.map(|req| req.token);
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     gate.entered
                         .store(true, std::sync::atomic::Ordering::Release);
                     let _ = gate.rx.await;
                 }
-                let _ = reply.send(res);
+                let _ = reply.send((res, peer_token, resolved_root, resolved_batch));
             }));
             cx.spawn(async move |this, cx| {
-                let Ok(result) = result.await else {
+                let Ok((result, peer_token, resolved_root, resolved_batch)) = result.await else {
                     #[cfg(test)]
                     if let Some(done) = gate_completed {
                         done.store(true, std::sync::atomic::Ordering::Release);
@@ -181,7 +215,15 @@ impl FilesView {
                     match result {
                         Ok(outcome) => {
                             let accepted = match (this.peer_root_callback.clone(), peer_token) {
-                                (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                                (Some(cb), Some(token)) => {
+                                    let commit = PeerRootCommit {
+                                        token,
+                                        outcome: outcome.clone(),
+                                        resolved_root: resolved_root.clone(),
+                                        resolved_batch,
+                                    };
+                                    (cb.commit)(&commit, cx)
+                                }
                                 (Some(_), None) => false,
                                 (None, _) => true,
                             };
@@ -198,16 +240,22 @@ impl FilesView {
                                 FilesRootOutcome::Root(root) => {
                                     this.context.peer_root =
                                         Some(crate::surfaces::side_panel::PeerRootSpec {
-                                            root: root.path.clone(),
+                                            root: resolved_root
+                                                .clone()
+                                                .unwrap_or_else(|| root.path.clone()),
                                             tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                            normalized_root: resolved_root.clone(),
                                         });
                                 }
                                 FilesRootOutcome::Missing { path }
                                 | FilesRootOutcome::WslStopped { path, .. } => {
                                     this.context.peer_root =
                                         Some(crate::surfaces::side_panel::PeerRootSpec {
-                                            root: path.clone(),
+                                            root: resolved_root
+                                                .clone()
+                                                .unwrap_or_else(|| path.clone()),
                                             tree_filter: None,
+                                            normalized_root: resolved_root.clone(),
                                         });
                                 }
                                 FilesRootOutcome::ChooseFolder => {}
@@ -215,7 +263,7 @@ impl FilesView {
                             let panel_subject = this.context.subject.clone();
                             let origin = cx.entity_id();
                             let client = this.client.clone();
-                            this.apply_outcome(Ok(outcome), cx);
+                            this.apply_outcome_resolved(Ok(outcome), resolved_root, cx);
                             crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
                                 cx.emit(FilesEvent::RootChanged {
                                     subject: panel_subject,
@@ -256,10 +304,17 @@ impl FilesView {
             if let Some(gate) = gate {
                 let _ = gate.await;
             }
-            let _ = reply.send(client.files_set_root(&subject, path.as_deref()));
+            let res = client.files_set_root(&subject, path.as_deref());
+            let normalized = res
+                .as_ref()
+                .ok()
+                .and_then(super::super::normalize_root_outcome);
+            let _ = reply.send((res, normalized));
         }));
         cx.spawn(async move |this, cx| {
-            let Ok(result) = result.await else { return };
+            let Ok((result, normalized)) = result.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.root_change != change {
                     return;
@@ -269,7 +324,7 @@ impl FilesView {
                         let panel_subject = this.context.subject.clone();
                         let origin = cx.entity_id();
                         let client = this.client.clone();
-                        this.apply_outcome(Ok(outcome), cx);
+                        this.apply_outcome_resolved(Ok(outcome), normalized, cx);
                         crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
                             cx.emit(FilesEvent::RootChanged {
                                 subject: panel_subject,
@@ -288,9 +343,10 @@ impl FilesView {
         cx.notify();
     }
 
-    fn apply_outcome(
+    fn apply_outcome_resolved(
         &mut self,
         outcome: Result<FilesRootOutcome, ClientError>,
+        normalized_root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         let same = matches!(
@@ -384,8 +440,9 @@ impl FilesView {
             }
         }
         if let Some(root_outcome) = sync_outcome {
-            self.viewer
-                .update(cx, |viewer, cx| viewer.sync_root(root_outcome, cx));
+            self.viewer.update(cx, |viewer, cx| {
+                viewer.sync_root_resolved(root_outcome, normalized_root, cx)
+            });
         }
         if !self.searchable() {
             self.finder = None;
@@ -406,13 +463,13 @@ impl FilesView {
             _ => return,
         };
         let peer_pane = self.context.is_peer_pane();
-        let peer_token = if peer_pane {
+        let peer_req = if peer_pane {
             match &self.peer_root_callback {
                 Some(cb) => {
-                    let Some(token) = (cb.begin)(cx) else {
+                    let Some(req) = (cb.begin)(cx) else {
                         return;
                     };
-                    Some(token)
+                    Some(req)
                 }
                 None => None,
             }
@@ -432,21 +489,36 @@ impl FilesView {
         self.request(
             cx,
             move |client| {
-                if peer_pane {
-                    client.files_root_wake_path(&wake_path)
+                let outcome = if peer_pane {
+                    client.files_root_wake_path(&wake_path)?
                 } else {
                     match subject {
-                        Some(subject) => client.files_root_wake(&subject),
-                        None => client.files_root_wake_path(&wake_path),
+                        Some(subject) => client.files_root_wake(&subject)?,
+                        None => client.files_root_wake_path(&wake_path)?,
                     }
-                }
+                };
+                let resolved_root = super::super::normalize_root_outcome(&outcome);
+                let resolved_batch = peer_req
+                    .as_ref()
+                    .map(|req| req.batch.clone().resolve())
+                    .unwrap_or_default();
+                let peer_token = peer_req.map(|req| req.token);
+                Ok((outcome, peer_token, resolved_root, resolved_batch))
             },
             move |this, result, cx| match result {
-                Ok(outcome) => {
+                Ok((outcome, peer_token, resolved_root, resolved_batch)) => {
                     let woke_root = matches!(&outcome, FilesRootOutcome::Root(_));
                     if peer_pane && woke_root {
                         let accepted = match (this.peer_root_callback.clone(), peer_token) {
-                            (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                            (Some(cb), Some(token)) => {
+                                let commit = PeerRootCommit {
+                                    token,
+                                    outcome: outcome.clone(),
+                                    resolved_root: resolved_root.clone(),
+                                    resolved_batch,
+                                };
+                                (cb.commit)(&commit, cx)
+                            }
                             (Some(_), None) => false,
                             (None, _) => true,
                         };
@@ -460,13 +532,16 @@ impl FilesView {
                         if let FilesRootOutcome::Root(root) = &outcome {
                             this.context.peer_root =
                                 Some(crate::surfaces::side_panel::PeerRootSpec {
-                                    root: root.path.clone(),
+                                    root: resolved_root
+                                        .clone()
+                                        .unwrap_or_else(|| root.path.clone()),
                                     tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                    normalized_root: resolved_root.clone(),
                                 });
                         }
                     }
                     let client = this.client.clone();
-                    this.apply_outcome(Ok(outcome), cx);
+                    this.apply_outcome_resolved(Ok(outcome), resolved_root, cx);
                     if woke_root {
                         crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
                             cx.emit(FilesEvent::RootChanged {
@@ -482,7 +557,7 @@ impl FilesView {
                         *error = Some(wake_error.to_string().into());
                         cx.notify();
                     } else {
-                        this.apply_outcome(Err(wake_error), cx);
+                        this.apply_outcome_resolved(Err(wake_error), None, cx);
                     }
                 }
             },
