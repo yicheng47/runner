@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) struct LaunchOrigin {
+pub(crate) struct LaunchOrigin {
     route: AppRoute,
     pane: Option<PaneKey>,
     focus: Option<gpui::FocusHandle>,
@@ -8,7 +8,7 @@ pub(super) struct LaunchOrigin {
 }
 
 impl LaunchOrigin {
-    pub(super) fn capture(root: &NativeRoot, window: &Window, cx: &App) -> Self {
+    pub(crate) fn capture(root: &NativeRoot, window: &Window, cx: &App) -> Self {
         Self {
             route: root.route.clone(),
             pane: (root.route == AppRoute::Chat)
@@ -24,7 +24,7 @@ impl LaunchOrigin {
         }
     }
 
-    pub(super) fn connected(&self, root: &NativeRoot, cx: &App) -> bool {
+    pub(crate) fn connected(&self, root: &NativeRoot, cx: &App) -> bool {
         let store = root.app_store.read(cx);
         !root.closing
             && !store.daemon_disconnected
@@ -34,7 +34,7 @@ impl LaunchOrigin {
                 == self.epoch
     }
 
-    pub(super) fn current(
+    pub(crate) fn current(
         &self,
         root: &NativeRoot,
         window: &Window,

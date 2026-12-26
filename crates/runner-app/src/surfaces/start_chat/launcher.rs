@@ -303,14 +303,24 @@ fn launcher_directory(
 pub(crate) type PendingLauncherTabs =
     std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Option<PaneLayout>>>>;
 
-struct TabStart {
+pub(crate) struct TabStart {
     pending: PendingLauncherTabs,
     key: String,
     retained: bool,
-    before: PaneLayout,
+    before: Option<PaneLayout>,
 }
 impl TabStart {
-    fn begin(pending: PendingLauncherTabs, key: String, before: PaneLayout) -> Option<Self> {
+    pub(crate) fn begin(
+        pending: PendingLauncherTabs,
+        key: String,
+        before: PaneLayout,
+    ) -> Option<Self> {
+        let mut guard = Self::reserve(pending, key)?;
+        guard.before = Some(before);
+        Some(guard)
+    }
+
+    pub(crate) fn reserve(pending: PendingLauncherTabs, key: String) -> Option<Self> {
         let mut entries = pending.lock().unwrap();
         if entries.contains_key(&key) {
             return None;
@@ -321,7 +331,7 @@ impl TabStart {
             pending,
             key,
             retained: false,
-            before,
+            before: None,
         })
     }
 
@@ -329,7 +339,7 @@ impl TabStart {
         self.pending
             .lock()
             .unwrap()
-            .insert(self.key.clone(), Some(self.before.clone()));
+            .insert(self.key.clone(), self.before.take());
         self.retained = true;
     }
 }
@@ -5010,7 +5020,7 @@ impl NativeRoot {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let refreshed = AppStore::refresh_after_launch(&store, cx).await;
-            drop(reservation);
+            AppStore::release_tab_start(&store, Some(reservation), cx);
             let _ = weak.update_in(cx, |root, window, cx| {
                 let page = root.launchers.page(&view.read(cx).client.target) == Some(&view);
                 let current =
@@ -5079,6 +5089,9 @@ impl NativeRoot {
             if let Some(launcher) = launcher {
                 launcher.update(cx, |view, cx| view.clear_pending(cx));
             }
+            if store.read(cx).tab_writes.pending(&draft.id) {
+                self.show_chat_error(crate::i18n::message("ui.tab_change_pending"), cx);
+            }
             return;
         };
         let expected =
@@ -5112,7 +5125,7 @@ impl NativeRoot {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let refreshed = AppStore::refresh_after_launch(&store, cx).await;
-            drop(guard);
+            AppStore::release_tab_start(&store, Some(guard), cx);
             let _ = weak.update_in(cx, |root, window, cx| {
                 cx.defer_in(window, |root, window, cx| {
                     root.drain_ready_launches(window, cx)
@@ -5367,6 +5380,9 @@ impl NativeRoot {
                 cx,
             ) else {
                 launcher.update(cx, |launcher, cx| launcher.clear_pending(cx));
+                if !client.is_remote() && self.app_store.read(cx).tab_writes.pending(&layout.id) {
+                    self.show_chat_error(crate::i18n::message("ui.tab_change_pending"), cx);
+                }
                 return;
             };
             Some(guard)
@@ -5508,7 +5524,7 @@ impl NativeRoot {
             } else {
                 Ok(())
             };
-            drop(tab_guard);
+            AppStore::release_tab_start(&store, tab_guard, cx);
             let _ = weak.update_in(cx, |root, window, cx| {
                 cx.defer_in(window, |root, window, cx| {
                     root.drain_ready_launches(window, cx)

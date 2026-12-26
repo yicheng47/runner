@@ -1908,6 +1908,8 @@ fn sidebar_plus_keeps_reused_page_project_picker_and_start_scope_in_sync() {
 fn cached_launchers_follow_split_and_collapse_while_preserving_explicit_change() {
     for changed in [false, true] {
         let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+        let mut first_view = None;
+        let mut split_view = None;
         harness.act(|root, window, cx| {
             root.start_chat_modal = None;
             root.set_route(AppRoute::Chat, cx);
@@ -1927,6 +1929,10 @@ fn cached_launchers_follow_split_and_collapse_while_preserving_explicit_change()
                 }
             });
             root.split_pane(&key.pane_id, SplitOrientation::Row, window, cx);
+            first_view = Some((key, first));
+        });
+        harness.act(|root, window, cx| {
+            let (key, first) = first_view.take().unwrap();
             let sibling = root.tabs.active().unwrap().focused_pane_id.clone();
             let split = root.render_launcher(Some(key.clone()), false, window, cx);
             assert_ne!(first, split);
@@ -1938,6 +1944,10 @@ fn cached_launchers_follow_split_and_collapse_while_preserving_explicit_change()
                 assert_eq!(split_state.cwd.read(cx).text(), "/chosen");
             }
             root.close_pane(&sibling, window, cx);
+            split_view = Some((key, split));
+        });
+        harness.act(|root, window, cx| {
+            let (key, split) = split_view.take().unwrap();
             let single = root.render_launcher(Some(key), true, window, cx);
             assert_ne!(split, single);
             let single = single.read(cx);
@@ -2022,6 +2032,9 @@ fn delayed_local_start_blocks_other_panes_and_releases_its_reservation_on_failur
             if split {
                 root.split_pane(&first, SplitOrientation::Row, window, cx);
             }
+        });
+        harness.act(|root, window, cx| {
+            let first = "p1".to_owned();
             let original = root.front_page_layout().unwrap().clone();
             tab = original.id.clone();
             let second = original.focused_pane_id.clone();
@@ -2437,7 +2450,9 @@ fn cmd_t_starts_new_tab_at_home_and_split_launcher_at_tab_cwd() {
         let first = draft.focused_pane_id.clone();
         split_pane_id = draft.split(&first, SplitOrientation::Row).unwrap();
         *root.tabs.active_mut().unwrap() = draft.clone();
-        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.front_page_client(cx)
+            .save_local_layout(&draft)
+            .unwrap();
         root.reload_tabs(cx).unwrap();
         let layout = root.front_page_layout().unwrap();
         assert_eq!(layout.focused_pane_id, split_pane_id);
@@ -2496,6 +2511,8 @@ fn search_digits_escape_and_arrows_use_the_real_text_field_without_starting_unav
         root.test_open_empty_tab(window, cx);
         let first = root.tabs.active().unwrap().focused_pane_id.clone();
         root.split_pane(&first, SplitOrientation::Row, window, cx);
+    });
+    harness.act(|root, window, cx| {
         let layout = root.front_page_layout().unwrap();
         let pane = PaneKey::new(&layout.id, &layout.focused_pane_id);
         let view = root.render_launcher(Some(pane), false, window, cx);
@@ -2821,6 +2838,8 @@ fn a_short_split_measures_its_launcher_and_scrolls_ranked_rows_to_fit() {
         root.test_open_empty_tab(window, cx);
         let first = root.front_page_layout().unwrap().focused_pane_id.clone();
         root.split_pane(&first, SplitOrientation::Column, window, cx);
+    });
+    harness.act(|root, window, cx| {
         root.finish_pane_transition(cx);
         let layout = root.front_page_layout().unwrap().clone();
         let pane = PaneKey::new(&layout.id, &layout.focused_pane_id);
@@ -6061,6 +6080,8 @@ fn launcher_tab_ring_traverses_start_worktree_locked_non_git_sample_prompt_and_s
         root.test_open_empty_tab(window, cx);
         let pane = root.front_page_layout().unwrap().focused_pane_id.clone();
         root.split_pane(&pane, SplitOrientation::Row, window, cx);
+    });
+    harness.act(|root, window, cx| {
         let layout = root.front_page_layout().unwrap().clone();
         let view = root.render_launcher(
             Some(PaneKey::new(&layout.id, &layout.focused_pane_id)),

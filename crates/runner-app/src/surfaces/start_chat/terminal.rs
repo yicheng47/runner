@@ -183,6 +183,11 @@ impl NativeRoot {
             return;
         }
 
+        if let Some(tab_id) = self.tabs.active_tab_id().map(str::to_owned)
+            && self.reject_pending_tab(&tab_id, cx)
+        {
+            return;
+        }
         if let Some(layout) = self.tabs.active_mut() {
             layout.set_drawer_open(false);
         }
@@ -196,7 +201,6 @@ impl NativeRoot {
     ) {
         let result = self
             .persist_active_tab(cx)
-            .and_then(|_| self.reload_tabs(cx))
             .and_then(|_| self.ensure_active_tab_attached(window, cx));
         match result {
             Ok(()) => {
@@ -236,7 +240,7 @@ impl NativeRoot {
         let Some(original) = self.front_page_layout().cloned() else {
             return;
         };
-        if self.launcher_tab_pending(&original.id, cx) {
+        if self.reject_pending_tab(&original.id, cx) {
             return;
         }
         if remote && self.remote_client.tab_has_local_files(&original.id, cx) {

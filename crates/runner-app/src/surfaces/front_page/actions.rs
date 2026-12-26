@@ -533,15 +533,19 @@ impl NativeRoot {
         activate: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.remote_client.is_local() {
+            self.write_local_tab(
+                super::tab_write::TabWrite::Save(draft),
+                None,
+                |_, _, _, _| {},
+                cx,
+            );
+            return Ok(());
+        }
         if self.launcher_tab_pending(&draft.id, cx) {
             anyhow::bail!("A start is pending in this tab.");
         }
-        let remote_target = self.front_page_client(cx).is_remote();
-        let action = if remote_target {
-            self.remote_client.prepare_layout(&draft, cx)
-        } else {
-            WorkspaceAction::prepare(self, format!("layout:{}", draft.id), &["layout"], cx)
-        };
+        let action = self.remote_client.prepare_layout(&draft, cx);
         let Some(action) = action else {
             return Ok(());
         };
@@ -556,20 +560,16 @@ impl NativeRoot {
                 ..Default::default()
             })
         };
-        if remote_target {
-            let task = cx.background_spawn(async move { operation() });
-            cx.spawn(async move |weak, cx| {
-                let result = task.await;
-                let _ = weak.update(cx, |root, cx| {
-                    WorkspaceAction::complete(root, action, result, |done| done, cx);
-                });
-            })
-            .detach();
-            cx.notify();
-            Ok(())
-        } else {
-            operation().map(drop).map_err(anyhow::Error::msg)
-        }
+        let task = cx.background_spawn(async move { operation() });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                WorkspaceAction::complete(root, action, result, |done| done, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+        Ok(())
     }
 
     pub(crate) fn remote_layout(

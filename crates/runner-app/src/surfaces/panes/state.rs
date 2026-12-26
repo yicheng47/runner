@@ -105,6 +105,12 @@ pub(crate) enum ArchiveAllSource {
     Sidebar,
 }
 
+pub(crate) struct SplitResize {
+    pub(crate) tab_id: String,
+    pub(crate) split_id: String,
+    pub(crate) sizes: [f32; 2],
+}
+
 /// Pane menus, copy controls, bounds, maximize, rename, drag-drop, split
 /// resizing, and close/archive confirmation state owned by `NativeRoot`.
 #[derive(Default)]
@@ -136,8 +142,7 @@ pub(crate) struct PaneState {
     pub(crate) pending_closes: HashMap<String, PendingPaneClose>,
     pub(crate) pending_close_ghosts: HashMap<PaneKey, ClosingPaneGhost>,
     pub(crate) pending_tab_close: Option<PendingTabClose>,
-    pub(crate) split_sizes_dirty: bool,
-    pub(crate) resizing_split: Option<String>,
+    pub(crate) resizing_split: Option<SplitResize>,
     pub(crate) transition: Option<PaneTransition>,
     pub(crate) next_pending_transition_id: u64,
     pub(crate) pending_transition_token: Option<u64>,
@@ -466,10 +471,6 @@ impl PaneState {
         self.pending_tab_close = Some(PendingTabClose { tab_id });
     }
 
-    pub(crate) fn clear_pending_tab_close(&mut self) {
-        self.pending_tab_close = None;
-    }
-
     pub(crate) fn clear_pending_tab_close_if(
         &mut self,
         predicate: impl FnOnce(&PendingTabClose) -> bool,
@@ -486,25 +487,19 @@ impl PaneState {
         self.pending_tab_close.take_if(predicate)
     }
 
-    pub(crate) fn mark_split_sizes_dirty(&mut self) {
-        self.split_sizes_dirty = true;
-    }
-
-    pub(crate) fn begin_split_resize(&mut self, split_id: &str) -> bool {
-        if self.resizing_split.as_deref() != Some(split_id) {
-            self.resizing_split = Some(split_id.to_owned());
-            true
-        } else {
-            false
+    pub(crate) fn resize_split(&mut self, tab_id: &str, split_id: &str, sizes: [f32; 2]) {
+        if let Some(resize) = &mut self.resizing_split
+            && resize.tab_id == tab_id
+            && resize.split_id == split_id
+        {
+            resize.sizes = sizes;
+            return;
         }
-    }
-
-    pub(crate) fn take_resizing_split(&mut self) -> bool {
-        self.resizing_split.take().is_some()
-    }
-
-    pub(crate) fn take_split_sizes_dirty(&mut self) -> bool {
-        std::mem::replace(&mut self.split_sizes_dirty, false)
+        self.resizing_split = Some(SplitResize {
+            tab_id: tab_id.into(),
+            split_id: split_id.into(),
+            sizes,
+        });
     }
 }
 
@@ -566,16 +561,14 @@ mod tests {
         state.clear_drop_target();
         assert!(state.drop_target.is_none());
 
-        assert!(!state.take_resizing_split());
-        assert!(!state.take_split_sizes_dirty());
-        assert!(state.begin_split_resize("split-1"));
-        assert!(!state.begin_split_resize("split-1"));
-        state.mark_split_sizes_dirty();
-        assert!(state.take_resizing_split());
-        assert!(state.split_sizes_dirty);
-        assert!(state.take_split_sizes_dirty());
-        assert!(!state.take_resizing_split());
-        assert!(!state.take_split_sizes_dirty());
+        assert!(state.resizing_split.is_none());
+        state.resize_split("tab", "split-1", [40., 60.]);
+        state.resize_split("tab", "split-1", [34., 66.]);
+        let resize = state.resizing_split.take().unwrap();
+        assert_eq!(resize.tab_id, "tab");
+        assert_eq!(resize.split_id, "split-1");
+        assert_eq!(resize.sizes, [34., 66.]);
+        assert!(state.resizing_split.is_none());
     }
 
     #[test]

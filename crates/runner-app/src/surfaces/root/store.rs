@@ -157,6 +157,9 @@ impl NativeRoot {
         }
         if reactions.reload_tabs {
             self.apply_tab_rows(cx);
+            if !self.closing {
+                self.flush_tab_edits(cx);
+            }
         }
         if reactions.prune_sidebar {
             self.prune_sidebar_collapse_state(cx);

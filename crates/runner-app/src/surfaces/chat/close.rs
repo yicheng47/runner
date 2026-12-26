@@ -156,7 +156,7 @@ impl NativeRoot {
         let Some(mut draft) = self.front_page_layout().cloned() else {
             return;
         };
-        if self.launcher_tab_pending(&draft.id, cx) {
+        if self.reject_pending_tab(&draft.id, cx) {
             return;
         }
         if remote && self.remote_client.tab_has_local_files(&draft.id, cx) {
@@ -237,42 +237,41 @@ impl NativeRoot {
             cx.notify();
             return;
         }
-        *self.tabs.active_mut().unwrap() = draft.clone();
-        let saved = self.save_workspace_layout(draft, false, cx);
-        let result = saved
-            .and_then(|_| self.reload_tabs(cx))
-            .and_then(|_| self.ensure_active_tab_attached(window, cx))
-            .map(|()| true);
-        match result {
-            Ok(true) => {
+        let pane_id = pane_id.to_owned();
+        let next = draft.focused_pane_id.clone();
+        self.write_local_tab(
+            crate::surfaces::front_page::tab_write::TabWrite::Save(draft),
+            Some(window),
+            move |root, window, current, cx| {
+                if !current {
+                    return;
+                }
+                if let Some(layout) = root.tabs.active_mut() {
+                    layout.focus_pane(&next);
+                }
                 crate::surfaces::panes::project_close_pane_bounds(
-                    self.front_page_pane_bounds_mut(),
+                    root.front_page_pane_bounds_mut(),
                     &before_close,
-                    pane_id,
+                    &pane_id,
                     zoom,
                     runner_app::ui::work_card::island_hairline(window),
                 );
                 if let Some(kind) = close_kind {
-                    if self.tabs.active().is_some_and(|layout| {
+                    if root.tabs.active().is_some_and(|layout| {
                         layout.id == tab_id && kind.is_valid_for(&layout.root)
                     }) {
-                        self.start_pane_transition(tab_id, kind, cx);
+                        root.start_pane_transition(tab_id, kind, cx);
                     }
                 }
                 if let Some(session_id) = closing_session_id.as_deref() {
-                    self.panes.clear_rename_for_session(session_id);
+                    root.panes.clear_rename_for_session(session_id);
                 }
-                self.remember_active_role(cx);
-                self.mark_active_tab_viewed(window, cx);
-                if focused {
-                    self.focus_active_terminal(window, cx);
-                }
-                self.record_current_runtime_location();
-            }
-            Ok(false) => {}
-            Err(error) => self.show_chat_error(error.to_string(), cx),
-        }
-        cx.notify();
+
+                root.finish_layout_change(window, focused, cx);
+                root.record_current_runtime_location();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn close_terminal_pane(
@@ -484,12 +483,12 @@ impl NativeRoot {
             return;
         };
         let tab_id = layout.id.clone();
-        if self.launcher_tab_pending(&tab_id, cx) {
-            return;
-        }
         let pane_id = layout.focused_pane_id.clone();
         let session_id = layout.focused_session_id().map(str::to_owned);
         let shell_ids = layout.drawer_shells().to_vec();
+        if self.reject_pending_tab(&tab_id, cx) {
+            return;
+        }
         let behavior = tab_close_behavior(
             session_id
                 .as_deref()
@@ -508,23 +507,7 @@ impl NativeRoot {
                 self.request_archive_all(None, shell_ids, ArchiveAllSource::Chat, window, cx);
             }
             (TabCloseBehavior::DeleteEmptyTab, _) => {
-                self.prepare_tab_close(&[], cx);
-                let result = self
-                    .front_page_client(cx)
-                    .archive(runner_core::companion::ActionTarget {
-                        kind: runner_core::companion::ActionKind::Tab,
-                        id: tab_id.clone(),
-                    })
-                    .map_err(anyhow::Error::from)
-                    .and_then(|_| self.reload_tabs(cx))
-                    .and_then(|_| self.ensure_active_tab_attached(window, cx));
-                self.panes.clear_pending_tab_close();
-                if let Err(error) = result {
-                    self.show_chat_error(error.to_string(), cx);
-                } else {
-                    self.settle_active_tab(window, cx);
-                }
-                cx.notify();
+                self.archive_local_tab(&tab_id, window, cx);
             }
             (TabCloseBehavior::ArchiveChat | TabCloseBehavior::CloseTerminal, None) => {}
         }
@@ -587,7 +570,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.launcher_tab_pending(tab_id, cx) {
+        if self.reject_pending_tab(tab_id, cx) {
             return;
         }
         self.close_terminal_tab(session_id, window, cx);

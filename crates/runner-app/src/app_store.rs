@@ -377,6 +377,7 @@ pub(crate) struct AppStore {
     terminal_labels: BTreeMap<String, TerminalLabel>,
     pub(crate) client: DaemonClient,
     pub(crate) app_data_dir: PathBuf,
+    pub(crate) tab_writes: crate::surfaces::front_page::tab_write::LocalTabWrites,
     pub(crate) launcher_tabs_pending: crate::surfaces::start_chat::launcher::PendingLauncherTabs,
     pub(crate) window_entries: Vec<runner_core::protocol::WindowEntry>,
     pub(crate) bridge: Arc<TerminalBridge>,
@@ -1077,6 +1078,7 @@ impl AppStore {
             remote_warning: None,
             terminal_updates,
             terminal_labels: BTreeMap::new(),
+            tab_writes: Default::default(),
             launcher_tabs_pending: Arc::default(),
             app_data_dir: host.app_data_dir.clone(),
             client,
@@ -1696,9 +1698,18 @@ impl AppStore {
                     (sessions, client.node_list())
                 })
                 .await;
+            #[cfg(test)]
+            if !include_sessions
+                && let Some(gate) = store.update(cx, |store, _| store.tab_writes.refresh.take())
+            {
+                gate.wait().await;
+            }
             let applied = store.update(cx, |store, cx| {
-                if store.daemon_disconnected || store.launch_epoch.load(Ordering::Acquire) != epoch
+                if !store.daemon_disconnected && store.launch_epoch.load(Ordering::Acquire) != epoch
                 {
+                    return Ok(false);
+                }
+                if store.daemon_disconnected {
                     return Err(runner_core::protocol::ClientError::msg(
                         "Daemon connection changed",
                     ));

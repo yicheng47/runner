@@ -577,6 +577,8 @@ impl NativeRoot {
         rows: &[runner_core::protocol::node::NodeRow],
         cx: &mut App,
     ) {
+        let frozen = self.app_store.read(cx).tab_writes.visible_rows(rows);
+        let rows = frozen.as_ref();
         let previous_active = self.tabs.active().cloned();
         let had_active = previous_active.is_some();
         let closed = self

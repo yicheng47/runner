@@ -1,6 +1,6 @@
 mod add_role;
 mod controls;
-mod launch;
+pub(crate) mod launch;
 pub(crate) mod launcher;
 pub(crate) mod launcher_model;
 mod modal;

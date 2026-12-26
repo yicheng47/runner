@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::front_page::tab_write::{TabEdit, TabWrite};
 
 impl NativeRoot {
     pub(crate) fn apply_pane_drop(
@@ -45,7 +46,7 @@ impl NativeRoot {
         let Some(mut draft) = self.front_page_layout().cloned() else {
             return;
         };
-        if self.launcher_tab_pending(&draft.id, cx) {
+        if self.reject_pending_tab(&draft.id, cx) {
             return;
         }
         if remote && self.remote_client.tab_has_local_files(&draft.id, cx) {
@@ -69,25 +70,42 @@ impl NativeRoot {
             return;
         }
         self.panes.clear_transition();
-        if !remote {
-            *self.tabs.active_mut().unwrap() = draft.clone();
-        }
-        let saved = self.save_workspace_layout(draft, false, cx);
         if remote {
+            self.remote_layout(draft, false, cx);
             return;
         }
-        let result = saved
-            .and_then(|_| self.reload_tabs(cx))
-            .and_then(|_| self.ensure_active_tab_attached(window, cx));
-        match result {
-            Ok(()) => {
-                self.remember_active_role(cx);
-                self.mark_active_tab_viewed(window, cx);
-                self.focus_active_terminal(window, cx);
-            }
-            Err(error) => self.show_chat_error(error.to_string(), cx),
+        let focused = draft.focused_pane_id.clone();
+        self.write_local_tab(
+            TabWrite::Save(draft),
+            Some(window),
+            move |root, window, current, cx| {
+                if !current {
+                    return;
+                }
+                if let Some(layout) = root.tabs.active_mut() {
+                    layout.focus_pane(&focused);
+                }
+                root.finish_layout_change(window, true, cx);
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn finish_layout_change(
+        &mut self,
+        window: &mut Window,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.ensure_active_tab_attached(window, cx) {
+            self.show_chat_error(error.to_string(), cx);
+            return;
         }
-        cx.notify();
+        self.remember_active_role(cx);
+        self.mark_active_tab_viewed(window, cx);
+        if focus {
+            self.focus_active_terminal(window, cx);
+        }
     }
 
     pub(crate) fn split_pane(
@@ -107,7 +125,7 @@ impl NativeRoot {
         let Some(original) = self.front_page_layout().cloned() else {
             return;
         };
-        if self.launcher_tab_pending(&original.id, cx) {
+        if self.reject_pending_tab(&original.id, cx) {
             return;
         }
         if remote && self.remote_client.tab_has_local_files(&original.id, cx) {
@@ -128,19 +146,6 @@ impl NativeRoot {
                 self.show_chat_error(crate::i18n::message("ui.too_small_to_split"), cx);
             }
             return;
-        }
-        self.panes.clear_transition();
-        if self.panes.clear_maximized_tab(&original.id) {
-            if was_maximized {
-                crate::surfaces::panes::restore_maximized_pane_bounds(
-                    self.front_page_pane_bounds_mut(),
-                    &original,
-                    pane_id,
-                    zoom,
-                    runner_app::ui::work_card::island_hairline(window),
-                );
-            }
-            cx.notify();
         }
         let source_leaf = original
             .root
@@ -198,6 +203,21 @@ impl NativeRoot {
             }
             _ => [50., 50.],
         };
+        if remote || terminal_location.is_some() {
+            self.panes.clear_transition();
+            if self.panes.clear_maximized_tab(&original.id) {
+                if was_maximized {
+                    crate::surfaces::panes::restore_maximized_pane_bounds(
+                        self.front_page_pane_bounds_mut(),
+                        &original,
+                        pane_id,
+                        zoom,
+                        runner_app::ui::work_card::island_hairline(window),
+                    );
+                }
+                cx.notify();
+            }
+        }
         if let Some((scope, cwd)) = terminal_location {
             // Publishing the empty split before the shell arrives would mount a
             // launcher, steal focus and fetch the runtime catalog.
@@ -218,17 +238,8 @@ impl NativeRoot {
             }
             return;
         }
-        if !remote {
-            let new_key = PaneKey::new(&draft.id, &next);
-            self.launchers
-                .remove_pane(&self.front_page_client(cx).target, &new_key);
-            if let Some(cwd) = split_source_cwd {
-                self.panes.split_source_cwd.insert(new_key, cwd);
-            }
-            *self.tabs.active_mut().unwrap() = draft.clone();
-        }
-        let saved = self.save_workspace_layout(draft, false, cx);
         if remote {
+            self.remote_layout(draft, false, cx);
             if let Some(kind) = split_kind {
                 if self.remote_client.layout_pending(&tab_id) {
                     self.panes.arm_pending_transition(
@@ -245,15 +256,43 @@ impl NativeRoot {
             }
             return;
         }
-        let result = saved
-            .and_then(|_| self.reload_tabs(cx))
-            .and_then(|_| self.ensure_active_tab_attached(window, cx));
-        match result {
-            Ok(()) => {
+        let pane_id = pane_id.to_owned();
+        self.write_local_tab(
+            TabWrite::Save(draft),
+            Some(window),
+            move |root, window, current, cx| {
+                let new_key = PaneKey::new(&tab_id, &next);
+                root.launchers.remove_pane(
+                    &crate::surfaces::front_page::FrontPageTarget::Local,
+                    &new_key,
+                );
+                if let Some(cwd) = split_source_cwd {
+                    root.panes.split_source_cwd.insert(new_key, cwd);
+                }
+                let cleared = root.panes.clear_maximized_tab(&original.id);
+                if !current {
+                    return;
+                }
+                if let Some(layout) = root.tabs.active_mut() {
+                    layout.focus_pane(&next);
+                }
+                root.panes.clear_transition();
+                if cleared {
+                    if was_maximized {
+                        crate::surfaces::panes::restore_maximized_pane_bounds(
+                            root.front_page_pane_bounds_mut(),
+                            &original,
+                            &pane_id,
+                            zoom,
+                            runner_app::ui::work_card::island_hairline(window),
+                        );
+                    }
+                    cx.notify();
+                }
                 crate::surfaces::panes::project_split_pane_bounds(
-                    self.front_page_pane_bounds_mut(),
+                    root.front_page_pane_bounds_mut(),
                     &tab_id,
-                    pane_id,
+                    &pane_id,
                     &next,
                     orientation,
                     target_sizes,
@@ -261,19 +300,17 @@ impl NativeRoot {
                     hairline,
                 );
                 if let Some(kind) = split_kind {
-                    if self.tabs.active().is_some_and(|layout| {
+                    if root.tabs.active().is_some_and(|layout| {
                         layout.id == tab_id && kind.is_valid_for(&layout.root)
                     }) {
-                        self.start_pane_transition(tab_id, kind, cx);
+                        root.start_pane_transition(tab_id, kind, cx);
                     }
                 }
-                self.remember_active_role(cx);
-                self.mark_active_tab_viewed(window, cx);
-                self.focus_active_terminal(window, cx);
-            }
-            Err(error) => self.show_chat_error(error.to_string(), cx),
-        }
-        cx.notify();
+
+                root.finish_layout_change(window, true, cx);
+            },
+            cx,
+        );
     }
 
     pub(crate) fn split_pane_right(
@@ -395,8 +432,9 @@ impl NativeRoot {
             return;
         }
         if self.front_page_layout().is_some_and(|layout| {
-            self.launcher_tab_pending(&layout.id, cx)
-                || self.remote_tab_layout_locked(&layout.id, cx)
+            self.remote_client.is_active()
+                && (self.launcher_tab_pending(&layout.id, cx)
+                    || self.remote_tab_layout_locked(&layout.id, cx))
         }) {
             return;
         }
@@ -417,15 +455,11 @@ impl NativeRoot {
             self.remote_client.resize_split(split_id, ratio, cx);
             return;
         }
-        if self
-            .tabs
-            .active_mut()
-            .is_some_and(|layout| layout.set_split_sizes(split_id, [ratio, 100. - ratio]))
+        let sizes = [ratio, 100. - ratio];
+        if let Some(layout) = self.tabs.active_mut()
+            && layout.set_split_sizes(split_id, sizes)
         {
-            self.panes.mark_split_sizes_dirty();
-            cx.notify();
-        }
-        if self.panes.begin_split_resize(split_id) {
+            self.panes.resize_split(&layout.id, split_id, sizes);
             cx.notify();
         }
     }
@@ -444,14 +478,13 @@ impl NativeRoot {
             return;
         }
 
-        if self.panes.take_resizing_split() {
+        if let Some(resize) = self.panes.resizing_split.take() {
+            self.edit_local_tab(
+                &resize.tab_id,
+                TabEdit::Split(resize.split_id, resize.sizes),
+                cx,
+            );
             cx.notify();
-        }
-        if !self.panes.take_split_sizes_dirty() {
-            return;
-        }
-        if let Err(error) = self.persist_active_tab(cx) {
-            self.show_chat_error(error.to_string(), cx);
         }
     }
 
@@ -465,8 +498,12 @@ impl NativeRoot {
             return;
         }
         self.drawer_resizing = false;
-        if let Err(error) = self.persist_active_tab(cx) {
-            self.show_chat_error(error.to_string(), cx);
+        if let Some(layout) = self.tabs.active() {
+            self.edit_local_tab(
+                &layout.id.clone(),
+                TabEdit::DrawerHeight(layout.drawer_height()),
+                cx,
+            );
         }
         cx.notify();
     }

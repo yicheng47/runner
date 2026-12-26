@@ -134,6 +134,8 @@ fn a_split_keeps_its_panes_and_mission_and_new_chat_show_the_launcher_page() {
         root.test_open_empty_tab(window, cx);
         let pane = root.tabs.active().unwrap().focused_pane_id.clone();
         root.split_pane(&pane, SplitOrientation::Row, window, cx);
+    });
+    harness.act(|root, window, cx| {
         let layout = root.tabs.active().unwrap().clone();
         previous = layout.id.clone();
         let view = root.render_launcher(

@@ -492,7 +492,10 @@ fn exercise_launch(path: Path, during: During) {
             layout
                 .split(&layout.focused_pane_id.clone(), SplitOrientation::Row)
                 .unwrap();
-            root.persist_active_tab(cx).unwrap();
+            let draft = layout.clone();
+            root.front_page_client(cx)
+                .save_local_layout(&draft)
+                .unwrap();
             root.reload_tabs(cx).unwrap();
         }
     });

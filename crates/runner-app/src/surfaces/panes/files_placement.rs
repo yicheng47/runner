@@ -2202,6 +2202,8 @@ mod tests {
                 created_at: String::new(),
             };
             let legacy = PaneLayout::from_node_row(&legacy_row).unwrap();
+            let mut tabs = runner_core::pane_layout::TabSet::from_rows(&[legacy_row]);
+            assert!(tabs.activate_session("s2"));
             let decision = decide_files_placement(FilesPlacementInput {
                 origin: PlacementOrigin::TabPane {
                     tab: &legacy,
@@ -2234,6 +2236,8 @@ mod tests {
             let serialized: serde_json::Value =
                 serde_json::from_str(&draft.serialize().unwrap()).unwrap();
             assert_eq!(serialized["slots"], serde_json::json!(["s1", null, "s2"]));
+            tabs.replace_rows(&[tab_row("tab-legacy", &draft)]);
+            assert_eq!(tabs.active().unwrap().focused_session_id(), Some("s2"));
             let reloaded = PaneLayout::from_node_row(&tab_row("tab-legacy", &draft)).unwrap();
             assert_eq!(reloaded.session_ids(), ["s1", "s2"]);
             assert_eq!(
@@ -2272,6 +2276,8 @@ mod tests {
                 collapsed_json["slots"],
                 serde_json::json!(["s1", null, "s2"])
             );
+            tabs.replace_rows(&[tab_row("tab-legacy", &collapsed)]);
+            assert_eq!(tabs.active().unwrap().focused_session_id(), Some("s2"));
             let reloaded_collapsed =
                 PaneLayout::from_node_row(&tab_row("tab-legacy", &collapsed)).unwrap();
             assert_eq!(reloaded_collapsed.session_ids(), ["s1", "s2"]);
