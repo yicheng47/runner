@@ -2828,7 +2828,7 @@ async fn unfollow_under_feed_saturation_releases_the_client_route_for_idle_close
     for _ in 0..8 {
         let (reply, receive) = oneshot::channel();
         route
-            .send(route::Command::Request(
+            .send(route::Command::request(
                 c::ClientMessage::Feed(c::FeedRequest {
                     id: route.next_id(),
                     mission: "m".into(),
@@ -4322,14 +4322,16 @@ async fn client_coordinator_writer_exit_before_power_rx_preserves_session_via_se
                 saw_overview = true;
             }
         }
+        // The host processes the overview and terminal reattachment on independent workers.
+        while fixture.core.attaches.load(Ordering::Relaxed)
+            + fixture.core.resumes.load(Ordering::Relaxed)
+            < 2
+        {
+            tokio::task::yield_now().await;
+        }
     })
     .await
-    .expect("preserved route must reconnect and push overview on Wake");
-    assert!(
-        fixture.core.attaches.load(Ordering::Relaxed)
-            + fixture.core.resumes.load(Ordering::Relaxed)
-            >= 2
-    );
+    .expect("preserved route must reconnect, push overview and reattach the terminal on wake");
 }
 
 #[tokio::test]
@@ -4833,7 +4835,7 @@ async fn client_session_power_distinguishes_in_flight_no_replay_from_queued_slee
     let (in_flight_tx, in_flight_rx) = oneshot::channel();
     let in_flight_id = route.next_id();
     route
-        .send(route::Command::Request(
+        .send(route::Command::request(
             c::ClientMessage::Overview(c::OverviewRequest { id: in_flight_id }),
             in_flight_tx,
         ))
@@ -4865,7 +4867,7 @@ async fn client_session_power_distinguishes_in_flight_no_replay_from_queued_slee
     let (queued_tx, queued_rx) = oneshot::channel();
     let queued_id = route.next_id();
     route
-        .send(route::Command::Request(
+        .send(route::Command::request(
             c::ClientMessage::Overview(c::OverviewRequest { id: queued_id }),
             queued_tx,
         ))
@@ -5349,7 +5351,7 @@ async fn client_parked_route_fails_fenced_requests_claims_and_attaches_during_wa
     let stale_id = route.next_id();
     let direct_fenced_err = {
         use std::future::Future as _;
-        let send_fut = route.send(route::Command::Request(
+        let send_fut = route.send(route::Command::request(
             c::ClientMessage::Overview(c::OverviewRequest {
                 id: route.next_id(),
             }),
@@ -5367,7 +5369,7 @@ async fn client_parked_route_fails_fenced_requests_claims_and_attaches_during_wa
         route
             .tx
             .try_send(route::QueuedCommand {
-                command: route::Command::Request(
+                command: route::Command::request(
                     c::ClientMessage::Overview(c::OverviewRequest { id: stale_id }),
                     stale_tx,
                 ),
@@ -5461,7 +5463,7 @@ async fn client_pre_sleep_blocked_send_and_stale_live_dispatch_return_sleeping_e
 
     // Start a pre-sleep overview send and poll it once until it suspends on tx.reserve().
     let (reply_tx, mut reply_rx) = oneshot::channel();
-    let blocked_send = route.send(route::Command::Request(
+    let blocked_send = route.send(route::Command::request(
         c::ClientMessage::Overview(c::OverviewRequest {
             id: route.next_id(),
         }),
@@ -5538,7 +5540,7 @@ async fn client_pre_sleep_blocked_send_and_stale_live_dispatch_return_sleeping_e
     route
         .tx
         .send(route::QueuedCommand {
-            command: route::Command::Request(
+            command: route::Command::request(
                 c::ClientMessage::Overview(c::OverviewRequest {
                     id: route.next_id(),
                 }),

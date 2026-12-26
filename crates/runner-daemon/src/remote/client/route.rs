@@ -6,7 +6,10 @@ use runner_core::companion::channel::{
 };
 use std::{
     collections::{HashSet, VecDeque},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        OnceLock,
+    },
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -57,6 +60,27 @@ pub(super) const COMMIT_PENDING: u8 = 0;
 pub(super) const COMMIT_DISPATCHED: u8 = 1;
 pub(super) const COMMIT_ABORTED: u8 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Dispatch {
+    Unsent,
+    PossiblyDispatched,
+}
+
+pub(super) struct RequestGuard {
+    deadline: Instant,
+    dispatch: Arc<OnceLock<Dispatch>>,
+}
+
+impl RequestGuard {
+    fn new(message: &c::ClientMessage) -> Self {
+        Self {
+            deadline: Instant::now()
+                + runner_core::protocol::socket::companion_request_timeout(message),
+            dispatch: Arc::default(),
+        }
+    }
+}
+
 struct UploadRequestGuard {
     request_id: u64,
     deadline: Instant,
@@ -79,6 +103,7 @@ struct StreamPriorityGuard {
 }
 
 enum OutgoingGuard {
+    Request(u64, Arc<OnceLock<Dispatch>>),
     UploadRequest(UploadRequestGuard),
     Commit(CommitDispatchGuard),
     StreamPriority(StreamPriorityGuard),
@@ -89,9 +114,13 @@ struct Outgoing {
     input: Option<Input>,
     guard: Option<OutgoingGuard>,
 }
+enum FrameCompletion {
+    Input(Input),
+    Request { _guard: ActiveWriteGuard },
+}
 struct Frame {
     message: Message,
-    input: Option<Input>,
+    completion: Option<FrameCompletion>,
 }
 #[derive(Debug)]
 pub(super) struct RouteError {
@@ -267,7 +296,7 @@ impl Writer {
                             .map_err(|_| RouteError::transport("Remote route closed"))?;
                     }
                 }
-                if let Some(input) = &mut frame.input {
+                if let Some(FrameCompletion::Input(input)) = &mut frame.completion {
                     input.delivered = true;
                     let _ = sent.send((input.target.clone(), input.queued));
                 }
@@ -294,7 +323,7 @@ impl Writer {
         self.tx
             .try_send(Frame {
                 message: Message::Text(text.into()),
-                input: None,
+                completion: None,
             })
             .is_ok()
     }
@@ -358,12 +387,12 @@ fn reconnect_delay(attempt: u32) -> Duration {
     Duration::from_millis(step / 2 + rand::random::<u64>() % (step / 2 + 1))
 }
 
-pub(super) struct ActiveUploadGuard {
+pub(super) struct ActiveWriteGuard {
     counter: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
 }
 
-impl Drop for ActiveUploadGuard {
+impl Drop for ActiveWriteGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
         self.notify.notify_one();
@@ -371,7 +400,7 @@ impl Drop for ActiveUploadGuard {
 }
 
 pub(super) struct UploadRouteSession {
-    pub _guard: ActiveUploadGuard,
+    pub _guard: ActiveWriteGuard,
     pub outgoing_bytes: watch::Receiver<usize>,
     pub control_cancel: Option<CancellationToken>,
     pub session_closed: CancellationToken,
@@ -390,10 +419,22 @@ pub(super) enum CommitReply {
     PostDispatchLost,
 }
 
+#[cfg(test)]
+impl Command {
+    pub(super) fn request(
+        message: c::ClientMessage,
+        reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
+    ) -> Self {
+        let guard = RequestGuard::new(&message);
+        Self::Request(message, reply, guard)
+    }
+}
+
 pub(super) enum Command {
     Request(
         c::ClientMessage,
         oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
+        RequestGuard,
     ),
     Overview {
         owner: Option<u64>,
@@ -706,7 +747,7 @@ impl Handle {
         if !is_local && initially_fenced {
             if let Command::Request(
                 c::ClientMessage::Viewport(viewport) | c::ClientMessage::TakeControl(viewport),
-                _,
+                ..,
             ) = command
             {
                 self.viewports
@@ -716,7 +757,18 @@ impl Handle {
             }
             return Err(SLEEPING_ERROR.into());
         }
-        let permit = self.tx.reserve().await.map_err(|_| self.failure())?;
+        let permit = if let Command::Request(_, _, guard) = &command {
+            let permit = tokio::time::timeout_at(guard.deadline, self.tx.reserve())
+                .await
+                .map_err(|_| "Remote request timed out")?;
+            if Instant::now() >= guard.deadline {
+                return Err("Remote request timed out".into());
+            }
+            permit
+        } else {
+            self.tx.reserve().await
+        }
+        .map_err(|_| self.failure())?;
         let snap = *self.power_rx.borrow();
         let fenced_after_reserve = snap.sleeping
             || *self.wake_released_rx.borrow() < snap.generation
@@ -724,7 +776,7 @@ impl Handle {
         if !is_local && fenced_after_reserve {
             if let Command::Request(
                 c::ClientMessage::Viewport(viewport) | c::ClientMessage::TakeControl(viewport),
-                _,
+                ..,
             ) = command
             {
                 self.viewports
@@ -737,7 +789,7 @@ impl Handle {
         match &command {
             Command::Request(
                 c::ClientMessage::TakeControl(request) | c::ClientMessage::Viewport(request),
-                _,
+                ..,
             ) => {
                 self.viewports.lock().unwrap().remove(&request.session);
             }
@@ -758,16 +810,23 @@ impl Handle {
     pub async fn request(
         &self,
         message: impl FnOnce(u64) -> c::ClientMessage,
-    ) -> runner_core::protocol::ClientResult<serde_json::Value> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+    ) -> std::result::Result<serde_json::Value, (Dispatch, runner_core::protocol::ClientError)>
+    {
+        let message = message(self.next_id());
+        let guard = RequestGuard::new(&message);
+        let deadline = guard.deadline;
+        let dispatch = guard.dispatch.clone();
         let (reply, receive) = oneshot::channel();
-        let message = message(id);
-        let timeout = runner_core::protocol::socket::companion_request_timeout(&message);
-        self.send(Command::Request(message, reply)).await?;
-        tokio::time::timeout(timeout + Duration::from_secs(5), receive)
+        self.send(Command::Request(message, reply, guard))
             .await
-            .map_err(|_| "Remote request timed out")?
-            .map_err(|_| self.failure())?
+            .map_err(|error| (Dispatch::Unsent, error.into()))?;
+        let result = match tokio::time::timeout_at(deadline, receive).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(self.failure().into()),
+            Err(_) => Err("Remote request timed out".into()),
+        };
+        // A timeout racing first dispatch must also prevent that dispatch if it wins.
+        result.map_err(|error| (*dispatch.get_or_init(|| Dispatch::Unsent), error))
     }
     pub async fn overview(
         &self,
@@ -2619,15 +2678,15 @@ pub(super) struct Session {
     records: Records,
     features: HashSet<String>,
     outgoing: VecDeque<Outgoing>,
-    writing: Option<Input>,
+    writing: Option<FrameCompletion>,
     attachments: HashMap<u64, Instant>,
     overviews: HashMap<u64, FollowerOverview>,
     shareable_overview: Option<ShareableOverview>,
     queued: usize,
     pending: HashMap<u64, Pending>,
     pending_commits: HashMap<u64, PendingCommit>,
-    active_uploads: Arc<AtomicUsize>,
-    active_uploads_notify: Arc<tokio::sync::Notify>,
+    active_writes: Arc<AtomicUsize>,
+    active_writes_notify: Arc<tokio::sync::Notify>,
     outgoing_bytes_tx: watch::Sender<usize>,
     session_closed: CancellationToken,
     dispatched_priority: Option<super::MergedStreamPriority>,
@@ -2640,6 +2699,14 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn supports(&self, feature: &str) -> bool {
         self.features.contains(feature)
+    }
+
+    fn active_write(&self) -> ActiveWriteGuard {
+        self.active_writes.fetch_add(1, Ordering::AcqRel);
+        ActiveWriteGuard {
+            counter: self.active_writes.clone(),
+            notify: self.active_writes_notify.clone(),
+        }
     }
 
     fn publish_outgoing_bytes(&self) {
@@ -2655,6 +2722,13 @@ impl Session {
     }
 
     pub(super) fn queue(&mut self, message: c::ClientMessage) -> Result<()> {
+        self.queue_guarded(message, None)
+    }
+    fn queue_guarded(
+        &mut self,
+        message: c::ClientMessage,
+        guard: Option<OutgoingGuard>,
+    ) -> Result<()> {
         let bytes = serde_json::to_vec(&message).map_err(|_| "Could not encode remote request")?;
         if self.queued + self.records.queued_bytes() + bytes.len() > c::MAX_MESSAGE_SIZE {
             return Err("Remote request queue is full".into());
@@ -2675,7 +2749,7 @@ impl Session {
         self.outgoing.push_back(Outgoing {
             bytes,
             input: None,
-            guard: None,
+            guard,
         });
         self.publish_outgoing_bytes();
         Ok(())
@@ -2775,23 +2849,28 @@ impl Session {
     }
     fn frame(&mut self) -> Result<Option<Frame>> {
         if self.records.has_pending_credit_frame() || self.records.sending() {
-            let next = self
-                .records
-                .next_frame()
-                .map_err(bad_handshake)?
-                .map(|bytes| Frame {
-                    message: Message::Binary(bytes.into()),
-                    input: if self.records.sending() {
-                        None
-                    } else {
-                        self.writing.take()
-                    },
-                });
-            self.publish_outgoing_bytes();
-            return Ok(next);
+            return self.next_record();
         }
         while let Some(front) = self.outgoing.front() {
             match &front.guard {
+                Some(OutgoingGuard::Request(id, dispatch)) => {
+                    let id = *id;
+                    let ready = self.records.can_emit_data_frame(front.bytes.len());
+                    let live = self.pending.get(&id).is_some_and(|pending| {
+                        !pending.reply.is_closed() && Instant::now() < pending.deadline
+                    });
+                    if live && !ready {
+                        return Ok(None);
+                    }
+                    if !live || dispatch.set(Dispatch::PossiblyDispatched).is_err() {
+                        self.queued -= self.outgoing.pop_front().unwrap().bytes.len();
+                        self.publish_outgoing_bytes();
+                        if let Some(pending) = self.pending.remove(&id) {
+                            let _ = pending.reply.send(Err("Remote request timed out".into()));
+                        }
+                        continue;
+                    }
+                }
                 Some(OutgoingGuard::UploadRequest(guard)) => {
                     let cancelled = guard.cancel.is_cancelled();
                     let expired = Instant::now() >= guard.deadline;
@@ -2886,28 +2965,40 @@ impl Session {
             let outgoing = self.outgoing.pop_front().unwrap();
             self.queued -= outgoing.bytes.len();
             self.records.queue(outgoing.bytes).map_err(bad_handshake)?;
-            if let Some(OutgoingGuard::StreamPriority(guard)) = outgoing.guard {
-                #[cfg(test)]
-                if let Some(tx) = guard.sent_hook {
-                    let _ = tx.send((
-                        guard.generation,
-                        guard.target.focused.clone(),
-                        guard.target.visible.clone(),
-                    ));
+            self.writing = match outgoing.guard {
+                // A timed-out reply no longer delays a route upgrade. Hold the write through
+                // the final writer send so an upgrade cannot strand the rest of this message.
+                Some(OutgoingGuard::Request(id, _)) if self.pending[&id].delays_upgrade => {
+                    Some(FrameCompletion::Request {
+                        _guard: self.active_write(),
+                    })
                 }
-                self.dispatched_priority = Some(guard.target);
-            }
-            self.writing = outgoing.input;
-            self.publish_outgoing_bytes();
+                Some(OutgoingGuard::StreamPriority(guard)) => {
+                    #[cfg(test)]
+                    if let Some(tx) = guard.sent_hook {
+                        let _ = tx.send((
+                            guard.generation,
+                            guard.target.focused.clone(),
+                            guard.target.visible.clone(),
+                        ));
+                    }
+                    self.dispatched_priority = Some(guard.target);
+                    None
+                }
+                _ => outgoing.input.map(FrameCompletion::Input),
+            };
             break;
         }
+        self.next_record()
+    }
+    fn next_record(&mut self) -> Result<Option<Frame>> {
         let next = self
             .records
             .next_frame()
             .map_err(bad_handshake)?
             .map(|bytes| Frame {
                 message: Message::Binary(bytes.into()),
-                input: if self.records.sending() {
+                completion: if self.records.sending() {
                     None
                 } else {
                     self.writing.take()
@@ -3035,7 +3126,7 @@ impl Session {
     fn has_pending_replies(&self) -> bool {
         !self.pending.is_empty()
             || !self.pending_commits.is_empty()
-            || self.active_uploads.load(Ordering::Acquire) > 0
+            || self.active_writes.load(Ordering::Acquire) > 0
             || self.overviews.values().any(|entry| entry.reply.is_some())
     }
     fn fail_pending(&mut self, error: impl Into<runner_core::protocol::ClientError> + Clone) {
@@ -3084,11 +3175,10 @@ impl Session {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            if let Some(pos) = self.outgoing.iter().position(|o| {
-                matches!(
-                    &o.guard,
-                    Some(OutgoingGuard::UploadRequest(guard)) if guard.request_id == id
-                )
+            if let Some(pos) = self.outgoing.iter().position(|o| match &o.guard {
+                Some(OutgoingGuard::Request(request_id, _)) => *request_id == id,
+                Some(OutgoingGuard::UploadRequest(guard)) => guard.request_id == id,
+                _ => false,
             }) {
                 let removed = self.outgoing.remove(pos).unwrap();
                 self.queued -= removed.bytes.len();
@@ -3207,8 +3297,22 @@ impl Session {
         message: c::ClientMessage,
         reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
     ) -> bool {
+        let guard = RequestGuard::new(&message);
+        self.admit_request(message, reply, guard)
+    }
+
+    fn admit_request(
+        &mut self,
+        message: c::ClientMessage,
+        reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
+        guard: RequestGuard,
+    ) -> bool {
+        if reply.is_closed() || Instant::now() >= guard.deadline {
+            let _ = reply.send(Err("Remote request timed out".into()));
+            return false;
+        }
         let delays_upgrade = delays_route_upgrade(&message);
-        self.request_with_upgrade_delay(message, reply, delays_upgrade)
+        self.request_with_upgrade_delay(message, reply, delays_upgrade, Some(guard))
     }
 
     pub(super) fn request_claim(
@@ -3218,7 +3322,7 @@ impl Session {
     ) -> bool {
         let delays_upgrade =
             matches!(message, c::ClientMessage::Viewport(_)) || delays_route_upgrade(&message);
-        self.request_with_upgrade_delay(message, reply, delays_upgrade)
+        self.request_with_upgrade_delay(message, reply, delays_upgrade, None)
     }
 
     fn request_with_upgrade_delay(
@@ -3226,6 +3330,7 @@ impl Session {
         message: c::ClientMessage,
         reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
         delays_upgrade: bool,
+        guard: Option<RequestGuard>,
     ) -> bool {
         let Some(id) = message.id() else {
             let _ = reply.send(Err("Unsupported remote request".into()));
@@ -3240,15 +3345,24 @@ impl Session {
             c::ClientMessage::Unfollow(request) => Some((request.mission.clone(), false)),
             _ => None,
         };
-        let timeout = runner_core::protocol::socket::companion_request_timeout(&message);
-        match self.queue(message) {
+        let (deadline, guard) = match guard {
+            Some(guard) => (
+                guard.deadline,
+                Some(OutgoingGuard::Request(id, guard.dispatch)),
+            ),
+            None => (
+                Instant::now() + runner_core::protocol::socket::companion_request_timeout(&message),
+                None,
+            ),
+        };
+        match self.queue_guarded(message, guard) {
             Ok(()) => {
                 self.pending.insert(
                     id,
                     Pending {
                         subscription,
                         reply,
-                        deadline: Instant::now() + timeout,
+                        deadline,
                         delays_upgrade,
                     },
                 );
@@ -3268,7 +3382,7 @@ impl Session {
     pub(super) fn has_pending_write(&self) -> bool {
         self.pending.values().any(|p| p.delays_upgrade)
             || !self.pending_commits.is_empty()
-            || self.active_uploads.load(Ordering::Acquire) > 0
+            || self.active_writes.load(Ordering::Acquire) > 0
     }
 
     fn upload_request(
@@ -3886,7 +4000,7 @@ async fn wait_backoff(
                             return BackoffOutcome::Exit;
                         }
                     }
-                    Command::Request(message, reply) if respect_retry_after => {
+                    Command::Request(message, reply, _) if respect_retry_after => {
                         terminals.viewport(&message);
                         let _ = reply.send(Err(handle.failure().into()));
                     }
@@ -3940,7 +4054,7 @@ fn drain_commands_with_error(
     attach_error: &str,
 ) {
     let mut handle_cmd = |command: Command| match command {
-        Command::Request(message, reply) => {
+        Command::Request(message, reply, _) => {
             terminals.viewport(&message);
             let _ = reply.send(Err(request_error.to_owned().into()));
         }
@@ -4001,13 +4115,13 @@ fn drain_park_commands_on_wake(
             Command::Detach(target, subscriber) => {
                 terminals.remove(&target, subscriber);
             }
-            Command::Request(message, reply) => {
+            Command::Request(message, reply, guard) => {
                 if admitted_sleep_gen < applied_sleep_gen {
                     terminals.viewport(&message);
                     let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
                 } else {
                     pending.push_back(QueuedCommand {
-                        command: Command::Request(message, reply),
+                        command: Command::Request(message, reply, guard),
                         admitted_sleep_gen,
                     });
                 }
@@ -4431,7 +4545,7 @@ async fn run(
                             Command::Detach(target, subscriber) => {
                                 terminals.remove(&target, subscriber);
                             }
-                            Command::Request(message, reply) => {
+                            Command::Request(message, reply, _) => {
                                 terminals.viewport(&message);
                                 let _ = reply.send(Err(
                                     remote::OUTGOING_TURNED_OFF_ERROR.to_owned().into(),
@@ -4632,13 +4746,13 @@ async fn run(
                             Command::Detach(target, subscriber) => {
                                 terminals.remove(&target, subscriber);
                             }
-                            Command::Request(message, reply) => {
+                            Command::Request(message, reply, guard) => {
                                 if fenced {
                                     terminals.viewport(&message);
                                     let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
                                 } else {
                                     pending_wake_commands.push_back(QueuedCommand {
-                                        command: Command::Request(message, reply),
+                                        command: Command::Request(message, reply, guard),
                                         admitted_sleep_gen,
                                     });
                                 }
@@ -5380,8 +5494,8 @@ async fn run(
             queued: 0,
             pending: HashMap::new(),
             pending_commits: HashMap::new(),
-            active_uploads: Arc::new(AtomicUsize::new(0)),
-            active_uploads_notify: Arc::new(tokio::sync::Notify::new()),
+            active_writes: Arc::new(AtomicUsize::new(0)),
+            active_writes_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
             session_closed: CancellationToken::new(),
             dispatched_priority: None,
@@ -5502,7 +5616,7 @@ async fn run(
                             if probe.take_ping() {
                                 permit.send(Frame {
                                     message: Message::Ping(Vec::new().into()),
-                                    input: None,
+                                    completion: None,
                                 });
                                 continue;
                             }
@@ -5978,7 +6092,7 @@ async fn run(
                         if probe.take_ping() {
                             permit.send(Frame {
                                 message: Message::Ping(Vec::new().into()),
-                                input: None,
+                                completion: None,
                             });
                         } else {
                             if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
@@ -6000,7 +6114,7 @@ async fn run(
                     }
                     _ = tokio::time::sleep_until(deadline) => session.expire(&mut terminals, &handle, Instant::now()),
                     _ = tokio::time::sleep_until(relay_ping), if !answers_ping && !writer_full => {
-                        if tx.try_send(Frame { message: Message::Ping(Vec::new().into()), input: None }).is_err() {
+                        if tx.try_send(Frame { message: Message::Ping(Vec::new().into()), completion: None }).is_err() {
                             let snap = *power_rx.borrow_and_update();
                             if writer_close.sleep_gen() > applied_sleep_gen
                                 || snap.sleeping
@@ -6043,7 +6157,7 @@ async fn run(
                     }
                     _ = handle.viewport_ready.notified() => {},
                     _ = handle.priority_ready.notified(), if !writer_full => {},
-                    _ = session.active_uploads_notify.notified() => {},
+                    _ = session.active_writes_notify.notified() => {},
                     queued = next_command(&mut pending_wake_commands, &mut commands) => {
                         last_use = Instant::now();
                         let Some(queued) = queued else {
@@ -6051,12 +6165,12 @@ async fn run(
                         };
                         let stale_sleep = queued.admitted_sleep_gen < admitted_sleep_gen;
                         match queued.command {
-                            Command::Request(message, reply) => {
+                            Command::Request(message, reply, guard) => {
                                 terminals.viewport(&message);
                                 if stale_sleep {
                                     let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
                                 } else {
-                                    if session.request(message, reply)
+                                    if session.admit_request(message, reply, guard)
                                         && probe_guard.cancel_and_reset(&handle.cancel)
                                     {
                                         // Never park an in-flight or unread speculative candidate across a pending write.
@@ -6173,14 +6287,10 @@ async fn run(
                                     };
                                     match control_watch {
                                         Ok(control_cancel) => {
-                                            session.active_uploads.fetch_add(1, Ordering::AcqRel);
+                                            let guard = session.active_write();
                                             if probe_guard.cancel_and_reset(&handle.cancel) {
                                                 next_higher_probe = Some(Instant::now());
                                             }
-                                            let guard = ActiveUploadGuard {
-                                                counter: Arc::clone(&session.active_uploads),
-                                                notify: Arc::clone(&session.active_uploads_notify),
-                                            };
                                             let _ = reply.send(Ok(UploadRouteSession {
                                                 _guard: guard,
                                                 outgoing_bytes: session.outgoing_bytes_tx.subscribe(),
@@ -6866,6 +6976,7 @@ pub(crate) use tests::TestClientDecoder;
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod expiry;
 
     async fn session() -> (Session, Handle) {
         use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
@@ -6944,8 +7055,8 @@ mod tests {
                 queued: 0,
                 pending: HashMap::new(),
                 pending_commits: HashMap::new(),
-                active_uploads: Arc::new(AtomicUsize::new(0)),
-                active_uploads_notify: Arc::new(tokio::sync::Notify::new()),
+                active_writes: Arc::new(AtomicUsize::new(0)),
+                active_writes_notify: Arc::new(tokio::sync::Notify::new()),
                 outgoing_bytes_tx: watch::channel(0).0,
                 session_closed: CancellationToken::new(),
                 dispatched_priority: None,
@@ -7548,6 +7659,7 @@ mod tests {
             let (tx, mut commands) = mpsc::channel(32);
             handle.tx = tx;
             let mut terminals = terminal::Terminals::default();
+            let (take_reply, _receive) = oneshot::channel();
             if attach {
                 let (reply, _) = oneshot::channel();
                 handle
@@ -7567,9 +7679,8 @@ mod tests {
                     .await
                     .unwrap();
             } else {
-                let (reply, _) = oneshot::channel();
                 handle
-                    .send(Command::Request(
+                    .send(Command::request(
                         c::ClientMessage::TakeControl(c::ViewportRequest {
                             id: 1,
                             session: "terminal".into(),
@@ -7578,7 +7689,7 @@ mod tests {
                             cell_width: None,
                             cell_height: None,
                         }),
-                        reply,
+                        take_reply,
                     ))
                     .await
                     .unwrap();
@@ -7590,9 +7701,9 @@ mod tests {
             assert!(session.outgoing.is_empty());
             assert_eq!(handle.viewports.lock().unwrap().len(), 1);
             match commands.try_recv().unwrap().command {
-                Command::Request(message, reply) => {
+                Command::Request(message, reply, guard) => {
                     terminals.viewport(&message);
-                    session.request(message, reply);
+                    session.admit_request(message, reply, guard);
                 }
                 Command::Attach(config, reply) => terminals
                     .attach(config, reply, &mut session, &handle)
@@ -8038,6 +8149,7 @@ mod tests {
 
     struct RouteGate {
         block_writes: AtomicBool,
+        allow_one_write: AtomicBool,
         writes_blocked: watch::Sender<u32>,
         block_reads: AtomicBool,
         reader: futures_util::task::AtomicWaker,
@@ -8048,6 +8160,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 block_writes: AtomicBool::new(false),
+                allow_one_write: AtomicBool::new(false),
                 writes_blocked: watch::channel(0).0,
                 block_reads: AtomicBool::new(false),
                 reader: futures_util::task::AtomicWaker::new(),
@@ -8104,7 +8217,9 @@ mod tests {
             bytes: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
             self.1.writer.register(cx.waker());
-            if self.1.block_writes.load(Ordering::Acquire) {
+            if self.1.block_writes.load(Ordering::Acquire)
+                && !self.1.allow_one_write.swap(false, Ordering::AcqRel)
+            {
                 self.1
                     .writes_blocked
                     .send_modify(|n| *n = n.saturating_add(1));
@@ -8134,6 +8249,8 @@ mod tests {
         opens: std::sync::atomic::AtomicU32,
         pings: watch::Sender<u32>,
         binaries: watch::Sender<u32>,
+        renames: Arc<StdMutex<Vec<String>>>,
+        lose_rename_reply: Arc<AtomicBool>,
         close_codes: watch::Sender<Vec<u16>>,
         binaries_before_first_ping: Arc<std::sync::Mutex<Option<u32>>>,
         gate: Arc<RouteGate>,
@@ -8203,6 +8320,8 @@ mod tests {
                 let answers_ping = self.answers_ping;
                 let pings = self.pings.clone();
                 let binaries = self.binaries.clone();
+                let renames = self.renames.clone();
+                let lose_rename_reply = self.lose_rename_reply.clone();
                 let close_codes = self.close_codes.clone();
                 let binaries_before_first_ping = self.binaries_before_first_ping.clone();
                 let cancel = self.cancel.clone();
@@ -8303,6 +8422,19 @@ mod tests {
                                                     c::ClientMessage::Ping(p) if answers_ping => {
                                                         Some(c::HostMessage::Pong(c::Pong { id: p.id }))
                                                     }
+                                                    c::ClientMessage::Action(action) => {
+                                                        let c::ActionRequest::Rename { id, name, .. } = *action else {
+                                                            continue;
+                                                        };
+                                                        renames.lock().unwrap().push(name);
+                                                        if lose_rename_reply.swap(false, Ordering::AcqRel) {
+                                                            return;
+                                                        }
+                                                        Some(c::HostMessage::Result(c::ResultMessage {
+                                                            id,
+                                                            result: serde_json::Value::Null,
+                                                        }))
+                                                    }
                                                     c::ClientMessage::Overview(o) => {
                                                         Some(c::HostMessage::Result(c::ResultMessage {
                                                             id: o.id,
@@ -8322,10 +8454,10 @@ mod tests {
                                                     let _ = records.queue(encoded);
                                                 }
                                             }
-                                            while let Ok(Some(frame)) = records.next_frame() {
-                                                if server_ws.send(Message::Binary(frame.into())).await.is_err() {
-                                                    return;
-                                                }
+                                        }
+                                        while let Ok(Some(frame)) = records.next_frame() {
+                                            if server_ws.send(Message::Binary(frame.into())).await.is_err() {
+                                                return;
                                             }
                                         }
                                     }
@@ -8443,6 +8575,8 @@ mod tests {
                 opens: std::sync::atomic::AtomicU32::new(0),
                 pings: watch::channel(0).0,
                 binaries: watch::channel(0).0,
+                renames: Arc::default(),
+                lose_rename_reply: Arc::default(),
                 close_codes: watch::channel(Vec::new()).0,
                 binaries_before_first_ping: Arc::new(std::sync::Mutex::new(None)),
                 gate: Arc::new(RouteGate::default()),
@@ -13206,8 +13340,8 @@ mod tests {
             queued: 0,
             pending: HashMap::new(),
             pending_commits: HashMap::new(),
-            active_uploads: Arc::new(AtomicUsize::new(0)),
-            active_uploads_notify: Arc::new(tokio::sync::Notify::new()),
+            active_writes: Arc::new(AtomicUsize::new(0)),
+            active_writes_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
             session_closed: CancellationToken::new(),
             dispatched_priority: None,
