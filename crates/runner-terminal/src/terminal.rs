@@ -6271,6 +6271,12 @@ impl TerminalMirror {
     /// is one. `None` for any other runtime, for a shell that has not
     /// reported, and for a directory removed since its report.
     pub fn live_cwd(&self) -> Option<PathBuf> {
+        self.reported_live_cwd().filter(|cwd| cwd.is_dir())
+    }
+
+    /// The directory the shell last reported through OSC 7 without probing the
+    /// filesystem on the caller's thread.
+    pub fn reported_live_cwd(&self) -> Option<PathBuf> {
         self.shared
             .metadata_state
             .lock()
@@ -6278,7 +6284,6 @@ impl TerminalMirror {
             .current
             .live_cwd
             .clone()
-            .filter(|cwd| cwd.is_dir())
     }
 
     /// Relative paths try the shell's live cwd first, then the spawn cwd, so

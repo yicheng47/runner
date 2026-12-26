@@ -1969,6 +1969,34 @@ impl AppSettings {
         })
     }
 
+    /// Zero-FS lookup of a saved Changes base for an already-normalized
+    /// checkout top (and stored keys already normalized on settings load /
+    /// `set_changes_base`). Handles Windows drive/path case and WSL UNC
+    /// server/distro aliases without touching the filesystem.
+    pub fn changes_base_normalized(
+        &self,
+        normalized_checkout_top: &Path,
+        branch: Option<&str>,
+    ) -> Option<&str> {
+        let key = changes_base_key_lexical(normalized_checkout_top, branch);
+        if let Some(value) = self.changes_bases.get(&key) {
+            return Some(value.as_str());
+        }
+        let wanted_branch = branch.map(str::trim).filter(|b| !b.is_empty());
+        self.changes_bases.iter().find_map(|(existing, value)| {
+            let (existing_top, existing_branch) = match existing.trim().split_once("::") {
+                Some((top, b)) => (top, Some(b.trim()).filter(|s| !s.is_empty())),
+                None => (existing.trim(), None),
+            };
+            (existing_branch == wanted_branch
+                && runner_core::app_paths::same_lexical_checkout_path(
+                    Path::new(existing_top),
+                    normalized_checkout_top,
+                ))
+            .then_some(value.as_str())
+        })
+    }
+
     pub fn set_changes_base(
         &mut self,
         checkout_top: &Path,
@@ -2099,6 +2127,14 @@ pub fn settings_path(app_data_dir: &Path) -> PathBuf {
 
 pub fn changes_base_key(checkout_top: &Path, branch: Option<&str>) -> String {
     let normalized = runner_core::app_paths::normalize_checkout_path(checkout_top);
+    match branch.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(branch) => format!("{}::{branch}", normalized.to_string_lossy()),
+        None => normalized.to_string_lossy().into_owned(),
+    }
+}
+
+fn changes_base_key_lexical(checkout_top: &Path, branch: Option<&str>) -> String {
+    let normalized = runner_core::app_paths::normalize_checkout_path_lexical(checkout_top);
     match branch.map(str::trim).filter(|b| !b.is_empty()) {
         Some(branch) => format!("{}::{branch}", normalized.to_string_lossy()),
         None => normalized.to_string_lossy().into_owned(),
@@ -2434,6 +2470,40 @@ fn changes_bases_keys_by_checkout_and_branch_or_checkout_alone_and_auto_removes(
         settings.changes_base(&canonical, None),
         Some("upstream/main")
     );
+    runner_core::app_paths::test_hooks::assert_no_fs_syscalls(|| {
+        assert_eq!(
+            settings.changes_base_normalized(&canonical, Some("feat/child")),
+            Some("feat/umbrella")
+        );
+        assert_eq!(
+            settings.changes_base_normalized(&canonical, Some("other")),
+            Some("origin/main")
+        );
+        assert_eq!(
+            settings.changes_base_normalized(&canonical, None),
+            Some("upstream/main")
+        );
+
+        let mut wsl_settings = AppSettings::default();
+        wsl_settings.changes_bases.insert(
+            r"\\wsl.localhost\Ubuntu\home\alice\Repo::feat/x".into(),
+            "origin/main".into(),
+        );
+        assert_eq!(
+            wsl_settings.changes_base_normalized(
+                Path::new(r"\\wsl$\UBUNTU\home\alice\Repo"),
+                Some("feat/x"),
+            ),
+            Some("origin/main")
+        );
+        assert_eq!(
+            wsl_settings.changes_base_normalized(
+                Path::new(r"\\wsl.localhost\ubuntu\home\alice\repo"),
+                Some("feat/x"),
+            ),
+            None
+        );
+    });
 
     // Picking Auto (`None`) removes only that branch's entry regardless of path spelling.
     assert!(settings.set_changes_base(&canonical, Some("feat/child"), None));

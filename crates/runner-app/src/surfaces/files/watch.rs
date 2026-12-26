@@ -70,7 +70,6 @@ impl WatchConnection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PathMatch {
     Exact,
-    SameCheckout,
     SameNormalized,
 }
 
@@ -78,7 +77,6 @@ impl PathMatch {
     fn matches(self, a: &Path, b: &Path) -> bool {
         match self {
             Self::Exact => a == b,
-            Self::SameCheckout => runner_core::app_paths::same_checkout_path(a, b),
             Self::SameNormalized => runner_core::app_paths::same_normalized_checkout_path(a, b),
         }
     }

@@ -22,6 +22,13 @@ impl ChangesView {
         }
     }
 
+    pub(crate) fn chosen_base(&self) -> Option<&str> {
+        match &self.body {
+            Body::Root(state) => state.chosen_base.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn selected_path(&self) -> Option<&str> {
         match &self.body {
             Body::Root(state) => state.selected_path.as_deref(),
