@@ -31,25 +31,32 @@ impl FileLinkTarget {
     }
 }
 
-/// The side panel's availability for opening a file link in Runner's preview.
+/// Availability of Files preview for opening a terminal file link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FileLinkPanelState {
     Shown,
     Collapsed,
-    PanelOff,
     FilesOff,
 }
 
 impl FileLinkPanelState {
     pub(crate) fn from_settings(settings: &AppSettings, open: bool) -> Self {
-        if !settings.show_side_panel {
-            Self::PanelOff
-        } else if !settings.files_view {
+        if !settings.files_view {
             Self::FilesOff
         } else if open {
             Self::Shown
         } else {
             Self::Collapsed
+        }
+    }
+
+    /// Availability for live local chat/terminal tabs where preview links open
+    /// in the peer Files pane rather than the Mission/archived right sidebar (#1817).
+    pub(crate) fn for_peer_pane(settings: &AppSettings) -> Self {
+        if settings.files_view {
+            Self::Shown
+        } else {
+            Self::FilesOff
         }
     }
 
@@ -382,7 +389,7 @@ pub(crate) fn decide_file_link(
 }
 
 /// When Settings → General has **Runner preview** selected, returns why links
-/// currently fall back to the Editor (panel off or Files off), decided through
+/// currently fall back to the Editor (Files off), decided through
 /// [`decide_file_link`].
 pub(crate) fn settings_panel_fallback(settings: &AppSettings) -> Option<FileLinkPanelState> {
     if settings.file_link_open_in != FileLinkOpenIn::Preview {
@@ -535,15 +542,28 @@ pub(crate) struct FileLinkRouteState {
 type LinkView = Rc<dyn Fn(&mut App) -> Option<(Entity<FilesView>, ShowPreview)>>;
 type ExistingLinkView = Rc<dyn Fn(&App) -> Option<Entity<FilesView>>>;
 type LinkRouteState = Rc<dyn Fn(&App) -> FileLinkRouteState>;
+type PeerExtraRoot = Rc<dyn Fn(&App) -> Option<PathBuf>>;
+type PeerOpenLink = Rc<dyn Fn(FileLinkTarget, &mut App)>;
+type PeerLinkDecision =
+    Rc<dyn Fn(&Path, std::time::Instant, ShowPreview, &mut App) -> Option<FileLinkDecision>>;
+
+#[derive(Clone)]
+struct PeerLinkRoute {
+    extra_root: PeerExtraRoot,
+    open: PeerOpenLink,
+    decision: PeerLinkDecision,
+}
 
 /// Where a terminal's ⌘-clicked file links open: routed through
-/// [`decide_file_link`] to the panel's preview, the chosen editor, the default
-/// app, or the default browser.
+/// [`decide_file_link`] to the panel's preview (or the peer Files pane on live
+/// local chat/terminal tabs), the chosen editor, the default app, or the
+/// default browser.
 #[derive(Clone)]
 pub(crate) struct FileLinkRoute {
     view: LinkView,
     existing_view: ExistingLinkView,
     state: LinkRouteState,
+    peer: Option<PeerLinkRoute>,
 }
 
 impl FileLinkRoute {
@@ -558,6 +578,7 @@ impl FileLinkRoute {
                 panel_open: false,
                 wsl: None,
             }),
+            peer: None,
         }
     }
 
@@ -599,17 +620,74 @@ impl FileLinkRoute {
                         wsl: None,
                     })
             }),
+            peer: None,
         }
+    }
+
+    /// Route for a live local chat/terminal tab opening previewable links in
+    /// the peer Files pane without creating a pane or viewer before probing (#1817).
+    pub(crate) fn peer_pane<T: 'static>(
+        owner: WeakEntity<T>,
+        extra_root: impl Fn(&T, &App) -> Option<PathBuf> + 'static,
+        open: impl Fn(&mut T, FileLinkTarget, &mut Context<T>) + 'static,
+        decision: impl Fn(
+                &mut T,
+                &Path,
+                std::time::Instant,
+                ShowPreview,
+                &mut Context<T>,
+            ) -> Option<FileLinkDecision>
+            + 'static,
+        state: impl Fn(&T, &App) -> FileLinkRouteState + 'static,
+    ) -> Self {
+        let extra_owner = owner.clone();
+        let open_owner = owner.clone();
+        let decision_owner = owner.clone();
+        let state_owner = owner;
+        Self {
+            view: Rc::new(|_| None),
+            existing_view: Rc::new(|_| None),
+            state: Rc::new(move |cx| {
+                state_owner
+                    .upgrade()
+                    .map(|owner| state(owner.read(cx), cx))
+                    .unwrap_or(FileLinkRouteState {
+                        local: false,
+                        panel_open: false,
+                        wsl: None,
+                    })
+            }),
+            peer: Some(PeerLinkRoute {
+                extra_root: Rc::new(move |cx| {
+                    let owner = extra_owner.upgrade()?;
+                    extra_root(owner.read(cx), cx)
+                }),
+                open: Rc::new(move |target, cx| {
+                    let _ = open_owner.update(cx, |this, cx| open(this, target, cx));
+                }),
+                decision: Rc::new(move |path, since, redraw, cx| {
+                    decision_owner
+                        .update(cx, |this, cx| decision(this, path, since, redraw, cx))
+                        .ok()
+                        .flatten()
+                }),
+            }),
+        }
+    }
+
+    pub(crate) fn is_peer_pane(&self) -> bool {
+        self.peer.is_some()
     }
 
     fn route_inputs(&self, cx: &App) -> (bool, FileLinkOpenIn, FileLinkPanelState) {
         let settings = &global_app_store(cx).read(cx).settings;
         let state = (self.state)(cx);
-        (
-            state.local,
-            settings.file_link_open_in,
-            FileLinkPanelState::from_settings(settings, state.panel_open),
-        )
+        let panel = if self.peer.is_some() {
+            FileLinkPanelState::for_peer_pane(settings)
+        } else {
+            FileLinkPanelState::from_settings(settings, state.panel_open)
+        };
+        (state.local, settings.file_link_open_in, panel)
     }
 
     pub(crate) fn is_local(&self, cx: &App) -> bool {
@@ -619,8 +697,12 @@ impl FileLinkRoute {
     /// Reads the resolved root the Files view already holds, synchronously and
     /// without fetching.
     pub(crate) fn link_context(&self, cx: &App) -> FileLinkContext {
-        let extra_root = (self.existing_view)(cx)
-            .and_then(|view| view.read(cx).root_path().map(Path::to_path_buf));
+        let extra_root = if let Some(peer) = &self.peer {
+            (peer.extra_root)(cx)
+        } else {
+            (self.existing_view)(cx)
+                .and_then(|view| view.read(cx).root_path().map(Path::to_path_buf))
+        };
         let wsl = (self.state)(cx).wsl.map(|target| {
             let store = global_app_store(cx).read(cx);
             let automount_root = store.wsl_automount_root(&target.distro);
@@ -658,11 +740,15 @@ impl FileLinkRoute {
             open_local_non_preview(target, open_in, panel, cx);
             return;
         }
+        if let Some(peer) = &self.peer {
+            (peer.open)(target, cx);
+            return;
+        }
         match (self.view)(cx) {
             Some((view, show)) => {
                 view.update(cx, |view, cx| view.open_terminal_link(target, show, cx));
             }
-            None => open_local_non_preview(target, open_in, FileLinkPanelState::PanelOff, cx),
+            None => open_local_non_preview(target, open_in, FileLinkPanelState::FilesOff, cx),
         }
     }
 
@@ -681,6 +767,9 @@ impl FileLinkRoute {
             decide_file_link(path, None, FileLinkContent::Unknown, local, open_in, panel);
         if preliminary != FileLinkDecision::Preview {
             return Some(preliminary);
+        }
+        if let Some(peer) = &self.peer {
+            return (peer.decision)(path, since, redraw, cx);
         }
         match (self.view)(cx) {
             Some((view, _)) => {
@@ -712,6 +801,7 @@ pub(crate) fn link_tooltip_content(
     modifier_held: bool,
     decision: FileLinkDecision,
     local: bool,
+    peer_pane: bool,
     cx: &App,
 ) -> Option<SharedString> {
     let store = global_app_store(cx);
@@ -729,7 +819,16 @@ pub(crate) fn link_tooltip_content(
             })
         })
         .flatten();
-    link_tooltip(target, modifier_held, decision, local, editor, cli_found).map(Into::into)
+    link_tooltip(
+        target,
+        modifier_held,
+        decision,
+        local,
+        editor,
+        cli_found,
+        peer_pane,
+    )
+    .map(Into::into)
 }
 
 /// Without the modifier the tooltip teaches the gesture; with it, it names
@@ -741,8 +840,9 @@ fn link_tooltip(
     local: bool,
     editor: FileLinkEditor,
     cli_found: Option<bool>,
+    peer_pane: bool,
 ) -> Option<String> {
-    link_tooltip_for(
+    link_tooltip_for_destination(
         target,
         modifier_held,
         decision,
@@ -750,9 +850,11 @@ fn link_tooltip(
         editor,
         cli_found,
         crate::platform_ui::PRIMARY_MODIFIER,
+        peer_pane,
     )
 }
 
+#[cfg(test)]
 fn link_tooltip_for(
     target: &LinkTarget,
     modifier_held: bool,
@@ -761,6 +863,29 @@ fn link_tooltip_for(
     editor: FileLinkEditor,
     cli_found: Option<bool>,
     shortcut: &str,
+) -> Option<String> {
+    link_tooltip_for_destination(
+        target,
+        modifier_held,
+        decision,
+        local,
+        editor,
+        cli_found,
+        shortcut,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_tooltip_for_destination(
+    target: &LinkTarget,
+    modifier_held: bool,
+    decision: FileLinkDecision,
+    local: bool,
+    editor: FileLinkEditor,
+    cli_found: Option<bool>,
+    shortcut: &str,
+    peer_pane: bool,
 ) -> Option<String> {
     let (path, line) = match target {
         LinkTarget::Url(_) => {
@@ -788,15 +913,31 @@ fn link_tooltip_for(
                     ("shortcut", shortcut.to_string()),
                     (
                         "destination",
-                        crate::i18n::text("ui.side_panel_destination").to_string(),
+                        crate::i18n::text(if peer_pane {
+                            "ui.files_pane_destination"
+                        } else {
+                            "ui.side_panel_destination"
+                        })
+                        .to_string(),
                     ),
                 ],
             ),
             (true, Some(line)) => crate::i18n::tf(
-                "format.open_in_side_panel_at_line",
+                if peer_pane {
+                    "format.open_in_files_pane_at_line"
+                } else {
+                    "format.open_in_side_panel_at_line"
+                },
                 &[("name", name()), ("line", line.to_string())],
             ),
-            (true, None) => crate::i18n::tf("format.open_in_side_panel", &[("name", name())]),
+            (true, None) => crate::i18n::tf(
+                if peer_pane {
+                    "format.open_in_files_pane"
+                } else {
+                    "format.open_in_side_panel"
+                },
+                &[("name", name())],
+            ),
         },
         FileLinkDecision::Browser => {
             if modifier_held {
@@ -910,7 +1051,7 @@ pub(crate) fn open_local_non_preview(
 #[cfg(test)]
 pub(crate) fn open_file_link(target: FileLinkTarget, cx: &mut App) {
     let open_in = global_app_store(cx).read(cx).settings.file_link_open_in;
-    open_local_non_preview(target, open_in, FileLinkPanelState::PanelOff, cx);
+    open_local_non_preview(target, open_in, FileLinkPanelState::FilesOff, cx);
 }
 
 /// Opens `target` in the editor saved by `file_link_editor` using the legacy
@@ -1716,7 +1857,6 @@ mod tests {
         store.update(&mut cx, |store, cx| {
             store.update_settings(
                 |settings| {
-                    settings.show_side_panel = false;
                     settings.files_view = false;
                     settings.file_link_editor = FileLinkEditor::Zed;
                     true
@@ -2292,7 +2432,6 @@ mod tests {
         for panel in [
             FileLinkPanelState::Shown,
             FileLinkPanelState::Collapsed,
-            FileLinkPanelState::PanelOff,
             FileLinkPanelState::FilesOff,
         ] {
             assert_eq!(
@@ -2399,9 +2538,10 @@ mod tests {
             );
         }
 
-        // Runner preview with the side panel or Files turned off falls back to Editor,
+        // Runner preview with Files turned off falls back to Editor,
         // while HTML, known binary and sniffed unknown binary keep their own apps.
-        for panel in [FileLinkPanelState::PanelOff, FileLinkPanelState::FilesOff] {
+        {
+            let panel = FileLinkPanelState::FilesOff;
             assert_eq!(
                 decide_file_link(
                     Path::new("src/lib.rs"),
@@ -2506,15 +2646,8 @@ mod tests {
             }
         }
 
-        // Settings panel-off fallback uses the same decision function.
+        // Settings Files-off fallback uses the same decision function.
         assert_eq!(settings_panel_fallback(&AppSettings::default()), None);
-        assert_eq!(
-            settings_panel_fallback(&AppSettings {
-                show_side_panel: false,
-                ..AppSettings::default()
-            }),
-            Some(FileLinkPanelState::PanelOff)
-        );
         assert_eq!(
             settings_panel_fallback(&AppSettings {
                 files_view: false,
@@ -2525,7 +2658,7 @@ mod tests {
         assert_eq!(
             settings_panel_fallback(&AppSettings {
                 file_link_open_in: FileLinkOpenIn::Editor,
-                show_side_panel: false,
+                files_view: false,
                 ..AppSettings::default()
             }),
             None
@@ -3620,7 +3753,7 @@ mod tests {
         let mut cx = TestAppContext::single();
         let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
 
-        for (open_in, show_side_panel) in [
+        for (open_in, files_view) in [
             (FileLinkOpenIn::Editor, true),
             (FileLinkOpenIn::Preview, false),
         ] {
@@ -3629,7 +3762,7 @@ mod tests {
                     |settings| {
                         settings.file_link_open_in = open_in;
                         settings.file_link_editor = FileLinkEditor::Zed;
-                        settings.show_side_panel = show_side_panel;
+                        settings.files_view = files_view;
                         true
                     },
                     false,

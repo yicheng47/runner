@@ -111,7 +111,8 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::mission_add_role { .. }
         | Request::mission_add_role_with_target { .. }
         | Request::runtime_wsl_wake_refresh {}
-        | Request::files_root_wake { .. } => Some(timeout.max(WSL_LAUNCH_REQUEST_TIMEOUT)),
+        | Request::files_root_wake { .. }
+        | Request::files_root_wake_path { .. } => Some(timeout.max(WSL_LAUNCH_REQUEST_TIMEOUT)),
         _ => Some(timeout),
     }
 }

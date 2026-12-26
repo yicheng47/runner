@@ -981,6 +981,7 @@ impl RemoteScaleFixture {
                         project: Some(pid.clone()),
                         name: format!("Remote role chat {i}"),
                         pinned: false,
+                        has_local_files: false,
                         panes: Pane::Leaf {
                             session: Some(sid.clone()),
                         },
@@ -1095,6 +1096,7 @@ impl RemoteScaleFixture {
                         project: Some(pid.clone()),
                         name: format!("Remote split {i}"),
                         pinned: false,
+                        has_local_files: false,
                         panes: Pane::Split {
                             split: SplitDirection::Row,
                             sizes: [0.5, 0.5],
@@ -1157,6 +1159,7 @@ impl RemoteScaleFixture {
                         project: Some(pid.clone()),
                         name: format!("Remote pinned {i}"),
                         pinned: is_pinned,
+                        has_local_files: false,
                         panes: Pane::Leaf {
                             session: Some(sid.clone()),
                         },
@@ -1206,6 +1209,7 @@ impl RemoteScaleFixture {
                         project: None,
                         name: format!("Remote unfiled {i}"),
                         pinned: false,
+                        has_local_files: false,
                         panes: Pane::Leaf {
                             session: Some(sid.clone()),
                         },
@@ -2812,6 +2816,7 @@ fn remote_sidebar_index_enforces_strict_isolation_across_online_offline_missing_
             project: Some("shared-proj".into()),
             name: "Host chat".into(),
             pinned: false,
+            has_local_files: false,
             panes: Pane::Leaf {
                 session: Some("rs-1".into()),
             },
@@ -3098,6 +3103,7 @@ fn remote_projects_preserves_unrecognized_compatible_tab_kinds_across_projection
                 project: Some("rproj-compat".into()),
                 name: "Future pinned tab".into(),
                 pinned: true,
+                has_local_files: false,
                 panes: Pane::Leaf {
                     session: Some("rs-future-pin".into()),
                 },
@@ -3108,6 +3114,7 @@ fn remote_projects_preserves_unrecognized_compatible_tab_kinds_across_projection
                 project: Some("rproj-compat".into()),
                 name: "Future project tab".into(),
                 pinned: false,
+                has_local_files: false,
                 panes: Pane::Leaf {
                     session: Some("rs-future-proj".into()),
                 },

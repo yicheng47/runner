@@ -165,7 +165,7 @@ fn file_link_editor_defaults_to_the_default_app_for_pre_feature_settings() {
 fn side_panel_settings_default_to_todays_behaviour_and_round_trip() {
     use crate::file_icons::IconSet;
     let old: AppSettings = serde_json::from_str(r#"{"appZoom":1.0}"#).unwrap();
-    assert!(old.show_side_panel && old.files_view && old.changes_view);
+    assert!(old.files_view && old.changes_view);
     assert_eq!(old.file_icons, IconSet::Catppuccin);
     assert_eq!(old.files_font_family, None);
     assert_eq!(old.files_font_size, None);
@@ -176,7 +176,6 @@ fn side_panel_settings_default_to_todays_behaviour_and_round_trip() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("ui-settings.json");
     let settings = AppSettings {
-        show_side_panel: false,
         files_view: false,
         changes_view: false,
         file_icons: IconSet::Minimal,
@@ -187,7 +186,10 @@ fn side_panel_settings_default_to_todays_behaviour_and_round_trip() {
     };
     settings.save(&path).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["showSidePanel"], false);
+    assert!(
+        json.get("showSidePanel").is_none(),
+        "retired showSidePanel must be omitted on new saves"
+    );
     assert_eq!(json["filesView"], false);
     assert_eq!(json["changesView"], false);
     assert!(json.get("infoView").is_none());
@@ -198,20 +200,207 @@ fn side_panel_settings_default_to_todays_behaviour_and_round_trip() {
     assert_eq!(json["filesFontSize"], 17);
     assert_eq!(json["markdownOpenAs"], "source");
     assert_eq!(AppSettings::load(&path).unwrap(), settings);
-    // Legacy side-panel keys (`infoView`, `chatPanelOpen`, `missionRailOpen`,
-    // `filesSingleClick`, `newChatPanel`, `filesSyntaxHighlighting`) are
-    // ignored cleanly on load.
-    let saved: AppSettings = serde_json::from_str(
-            r#"{"appZoom":1.0,"infoView":false,"chatPanelOpen":false,"missionRailOpen":false,"filesSingleClick":false,"newChatPanel":"info","filesSyntaxHighlighting":false}"#,
-        )
-        .unwrap();
-    assert_eq!(saved, AppSettings::default());
+
+    // Legacy side-panel keys (including obsolete `showSidePanel: false`) are
+    // ignored cleanly on load without blocking access, while preserving explicit
+    // `filesView`, `changesView`, viewer, and editor preferences.
+    let legacy_path = temp.path().join("legacy-show-side-panel-off.json");
+    fs::write(
+        &legacy_path,
+        r#"{
+            "appZoom": 1.0,
+            "showSidePanel": false,
+            "filesView": false,
+            "changesView": true,
+            "fileIcons": "material",
+            "filesFontFamily": "Berkeley Mono",
+            "filesFontSize": 15,
+            "markdownOpenAs": "source",
+            "fileLinkOpenIn": "editor",
+            "fileLinkEditor": "zed",
+            "infoView": false,
+            "chatPanelOpen": false,
+            "missionRailOpen": false,
+            "filesSingleClick": false,
+            "newChatPanel": "info",
+            "filesSyntaxHighlighting": false
+        }"#,
+    )
+    .unwrap();
+    let upgraded = AppSettings::load(&legacy_path).unwrap();
+    assert!(!upgraded.files_view);
+    assert!(upgraded.changes_view);
+    assert_eq!(upgraded.file_icons, IconSet::Material);
+    assert_eq!(
+        upgraded.files_font_family,
+        Some(TerminalFontFamily::new("Berkeley Mono"))
+    );
+    assert_eq!(upgraded.files_font_size, Some(15));
+    assert_eq!(upgraded.markdown_open_as, MarkdownOpenAs::Source);
+    assert_eq!(upgraded.file_link_open_in, FileLinkOpenIn::Editor);
+    assert_eq!(upgraded.file_link_editor, FileLinkEditor::Zed);
+    upgraded.save(&legacy_path).unwrap();
+    let re_saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&legacy_path).unwrap()).unwrap();
+    assert!(
+        re_saved.get("showSidePanel").is_none(),
+        "re-saving upgraded settings must omit retired showSidePanel"
+    );
+
+    let legacy_only_off: AppSettings =
+        serde_json::from_str(r#"{"appZoom":1.0,"showSidePanel":false}"#).unwrap();
+    assert!(legacy_only_off.files_view && legacy_only_off.changes_view);
+    assert!(legacy_only_off.files_pane_enabled());
+    assert_eq!(legacy_only_off, AppSettings::default());
+
     for set in IconSet::ALL {
         assert_eq!(IconSet::from_key(set.key()), Some(set));
     }
     for mode in MarkdownOpenAs::ALL {
         assert_eq!(MarkdownOpenAs::parse(mode.key()), Some(mode));
     }
+}
+
+#[test]
+fn enable_files_master_switch_restores_prior_views_across_restart_and_handles_upgrades() {
+    use crate::file_icons::IconSet;
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. All three nonempty starting combinations round-trip disable -> disk reload -> re-enable,
+    //    preserving custom tree/viewer/editor settings and omitting filesDisabledViews once enabled.
+    for (initial_files, initial_changes) in [(true, true), (true, false), (false, true)] {
+        let path = temp
+            .path()
+            .join(format!("roundtrip-{initial_files}-{initial_changes}.json"));
+        let mut settings = AppSettings {
+            files_view: initial_files,
+            changes_view: initial_changes,
+            file_icons: IconSet::Minimal,
+            files_font_family: Some(TerminalFontFamily::new("Berkeley Mono")),
+            files_font_size: Some(17),
+            markdown_open_as: MarkdownOpenAs::Source,
+            changes_diff_mode: DiffViewMode::Split,
+            file_tree_width: 310.,
+            file_link_open_in: FileLinkOpenIn::Preview,
+            file_link_editor: FileLinkEditor::Zed,
+            ..AppSettings::default()
+        };
+        assert!(settings.files_pane_enabled());
+        assert!(settings.set_files_pane_enabled(false));
+        assert!(!settings.files_pane_enabled());
+        assert!(!settings.files_view && !settings.changes_view);
+        assert!(!settings.set_files_pane_enabled(false), "idempotent off");
+
+        settings.save(&path).unwrap();
+        let raw_off: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw_off.get("showSidePanel").is_none());
+        assert_eq!(raw_off["filesView"], false);
+        assert_eq!(raw_off["changesView"], false);
+        assert_eq!(
+            raw_off["filesDisabledViews"],
+            serde_json::json!({
+                "filesView": initial_files,
+                "changesView": initial_changes,
+            })
+        );
+
+        let mut reloaded = AppSettings::load(&path).unwrap();
+        assert!(!reloaded.files_pane_enabled());
+        assert!(reloaded.set_files_pane_enabled(true));
+        assert!(reloaded.files_pane_enabled());
+        assert_eq!(
+            (reloaded.files_view, reloaded.changes_view),
+            (initial_files, initial_changes)
+        );
+        assert_eq!(reloaded.files_disabled_views, None);
+        assert_eq!(reloaded.file_icons, IconSet::Minimal);
+        assert_eq!(
+            reloaded.files_font_family,
+            Some(TerminalFontFamily::new("Berkeley Mono"))
+        );
+        assert_eq!(reloaded.files_font_size, Some(17));
+        assert_eq!(reloaded.markdown_open_as, MarkdownOpenAs::Source);
+        assert_eq!(reloaded.changes_diff_mode, DiffViewMode::Split);
+        assert_eq!(reloaded.file_tree_width, 310.);
+        assert_eq!(reloaded.file_link_open_in, FileLinkOpenIn::Preview);
+        assert_eq!(reloaded.file_link_editor, FileLinkEditor::Zed);
+
+        reloaded.save(&path).unwrap();
+        let raw_on: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw_on.get("showSidePanel").is_none());
+        assert!(
+            raw_on.get("filesDisabledViews").is_none(),
+            "filesDisabledViews must be omitted once re-enabled"
+        );
+    }
+
+    // 2. Turning off the final view individually reflects in Enable Files and remembers that view.
+    let mut final_tree = AppSettings {
+        files_view: true,
+        changes_view: false,
+        ..AppSettings::default()
+    };
+    assert!(final_tree.set_files_view_enabled(false));
+    assert!(!final_tree.files_pane_enabled());
+    assert!(final_tree.set_files_pane_enabled(true));
+    assert_eq!(
+        (final_tree.files_view, final_tree.changes_view),
+        (true, false)
+    );
+
+    let mut final_changes = AppSettings {
+        files_view: false,
+        changes_view: true,
+        ..AppSettings::default()
+    };
+    assert!(final_changes.set_changes_view_enabled(false));
+    assert!(!final_changes.files_pane_enabled());
+    assert!(final_changes.set_files_pane_enabled(true));
+    assert_eq!(
+        (final_changes.files_view, final_changes.changes_view),
+        (false, true)
+    );
+
+    // 3. Upgrades with both views off (with or without legacy showSidePanel or empty
+    //    filesDisabledViews) load as disabled and default to both on when re-enabled.
+    for (name, payload) in [
+        ("both-off", r#"{"filesView":false,"changesView":false}"#),
+        (
+            "both-off-legacy-false",
+            r#"{"showSidePanel":false,"filesView":false,"changesView":false}"#,
+        ),
+        (
+            "both-off-legacy-true",
+            r#"{"showSidePanel":true,"filesView":false,"changesView":false}"#,
+        ),
+        (
+            "both-off-empty-saved",
+            r#"{"filesView":false,"changesView":false,"filesDisabledViews":{"filesView":false,"changesView":false}}"#,
+        ),
+    ] {
+        let path = temp.path().join(format!("{name}.json"));
+        fs::write(&path, payload).unwrap();
+        let mut upgraded = AppSettings::load(&path).unwrap();
+        assert!(!upgraded.files_pane_enabled(), "{name}");
+        assert_eq!(upgraded.files_disabled_views, None, "{name}");
+        assert!(upgraded.set_files_pane_enabled(true), "{name}");
+        assert!(upgraded.files_view && upgraded.changes_view, "{name}");
+        upgraded.save(&path).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw.get("showSidePanel").is_none(), "{name}");
+        assert!(raw.get("filesDisabledViews").is_none(), "{name}");
+    }
+
+    // 4. Stale filesDisabledViews on an enabled file is normalized away.
+    let stale_path = temp.path().join("stale-enabled.json");
+    fs::write(
+        &stale_path,
+        r#"{"filesView":true,"changesView":false,"filesDisabledViews":{"filesView":false,"changesView":true}}"#,
+    )
+    .unwrap();
+    let normalized = AppSettings::load(&stale_path).unwrap();
+    assert!(normalized.files_view && !normalized.changes_view);
+    assert_eq!(normalized.files_disabled_views, None);
 }
 
 #[test]

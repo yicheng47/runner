@@ -144,12 +144,12 @@ fn root_items_for(
         update_version: update_version.map(str::to_owned),
         remote_client: None,
         right_sidebar: crate::surfaces::side_panel::RightSidebarAvailability {
-            toggle: settings.show_side_panel
-                && (active_scopes.mission || settings.files_view || settings.changes_view),
-            show_files: settings.show_side_panel && settings.files_view,
-            show_changes: settings.show_side_panel && settings.changes_view,
-            show_sessions: settings.show_side_panel && active_scopes.mission,
-            search_files: settings.show_side_panel && settings.files_view,
+            toggle: active_scopes.mission || settings.files_view || settings.changes_view,
+            toggle_is_files_pane: false,
+            show_files: settings.files_view,
+            show_changes: settings.changes_view,
+            show_sessions: active_scopes.mission,
+            search_files: settings.files_view,
         },
         pin_state: Some(false),
         shown_computer: "MacBook Pro".into(),
@@ -511,6 +511,7 @@ fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() 
 
         let full_chat = crate::surfaces::side_panel::RightSidebarAvailability {
             toggle: true,
+            toggle_is_files_pane: true,
             show_files: true,
             show_changes: true,
             show_sessions: false,
@@ -539,6 +540,7 @@ fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() 
 
         let full_mission = crate::surfaces::side_panel::RightSidebarAvailability {
             toggle: true,
+            toggle_is_files_pane: false,
             show_files: true,
             show_changes: true,
             show_sessions: true,
@@ -567,8 +569,9 @@ fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() 
         let no_pin = make_root(&settings, false, full_chat, None);
         assert!(!no_pin.iter().any(|item| item.id == "pin-tab"));
 
-        // Hiding when right sidebar is off in Settings or tools are unavailable.
-        settings.show_side_panel = false;
+        // Hiding when all tools are unavailable (e.g. both Files and Changes off on chat).
+        settings.files_view = false;
+        settings.changes_view = false;
         let off = make_root(
             &settings,
             true,
@@ -586,12 +589,12 @@ fn right_sidebar_and_pin_commands_follow_availability_settings_and_capability() 
         }
 
         // Only Sessions remaining in a mission when Files & Changes are off.
-        settings.show_side_panel = true;
         let sessions_only = make_root(
             &settings,
             true,
             crate::surfaces::side_panel::RightSidebarAvailability {
                 toggle: true,
+                toggle_is_files_pane: false,
                 show_files: false,
                 show_changes: false,
                 show_sessions: true,
@@ -1117,7 +1120,7 @@ fn settings_catalog_lists_all_pages_in_nav_groups_order() {
         .iter()
         .flat_map(|(_, panes)| panes.iter().copied())
         .collect();
-    assert_eq!(items.len(), 16);
+    assert_eq!(items.len(), 15);
     assert!(items.iter().all(|item| item.id != "settings-missions"));
     let actual_panes: Vec<SettingsPane> = items
         .iter()
@@ -1133,25 +1136,54 @@ fn settings_catalog_lists_all_pages_in_nav_groups_order() {
         .unwrap();
     assert!(updates.context.as_deref().unwrap().contains("0.21.1"));
 
-    // English Panel and Files descriptions/search terms match the implemented settings controls.
-    let side_panel_matches = build_visible_palette(&items, "changes", &[]);
-    assert!(side_panel_matches
-        .groups
+    // English Files settings lives under Panes and matches its controls.
+    let files_item = items
         .iter()
-        .flat_map(|group| &group.items)
-        .any(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::SidePanel)));
-    let files_matches = build_visible_palette(&items, "markdown", &[]);
-    assert!(files_matches
-        .groups
-        .iter()
-        .flat_map(|group| &group.items)
-        .any(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::Files)));
-    let icon_matches = build_visible_palette(&items, "file icons", &[]);
-    assert!(icon_matches
-        .groups
-        .iter()
-        .flat_map(|group| &group.items)
-        .any(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::Files)));
+        .find(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::Files))
+        .expect("Files settings item");
+    assert_eq!(files_item.group, PaletteGroup::SettingsPanes);
+    assert_eq!(files_item.group.heading(), "PANES");
+    for query in [
+        "panes",
+        "enable files",
+        "file tree",
+        "changes",
+        "markdown",
+        "file icons",
+        "diff layout",
+    ] {
+        let matches = build_visible_palette(&items, query, &[]);
+        assert!(
+            matches
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .any(|item| item.destination
+                    == PaletteDestination::SettingsPage(SettingsPane::Files)),
+            "Settings palette query {query:?} should find Panes → Files"
+        );
+    }
+    i18n::testing::with_locale(i18n::Locale::SimplifiedChinese, || {
+        let zh_items = settings_items(None);
+        let zh_files = zh_items
+            .iter()
+            .find(|item| item.destination == PaletteDestination::SettingsPage(SettingsPane::Files))
+            .expect("zh Files settings item");
+        assert_eq!(zh_files.group, PaletteGroup::SettingsPanes);
+        assert_eq!(zh_files.group.heading(), "窗格");
+        for query in ["窗格", "启用文件", "panes"] {
+            let matches = build_visible_palette(&zh_items, query, &[]);
+            assert!(
+                matches
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.items)
+                    .any(|item| item.destination
+                        == PaletteDestination::SettingsPage(SettingsPane::Files)),
+                "zh Settings palette query {query:?} should find 窗格 → 文件"
+            );
+        }
+    });
     assert!(build_visible_palette(&items, "hidden files", &[]).is_empty());
     assert!(build_visible_palette(&items, "wrap", &[]).is_empty());
 }
@@ -1650,7 +1682,7 @@ fn settings_pill_opens_every_settings_page() {
         .iter()
         .flat_map(|(_, panes)| panes.iter().copied())
         .collect();
-    assert_eq!(all_panes.len(), 16);
+    assert_eq!(all_panes.len(), 15);
 
     for (index, expected_pane) in all_panes.into_iter().enumerate() {
         harness.act(|root, window, cx| {

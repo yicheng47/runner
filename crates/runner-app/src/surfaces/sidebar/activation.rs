@@ -82,7 +82,21 @@ impl NativeRoot {
             .filter_map(|id| store.sessions.iter().find(|entry| entry.session_id == id))
             .map(SessionDisplay::local)
             .collect::<Vec<_>>();
-        super::elements::tab_label_source(layout, &sessions, |id| self.attached_title(id, cx))
+        let project_name = layout
+            .is_app_only()
+            .then(|| {
+                let node = store.nodes.iter().find(|node| node.id == layout.id)?;
+                let project_id = node_project_id(&store.nodes, node)?;
+                store
+                    .projects
+                    .iter()
+                    .find(|project| project.id == project_id)
+                    .map(|project| project.name.as_str())
+            })
+            .flatten();
+        super::elements::tab_label_source_with_project(layout, &sessions, project_name, |id| {
+            self.attached_title(id, cx)
+        })
     }
 
     pub(crate) fn prune_sidebar_collapse_state(&mut self, cx: &mut Context<Self>) {
@@ -294,7 +308,9 @@ impl NativeRoot {
         if !self.tabs.activate(tab_id) {
             return;
         }
-        if let Some(layout) = self.tabs.active_mut() {
+        if !session_id.is_empty()
+            && let Some(layout) = self.tabs.active_mut()
+        {
             layout.focus_session(session_id);
         }
         self.set_route(AppRoute::Chat, cx);

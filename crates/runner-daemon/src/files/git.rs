@@ -461,6 +461,7 @@ impl Git {
         let mut status = streamed.value;
         if streamed.stopped_early {
             status.truncated = true;
+            status.review_count = None;
         } else if !streamed.status.success() {
             let errors = String::from_utf8_lossy(&streamed.stderr).trim().to_owned();
             return Err(Error::msg(format!("git status: {errors}")));
@@ -1196,7 +1197,11 @@ fn read_status(
             overflowed = read > limit;
             (!overflowed).then_some(field)
         });
-    let status = parse_status_fields(fields, prefix, budget);
+    let mut status = parse_status_fields(fields, prefix, budget);
+    if overflowed {
+        status.truncated = true;
+        status.review_count = None;
+    }
     match failed {
         Some(error) => Err(error),
         None => Ok((status, overflowed)),
@@ -1245,6 +1250,10 @@ impl StatusBudget {
     }
 }
 
+fn is_dirty_only_submodule(x: char, y: char, sub: &str) -> bool {
+    sub.starts_with('S') && x == '.' && y == 'M' && sub.as_bytes().get(1) != Some(&b'C')
+}
+
 /// Parses `git status --porcelain=v2 -z`, split at its NULs. Paths are relative
 /// to the checkout's top; `prefix` is the root's folder below it, and paths
 /// outside that folder are dropped. Every field is read whatever `budget`
@@ -1257,6 +1266,7 @@ pub fn parse_status_fields(
 ) -> GitStatus {
     let mut entries = Vec::new();
     let mut changed = 0;
+    let mut review_paths = std::collections::HashSet::new();
     let mut ignored = Vec::new();
     let mut root_ignored = false;
     let mut entries_full = false;
@@ -1294,6 +1304,9 @@ pub fn parse_status_fields(
                     rest.splitn(10, ' ').collect::<Vec<_>>()[..]
                 {
                     if let Some(path) = relative(path) {
+                        if !path.ends_with('/') {
+                            review_paths.insert(path.clone());
+                        }
                         add(StatusEntry {
                             path,
                             status: FileStatus::Unmerged,
@@ -1304,6 +1317,9 @@ pub fn parse_status_fields(
             }
             "?" => {
                 if let Some(path) = relative(rest) {
+                    if !path.ends_with('/') {
+                        review_paths.insert(path.clone());
+                    }
                     add(StatusEntry {
                         path,
                         status: FileStatus::Untracked,
@@ -1334,11 +1350,14 @@ pub fn parse_status_fields(
         let Some(mut path) = relative(path) else {
             continue;
         };
+        let mut codes = xy.chars();
+        let (x, y) = (codes.next().unwrap_or('.'), codes.next().unwrap_or('.'));
+        if !path.ends_with('/') && !is_dirty_only_submodule(x, y, sub) {
+            review_paths.insert(path.clone());
+        }
         if sub.starts_with('S') {
             path.push('/');
         }
-        let mut codes = xy.chars();
-        let (x, y) = (codes.next().unwrap_or('.'), codes.next().unwrap_or('.'));
         let status = if y == 'D' {
             FileStatus::Deleted
         } else if x == 'R' {
@@ -1358,6 +1377,7 @@ pub fn parse_status_fields(
     GitStatus {
         entries,
         changed,
+        review_count: Some(review_paths.len()),
         ignored,
         root_ignored,
         truncated: entries_full || ignored_full,
@@ -1958,7 +1978,75 @@ mod tests {
 
     #[test]
     fn empty_status_is_clean() {
-        assert_eq!(parse_status(b"", ""), GitStatus::default());
+        assert_eq!(
+            parse_status(b"", ""),
+            GitStatus {
+                review_count: Some(0),
+                ..GitStatus::default()
+            }
+        );
+    }
+
+    #[test]
+    fn review_count_handles_deletions_renames_submodules_nested_repos_budget_and_cutoff() {
+        // 1. Deletion-only: tree `changed` stays 0, badge `review_count` is Some(1).
+        let del_only = porcelain(&[&format!("1 .D N... 100644 100644 000000 {H} {H} gone.rs")]);
+        let del_status = parse_status(&del_only, "");
+        assert_eq!(del_status.changed, 0);
+        assert_eq!(del_status.review_count, Some(1));
+
+        // 2. Mixed index + worktree, rename, conflict, untracked, ignored, nested repo,
+        //    dirty-only submodules vs commit-changed submodules.
+        let mixed = porcelain(&[
+            &format!("1 MM N... 100644 100644 100644 {H} {H} both.rs"),
+            &format!("1 AM N... 000000 100644 100644 {H} {H} added_edited.rs"),
+            &format!("1 .D N... 100644 100644 000000 {H} {H} deleted.rs"),
+            &format!("2 R. N... 100644 100644 100644 {H} {H} R100 renamed_dst.rs"),
+            "renamed_src.rs",
+            &format!("u UU N... 100644 100644 100644 100644 {H} {H} {H} conflict.rs"),
+            "? untracked.rs",
+            "? nested_repo/",
+            "! target/",
+            "! ignored.log",
+            &format!("1 .M S..U 160000 160000 160000 {H} {H} vendor/dirty-untracked"),
+            &format!("1 .M S.M. 160000 160000 160000 {H} {H} vendor/dirty-modified"),
+            &format!("1 .M SC.. 160000 160000 160000 {H} {H} vendor/commit-unstaged"),
+            &format!("1 M. SC.. 160000 160000 160000 {H} {H} vendor/commit-staged"),
+        ]);
+        let mixed_status = parse_status(&mixed, "");
+        // Counted: both.rs, added_edited.rs, deleted.rs, renamed_dst.rs, conflict.rs,
+        // untracked.rs, vendor/commit-unstaged, vendor/commit-staged = 8.
+        // Excluded: nested_repo/, target/, ignored.log, vendor/dirty-untracked, vendor/dirty-modified.
+        assert_eq!(mixed_status.review_count, Some(8));
+
+        // 3. Pre-budget exact count when `StatusBudget` truncates transmitted entries.
+        let tight = parse_status_fields(
+            mixed.split(|b| *b == 0),
+            "",
+            StatusBudget::new(2, 1024, 1024),
+        );
+        assert!(tight.truncated);
+        assert_eq!(tight.entries.len(), 2);
+        assert_eq!(tight.review_count, Some(8));
+
+        // 4. Cut-off stream (simulating 256 MB limit with a reduced byte cap) yields `None`.
+        let (cut_off, overflowed) =
+            read_status(&mixed[..], "", StatusBudget::default(), 64).unwrap();
+        assert!(overflowed);
+        assert_eq!(cut_off.review_count, None);
+
+        // 5. Real git status cut-off sets `truncated: true` and `review_count: None`.
+        let fixture = crate::files::fixture::repo();
+        let path = fixture.path();
+        for index in 0..40 {
+            std::fs::write(path.join(format!("cut-{index}.txt")), "x").unwrap();
+        }
+        let full = fixture.git.status(path, "").unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.review_count, Some(40));
+        let limited = fixture.git.status_reading(path, "", 64).unwrap();
+        assert!(limited.truncated);
+        assert_eq!(limited.review_count, None);
     }
 
     #[test]

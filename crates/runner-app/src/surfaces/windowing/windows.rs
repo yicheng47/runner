@@ -57,18 +57,35 @@ pub(crate) fn close_tab(this: &mut NativeRoot, window: &mut Window, cx: &mut Con
                 });
         }
         CloseTarget::Pane => {
-            let Some((pane_id, session_id)) = this.tabs.active().map(|layout| {
-                let pane_id = layout.focused_pane_id.clone();
-                let session_id = layout
+            let Some((tab_id, pane_id, session_id, is_files)) = this.tabs.active().map(|layout| {
+                let focused_files = layout
                     .root
                     .leaves()
                     .into_iter()
-                    .find(|leaf| leaf.id == pane_id)
-                    .and_then(|leaf| leaf.session_id.clone());
-                (pane_id, session_id)
+                    .find(|leaf| {
+                        leaf.files_app().is_some()
+                            && this
+                                .peer_files
+                                .contains_focus(&layout.id, &leaf.id, window, cx)
+                    })
+                    .map(|leaf| leaf.id.clone());
+                let pane_id = focused_files.unwrap_or_else(|| layout.focused_pane_id.clone());
+                let leaf = layout.leaf(&pane_id);
+                let session_id = leaf.and_then(|leaf| leaf.session_id.clone());
+                let is_files = leaf.is_some_and(|leaf| leaf.files_app().is_some());
+                (layout.id.clone(), pane_id, session_id, is_files)
             }) else {
                 return;
             };
+            if is_files {
+                if !this
+                    .peer_files
+                    .close_active_document_tab(&tab_id, &pane_id, window, cx)
+                {
+                    this.close_peer_files_pane(&tab_id, &pane_id, window, cx);
+                }
+                return;
+            }
             let behavior = pane_close_behavior(
                 session_id
                     .as_deref()
@@ -86,7 +103,22 @@ pub(crate) fn close_tab(this: &mut NativeRoot, window: &mut Window, cx: &mut Con
                 (PaneCloseBehavior::CloseTerminal | PaneCloseBehavior::ArchiveChat, None) => {}
             }
         }
-        CloseTarget::Tab => this.request_close_single_pane_tab(window, cx),
+        CloseTarget::Tab => {
+            if let Some((tab_id, pane_id)) = this.tabs.active().and_then(|layout| {
+                let leaf = layout.focused_leaf()?;
+                leaf.files_app()
+                    .map(|_| (layout.id.clone(), leaf.id.clone()))
+            }) {
+                if !this
+                    .peer_files
+                    .close_active_document_tab(&tab_id, &pane_id, window, cx)
+                {
+                    this.close_peer_files_pane(&tab_id, &pane_id, window, cx);
+                }
+                return;
+            }
+            this.request_close_single_pane_tab(window, cx);
+        }
         CloseTarget::None => {}
     }
 }
@@ -263,7 +295,10 @@ pub(crate) fn request_check_for_updates(active: Option<gpui::AnyWindowHandle>, c
     });
 }
 
-fn window_handle_for_label(cx: &App, label: &str) -> Option<gpui::WindowHandle<NativeRoot>> {
+pub(crate) fn window_handle_for_label(
+    cx: &App,
+    label: &str,
+) -> Option<gpui::WindowHandle<NativeRoot>> {
     cx.windows().into_iter().find_map(|handle| {
         let handle = handle.downcast::<NativeRoot>()?;
         handle

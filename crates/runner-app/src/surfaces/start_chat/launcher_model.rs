@@ -338,6 +338,24 @@ pub(crate) fn search_is_tight(height: f32) -> bool {
     height < 2. * COMPACT_PADDING + COMPACT_SEARCH
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PromotedTool {
+    Files,
+    Changes,
+    Terminal,
+}
+
+/// Exact case-insensitive tool queries (and Simplified Chinese equivalents)
+/// promoted to row 1 of the B2 launcher so pressing Return launches them (#1817).
+pub(crate) fn exact_tool_promotion(query: &str) -> Option<PromotedTool> {
+    match query.trim().to_lowercase().as_str() {
+        "files" | "文件" => Some(PromotedTool::Files),
+        "changes" | "diff" | "更改" | "差异" => Some(PromotedTool::Changes),
+        "terminal" | "终端" => Some(PromotedTool::Terminal),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum KeyResult {
     Select(usize),
@@ -346,6 +364,7 @@ pub(crate) enum KeyResult {
     Text,
 }
 
+#[cfg(test)]
 pub(crate) fn key_result(
     key: &str,
     query_empty: bool,
@@ -353,10 +372,29 @@ pub(crate) fn key_result(
     ranked: usize,
     pinned: usize,
 ) -> KeyResult {
+    key_result_with_footer(key, query_empty, selected, ranked, pinned, false)
+}
+
+pub(crate) fn key_result_with_footer(
+    key: &str,
+    query_empty: bool,
+    selected: usize,
+    ranked: usize,
+    pinned: usize,
+    horizontal_footer: bool,
+) -> KeyResult {
     let count = ranked + pinned;
     match key {
         "up" if count > 0 => KeyResult::Select((selected + count - 1) % count),
         "down" if count > 0 => KeyResult::Select((selected + 1) % count),
+        "left" if horizontal_footer && pinned > 1 && selected >= ranked && selected < count => {
+            let offset = selected - ranked;
+            KeyResult::Select(ranked + (offset + pinned - 1) % pinned)
+        }
+        "right" if horizontal_footer && pinned > 1 && selected >= ranked && selected < count => {
+            let offset = selected - ranked;
+            KeyResult::Select(ranked + (offset + 1) % pinned)
+        }
         "enter" if count > 0 => KeyResult::Start(selected.min(count - 1)),
         "escape" if !query_empty => KeyResult::Clear,
         "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if query_empty => {

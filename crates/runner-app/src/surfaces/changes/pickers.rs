@@ -437,15 +437,16 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) {
         let return_focus = self.checkout_picker.take().map(|p| p.return_focus);
-        let is_own = matches!(
-            &self.body,
-            Body::Root(state)
-                if state
-                    .root
-                    .own_checkout_top
-                    .as_deref()
-                    .is_some_and(|own| picker::same_checkout_path(own, &path))
-        );
+        let is_own = !self.context.is_peer_pane()
+            && matches!(
+                &self.body,
+                Body::Root(state)
+                    if state
+                        .root
+                        .own_checkout_top
+                        .as_deref()
+                        .is_some_and(|own| picker::same_checkout_path(own, &path))
+            );
         self.set_root((!is_own).then_some(path), cx);
         if let Some(focus) = return_focus {
             focus.focus(window, cx);

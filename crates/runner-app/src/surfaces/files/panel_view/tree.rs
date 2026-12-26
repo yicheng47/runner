@@ -39,7 +39,9 @@ impl FilesView {
             move |this, result: Result<Listings, _>, cx| {
                 let Ok(listings) = result else { return };
                 let mut root_gone = false;
+                let mut filter_gone = false;
                 if let Body::Root(state) = &mut this.body {
+                    let current_scope = state.tree.scope_prefix().map(str::to_owned);
                     let mut batch = Vec::with_capacity(listings.len());
                     for (folder, listing) in listings {
                         if state
@@ -53,6 +55,9 @@ impl FilesView {
                         match listing {
                             Ok(entries) => batch.push((folder, Some(entries))),
                             Err(_) if folder.is_empty() => root_gone = true,
+                            Err(_) if current_scope.as_deref() == Some(folder.as_str()) => {
+                                filter_gone = true;
+                            }
                             Err(_) => batch.push((folder, None)),
                         }
                     }
@@ -60,6 +65,8 @@ impl FilesView {
                 }
                 if root_gone {
                     this.resolve(cx);
+                } else if filter_gone {
+                    this.apply_peer_tree_filter(None, cx);
                 }
                 this.after_listing(cx);
                 cx.notify();
@@ -167,8 +174,13 @@ impl FilesView {
                     .icon("folder-tree.svg"),
             );
             let folder = path.clone();
+            let rel_folder = row.path.clone();
             actions.push(Box::new(move |this, _, cx| {
-                this.set_root(Some(folder.clone()), cx)
+                if this.context.is_peer_pane() && this.root_is_git() {
+                    this.apply_peer_tree_filter(Some(rel_folder.clone()), cx);
+                } else {
+                    this.set_root(Some(folder.clone()), cx);
+                }
             }));
         }
         items.push(MenuItem::new(crate::i18n::message("ui.copy_path")).icon("copy.svg"));

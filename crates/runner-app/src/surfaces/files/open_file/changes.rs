@@ -49,6 +49,9 @@ impl UnifiedViewer {
         }
         self.sync_watch(cx);
         self.tab_shown(cx);
+        if let Some(cb) = self.chrome.on_document_opened.clone() {
+            cx.defer(move |cx| cb(cx));
+        }
     }
 
     pub(crate) fn open_pinned_outside(
@@ -91,6 +94,9 @@ impl UnifiedViewer {
         }
         self.sync_watch(cx);
         self.tab_shown(cx);
+        if let Some(cb) = self.chrome.on_document_opened.clone() {
+            cx.defer(move |cx| cb(cx));
+        }
     }
 
     pub(crate) fn open_changes_file(
@@ -198,6 +204,9 @@ impl UnifiedViewer {
         }
         self.sync_watch(cx);
         self.tab_shown(cx);
+        if let Some(cb) = self.chrome.on_document_opened.clone() {
+            cx.defer(move |cx| cb(cx));
+        }
     }
 
     /// Keeps any open `All changes` (`SelectedTarget::Branch`) tabs in sync when the

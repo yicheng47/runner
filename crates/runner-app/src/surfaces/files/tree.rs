@@ -114,6 +114,9 @@ pub(crate) struct FileTree {
     expanded: BTreeSet<String>,
     status: Option<Arc<PreparedStatus>>,
     cwd: Option<String>,
+    /// Optional checkout-relative subfolder filter (peer Files pane "Show files from here").
+    /// Every `Row.path` remains checkout-relative even when scoped.
+    scope_prefix: Option<String>,
     rows: Vec<Row>,
     selected: Option<String>,
     type_ahead: String,
@@ -137,17 +140,33 @@ pub(crate) fn parent(path: &str) -> Option<&str> {
     Some(path.rsplit_once('/').map_or("", |(parent, _)| parent))
 }
 
+fn normalize_scope_prefix(scope_prefix: Option<String>) -> Option<String> {
+    scope_prefix
+        .map(|s| s.trim_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 impl FileTree {
     /// A tree whose working directory below the root, when there is one,
     /// opens expanded with its ancestors.
+    #[cfg(test)]
     pub(crate) fn new(cwd: Option<String>) -> Self {
+        Self::new_scoped(cwd, None)
+    }
+
+    pub(crate) fn new_scoped(cwd: Option<String>, scope_prefix: Option<String>) -> Self {
+        let scope_prefix = normalize_scope_prefix(scope_prefix);
         let mut tree = Self {
             cwd: cwd.filter(|cwd| !cwd.is_empty()),
+            scope_prefix,
             ..Self::default()
         };
         if let Some(cwd) = tree.cwd.clone() {
             let mut folder = Some(cwd.as_str());
             while let Some(path) = folder.filter(|path| !path.is_empty()) {
+                if !tree.is_strictly_inside_scope(path) {
+                    break;
+                }
                 tree.expanded.insert(path.to_owned());
                 folder = parent(path);
             }
@@ -155,9 +174,48 @@ impl FileTree {
         tree
     }
 
-    /// The folders to list first: the root and every folder open from the start.
+    pub(crate) fn scope_prefix(&self) -> Option<&str> {
+        self.scope_prefix.as_deref()
+    }
+
+    pub(crate) fn is_strictly_inside_scope(&self, path: &str) -> bool {
+        let Some(scope) = self.scope_prefix.as_deref() else {
+            return !path.is_empty();
+        };
+        path.strip_prefix(scope)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    pub(crate) fn set_scope_prefix(&mut self, scope_prefix: Option<String>) -> Vec<String> {
+        let next = normalize_scope_prefix(scope_prefix);
+        if self.scope_prefix == next {
+            return Vec::new();
+        }
+        self.scope_prefix = next;
+        if let Some(selected) = self.selected.as_deref()
+            && !self.is_strictly_inside_scope(selected)
+        {
+            self.selected = None;
+        }
+        let scope_copy = self.scope_prefix.clone();
+        self.expanded.retain(|path| match scope_copy.as_deref() {
+            None => !path.is_empty(),
+            Some(scope) => path
+                .strip_prefix(scope)
+                .is_some_and(|rest| rest.starts_with('/')),
+        });
+        self.rebuild();
+        self.initial_loads()
+            .into_iter()
+            .filter(|folder| !self.listings.contains_key(folder))
+            .collect()
+    }
+
+    /// The folders to list first: the scope root (or checkout root) and every
+    /// folder open from the start inside it.
     pub(crate) fn initial_loads(&self) -> Vec<String> {
-        std::iter::once(String::new())
+        let base = self.scope_prefix.clone().unwrap_or_default();
+        std::iter::once(base)
             .chain(self.expanded.iter().cloned())
             .collect()
     }
@@ -274,11 +332,14 @@ impl FileTree {
     /// Selects `path` with every folder above it open, as switching file
     /// tabs does; the folders still unlisted are returned to load.
     pub(crate) fn reveal(&mut self, path: &str) -> Moved {
+        if !self.is_strictly_inside_scope(path) {
+            return Moved::default();
+        }
         let mut load = Vec::new();
         let mut opened = false;
         let mut folder = parent(path);
         let mut folders = Vec::new();
-        while let Some(path) = folder.filter(|path| !path.is_empty()) {
+        while let Some(path) = folder.filter(|path| self.is_strictly_inside_scope(path)) {
             folders.push(path.to_owned());
             folder = parent(path);
         }
@@ -385,7 +446,7 @@ impl FileTree {
             let path = row.path.clone();
             return self.toggle(&path);
         }
-        match parent(&row.path).filter(|parent| !parent.is_empty()) {
+        match parent(&row.path).filter(|parent| self.is_strictly_inside_scope(parent)) {
             Some(parent) => {
                 let parent = parent.to_owned();
                 Moved {
@@ -452,7 +513,8 @@ impl FileTree {
             self.rebuilds += 1;
         }
         let mut rows = Vec::new();
-        self.push_rows("", 0, false, &mut rows);
+        let root = self.scope_prefix.clone().unwrap_or_default();
+        self.push_rows(&root, 0, false, &mut rows);
         self.rows = rows;
     }
 

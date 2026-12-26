@@ -38,7 +38,7 @@ impl NativeRoot {
 
         if revisions.settings != previous.settings {
             let settings = self.settings(cx).clone();
-            if !settings.show_side_panel {
+            if !settings.files_view && !settings.changes_view {
                 self.side_panel.clear_all_maximized();
             }
             if self.remote_client.is_local()

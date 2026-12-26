@@ -10,6 +10,7 @@ use super::elements::sidebar_row_shell;
 use super::elements::sidebar_row_trailing_slot;
 use super::elements::sidebar_tab_target;
 use super::elements::tab_label_live;
+use super::elements::tab_label_live_with_project;
 use super::elements::tab_shortcut_pill;
 use super::menus::sidebar_tab_icon;
 use super::menus::MenuOrigin;
@@ -243,23 +244,43 @@ impl Sidebar {
         crate::render_counts::record_selected_row(&node.id, active, cx);
         // An expanded group's head drops after the whole group, so the group draws that line.
         let after_group = group.in_group && group.links.is_some();
-        let live = members
-            .iter()
-            .any(|member| member.status == SessionStatus::Running);
+        let files_only = layout.is_app_only();
+        let live = files_only
+            || members
+                .iter()
+                .any(|member| member.status == SessionStatus::Running);
         let pane_count = layout.root.leaves().len();
-        let label = tab_label_live(&layout, &members, |id| self.live_title(id, cx));
+        let project_name = files_only
+            .then(|| {
+                let project_id = index.node_project_id(&node)?;
+                self.app_store
+                    .read(cx)
+                    .projects
+                    .iter()
+                    .find(|project| project.id == project_id)
+                    .map(|project| project.name.clone())
+            })
+            .flatten();
+        let label = tab_label_live_with_project(&layout, &members, project_name.as_deref(), |id| {
+            self.live_title(id, cx)
+        });
         let renaming = self
             .rename
             .as_ref()
             .is_some_and(|rename| rename.target.matches(NodeType::Tab, &node.id));
 
-        let target = sidebar_tab_target(&layout, &members);
         let click_tab = node.id.clone();
-        let click_session = target.session_id.clone();
+        let click_session = sidebar_tab_target(&layout, &members)
+            .map(|target| target.session_id.clone())
+            .unwrap_or_default();
         let single_identity = (pane_count == 1)
             .then(|| members.first().map(|member| &member.identity))
             .flatten();
-        let leaf_icon = sidebar_tab_icon(pane_count, single_identity, false);
+        let leaf_icon = if files_only && pane_count == 1 {
+            ChatIcon::generic("files.svg")
+        } else {
+            sidebar_tab_icon(pane_count, single_identity, false)
+        };
         let location = self.tab_location_in(&node, &members, index, cx);
         #[cfg(test)]
         if let Some(line) = &location.projects_line {

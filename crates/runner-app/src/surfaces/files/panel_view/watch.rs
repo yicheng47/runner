@@ -190,6 +190,10 @@ impl FilesView {
                 if self.root_path() != Some(changed.root.as_path()) {
                     return;
                 }
+                if changed.root_missing {
+                    self.resolve(cx);
+                    return;
+                }
                 let Body::Root(state) = &self.body else {
                     return;
                 };
@@ -198,7 +202,17 @@ impl FilesView {
                 let folders = if changed.paths.is_empty() {
                     state.tree.loaded_folders()
                 } else {
-                    state.tree.listed(&changed.folders)
+                    let mut listed = state.tree.listed(&changed.folders);
+                    if let Some(scope) = state.tree.scope_prefix()
+                        && !listed.iter().any(|f| f == scope)
+                        && changed
+                            .folders
+                            .iter()
+                            .any(|f| f.is_empty() || scope.starts_with(&format!("{f}/")))
+                    {
+                        listed.push(scope.to_owned());
+                    }
+                    listed
                 };
                 self.load(folders, cx);
             }

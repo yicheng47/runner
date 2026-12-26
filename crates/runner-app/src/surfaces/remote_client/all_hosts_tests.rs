@@ -96,6 +96,7 @@ fn make_remote_tab(
             session: Some(session_id.into()),
         },
         shells: Vec::new(),
+        has_local_files: false,
     }
 }
 
@@ -3540,6 +3541,7 @@ fn all_hosts_same_host_remote_drag_and_cross_host_rejection() {
             }),
         },
         shells: Vec::new(),
+        has_local_files: false,
     });
     win_ov.tabs.push(make_remote_tab(
         "wtab-b1",

@@ -2801,6 +2801,7 @@ mod remote_tests {
                     }),
                 },
                 shells: Vec::new(),
+                has_local_files: false,
             });
             fake.set_overview(overview.clone());
             let window = add_window(&mut cx, &store, temp.path(), "archive-wt-delta-2");

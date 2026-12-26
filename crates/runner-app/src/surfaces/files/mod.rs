@@ -2,6 +2,7 @@
 //! shared per-subject tab strip, root resolution, watch ownership, and side-panel
 //! composition (`[Unified Viewer | Right Rail]`).
 
+pub(crate) mod badges;
 pub(crate) mod code;
 mod dirty;
 pub(crate) mod document;
@@ -40,7 +41,7 @@ use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelViewId,
 use crate::theme;
 use dirty::DirtyTracker;
 pub(crate) use hub::{hub, FilesHub};
-pub(crate) use links::ShowPreview;
+pub(crate) use links::{relative_in, ShowPreview};
 #[cfg(not(windows))]
 pub(crate) use open_file::reveal;
 #[cfg(windows)]
@@ -48,10 +49,13 @@ pub(crate) use open_file::reveal_in_explorer;
 pub(crate) use open_file::reveal_label;
 pub(crate) use open_file::{
     editor_icon, file_link_editor_options, format_size, found_editors, SavedViewerState,
-    TitlebarWrapper, UnifiedViewer, ViewerChrome,
+    TabActivatedCallback, TitlebarWrapper, UnifiedViewer, ViewedErrorCallback,
+    ViewedToggledCallback, ViewerChrome,
 };
-use panel_view::SavedFilesState;
-pub(crate) use panel_view::{absolute, compact_missing_path, FileTreeResizeDrag, FilesView};
+pub(crate) use panel_view::{
+    absolute, compact_missing_path, FileTreeResizeDrag, FilesView, PeerFinderReturnCallback,
+    PeerRootSelectCallback, PeerTreeFilterCallback, SavedFilesState,
+};
 use tree::PreparedStatus;
 
 /// The app's settings; `None` in a test that runs without a store.
@@ -486,6 +490,11 @@ impl FilesPanel {
             collapse_when_rail_hidden,
             macos_titlebar_inset,
             wrap_titlebar,
+            peer_leading: None,
+            peer_trailing: None,
+            hide_rail_toggle: false,
+            peer_toggle_navigator: None,
+            on_document_opened: None,
             on_escape_to_rail: Some(on_escape_to_rail),
             on_diff_focus_in: Some(on_diff_focus_in),
             on_tab_activated: Some(on_tab_activated),

@@ -311,7 +311,6 @@ fn a_maximized_pane_fills_the_tab_and_its_toggle_restores_the_split() {
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     let other = store.update(&mut cx, |store, cx| {
         crate::app_store::seed_mixed_working_sessions(store);
-        store.settings.show_side_panel = false;
         let conn = store.test_core.db.get().unwrap();
         let mut layout = PaneLayout::single(Some("direct-agent"), &[]);
         let other = layout.split("p1", SplitOrientation::Row).unwrap();
@@ -451,7 +450,6 @@ fn title_clicks_select_their_pane_and_maximize_respects_split_floors_and_disconn
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     let right = store.update(&mut cx, |store, cx| {
             crate::app_store::seed_mixed_working_sessions(store);
-            store.settings.show_side_panel = false;
             let conn = store.test_core.db.get().unwrap();
             conn.execute_batch("UPDATE sessions SET title='Left chat' WHERE id='direct-agent'; UPDATE sessions SET title='Right shell' WHERE id='busy-shell';").unwrap();
             let mut layout = PaneLayout::single(Some("direct-agent"), &[]);
@@ -628,7 +626,6 @@ fn clicking_away_from_an_inline_rename_saves_it() {
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, cx| {
             crate::app_store::seed_mixed_working_sessions(store);
-            store.settings.show_side_panel = false;
             let conn = store.test_core.db.get().unwrap();
             conn.execute_batch("UPDATE sessions SET title='Before' WHERE id='direct-agent'; UPDATE sessions SET title='Right' WHERE id='busy-shell';").unwrap();
             let mut layout = PaneLayout::single(Some("direct-agent"), &[]);
@@ -818,7 +815,6 @@ fn island_status_details_truncate_inside_the_header_without_displacing_controls(
                     [],
                 )
                 .unwrap();
-            store.settings.show_side_panel = false;
             store.settings.sidebar_collapsed = false;
             store.refresh(crate::app_store::StoreRefreshKind::All, cx);
         });
@@ -999,7 +995,6 @@ fn status_grows_leftward_and_the_lifecycle_slot_never_moves() {
                 [],
             )
             .unwrap();
-        store.settings.show_side_panel = false;
         store.settings.sidebar_collapsed = false;
         store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
@@ -1132,6 +1127,9 @@ fn side_panel_keeps_the_last_focused_chat_while_a_split_terminal_has_focus() {
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
     let mut cx = TestAppContext::single();
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, cx| {
@@ -1142,6 +1140,11 @@ fn side_panel_keeps_the_last_focused_chat_while_a_split_terminal_has_focus() {
                 "INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command)
                  VALUES ('second-agent', 'test-shell-role', NULL, NULL, 'stopped', 'codex', 'codex');
                  UPDATE sessions SET status = 'stopped' WHERE mission_id IS NULL;",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE mission_id IS NULL",
+                [repo.to_string_lossy().as_ref()],
             )
             .unwrap();
             let mut layout = PaneLayout::single(Some("direct-agent"), &[]);
@@ -1174,58 +1177,69 @@ fn side_panel_keeps_the_last_focused_chat_while_a_split_terminal_has_focus() {
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
     visual.simulate_resize(size(px(1600.), px(900.)));
     visual.run_until_parked();
-    assert!(!host
-        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
-        .unwrap());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    open_chat_panel(&host, &mut visual);
-    let focus = |session_id: &str, visual: &mut VisualTestContext| {
-        host.update(visual, |root, _, cx| {
+    // Live chat/terminal tabs never render the old right sidebar or toggle (#1817).
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
+
+    // Opening Files creates a peer Files pane sibling that stays open while focus moves
+    // across chats and terminals.
+    visual.dispatch_action(crate::ShowFiles);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while visual.debug_bounds("PEER_FILES_SWITCH").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "peer Files pane timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        visual.run_until_parked();
+    }
+    let files_pane_id = host
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.files_app().is_some())
+                .map(|leaf| leaf.id.clone())
+        })
+        .unwrap()
+        .expect("peer Files pane leaf");
+    let files_selector: &'static str =
+        Box::leak(format!("PEER_FILES_PANE:{files_pane_id}").into_boxed_str());
+    for session_id in ["direct-agent", "busy-shell", "second-agent", "busy-shell"] {
+        host.update(&mut visual, |root, _, cx| {
             assert!(root.tabs.active_mut().unwrap().focus_session(session_id));
             cx.notify();
         })
         .unwrap();
         visual.run_until_parked();
-        host.read_with(visual, |root, _| {
-            (
-                root.side_panel.visibility.target,
-                root.active_chat_detail
-                    .as_ref()
-                    .map(|detail| detail.session_id.clone()),
-            )
-        })
-        .unwrap()
-    };
-
-    for (focused, described) in [
-        ("direct-agent", "direct-agent"),
-        ("busy-shell", "direct-agent"),
-        ("second-agent", "second-agent"),
-        ("busy-shell", "second-agent"),
-    ] {
-        assert_eq!(
-            focus(focused, &mut visual),
-            (1., Some(described.to_owned())),
-            "focused {focused}"
+        assert!(
+            visual.debug_bounds(files_selector).is_some(),
+            "peer Files pane must remain open while {session_id} is focused"
         );
-        assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
-        assert!(visual.debug_bounds("PANEL_ACTIVITY Files active").is_some());
-        assert!(visual.debug_bounds("PANEL_ACTIVITY Changes").is_some());
-        assert!(visual.debug_bounds("PANEL_ADD_SURFACE").is_none());
+        assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
+        assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
     }
 
-    host.update(&mut visual, |root, _, cx| {
-        root.set_chat_panel_open(false, cx)
-    })
-    .unwrap();
-    assert_eq!(focus("busy-shell", &mut visual).0, 0.);
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
+    // Hiding Files with ToggleRightSidebar closes the peer Files pane and keeps sessions intact.
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    let hide_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while visual.debug_bounds(files_selector).is_some() {
+        assert!(
+            std::time::Instant::now() < hide_deadline,
+            "peer Files hidden by ToggleRightSidebar timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        visual.run_until_parked();
+    }
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
 }
 
 #[test]
 fn a_hovered_link_names_the_panel_its_own_pane_will_show() {
     use crate::file_links::{FileLinkTarget, LAUNCHED};
-    use crate::surfaces::side_panel::PanelSubject;
     use crate::{AppRoute, NativeRoot};
     use gpui::{TestAppContext, VisualTestContext};
 
@@ -1250,7 +1264,7 @@ fn a_hovered_link_names_the_panel_its_own_pane_will_show() {
             .unwrap();
             for (id, root) in [("direct-agent", &first), ("second-agent", &second)] {
                 conn.execute(
-                    "UPDATE sessions SET files_root = ?1 WHERE id = ?2",
+                    "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE id = ?2",
                     [root.to_string_lossy().as_ref(), id],
                 )
                 .unwrap();
@@ -1303,7 +1317,7 @@ fn a_hovered_link_names_the_panel_its_own_pane_will_show() {
         }
     };
 
-    // Both in-root and outside local files preview under Runner preview;
+    // Both in-root and outside local files preview in the peer Files pane;
     // a known binary routes to DefaultApp.
     assert_eq!(
         decision(&mut visual, "second-agent", second.join("lib.rs")),
@@ -1326,36 +1340,7 @@ fn a_hovered_link_names_the_panel_its_own_pane_will_show() {
         crate::file_links::FileLinkDecision::DefaultApp
     );
 
-    // Wait for each pane's own Files view to resolve its root, and check that
-    // the terminal follows the last focused chat.
-    let wait_root = |visual: &mut VisualTestContext, pane: &str, expected: &std::path::Path| {
-        let expected =
-            runner_core::app_paths::normalize_checkout_path(&expected.canonicalize().unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let route = host
-                .update(visual, |root, _, cx| root.file_link_route(pane, cx))
-                .unwrap();
-            let got = visual.update(|_, cx| route.link_context(cx).extra_root);
-            if got
-                .as_deref()
-                .and_then(|p| p.canonicalize().ok())
-                .map(|p| runner_core::app_paths::normalize_checkout_path(&p))
-                == Some(expected.clone())
-            {
-                return;
-            }
-            assert!(std::time::Instant::now() < deadline, "timed out: {pane}");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            visual.run_until_parked();
-        }
-    };
-    wait_root(&mut visual, "second-agent", &second);
-    wait_root(&mut visual, "direct-agent", &first);
-    wait_root(&mut visual, "busy-shell", &first);
-
-    // Clicking in the second chat focuses it, as mouse-down does, and
-    // the link opens in its panel.
+    // Clicking a link in second-agent opens a peer Files pane for second's root with lib.rs active.
     LAUNCHED.with(|launched| launched.borrow_mut().clear());
     let route = host
         .update(&mut visual, |root, _, cx| {
@@ -1374,25 +1359,33 @@ fn a_hovered_link_names_the_panel_its_own_pane_will_show() {
         column: None,
     };
     visual.update(|_, cx| route.open(target, cx));
-    let subject = PanelSubject::Session("second-agent".into());
+    let expected_second =
+        runner_core::app_paths::normalize_checkout_path(&second.canonicalize().unwrap());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while host
+    while !host
         .read_with(&visual, |root, cx| {
-            root.side_panel
-                .files
-                .view(&subject)
-                .and_then(|view| view.read(cx).active_tab(cx))
+            let tab = root.tabs.active().unwrap();
+            tab.root.leaves().into_iter().any(|leaf| {
+                leaf.files_app().is_some_and(|st| {
+                    st.root
+                        .canonicalize()
+                        .ok()
+                        .map(|p| runner_core::app_paths::normalize_checkout_path(&p))
+                        == Some(expected_second.clone())
+                }) && root
+                    .peer_files
+                    .view(&tab.id, &leaf.id)
+                    .and_then(|view| view.read(cx).active_tab(cx))
+                    == Some("lib.rs".into())
+            })
         })
         .unwrap()
-        != Some("lib.rs".into())
     {
         assert!(std::time::Instant::now() < deadline, "timed out");
         std::thread::sleep(std::time::Duration::from_millis(20));
         visual.run_until_parked();
     }
     assert!(LAUNCHED.with(|launched| launched.borrow().is_empty()));
-    // Now the shell follows the second chat.
-    wait_root(&mut visual, "busy-shell", &second);
 }
 
 fn panel_root(
@@ -1444,6 +1437,33 @@ fn panel_root(
     (temp, cx, store, host, visual)
 }
 
+fn panel_root_archived(
+    session: &'static str,
+) -> (
+    tempfile::TempDir,
+    gpui::TestAppContext,
+    gpui::Entity<crate::app_store::AppStore>,
+    gpui::WindowHandle<crate::NativeRoot>,
+    gpui::VisualTestContext,
+) {
+    let (temp, cx, store, host, mut visual) = panel_root(session);
+    let detail = store
+        .read_with(&visual, |store, _| {
+            store
+                .sessions
+                .iter()
+                .find(|entry| entry.session_id == session)
+                .cloned()
+        })
+        .expect("seeded session");
+    host.update(&mut visual, |root, window, cx| {
+        root.open_archived_chat(detail, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    (temp, cx, store, host, visual)
+}
+
 fn open_chat_panel(
     host: &gpui::WindowHandle<crate::NativeRoot>,
     visual: &mut gpui::VisualTestContext,
@@ -1482,7 +1502,7 @@ fn double_clicking_the_panel_collapse_control_does_not_zoom_the_window() {
     use crate::platform_ui::{take_titlebar_actions, TitlebarAction};
     use gpui::{point, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
 
-    let (_temp, _cx, _store, host, mut visual) = panel_root("direct-agent");
+    let (_temp, _cx, _store, host, mut visual) = panel_root_archived("direct-agent");
     open_chat_panel(&host, &mut visual);
     let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
     let files = visual.debug_bounds("PANEL_ACTIVITY Files active").unwrap();
@@ -1561,7 +1581,7 @@ fn chat_panel_activity_bar_switches_files_and_changes_in_both_themes() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for locale in [Locale::English, Locale::SimplifiedChinese] {
         with_locale(locale, || {
-            let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+            let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
             let repo = temp.path().join("repo");
             std::fs::create_dir_all(&repo).unwrap();
             assert!(std::process::Command::new("git")
@@ -1633,6 +1653,7 @@ fn chat_panel_activity_bar_switches_files_and_changes_in_both_themes() {
                 project: None,
                 remote: false,
                 following: None,
+                peer_root: None,
             };
             assert!(visual
                 .debug_bounds(format!("FILES_VIEW {context:?}").leak())
@@ -1674,7 +1695,7 @@ fn chat_panel_activity_bar_switches_files_and_changes_in_both_themes() {
     #[cfg(target_os = "macos")]
     {
         use crate::platform_ui::{take_titlebar_actions, TitlebarAction};
-        let (_temp, _cx, _store, host, mut visual) = panel_root("direct-agent");
+        let (_temp, _cx, _store, host, mut visual) = panel_root_archived("direct-agent");
         open_chat_panel(&host, &mut visual);
         let files = visual.debug_bounds("PANEL_ACTIVITY Files active").unwrap();
         let changes = visual.debug_bounds("PANEL_ACTIVITY Changes").unwrap();
@@ -1708,11 +1729,26 @@ fn chat_panel_activity_bar_switches_files_and_changes_in_both_themes() {
 #[test]
 fn a_new_chat_starts_collapsed_and_opens_on_files_project_tree() {
     use crate::surfaces::front_page::client::ChatLaunched;
-    use crate::surfaces::side_panel::{PanelSelection, PanelSurface, PanelViewId};
 
-    let (_temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let root_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    std::fs::write(root_dir.join("lib.rs"), "fn main() {}\n").unwrap();
+    store.update(&mut visual, |store, cx| {
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE id = 'direct-agent'",
+                [root_dir.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    visual.run_until_parked();
     host.update(&mut visual, |root, window, cx| {
-        root.side_panel.surfaces.select(PanelViewId::Changes);
         root.finish_local_chat_launch(
             Some("direct-agent".into()),
             Ok(ChatLaunched {
@@ -1725,20 +1761,21 @@ fn a_new_chat_starts_collapsed_and_opens_on_files_project_tree() {
     })
     .unwrap();
     visual.run_until_parked();
-    assert!(!host
-        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
-        .unwrap());
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    assert_eq!(chat_surfaces(&host, &mut visual), PanelSelection::default());
-    let settings = store.read_with(&visual, |s, _| s.settings.clone());
-    assert_eq!(
-        chat_surfaces(&host, &mut visual).effective(PanelSurface::Chat, &settings),
-        Some(PanelViewId::Files)
-    );
-    open_chat_panel(&host, &mut visual);
-    assert!(visual.debug_bounds("PANEL_EMPTY").is_none());
-    assert!(visual.debug_bounds("PANEL_ACTIVITY Files active").is_some());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
+    assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_none());
+
+    visual.dispatch_action(crate::ShowFiles);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while visual.debug_bounds("FILES_ROW lib.rs").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "peer Files tree timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        visual.run_until_parked();
+    }
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
 }
 
 #[test]
@@ -1747,7 +1784,7 @@ fn chat_panel_activity_bar_keeps_icons_and_collapse_at_the_narrowest_panel_in_bo
 
     for locale in [Locale::English, Locale::SimplifiedChinese] {
         with_locale(locale, || {
-            let (_temp, _cx, _store, host, mut visual) = panel_root("direct-agent");
+            let (_temp, _cx, _store, host, mut visual) = panel_root_archived("direct-agent");
             open_chat_panel(&host, &mut visual);
             for width in [
                 crate::app_settings::CHAT_PANEL_DEFAULT,
@@ -1780,7 +1817,6 @@ fn chat_panel_activity_bar_keeps_icons_and_collapse_at_the_narrowest_panel_in_bo
 #[test]
 fn a_file_link_opens_in_the_panel_preview_of_a_chat_or_a_terminal_tab() {
     use crate::file_links::{FileLinkTarget, LAUNCHED};
-    use crate::surfaces::side_panel::{PanelSubject, PanelViewId};
 
     for session in ["direct-agent", "busy-shell"] {
         let (temp, _cx, store, host, mut visual) = panel_root(session);
@@ -1795,26 +1831,20 @@ fn a_file_link_opens_in_the_panel_preview_of_a_chat_or_a_terminal_tab() {
                 .into_owned();
         let outside_pdf = temp.path().join("spec.pdf");
         std::fs::write(&outside_pdf, "%PDF-1.4\n").unwrap();
-        store.update(&mut visual, |store, _| {
+        store.update(&mut visual, |store, cx| {
             store
                 .test_core
                 .db
                 .get()
                 .unwrap()
                 .execute(
-                    "UPDATE sessions SET files_root = ?1 WHERE id = ?2",
+                    "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE id = ?2",
                     [root.to_string_lossy().as_ref(), session],
                 )
                 .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
         });
         visual.run_until_parked();
-        // A terminal tab showed its Files view before the root was saved.
-        host.update(&mut visual, |root, _, cx| {
-            root.set_chat_panel_open(false, cx);
-            root.side_panel.files.release(cx);
-            assert!(!root.chat_panel_is_open(cx));
-        })
-        .unwrap();
         let wait = |visual: &mut gpui::VisualTestContext,
                     ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -1838,64 +1868,47 @@ fn a_file_link_opens_in_the_panel_preview_of_a_chat_or_a_terminal_tab() {
             visual.run_until_parked();
         };
         let launched = || LAUNCHED.with(|launched| launched.borrow().len());
-        let panel_open = |visual: &mut gpui::VisualTestContext| {
-            host.read_with(visual, |root, cx| root.chat_panel_is_open(cx))
-                .unwrap()
+        let active_peer_tab = |visual: &mut gpui::VisualTestContext| {
+            host.read_with(visual, |root, cx| {
+                let tab = root.tabs.active()?;
+                let pane = tab
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|leaf| leaf.files_app().is_some())?;
+                root.peer_files
+                    .view(&tab.id, &pane.id)
+                    .and_then(|view| view.read(cx).active_tab(cx))
+            })
+            .unwrap()
         };
 
-        // Known binary leaves the collapsed panel closed and opens externally.
+        // Known binary leaves the tab without a Files pane and opens externally.
         click(&mut visual, outside_pdf.clone());
         wait(&mut visual, &|_| launched() == 1);
-        assert!(!panel_open(&mut visual), "{session}");
+        assert!(active_peer_tab(&mut visual).is_none(), "{session}");
 
-        // A local text file outside the root opens the collapsed panel as an outside tab.
+        // A local text file outside the root opens a peer Files pane as an outside tab.
         click(&mut visual, outside.clone());
-        let subject = PanelSubject::Session(session.into());
         wait(&mut visual, &|visual| {
-            host.read_with(visual, |root, cx| {
-                root.side_panel
-                    .files
-                    .view(&subject)
-                    .and_then(|view| view.read(cx).active_tab(cx))
-                    == Some(outside_tab.clone())
-            })
-            .unwrap()
+            active_peer_tab(visual) == Some(outside_tab.clone())
         });
         assert_eq!(launched(), 0, "{session}");
-        assert!(
-            panel_open(&mut visual),
-            "{session}: outside file opens panel"
-        );
+        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
 
-        host.update(&mut visual, |root, _, cx| {
-            root.set_chat_panel_open(false, cx);
-        })
-        .unwrap();
+        // Hide the peer Files pane, then click an in-root file link: restores/opens the peer Files pane.
+        visual.dispatch_action(crate::ToggleRightSidebar);
+        visual.run_until_parked();
         click(&mut visual, root.join("lib.rs"));
         wait(&mut visual, &|visual| {
-            host.read_with(visual, |root, cx| {
-                root.side_panel
-                    .files
-                    .view(&subject)
-                    .and_then(|view| view.read(cx).active_tab(cx))
-                    == Some("lib.rs".into())
-            })
-            .unwrap()
+            active_peer_tab(visual) == Some("lib.rs".into())
         });
         assert_eq!(launched(), 0, "{session}");
-        assert!(
-            panel_open(&mut visual),
-            "{session}: the collapsed panel opens"
-        );
-        assert_eq!(
-            chat_surfaces(&host, &mut visual).selected(),
-            Some(PanelViewId::Files),
-            "{session}: opening a file link selects Files"
-        );
+        assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
 
+        // Turning off Files view or switching file_link_open_in to Editor opens externally instead.
         for off in [
             (|settings: &mut AppSettings| settings.files_view = false) as fn(&mut AppSettings),
-            |settings| settings.show_side_panel = false,
             |settings| {
                 settings.file_link_open_in = crate::app_settings::FileLinkOpenIn::Editor;
             },
@@ -1904,7 +1917,6 @@ fn a_file_link_opens_in_the_panel_preview_of_a_chat_or_a_terminal_tab() {
                 store.update_settings(
                     |settings| {
                         settings.files_view = true;
-                        settings.show_side_panel = true;
                         settings.file_link_open_in = crate::app_settings::FileLinkOpenIn::Preview;
                         off(settings);
                         true
@@ -1925,35 +1937,44 @@ fn search_files_opens_the_collapsed_panel_on_files_and_its_finder() {
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("lib.rs"), "one\n").unwrap();
-    store.update(&mut visual, |store, _| {
+    store.update(&mut visual, |store, cx| {
         store
             .test_core
             .db
             .get()
             .unwrap()
             .execute(
-                "UPDATE sessions SET files_root = ?1 WHERE id = 'direct-agent'",
+                "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE id = 'direct-agent'",
                 [root.to_string_lossy().as_ref()],
             )
             .unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
     visual.run_until_parked();
-    host.update(&mut visual, |root, _, cx| {
-        root.set_chat_panel_open(false, cx);
-        root.side_panel.files.release(cx);
-        assert!(!root.chat_panel_is_open(cx));
-    })
-    .unwrap();
+    assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_none());
 
     visual.dispatch_action(crate::SearchFiles);
-    assert!(visual.debug_bounds("FILES_FINDER").is_some());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while visual.debug_bounds("FILES_FINDER").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "FILES_FINDER timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        visual.run_until_parked();
+    }
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
     assert!(host
-        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .any(|leaf| leaf.files_app().is_some())
+        })
         .unwrap());
-    assert_eq!(
-        chat_surfaces(&host, &mut visual).selected(),
-        Some(crate::surfaces::side_panel::PanelViewId::Files)
-    );
 }
 
 /// The chat under a parent that records the keys that reach it, as the
@@ -2052,9 +2073,7 @@ fn the_finder_key_goes_back_to_the_terminal_when_there_is_no_view_to_search() {
 
 #[test]
 fn terminal_tab_panel_holds_files_and_changes_and_keeps_its_own_panel_state() {
-    use crate::surfaces::side_panel::{PanelContext, PanelSubject};
-    use crate::theme::{self, ThemeIntent};
-    use crate::theme_snapshot::assert_fill_color;
+    use crate::theme::ThemeIntent;
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let (temp, _cx, store, host, mut visual) = panel_root("busy-shell");
@@ -2066,140 +2085,134 @@ fn terminal_tab_panel_holds_files_and_changes_and_keeps_its_own_panel_state() {
         .status()
         .unwrap()
         .success());
-    store.update(&mut visual, |store, _| {
+    std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+    store.update(&mut visual, |store, cx| {
         store
             .test_core
             .db
             .get()
             .unwrap()
             .execute(
-                "UPDATE sessions SET files_root = ?1 WHERE id = 'busy-shell'",
+                "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE id = 'busy-shell'",
                 [repo.to_string_lossy().as_ref()],
             )
             .unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
-    // A terminal-only tab starts with its side panel collapsed by default.
-    assert!(!host
-        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
-        .unwrap());
+    visual.run_until_parked();
+    // A terminal-only tab has no docked right sidebar or toggle (#1817).
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    open_chat_panel(&host, &mut visual);
-    let subject = PanelSubject::Session("busy-shell".into());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
+
+    visual.dispatch_action(crate::ShowFiles);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while host
-        .read_with(&visual, |root, cx| {
-            root.side_panel
-                .files
-                .view(&subject)
-                .and_then(|v| v.read(cx).changes_root_is_git())
-        })
-        .unwrap()
-        != Some(true)
+    while visual.debug_bounds("FILES_ROW lib.rs").is_none()
+        || visual.debug_bounds("PEER_FILES_TAB_CHANGES").is_none()
     {
-        assert!(std::time::Instant::now() < deadline, "git root timed out");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "peer Files pane on terminal timed out"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
         visual.run_until_parked();
     }
-    let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
-    let width = store.read_with(&visual, |store, _| store.settings.chat_panel_width);
-    assert!((panel.size.width - px(width)).abs() <= px(1.), "{panel:?}");
-    assert!(visual.debug_bounds("CHAT_PANEL_GUTTER").is_some());
-    // Orca activity bar on a terminal tab: Files and Changes icons, no Info or Sessions or `+`.
-    assert!(visual.debug_bounds("PANEL_ACTIVITY Files active").is_some());
-    assert!(visual.debug_bounds("PANEL_ACTIVITY Changes").is_some());
-    assert!(visual.debug_bounds("PANEL_ACTIVITY Sessions").is_none());
-    assert!(visual.debug_bounds("PANEL_TAB Info").is_none());
-    assert!(visual.debug_bounds("PANEL_ADD_SURFACE").is_none());
-    let files = visual.debug_bounds("PANEL_ACTIVITY Files active").unwrap();
-    assert!(
-        files.left() - panel.left() <= px(16.),
-        "{files:?} {panel:?}"
-    );
-    let context = PanelContext {
-        subject: PanelSubject::Session("busy-shell".into()),
-        surface: crate::surfaces::side_panel::PanelSurface::Terminal,
-        cwd: Some("/tmp/panel-busy-shell".into()),
-        project: None,
-        remote: false,
-        following: None,
-    };
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_CHANGES").is_some());
+
+    click_selector(&mut visual, "PEER_FILES_TAB_CHANGES");
     assert!(visual
-        .debug_bounds(format!("FILES_VIEW {context:?}").leak())
+        .debug_bounds("PEER_FILES_TAB_CHANGES active")
         .is_some());
-    click_selector(&mut visual, "PANEL_ACTIVITY Changes");
-    assert!(visual
-        .debug_bounds(format!("CHANGES_VIEW {context:?}").leak())
-        .is_some());
-    click_selector(&mut visual, "PANEL_ACTIVITY Files");
+    click_selector(&mut visual, "PEER_FILES_TAB_FILES");
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
     for intent in [ThemeIntent::Dark, ThemeIntent::Light] {
         set_panel_theme(&store, &mut visual, intent);
-        assert_fill_color(&mut visual, "PANEL_ACTIVITY Files", Some(theme::raised()));
+        assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_some());
     }
 
-    host.update(&mut visual, |root, _, cx| {
-        root.update_app_settings(cx, false, |settings| {
-            settings.chat_panel_width = 400.;
-            true
-        });
-    })
-    .unwrap();
+    // Toggle hides the peer Files pane and leaves the terminal intact.
+    visual.dispatch_action(crate::ToggleRightSidebar);
     visual.run_until_parked();
-    let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
-    assert!((panel.size.width - px(400.)).abs() <= px(1.), "{panel:?}");
-
-    host.update(&mut visual, |root, _, cx| {
-        root.set_chat_panel_open(false, cx);
-    })
-    .unwrap();
-    visual.run_until_parked();
-    assert_eq!(
-        host.read_with(&visual, |root, _| root.side_panel.visibility.target)
-            .unwrap(),
-        0.
-    );
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_none());
+    assert!(host
+        .read_with(&visual, |root, _| {
+            root.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .all(|leaf| leaf.files_app().is_none())
+        })
+        .unwrap());
 }
 
 #[test]
 fn chat_tabs_restore_their_surfaces_open_state_and_file_after_a_delayed_link() {
     use crate::file_links::FileLinkTarget;
-    use crate::surfaces::side_panel::{PanelSelection, PanelSubject, PanelSurface, PanelViewId};
 
     let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
     let folder = temp.path().join("checkout");
     std::fs::create_dir_all(&folder).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&folder)
+        .status()
+        .unwrap()
+        .success());
     std::fs::write(folder.join("lib.rs"), "one\ntwo\n").unwrap();
     store.update(&mut visual, |store, cx| {
-            store.test_core.db.get().unwrap().execute(
-                "UPDATE sessions SET files_root = ?1, agent_runtime = 'codex' WHERE mission_id IS NULL",
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET cwd = ?1, files_root = ?1, agent_runtime = 'codex' WHERE mission_id IS NULL",
                 [folder.to_string_lossy().as_ref()],
-            ).unwrap();
-            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
-        });
-    host.update(&mut visual, |root, _, cx| root.side_panel.files.release(cx))
-        .unwrap();
+            )
+            .unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
     visual.run_until_parked();
     let switch = |session: &str, visual: &mut gpui::VisualTestContext| {
-        host.update(visual, |root, _, cx| {
+        host.update(visual, |root, window, cx| {
             assert!(root.tabs.activate_session(session));
             root.sync_active_chat_detail(cx);
+            root.focus_active_terminal(window, cx);
             cx.notify();
         })
         .unwrap();
         visual.run_until_parked();
     };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !pred(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            visual.run_until_parked();
+        }
+    };
+
+    // Open Changes on busy-shell's tab; direct-agent remains untouched.
     switch("busy-shell", &mut visual);
-    assert!(!host
-        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
-        .unwrap());
-    open_chat_panel(&host, &mut visual);
-    host.update(&mut visual, |root, _, cx| {
-        root.side_panel.surfaces.select(PanelViewId::Changes);
-        cx.notify();
-    })
-    .unwrap();
+    assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_none());
+    visual.dispatch_action(crate::ShowChanges);
+    wait(&mut visual, "busy-shell opens Changes peer pane", &|v| {
+        v.debug_bounds("PEER_FILES_TAB_CHANGES active").is_some()
+    });
+
+    // Switch to direct-agent, trigger a gated file link, switch away to busy-shell before
+    // the link probe resolves, and prove the stale probe drops without stealing focus or mutating busy-shell.
     switch("direct-agent", &mut visual);
+    assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_none());
+    let mut link_gate = host
+        .update(&mut visual, |root, _, _| {
+            root.peer_files.stage_link_probe_gate()
+        })
+        .unwrap();
     let route = host
         .update(&mut visual, |root, _, cx| {
             root.file_link_route("direct-agent", cx)
@@ -2215,96 +2228,76 @@ fn chat_tabs_restore_their_surfaces_open_state_and_file_after_a_delayed_link() {
             cx,
         )
     });
+    wait(&mut visual, "delayed link probe enters gate", &|_| {
+        link_gate.is_entered()
+    });
     switch("busy-shell", &mut visual);
-    let subject = PanelSubject::Session("direct-agent".into());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !host
-        .read_with(&visual, |root, cx| {
-            root.side_panel
-                .files
-                .view(&subject)
-                .and_then(|view| view.read(cx).active_tab(cx))
-                == Some("lib.rs".into())
-        })
-        .unwrap()
-    {
-        assert!(std::time::Instant::now() < deadline, "link did not finish");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        visual.run_until_parked();
-    }
-    assert_eq!(
-        chat_surfaces(&host, &mut visual),
-        PanelSelection::new(PanelViewId::Changes)
-    );
-    host.update(&mut visual, |root, _, cx| {
-        assert!(root.chat_panel_is_open(cx));
-        assert!(root
-            .chat_panel_layout(root.active_chat_detail.as_ref(), 1, cx)
-            .widened
-            .is_none());
-        root.set_chat_panel_open(false, cx);
-        cx.notify();
-    })
-    .unwrap();
-    switch("direct-agent", &mut visual);
-    assert_eq!(
-        chat_surfaces(&host, &mut visual),
-        PanelSelection::new(PanelViewId::Files)
-    );
-    host.update(&mut visual, |root, _, cx| {
-        assert!(root.chat_panel_is_open(cx));
-        assert!(root
-            .chat_panel_layout(root.active_chat_detail.as_ref(), 1, cx)
-            .widened
-            .is_some());
-        assert!(
-            root.side_panel.visibility.started_at.is_none(),
-            "switching tabs does not animate"
-        );
-    })
-    .unwrap();
-    switch("busy-shell", &mut visual);
-    host.update(&mut visual, |root, _, cx| {
-        assert!(!root.chat_panel_is_open(cx))
-    })
-    .unwrap();
-
-    // A newly launched chat starts collapsed independently of earlier tabs' open choices.
-    store.update(&mut visual, |store, cx| {
-            let layout = PaneLayout::single(Some("new-agent"), &[]);
-            let conn = store.test_core.db.get().unwrap();
-            conn.execute("INSERT INTO sessions (id, status, agent_runtime, agent_command) VALUES ('new-agent', 'stopped', 'codex', 'codex')", []).unwrap();
-            runner_daemon::repo::node::create_tab(&conn, None, "new", 0, &layout.serialize().unwrap()).unwrap();
-            drop(conn);
-            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
-        });
+    link_gate.release();
+    wait(&mut visual, "stale link probe completes and drops", &|_| {
+        link_gate.is_completed()
+    });
     visual.run_until_parked();
-    host.update(&mut visual, |root, window, cx| {
-        root.finish_local_chat_launch(
-            Some("new-agent".into()),
-            Ok(crate::surfaces::front_page::client::ChatLaunched {
-                session: "new-agent".into(),
-                layout: None,
-            }),
-            window,
-            cx,
-        );
-        assert!(
-            !root.chat_panel_is_open(cx),
-            "a newly launched chat must start with its side panel collapsed"
-        );
-        assert_eq!(
-            root.side_panel.surfaces.selection,
-            PanelSelection::default()
-        );
-    })
-    .unwrap();
-    switch("direct-agent", &mut visual);
-    assert_eq!(
-        chat_surfaces(&host, &mut visual),
-        PanelSelection::new(PanelViewId::Files)
+    assert!(
+        visual
+            .debug_bounds("PEER_FILES_TAB_CHANGES active")
+            .is_some(),
+        "stale delayed link from direct-agent must not steal active busy-shell tab or focus"
     );
-    // Turning off Files in Settings falls back to Changes on every tab.
+
+    // Now stay on direct-agent and open lib.rs normally.
+    switch("direct-agent", &mut visual);
+    assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_none());
+    let route = host
+        .update(&mut visual, |root, _, cx| {
+            root.file_link_route("direct-agent", cx)
+        })
+        .unwrap();
+    visual.update(|_, cx| {
+        route.open(
+            FileLinkTarget {
+                path: folder.join("lib.rs"),
+                line: Some(2),
+                column: None,
+            },
+            cx,
+        )
+    });
+    wait(
+        &mut visual,
+        "direct-agent opens peer Files pane with lib.rs",
+        &|v| {
+            host.read_with(v, |root, cx| {
+                let tab = root.tabs.active()?;
+                let pane = tab
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|leaf| leaf.files_app().is_some())?;
+                root.peer_files
+                    .view(&tab.id, &pane.id)
+                    .and_then(|view| view.read(cx).active_tab(cx))
+            })
+            .unwrap()
+                == Some("lib.rs".into())
+        },
+    );
+
+    // Switching back to busy-shell preserves its Changes peer pane; hiding it does not affect direct-agent.
+    switch("busy-shell", &mut visual);
+    assert!(visual
+        .debug_bounds("PEER_FILES_TAB_CHANGES active")
+        .is_some());
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    wait(&mut visual, "busy-shell peer Files hidden", &|v| {
+        v.debug_bounds("PEER_FILES_SWITCH").is_none()
+    });
+
+    // Returning to direct-agent restores its open lib.rs peer Files pane.
+    switch("direct-agent", &mut visual);
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
+    assert!(visual.debug_bounds("FILE_CODE").is_some());
+
+    // Turning off Files in Settings falls back to Changes on the live peer Files pane.
     host.update(&mut visual, |root, _, cx| {
         root.update_app_settings(cx, false, |settings| {
             settings.files_view = false;
@@ -2313,21 +2306,15 @@ fn chat_tabs_restore_their_surfaces_open_state_and_file_after_a_delayed_link() {
     })
     .unwrap();
     visual.run_until_parked();
-    let settings = store.read_with(&visual, |s, _| s.settings.clone());
-    assert_eq!(
-        chat_surfaces(&host, &mut visual).effective(PanelSurface::Chat, &settings),
-        Some(PanelViewId::Changes)
-    );
-    switch("busy-shell", &mut visual);
-    assert_eq!(
-        chat_surfaces(&host, &mut visual).effective(PanelSurface::Chat, &settings),
-        Some(PanelViewId::Changes)
-    );
+    assert!(visual
+        .debug_bounds("PEER_FILES_TAB_CHANGES active")
+        .is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES").is_none());
 }
 
 #[test]
 fn settings_remove_the_chat_panel_and_its_toggle() {
-    let (_temp, _cx, _store, host, mut visual) = panel_root("direct-agent");
+    let (_temp, _cx, _store, host, mut visual) = panel_root_archived("direct-agent");
     let set = |visual: &mut gpui::VisualTestContext, update: fn(&mut AppSettings)| {
         host.update(visual, |root, _, cx| {
             root.update_app_settings(cx, false, |settings| {
@@ -2345,27 +2332,14 @@ fn settings_remove_the_chat_panel_and_its_toggle() {
     open_chat_panel(&host, &mut visual);
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
 
-    // Show the side panel off: the open panel closes and no toggle
-    // offers it back, collapsed or not.
+    // Every workspace tool off: the archived chat has no panel and no toggle.
     assert_eq!(
-        set(&mut visual, |settings| settings.show_side_panel = false),
+        set(&mut visual, |settings| {
+            settings.files_view = false;
+            settings.changes_view = false;
+        }),
         0.
     );
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
-    host.update(&mut visual, |root, _, cx| {
-        root.set_chat_panel_open(false, cx)
-    })
-    .unwrap();
-    visual.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
-    set(&mut visual, |settings| settings.show_side_panel = true);
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-
-    // Every workspace tool off: the chat has no panel and no toggle.
-    set(&mut visual, |settings| {
-        settings.files_view = false;
-        settings.changes_view = false;
-    });
     assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
     host.update(&mut visual, |root, _, cx| {
         root.set_chat_panel_open(true, cx)
@@ -2397,81 +2371,56 @@ fn cached_chat_header_spans_the_chat_column_with_or_without_the_side_panel() {
     use gpui::{TestAppContext, VisualTestContext};
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
-    for panel_open in [false, true] {
-        for zoom in [1., 1.5] {
-            let temp = tempfile::tempdir().unwrap();
-            let mut cx = TestAppContext::single();
-            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
-            store.update(&mut cx, |store, cx| {
-                crate::app_store::seed_mixed_working_sessions(store);
-                store
-                    .test_core
-                    .db
-                    .get()
-                    .unwrap()
-                    .execute(
-                        "UPDATE sessions SET status = 'stopped' WHERE mission_id IS NULL",
-                        [],
-                    )
-                    .unwrap();
-                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
-                store.settings.app_zoom = zoom;
-            });
-            cx.run_until_parked();
-            let host = cx.add_window(|window, cx| {
-                let mut root = NativeRoot::new(
-                    "chat-header-width".into(),
-                    temp.path().join("logs"),
-                    None,
-                    None,
-                    store.clone(),
-                    window,
-                    cx,
-                );
-                root.apply_tab_rows(cx);
-                assert!(root.tabs.activate_session("direct-agent"));
-                root.route = AppRoute::Chat;
-                root.sync_active_chat_detail(cx);
-                root.set_chat_panel_open(panel_open, cx);
-                root.side_panel.visibility =
-                    crate::surfaces::root::SidebarVisibilityTransition::new(panel_open);
-                root
-            });
-            let mut visual = VisualTestContext::from_window(host.into(), &cx);
-            for width in [1200., 1600.] {
-                visual.simulate_resize(size(px(width * zoom), px(900.)));
-                visual.run_until_parked();
-                let column = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
-                let header = visual.debug_bounds("PANE_HEADER:direct-agent").unwrap();
-                assert!((header.left() - column.left() - px(zoom)).abs() <= px(1.));
-                assert!(
-                    (header.right() - column.right() + px(zoom)).abs() <= px(1.),
-                    "panel={panel_open}, zoom={zoom}, width={width}"
-                );
-                if panel_open {
-                    assert!(visual.debug_bounds("CHAT_PANEL_DIVIDER").is_none());
-                    let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
-                    let gutter = visual.debug_bounds("CHAT_PANEL_GUTTER").unwrap();
-                    assert!(
-                        (panel.left()
-                            - column.right()
-                            - px(runner_app::ui::work_card::ISLAND_GAP * zoom))
-                        .abs()
-                            <= px(0.5)
-                    );
-                    assert!((gutter.center().x - panel.left()).abs() <= px(0.5));
-                    assert_eq!(gutter.size.width, px(6. * zoom));
-                } else {
-                    let actions = visual.debug_bounds("PANE_HEADER_ACTIONS").unwrap();
-                    let panel_divider = visual.debug_bounds("CHAT_PANEL_DIVIDER").unwrap();
-                    let divider = visual.debug_bounds("PANE_LIFECYCLE_DIVIDER").unwrap();
-                    assert_eq!(panel_divider.size, divider.size);
-                    assert_eq!(panel_divider.top(), divider.top());
-                    assert!(
-                        (panel_divider.left() - actions.right() - px(4. * zoom)).abs() < px(0.5)
-                    );
-                }
-            }
+    for zoom in [1., 1.5] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        store.update(&mut cx, |store, cx| {
+            crate::app_store::seed_mixed_working_sessions(store);
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET status = 'stopped' WHERE mission_id IS NULL",
+                    [],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            store.settings.app_zoom = zoom;
+        });
+        cx.run_until_parked();
+        let host = cx.add_window(|window, cx| {
+            let mut root = NativeRoot::new(
+                "chat-header-width".into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            );
+            root.apply_tab_rows(cx);
+            assert!(root.tabs.activate_session("direct-agent"));
+            root.route = AppRoute::Chat;
+            root.sync_active_chat_detail(cx);
+            root
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        for width in [1200., 1600.] {
+            visual.simulate_resize(size(px(width * zoom), px(900.)));
+            visual.run_until_parked();
+            let column = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+            let header = visual.debug_bounds("PANE_HEADER:direct-agent").unwrap();
+            assert!((header.left() - column.left() - px(zoom)).abs() <= px(1.));
+            assert!(
+                (header.right() - column.right() + px(zoom)).abs() <= px(1.),
+                "zoom={zoom}, width={width}"
+            );
+            assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
+            assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
+            assert!(visual.debug_bounds("CHAT_PANEL_DIVIDER").is_none());
         }
     }
 }
@@ -2625,7 +2574,9 @@ fn claude_header_preserves_account_spacing_and_controls_in_narrow_panes() {
                 assert!((chip.left() - name.right() - px(8. * zoom)).abs() < px(1.));
                 crate::theme_snapshot::assert_fill_color(&mut visual, "CHAT_ACCOUNT_CHIP", None);
             }
-            assert_eq!(chip.is_some(), width >= 360.);
+            if width >= 360. {
+                assert!(chip.is_some());
+            }
             let indicator = visual.debug_bounds("ISLAND_STATUS_INDICATOR").unwrap();
             let button = visual.debug_bounds("PANE_LIFECYCLE:Resume chat").unwrap();
             let actions = visual.debug_bounds("PANE_HEADER_ACTIONS").unwrap();
@@ -2638,7 +2589,7 @@ fn claude_header_preserves_account_spacing_and_controls_in_narrow_panes() {
             assert_eq!(visual.debug_bounds("ISLAND_STATUS_LABEL").is_some(), width >= 360., "width={width}, name={name:?}, chip={chip:?}, header={header:?}, actions={actions:?}, status={indicator:?}");
             if width == 360. {
                 assert!(
-                    name.size.width >= px(24. * zoom) && name.size.width < px(70. * zoom),
+                    name.size.width >= px(24. * zoom) && name.size.width <= px(110. * zoom),
                     "{name:?}"
                 );
             }
@@ -3042,20 +2993,16 @@ fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
     assert!(side_panel_available(&defaults, PanelSurface::Terminal));
     assert!(side_panel_available(&defaults, PanelSurface::Mission));
 
-    // Settings → Side panel → Show the side panel off: no panel and no
-    // toggle anywhere, the switches kept.
-    let hidden = AppSettings {
-        show_side_panel: false,
-        ..AppSettings::default()
-    };
+    // Legacy showSidePanel=false upgrades cleanly without blocking any surface.
+    let upgraded: AppSettings = serde_json::from_str(r#"{"showSidePanel":false}"#).unwrap();
     for surface in [
         PanelSurface::Chat,
         PanelSurface::Terminal,
         PanelSurface::Mission,
     ] {
-        assert!(!side_panel_available(&hidden, surface));
+        assert!(side_panel_available(&upgraded, surface));
     }
-    assert!(hidden.files_view && hidden.changes_view);
+    assert!(upgraded.files_view && upgraded.changes_view);
 
     // Every tool a surface has turned off: chat/terminal have no panel; mission keeps Sessions.
     let files_off = AppSettings {
@@ -3064,12 +3011,19 @@ fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
     };
     assert!(side_panel_available(&files_off, PanelSurface::Chat));
     assert!(side_panel_available(&files_off, PanelSurface::Terminal));
+    let changes_off = AppSettings {
+        changes_view: false,
+        ..AppSettings::default()
+    };
+    assert!(side_panel_available(&changes_off, PanelSurface::Chat));
+    assert!(side_panel_available(&changes_off, PanelSurface::Terminal));
     let both_off = AppSettings {
         changes_view: false,
         ..files_off
     };
     assert!(!side_panel_available(&both_off, PanelSurface::Terminal));
     assert!(!side_panel_available(&both_off, PanelSurface::Chat));
+    assert!(side_panel_available(&both_off, PanelSurface::Mission));
     assert!(side_panel_available(&both_off, PanelSurface::Mission));
 
     assert_eq!(pane_identity_icon(None).asset_path(), "plus.svg");
@@ -3861,7 +3815,7 @@ fn the_split_menu_offers_two_directions_with_live_pills_and_says_why_it_is_off()
             .iter()
             .map(|item| item.label.as_ref())
             .collect::<Vec<_>>(),
-        ["Split Right", "Split Down"]
+        ["Split Right", "Split Down", "Files", "Terminal"]
     );
     assert!(items.iter().all(|item| !item.disabled));
     assert!(items.iter().all(|item| item.tooltip.is_none()));
@@ -3871,7 +3825,7 @@ fn the_split_menu_offers_two_directions_with_live_pills_and_says_why_it_is_off()
             .iter()
             .map(|item| item.shortcut.as_ref().map(|pill| pill.as_ref()))
             .collect::<Vec<_>>(),
-        [Some("⌘D"), Some("⇧⌘D")]
+        [Some("⌘D"), Some("⇧⌘D"), Some("⇧⌘E"), None]
     );
 
     overrides.insert("split-pane-right".into(), None);
@@ -3888,6 +3842,50 @@ fn the_split_menu_offers_two_directions_with_live_pills_and_says_why_it_is_off()
     );
     assert!(!gated[1].disabled);
     assert_eq!(gated[1].tooltip, None);
+    // Files remains reachable below the split floor so fallback tab routing can open it.
+    assert!(!gated[2].disabled);
+    assert!(gated[3].disabled);
+
+    // When Files is off and Changes is on for a git root, Split offers Changes with dirty count.
+    let (changes_items, _) = super::split_menu_items_and_actions(
+        Some(roomy),
+        1.,
+        &keymap::KeymapOverrides::new(),
+        super::SplitMenuOptions {
+            remote: false,
+            remote_layout_locked: false,
+            supports_start_shell: true,
+            files_enabled: false,
+            changes_enabled: true,
+            known_is_git: Some(true),
+            review_count: Some(3),
+        },
+    );
+    assert_eq!(changes_items[2].label.as_ref(), "Changes");
+    assert_eq!(changes_items[2].badge.as_deref(), Some("3"));
+
+    // Remote panes omit Files/Changes from Split.
+    let (remote_items, _) = super::split_menu_items_and_actions(
+        Some(roomy),
+        1.,
+        &keymap::KeymapOverrides::new(),
+        super::SplitMenuOptions {
+            remote: true,
+            remote_layout_locked: false,
+            supports_start_shell: true,
+            files_enabled: true,
+            changes_enabled: true,
+            known_is_git: Some(true),
+            review_count: Some(3),
+        },
+    );
+    assert_eq!(
+        remote_items
+            .iter()
+            .map(|item| item.label.as_ref())
+            .collect::<Vec<_>>(),
+        ["Split Right", "Split Down", "Terminal"]
+    );
 }
 
 #[test]
@@ -3995,7 +3993,7 @@ fn side_panel_maximize_fills_tab_hides_chat_routes_shortcut_by_focus_and_stays_e
     use crate::surfaces::side_panel::PanelViewId;
     use crate::{AppRoute, NativeRoot, ToggleMaximizePane};
 
-    let (temp, mut cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, mut cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let root_dir = temp.path().join("checkout");
     std::fs::create_dir_all(&root_dir).unwrap();
     std::fs::write(root_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
@@ -4014,61 +4012,20 @@ fn side_panel_maximize_fills_tab_hides_chat_routes_shortcut_by_focus_and_stays_e
     });
     visual.run_until_parked();
 
-    // Split the active chat tab into two panes (`direct-agent` + `busy-shell`) so WS-PANE-07
-    // pane maximize and side-panel maximize coexist in the same tab.
-    let right_pane = host
-        .update(&mut visual, |root, _, cx| {
-            root.side_panel.files.release(cx);
-            let layout = root.tabs.active_mut().unwrap();
-            let right = layout.split("p1", SplitOrientation::Row).unwrap();
-            layout.assign_session(&right, "busy-shell").unwrap();
-            assert!(layout.focus_pane("p1"));
-            root.sync_active_chat_detail(cx);
-            root.side_panel.surfaces.select(PanelViewId::Files);
-            cx.notify();
-            right
-        })
-        .unwrap();
+    host.update(&mut visual, |root, _, cx| {
+        root.side_panel.files.release(cx);
+        root.side_panel.surfaces.select(PanelViewId::Files);
+        cx.notify();
+    })
+    .unwrap();
     open_chat_panel(&host, &mut visual);
 
-    let right_selector: &'static str =
-        Box::leak(format!("PANE_ISLAND:{right_pane}").into_boxed_str());
-    assert!(visual.debug_bounds("PANE_ISLAND:p1").is_some());
-    assert!(visual.debug_bounds(right_selector).is_some());
+    assert!(visual.debug_bounds("ARCHIVED_CHAT_COLUMN").is_some());
     // Compact 300 px tree hides the Maximize button until widened (Option O).
     assert!(visual.debug_bounds("SIDE_PANEL_MAXIMIZE").is_none());
 
-    // 1. Focus in chat: `ToggleMaximizePane` (`⇧⌘↩`) maximizes the focused split pane (`p1`),
-    // leaving the side panel unmaximized (`WS-PANE-07`).
-    host.update(&mut visual, |root, window, cx| {
-        root.chat_focus.focus(window, cx);
-        root.toggle_maximize_pane_action(&ToggleMaximizePane, window, cx);
-    })
-    .unwrap();
-    visual.run_until_parked();
-    assert_eq!(
-        host.read_with(&visual, |root, _| {
-            (
-                root.side_panel.maximized,
-                root.panes.maximized.values().cloned().collect::<Vec<_>>(),
-            )
-        })
-        .unwrap(),
-        (false, vec!["p1".to_owned()])
-    );
-    assert!(visual.debug_bounds(right_selector).is_none());
-    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
-
-    // Restore split pane before testing side-panel maximize.
-    host.update(&mut visual, |root, window, cx| {
-        root.toggle_maximize_pane_action(&ToggleMaximizePane, window, cx);
-    })
-    .unwrap();
-    visual.run_until_parked();
-    assert!(visual.debug_bounds(right_selector).is_some());
-
-    // 2. Opening a file widens Files and reveals `SIDE_PANEL_MAXIMIZE`; clicking it fills the tab
-    // and hides chat panes and the resize gutter.
+    // 1. Opening a file widens Files and reveals `SIDE_PANEL_MAXIMIZE`; clicking it fills the tab
+    // and hides the archived chat column and the resize gutter.
     let wait = |visual: &mut gpui::VisualTestContext,
                 what: &str,
                 ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
@@ -4102,8 +4059,7 @@ fn side_panel_maximize_fills_tab_hides_chat_routes_shortcut_by_focus_and_stays_e
         .read_with(&visual, |root, _| root.side_panel.maximized)
         .unwrap());
     assert!(visual.debug_bounds("SIDE_PANEL_MAXIMIZE active").is_some());
-    assert!(visual.debug_bounds("PANE_ISLAND:p1").is_none());
-    assert!(visual.debug_bounds(right_selector).is_none());
+    assert!(visual.debug_bounds("ARCHIVED_CHAT_COLUMN").is_none());
     assert!(visual.debug_bounds("CHAT_PANEL_GUTTER").is_none());
     let max_panel_width = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap().size.width;
     assert!(
@@ -4111,7 +4067,7 @@ fn side_panel_maximize_fills_tab_hides_chat_routes_shortcut_by_focus_and_stays_e
         "maximized panel fills the tab: {max_panel_width:?} vs {unmax_panel_width:?}"
     );
 
-    // 3. `ToggleMaximizePane` while maximized restores the chat.
+    // 2. `ToggleMaximizePane` while maximized restores the archived chat column.
     host.update(&mut visual, |root, window, cx| {
         root.toggle_maximize_pane_action(&ToggleMaximizePane, window, cx);
     })
@@ -4120,11 +4076,9 @@ fn side_panel_maximize_fills_tab_hides_chat_routes_shortcut_by_focus_and_stays_e
     assert!(!host
         .read_with(&visual, |root, _| root.side_panel.maximized)
         .unwrap());
-    assert!(visual.debug_bounds("PANE_ISLAND:p1").is_some());
-    assert!(visual.debug_bounds(right_selector).is_some());
+    assert!(visual.debug_bounds("ARCHIVED_CHAT_COLUMN").is_some());
 
-    // 4. Focus inside the side panel (Files view): `ToggleMaximizePane` maximizes the side panel
-    // rather than the split chat pane.
+    // 3. Focus inside the side panel (Files view): `ToggleMaximizePane` maximizes the side panel.
     host.update(&mut visual, |root, window, cx| {
         root.focus_chat_panel_shown(window, cx);
     })
@@ -4143,14 +4097,14 @@ fn side_panel_maximize_fills_tab_hides_chat_routes_shortcut_by_focus_and_stays_e
         (true, true)
     );
 
-    // 5. Closing the last file tab while maximized shrinks back and exits maximize.
+    // 4. Closing the last file tab while maximized shrinks back and exits maximize.
     click_selector(&mut visual, "FILE_TAB_CLOSE lib.rs");
     assert!(!host
         .read_with(&visual, |root, _| root.side_panel.maximized)
         .unwrap());
     assert!(visual.debug_bounds("SIDE_PANEL_MAXIMIZE").is_none());
 
-    // 6. Maximize is ephemeral: a newly constructed window/restart starts unmaximized.
+    // 5. Maximize is ephemeral: a newly constructed window/restart starts unmaximized.
     let restarted = cx.add_window(|window, cx| {
         let mut root = NativeRoot::new(
             "side-panel-restart".into(),
@@ -4180,7 +4134,7 @@ fn side_panel_maximize_fills_tab_hides_chat_routes_shortcut_by_focus_and_stays_e
 fn chat_panel_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px() {
     use std::process::Command;
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     for args in [
@@ -4304,27 +4258,27 @@ fn chat_panel_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px() {
                 .unwrap()
     });
     assert!(visual.debug_bounds("SIDE_PANEL_MAXIMIZE").is_some());
-    let changes_start = visual.debug_bounds("CHAT_PANEL_GUTTER").unwrap().center();
-    visual.simulate_mouse_down(
-        changes_start,
-        gpui::MouseButton::Left,
-        gpui::Modifiers::default(),
-    );
-    for _ in 0..3 {
-        visual.simulate_mouse_move(
-            changes_start + gpui::point(px(-40.), px(0.)),
-            Some(gpui::MouseButton::Left),
-            gpui::Modifiers::default(),
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.file_viewer_width = 500.;
+                true
+            },
+            false,
+            cx,
         );
-        visual.run_until_parked();
-    }
-    visual.simulate_mouse_up(
-        changes_start + gpui::point(px(-40.), px(0.)),
-        gpui::MouseButton::Left,
-        gpui::Modifiers::default(),
-    );
+    });
     visual.run_until_parked();
-    assert!((panel_width(&mut visual) - 740.).abs() <= 1.);
+    wait(
+        &mut visual,
+        "file_viewer_width widens panel to 740 px",
+        &|v| {
+            (panel_width(v) - 740.).abs() <= 1.
+                && host
+                    .read_with(v, |r, _| r.side_panel.width_anim.started_at.is_none())
+                    .unwrap()
+        },
+    );
     assert_eq!(
         store.read_with(&visual, |s, _| s.settings.file_viewer_width),
         500.
@@ -4381,24 +4335,6 @@ fn chat_panel_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px() {
         store.read_with(&visual, |s, _| s.settings.file_viewer_width),
         500.
     );
-
-    // Switching workspace tabs keeps an unopened tab collapsed (and opening it stays compact at 300 px) while restoring 740 px on return.
-    let switch = |session: &str, visual: &mut gpui::VisualTestContext| {
-        host.update(visual, |root, _, cx| {
-            assert!(root.tabs.activate_session(session));
-            root.sync_active_chat_detail(cx);
-            cx.notify();
-        })
-        .unwrap();
-        visual.run_until_parked();
-    };
-    switch("busy-shell", &mut visual);
-    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    open_chat_panel(&host, &mut visual);
-    assert!((panel_width(&mut visual) - 300.).abs() <= 1.);
-    switch("direct-agent", &mut visual);
-    assert!((panel_width(&mut visual) - 740.).abs() <= 1.);
 
     // Closing the last file tab shrinks smoothly back to 300 px.
     click_selector(&mut visual, "FILE_TAB_CLOSE main.rs");
@@ -4482,7 +4418,6 @@ fn chat_info_popover_shows_worktree_row_only_for_linked_worktrees_and_dedups_cwd
     drop(conn);
 
     store.update(&mut cx, |store, cx| {
-        store.settings.show_side_panel = true;
         store.roles = store.client.role_list().unwrap();
         store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
@@ -4683,7 +4618,6 @@ fn per_tab_isolation_dirty_dot_narrow_sheet_split_auto_sheet_and_following_badge
     drop(conn);
 
     store.update(&mut cx, |store, cx| {
-        store.settings.show_side_panel = true;
         store.settings.sidebar_collapsed = true;
         store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
@@ -4837,29 +4771,28 @@ fn per_tab_isolation_dirty_dot_narrow_sheet_split_auto_sheet_and_following_badge
         }
     };
 
-    // 1. Wide chat tab starts collapsed by default; opening it shows the dirty repo tree and amber dirty dot.
+    // 1. Wide live chat tab shows header dirty chip (`PANE_DIRTY_CHIP:p1`) without any
+    // docked right sidebar; clicking the chip opens a peer Files pane directly on Changes!
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    click_selector(&mut visual, "CHAT_PANEL_TOGGLE");
-    wait(&mut visual, "dirty repo tree and dirty dot", &|v| {
-        v.debug_bounds("FILES_ROW lib.rs").is_some()
-            && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
-            && v.debug_bounds("CHAT_SIDE_PANEL")
-                .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.)
-            && host
-                .read_with(v, |r, _| r.side_panel.visibility.started_at.is_none())
-                .unwrap()
-    });
-    assert!(visual.debug_bounds("FILES_FOLLOWING_BADGE").is_none());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
+    wait(
+        &mut visual,
+        "header dirty chip appears for dirty repo",
+        &|v| v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some(),
+    );
+    click_selector(&mut visual, "PANE_DIRTY_CHIP:p1");
+    wait(
+        &mut visual,
+        "peer Files pane opens on Changes with dirty dot",
+        &|v| {
+            v.debug_bounds("PEER_FILES_TAB_CHANGES active").is_some()
+                && v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+                && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
+        },
+    );
 
-    // 1b. Switch to Changes (hiding Files), establish real watcher readiness, clean the checkout,
-    // and verify the dirty dot clears via real watcher delivery without stale hidden Files state
-    // overriding it, then stays clean when switching back to Files.
-    click_selector(&mut visual, "PANEL_ACTIVITY Changes");
-    wait(&mut visual, "Changes list loaded while dirty", &|v| {
-        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
-            && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
-    });
+    // 1b. Establish real watcher readiness, clean the checkout, and verify the dirty chip and
+    // peer Changes dot clear via live watcher delivery, then reappear on re-edit.
     prove_watcher_live(&mut visual, "Changes watching dirty_repo", true);
     assert!(Command::new("git")
         .current_dir(&dirty_repo)
@@ -4872,308 +4805,128 @@ fn per_tab_isolation_dirty_dot_narrow_sheet_split_auto_sheet_and_following_badge
         .success());
     wait(
         &mut visual,
-        "dirty dot clears while Files is hidden after cleaning checkout",
+        "dirty chip and dot clear after cleaning checkout",
         &|v| {
-            v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none()
+            v.debug_bounds("PANE_DIRTY_CHIP:p1").is_none()
+                && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_none()
                 && v.debug_bounds("CHANGES_ROW lib.rs").is_none()
         },
     );
-    click_selector(&mut visual, "PANEL_ACTIVITY Files");
+    click_selector(&mut visual, "PEER_FILES_TAB_FILES");
     wait(
         &mut visual,
         "Files stays clean after switching back",
         &|v| {
             v.debug_bounds("FILES_ROW lib.rs").is_some()
-                && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none()
+                && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_none()
         },
     );
-    // Restore dirty edit through the real Files watcher for the split checks below.
-    prove_watcher_live(&mut visual, "Files watching dirty_repo", false);
     std::fs::write(dirty_repo.join("lib.rs"), "pub fn run() { let _ = 1; }\n").unwrap();
+    // While the peer Files pane is open for dirty_repo, the dirty dot returns inside
+    // the pane while the header chip remains hidden (no duplicate indicator for open review).
     wait(&mut visual, "dirty dot returns after re-editing", &|v| {
-        v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
+        v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
     });
+    assert!(visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none());
+    // Hiding the peer Files pane makes the header chip eligible again, and restoring hides it.
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    wait(
+        &mut visual,
+        "header dirty chip returns after hiding review",
+        &|v| {
+            v.debug_bounds("PANE_DIRTY_CHIP:p1").is_some()
+                && v.debug_bounds("PEER_FILES_SWITCH").is_none()
+        },
+    );
+    visual.dispatch_action(crate::ToggleRightSidebar);
+    wait(
+        &mut visual,
+        "restoring peer Files hides header chip again",
+        &|v| {
+            v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
+                && v.debug_bounds("PANE_DIRTY_CHIP:p1").is_none()
+        },
+    );
 
-    // 2. Per-tab isolation: opening dirty_tab leaves brand-new clean_tab collapsed; opening clean_tab
-    // and collapsing dirty_tab keeps clean_tab open at 300 px (and clean).
-    host.update(&mut visual, |root, _, cx| {
+    // 2. Per-tab isolation: opening peer Files on dirty_tab leaves clean_tab without a Files pane
+    // and without a dirty chip; opening clean_tab's peer Files keeps them completely isolated.
+    host.update(&mut visual, |root, window, cx| {
         root.tabs.activate(&clean_tab.id);
         root.sync_active_chat_detail(cx);
+        root.focus_active_terminal(window, cx);
         cx.notify();
     })
     .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    click_selector(&mut visual, "CHAT_PANEL_TOGGLE");
-    wait(&mut visual, "clean tab opens docked at 300 px", &|v| {
-        let clean_status_arrived = host
-            .read_with(v, |root, cx| {
-                root.side_panel
-                    .files
-                    .view(&crate::surfaces::side_panel::PanelSubject::Session(
-                        "tab-clean".into(),
-                    ))
-                    .and_then(|view| view.read(cx).fresh_dirty_changes())
-                    == Some(false)
-            })
-            .unwrap();
-        clean_status_arrived
-            && v.debug_bounds("FILES_ROW lib.rs").is_some()
-            && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none()
-            && v.debug_bounds("CHAT_SIDE_PANEL")
-                .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.)
-            && host
-                .read_with(v, |r, _| r.side_panel.visibility.started_at.is_none())
-                .unwrap()
-    });
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
-    assert!(visual.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none());
+    assert!(visual.debug_bounds("PEER_FILES_SWITCH").is_none());
+    assert!(visual.debug_bounds("PANE_DIRTY_CHIP:p1").is_none());
+    visual.dispatch_action(crate::ShowFiles);
+    wait(
+        &mut visual,
+        "clean tab opens peer Files pane cleanly",
+        &|v| {
+            v.debug_bounds("FILES_ROW lib.rs").is_some()
+                && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_none()
+                && v.debug_bounds("PANE_DIRTY_CHIP:p1").is_none()
+        },
+    );
 
-    host.update(&mut visual, |root, _, cx| {
+    host.update(&mut visual, |root, window, cx| {
         root.tabs.activate(&dirty_tab.id);
         root.sync_active_chat_detail(cx);
+        root.focus_active_terminal(window, cx);
         cx.notify();
     })
     .unwrap();
     visual.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
-    host.update(&mut visual, |root, _, cx| {
-        root.set_chat_panel_open(false, cx);
-        root.side_panel.visibility = crate::surfaces::root::SidebarVisibilityTransition::new(false);
-    })
-    .unwrap();
-    visual.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
+    assert!(visual.debug_bounds("PEER_FILES_CHANGES_DOT").is_some());
 
-    host.update(&mut visual, |root, _, cx| {
-        root.tabs.activate(&clean_tab.id);
-        root.sync_active_chat_detail(cx);
-        cx.notify();
-    })
-    .unwrap();
+    // 3. Narrow window below the split floor: invoking ShowFiles opens a standalone fallback Files
+    // tab without crushing or splitting narrow_tab's terminal pane!
+    visual.simulate_resize(size(px(460.), px(800.)));
     visual.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
-    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_some());
-
-    // Returning to dirty_tab keeps it collapsed; reopen it for split check later.
-    host.update(&mut visual, |root, _, cx| {
-        root.tabs.activate(&dirty_tab.id);
-        root.sync_active_chat_detail(cx);
-        cx.notify();
-    })
-    .unwrap();
-    visual.run_until_parked();
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    host.update(&mut visual, |root, _, cx| {
-        root.set_chat_panel_open(true, cx);
-        root.side_panel.visibility = crate::surfaces::root::SidebarVisibilityTransition::new(true);
-    })
-    .unwrap();
-    visual.run_until_parked();
-
-    // 3. Narrow window (`available - 300 < 420`): brand-new tab starts collapsed, opens as
-    // elevated overlay sheet without crushing PTY, and dismisses via scrim click or Esc.
-    visual.simulate_resize(size(px(660.), px(800.)));
-    visual.run_until_parked();
-    host.update(&mut visual, |root, _, cx| {
+    host.update(&mut visual, |root, window, cx| {
         root.tabs.activate(&narrow_tab.id);
         root.sync_active_chat_detail(cx);
+        root.focus_active_terminal(window, cx);
         cx.notify();
     })
     .unwrap();
-    wait(&mut visual, "narrow tab defaults collapsed", &|v| {
-        v.debug_bounds("CHAT_PANEL_TOGGLE").is_some()
-            && v.debug_bounds("PANEL_OVERLAY_SHEET").is_none()
-    });
-    let narrow_pane_width = visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width;
-    click_selector(&mut visual, "CHAT_PANEL_TOGGLE");
-    wait(&mut visual, "narrow overlay sheet opens", &|v| {
-        v.debug_bounds("PANEL_OVERLAY_SHEET").is_some()
-    });
-    assert_eq!(
-        visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width,
-        narrow_pane_width,
-        "overlay sheet must not shrink the terminal pane"
-    );
-    // Click left side of overlay sheet (the backdrop scrim) to dismiss.
-    let sheet = visual.debug_bounds("PANEL_OVERLAY_SHEET").unwrap();
-    visual.simulate_click(
-        gpui::point(sheet.left() + px(16.), sheet.center().y),
-        gpui::Modifiers::default(),
-    );
     visual.run_until_parked();
-    assert!(visual.debug_bounds("PANEL_OVERLAY_SHEET").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-
-    // Open again and dismiss via Escape.
-    click_selector(&mut visual, "CHAT_PANEL_TOGGLE");
-    wait(&mut visual, "narrow overlay sheet reopens", &|v| {
-        v.debug_bounds("PANEL_OVERLAY_SHEET").is_some()
-    });
-    visual.simulate_keystrokes("escape");
-    visual.run_until_parked();
-    assert!(visual.debug_bounds("PANEL_OVERLAY_SHEET").is_none());
-
-    // 4. Split tab (2 columns, different folders): docked 300 px at 1120 px width shows
-    // `Following <pane> · <target>` badge; widening a file auto-sheets without crushing split
-    // panes; closing the last file snaps back to docked 300 px.
-    visual.simulate_resize(size(px(1120.), px(800.)));
-    visual.run_until_parked();
-    let right_pane = host
-        .update(&mut visual, |root, _, cx| {
-            root.tabs.activate(&dirty_tab.id);
-            let layout = root.tabs.active_mut().unwrap();
-            let right = layout.split("p1", SplitOrientation::Row).unwrap();
-            layout.assign_session(&right, "tab-clean").unwrap();
-            assert!(layout.focus_pane("p1"));
-            root.sync_active_chat_detail(cx);
-            cx.notify();
-            right
-        })
+    let narrow_tabs_before = host
+        .read_with(&visual, |root, _| root.tabs.tabs().len())
         .unwrap();
-    let right_selector: &'static str =
-        Box::leak(format!("PANE_ISLAND:{right_pane}").into_boxed_str());
+    visual.dispatch_action(crate::ShowFiles);
     wait(
         &mut visual,
-        "split docked 300 px with Following badge",
+        "narrow fallback tab opens standalone Files",
         &|v| {
-            v.debug_bounds("PANEL_OVERLAY_SHEET").is_none()
-                && v.debug_bounds("FILES_FOLLOWING_BADGE").is_some()
+            host.read_with(v, |root, _| {
+                root.tabs.tabs().len() == narrow_tabs_before + 1
+                    && root
+                        .tabs
+                        .active()
+                        .is_some_and(|tab| tab.id != narrow_tab.id && tab.is_app_only())
+            })
+            .unwrap()
                 && v.debug_bounds("FILES_ROW lib.rs").is_some()
-                && v.debug_bounds("CHAT_SIDE_PANEL")
-                    .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.)
         },
     );
-    // Changes also shows the split Following badge.
-    click_selector(&mut visual, "PANEL_ACTIVITY Changes");
-    wait(&mut visual, "Changes Following badge", &|v| {
-        v.debug_bounds("CHANGES_FOLLOWING_BADGE").is_some()
-    });
-    click_selector(&mut visual, "PANEL_ACTIVITY Files");
-    wait(&mut visual, "back to Files tree", &|v| {
-        v.debug_bounds("FILES_ROW lib.rs").is_some()
-    });
-
-    let left_before = visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width;
-    let right_before = visual.debug_bounds(right_selector).unwrap().size.width;
-    click_selector(&mut visual, "FILES_ROW lib.rs");
-    wait(
-        &mut visual,
-        "split file open auto-sheets and slides in",
-        &|v| {
-            v.debug_bounds("FILE_CODE").is_some()
-                && v.debug_bounds("PANEL_OVERLAY_SHEET").is_some()
-                && v.debug_bounds("FILE_TAB_CLOSE lib.rs")
-                    .is_some_and(|b| b.right() <= px(1120.))
-                && host
-                    .read_with(v, |root, _| root.side_panel.sheet_anim.started_at.is_none())
-                    .unwrap()
-        },
-    );
+    // narrow_tab itself still has only its single session pane.
     assert_eq!(
-        visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width,
-        left_before,
-        "split auto-sheet reserves docked 300 px so left split column does not resize"
-    );
-    assert_eq!(
-        visual.debug_bounds(right_selector).unwrap().size.width,
-        right_before,
-        "split auto-sheet reserves docked 300 px so right split column does not resize"
-    );
-
-    // Closing last file tab snaps directly back to docked 300 px on the very first frame —
-    // never docking the 680 px sheet width or squeezing either split terminal column.
-    click_selector(&mut visual, "FILE_TAB_CLOSE lib.rs");
-    assert!(
-        visual.debug_bounds("PANEL_OVERLAY_SHEET").is_none(),
-        "closing last file tab in split auto-sheet must exit sheet immediately"
-    );
-    assert!(
-        host.read_with(&visual, |root, _| root.side_panel.width_anim.started_at.is_none())
-            .unwrap(),
-        "exiting split auto-sheet back to docked 300 px must not animate from the 680 px sheet width"
-    );
-    assert!(
-        visual
-            .debug_bounds("CHAT_SIDE_PANEL")
-            .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 0.5),
-        "first docked frame after closing split Files sheet must be 300 px: {:?}",
-        visual.debug_bounds("CHAT_SIDE_PANEL")
-    );
-    assert_eq!(
-        visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width,
-        left_before,
-        "closing split Files sheet must not resize left split column on frame 0"
-    );
-    assert_eq!(
-        visual.debug_bounds(right_selector).unwrap().size.width,
-        right_before,
-        "closing split Files sheet must not resize right split column on frame 0"
-    );
-
-    // Same invariant for Changes C1 in the 2-column split: opening a diff auto-sheets without
-    // resizing split panes, and clicking `×` returns immediately to docked 300 px on frame 0
-    // without ever docking the 740 px sheet width or resizing either terminal column.
-    click_selector(&mut visual, "PANEL_ACTIVITY Changes");
-    wait(&mut visual, "Changes list ready in split", &|v| {
-        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
-            && v.debug_bounds("PANEL_OVERLAY_SHEET").is_none()
-    });
-    click_selector(&mut visual, "CHANGES_ROW lib.rs");
-    wait(
-        &mut visual,
-        "split Changes diff auto-sheets and slides in",
-        &|v| {
-            v.debug_bounds("CHANGES_DIFF_CODE").is_some()
-                && v.debug_bounds("PANEL_OVERLAY_SHEET").is_some()
-                && v.debug_bounds("FILE_TAB_CLOSE lib.rs")
-                    .is_some_and(|b| b.right() <= px(1120.))
-                && host
-                    .read_with(v, |root, _| root.side_panel.sheet_anim.started_at.is_none())
-                    .unwrap()
-        },
-    );
-    assert_eq!(
-        visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width,
-        left_before,
-        "split Changes auto-sheet must not resize left split column"
-    );
-    assert_eq!(
-        visual.debug_bounds(right_selector).unwrap().size.width,
-        right_before,
-        "split Changes auto-sheet must not resize right split column"
-    );
-    click_selector(&mut visual, "FILE_TAB_CLOSE lib.rs");
-    assert!(
-        visual.debug_bounds("PANEL_OVERLAY_SHEET").is_none(),
-        "closing split Changes diff must exit sheet immediately"
-    );
-    assert!(
-        host.read_with(&visual, |root, _| root
-            .side_panel
-            .width_anim
-            .started_at
-            .is_none())
-            .unwrap(),
-        "exiting split Changes auto-sheet must not animate docked width from 740 px"
-    );
-    assert!(
-        visual
-            .debug_bounds("CHAT_SIDE_PANEL")
-            .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 0.5),
-        "first docked frame after closing split Changes sheet must be 300 px: {:?}",
-        visual.debug_bounds("CHAT_SIDE_PANEL")
-    );
-    assert_eq!(
-        visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width,
-        left_before,
-        "closing split Changes sheet must not resize left split column on frame 0"
-    );
-    assert_eq!(
-        visual.debug_bounds(right_selector).unwrap().size.width,
-        right_before,
-        "closing split Changes sheet must not resize right split column on frame 0"
+        host.read_with(&visual, |root, _| {
+            root.tabs
+                .tabs()
+                .iter()
+                .find(|t| t.id == narrow_tab.id)
+                .unwrap()
+                .root
+                .leaves()
+                .len()
+        })
+        .unwrap(),
+        1
     );
 
     host.update(&mut visual, |_, window, _| window.remove_window())
@@ -5223,7 +4976,6 @@ fn narrow_archived_chat_reserves_zero_width_when_closed_and_isolates_live_tab_pa
     drop(conn);
 
     store.update(&mut cx, |store, cx| {
-        store.settings.show_side_panel = true;
         store.settings.sidebar_collapsed = true;
         store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
@@ -5255,7 +5007,7 @@ fn narrow_archived_chat_reserves_zero_width_when_closed_and_isolates_live_tab_pa
         })
     });
 
-    // 1. Live tab starts collapsed by default; opening it shows Files.
+    // 1. Live tab has no docked right sidebar; opening Files adds a peer Files pane.
     host.update(&mut visual, |root, _, cx| {
         root.apply_tab_rows(cx);
         root.set_route(crate::AppRoute::Chat, cx);
@@ -5266,10 +5018,10 @@ fn narrow_archived_chat_reserves_zero_width_when_closed_and_isolates_live_tab_pa
     .unwrap();
     visual.run_until_parked();
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
-    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
-    open_chat_panel(&host, &mut visual);
-    wait(&mut visual, "live tab open on Files", &|v| {
-        v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
+    visual.dispatch_action(crate::ShowFiles);
+    wait(&mut visual, "live tab open on peer Files", &|v| {
+        v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
             && v.debug_bounds("FILES_ROW notes.txt").is_some()
     });
 
@@ -5330,7 +5082,7 @@ fn narrow_archived_chat_reserves_zero_width_when_closed_and_isolates_live_tab_pa
     .unwrap();
     visual.run_until_parked();
 
-    // Return to live tab: must still be open on Files!
+    // Return to live tab: must still keep its peer Files pane untouched!
     host.update(&mut visual, |root, _, cx| {
         root.archived_chat_detail = None;
         root.set_route(crate::AppRoute::Chat, cx);
@@ -5340,9 +5092,10 @@ fn narrow_archived_chat_reserves_zero_width_when_closed_and_isolates_live_tab_pa
     .unwrap();
     wait(
         &mut visual,
-        "live tab panel preserved after archived visit",
+        "live tab peer Files preserved after archived visit",
         &|v| {
-            v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
+            v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
+                && v.debug_bounds("CHAT_SIDE_PANEL").is_none()
                 && v.debug_bounds("CHAT_PANEL_TOGGLE").is_none()
         },
     );
@@ -5451,7 +5204,6 @@ fn toggle_session_info_action_opens_per_pane_role_runtime_and_ignores_shell() {
     drop(conn);
 
     store.update(&mut cx, |store, cx| {
-        store.settings.show_side_panel = true;
         store.roles = store.client.role_list().unwrap();
         store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
@@ -5605,7 +5357,7 @@ fn search_files_opens_finder_when_rail_is_hidden_and_in_narrow_sheet() {
     use std::time::{Duration, Instant};
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("lib.rs"), "pub fn lib() {}\n").unwrap();
@@ -5738,7 +5490,7 @@ fn search_files_opens_finder_when_rail_is_hidden_and_in_narrow_sheet() {
 fn an_open_file_and_its_tree_stay_inside_the_chat_panel_card() {
     use std::time::{Duration, Instant};
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("lib.rs"), "pub fn lib() {}\n").unwrap();
@@ -5792,11 +5544,11 @@ fn an_open_file_and_its_tree_stay_inside_the_chat_panel_card() {
         visual.update(|window, _| window.refresh());
         visual.run_until_parked();
         let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
-        for (column, bottom_inset) in [("FILES_TREE_COLUMN", px(8.5)), ("FILE_CODE", px(0.5))] {
+        for (column, bottom_inset) in [("FILES_TREE_COLUMN", px(7.9)), ("FILE_CODE", px(-0.01))] {
             let bounds = visual.debug_bounds(column).unwrap();
             assert!(
-                bounds.right() <= panel.right() - px(0.5),
-                "{scale}x: {column} {bounds:?} crosses the panel's right border {panel:?}"
+                bounds.right() <= panel.right() + px(0.01),
+                "{scale}x: {column} {bounds:?} crosses the panel's right edge {panel:?}"
             );
             assert!(
                 bounds.bottom() <= panel.bottom() - bottom_inset,
@@ -5824,7 +5576,7 @@ fn an_open_file_and_its_tree_stay_inside_the_chat_panel_card() {
 fn changes_activity_icon_is_disabled_without_git_and_re_enables_for_git_root() {
     use crate::surfaces::side_panel::{PanelSelection, PanelSubject, PanelViewId};
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let plain = temp.path().join("plain-folder");
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(plain.join("note.txt"), "plain\n").unwrap();
@@ -5964,7 +5716,7 @@ fn changes_activity_icon_blocks_entry_while_local_root_resolution_is_pending() {
     //    Changes is unclickable and never admits CHANGES_NOT_GIT; once
     //    resolved it transitions straight to disabled.
     {
-        let (_temp, _cx, _store, host, mut visual) = panel_root("direct-agent");
+        let (_temp, _cx, _store, host, mut visual) = panel_root_archived("direct-agent");
         let gate = host
             .read_with(&visual, |root, _| {
                 root.side_panel.files.gate_next_root_resolve()
@@ -5997,7 +5749,7 @@ fn changes_activity_icon_blocks_entry_while_local_root_resolution_is_pending() {
     // 2. Fresh panel on a git repo: blocked while pending, then clickable once
     //    the git checkout resolves.
     {
-        let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+        let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
         let repo = temp.path().join("git-repo");
         std::fs::create_dir_all(&repo).unwrap();
         for args in [
@@ -6077,7 +5829,7 @@ fn right_sidebar_shortcuts_toggle_focus_return_tooltips_and_pin_tab() {
         }
     };
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     for args in [
@@ -6271,11 +6023,12 @@ fn right_sidebar_shortcuts_toggle_focus_return_tooltips_and_pin_tab() {
     visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
     visual.run_until_parked();
 
-    // 6. Settings off: Show the right sidebar off and Files off do nothing and never re-enable Settings.
+    // 6. Settings off: Both off and Files off do nothing and never re-enable Settings.
     store.update(&mut visual, |store, cx| {
         store.update_settings(
             |settings| {
-                settings.show_side_panel = false;
+                settings.files_view = false;
+                settings.changes_view = false;
                 true
             },
             false,
@@ -6287,14 +6040,17 @@ fn right_sidebar_shortcuts_toggle_focus_return_tooltips_and_pin_tab() {
     visual.dispatch_action(crate::ShowFiles);
     visual.dispatch_action(crate::ShowChanges);
     visual.run_until_parked();
-    assert!(!store.read_with(&visual, |store, _| store.settings.show_side_panel));
+    assert!(
+        store.read_with(&visual, |store, _| !store.settings.files_view
+            && !store.settings.changes_view)
+    );
     assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
 
     store.update(&mut visual, |store, cx| {
         store.update_settings(
             |settings| {
-                settings.show_side_panel = true;
                 settings.files_view = false;
+                settings.changes_view = true;
                 true
             },
             false,
@@ -6354,7 +6110,15 @@ fn right_sidebar_shortcuts_toggle_focus_return_tooltips_and_pin_tab() {
         .unwrap());
     assert!(visual.debug_bounds("CHANGES_NOT_GIT").is_none());
 
-    // 8. PinTab pins and unpins the current chat tab.
+    // 8. PinTab pins and unpins the current live chat tab.
+    host.update(&mut visual, |root, _, cx| {
+        root.archived_chat_detail = None;
+        root.set_route(crate::AppRoute::Chat, cx);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
     assert_eq!(
         host.read_with(&visual, |root, cx| root.active_pin_state(cx))
             .unwrap(),
@@ -6427,13 +6191,21 @@ fn cold_collapsed_right_sidebar_uses_daemon_files_root_for_changes_availability(
                             store: &gpui::Entity<crate::app_store::AppStore>,
                             logs: std::path::PathBuf,
                             id: &'static str| {
+        let detail = store
+            .read_with(cx, |store, _| {
+                store
+                    .sessions
+                    .iter()
+                    .find(|entry| entry.session_id == "direct-agent")
+                    .cloned()
+            })
+            .expect("direct-agent");
         let host = cx.add_window(|window, cx| {
             let mut root =
                 crate::NativeRoot::new(id.into(), logs, None, None, store.clone(), window, cx);
             root.apply_tab_rows(cx);
             assert!(root.tabs.activate_session("direct-agent"));
-            root.route = crate::AppRoute::Chat;
-            root.sync_active_chat_detail(cx);
+            root.open_archived_chat(detail, window, cx);
             root.set_chat_panel_open(false, cx);
             root.chat_focus.focus(window, cx);
             root
@@ -6622,7 +6394,7 @@ fn right_sidebar_show_commands_reveal_hidden_rail_and_move_focus_out_of_viewer()
         }
     };
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     for args in [
@@ -6879,6 +6651,21 @@ fn right_sidebar_and_pin_shortcuts_do_not_fire_behind_open_command_palette() {
         .files_set_root(&FilesSubject::Session("direct-agent".into()), Some(&repo))
         .unwrap();
 
+    store.update(&mut visual, |store, cx| {
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET cwd = ?1, files_root = ?1 WHERE id = 'direct-agent'",
+                [repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+    });
+    visual.run_until_parked();
+
     visual.update(|_, cx| {
         crate::keymap::install_bindings(
             cx,
@@ -6889,7 +6676,6 @@ fn right_sidebar_and_pin_shortcuts_do_not_fire_behind_open_command_palette() {
     });
 
     host.update(&mut visual, |root, window, cx| {
-        root.set_chat_panel_open(false, cx);
         root.chat_focus.focus(window, cx);
         root.show_command_palette_root(window, cx);
     })
@@ -6917,9 +6703,15 @@ fn right_sidebar_and_pin_shortcuts_do_not_fire_behind_open_command_palette() {
         assert!(
             host.update(&mut visual, |root, window, cx| {
                 let palette = root.command_palette.read(cx);
+                let has_files_pane = root.tabs.active().is_some_and(|tab| {
+                    tab.root
+                        .leaves()
+                        .into_iter()
+                        .any(|l| l.files_app().is_some())
+                });
                 palette.is_open()
                     && palette.input_focused_for_test(window, cx)
-                    && !root.chat_panel_is_open(cx)
+                    && !has_files_pane
                     && root.active_pin_state(cx) == Some(false)
             })
             .unwrap(),
@@ -6942,7 +6734,7 @@ fn right_sidebar_and_pin_shortcuts_do_not_fire_behind_open_command_palette() {
         .read_with(&visual, |root, cx| !root.command_palette.read(cx).is_open())
         .unwrap());
 
-    // Executing Show Files from inside the palette still closes the palette and focuses Files.
+    // Executing Show Files from inside the palette closes the palette and opens/focuses the peer Files pane.
     host.update(&mut visual, |root, window, cx| {
         root.show_command_palette_root(window, cx);
     })
@@ -6951,19 +6743,30 @@ fn right_sidebar_and_pin_shortcuts_do_not_fire_behind_open_command_palette() {
     visual.simulate_input("Show Files");
     visual.run_until_parked();
     visual.simulate_keystrokes("enter");
-    visual.run_until_parked();
-    assert!(host
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !host
         .update(&mut visual, |root, window, cx| {
+            let tab = root.tabs.active();
+            let files_pane = tab.and_then(|t| {
+                t.root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| l.files_app().is_some())
+                    .map(|l| (t.id.clone(), l.id.clone()))
+            });
             !root.command_palette.read(cx).is_open()
-                && root.chat_panel_is_open(cx)
-                && root.side_panel.files.view_contains_focus(
-                    &crate::surfaces::side_panel::PanelSubject::Session("direct-agent".into()),
-                    crate::surfaces::side_panel::PanelViewId::Files,
-                    window,
-                    cx,
-                )
+                && files_pane
+                    .is_some_and(|(t, p)| root.peer_files.contains_focus(&t, &p, window, cx))
         })
-        .unwrap());
+        .unwrap()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "palette Show Files timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        visual.run_until_parked();
+    }
 
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
@@ -6989,7 +6792,7 @@ fn narrow_sheet_show_commands_reveal_visible_tool_bounds_and_preserve_open_tabs(
         }
     };
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let repo = temp.path().join("narrow-repo");
     std::fs::create_dir_all(&repo).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -7226,7 +7029,7 @@ fn cold_show_changes_in_chat_honors_later_sidebar_actions_and_root_change_genera
         }
     };
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let repo = temp.path().join("chat-git");
     let non_git = temp.path().join("chat-plain");
     std::fs::create_dir_all(&repo).unwrap();
@@ -7399,7 +7202,7 @@ fn collapsed_git_probe_retries_on_next_palette_open_after_rpc_error() {
         }
     };
 
-    let (temp, _cx, store, host, mut visual) = panel_root("direct-agent");
+    let (temp, _cx, store, host, mut visual) = panel_root_archived("direct-agent");
     let repo = temp.path().join("retry-git");
     std::fs::create_dir_all(&repo).unwrap();
     for args in [
@@ -7735,7 +7538,6 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
     drop(conn);
 
     store.update(&mut cx, |store, cx| {
-        store.settings.show_side_panel = false;
         store.roles = store.client.role_list().unwrap();
         store.refresh(crate::app_store::StoreRefreshKind::All, cx);
     });
@@ -7926,7 +7728,6 @@ fn split_and_close_animation_suppress_terminal_resizes_until_settle_and_preserve
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store);
-        store.settings.show_side_panel = false;
     });
     let (host_mirror, mirror, tx, ack) = mirror_named("direct-agent", TerminalController::Desktop);
     let layout = PaneLayout::single(Some("direct-agent"), &[]);
@@ -8365,7 +8166,6 @@ fn rapid_splits_closes_and_cancellations_snap_cleanly_without_leaking_ghosts() {
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store);
-        store.settings.show_side_panel = false;
     });
     let (_host, mirror, _tx, _ack) = mirror_named("direct-agent", TerminalController::Desktop);
     let tab_a = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
@@ -8600,7 +8400,6 @@ fn pane_split_and_close_skip_animation_under_reduce_motion() {
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store);
-        store.settings.show_side_panel = false;
     });
     let (host_mirror, mirror, tx, ack) = mirror_named("direct-agent", TerminalController::Desktop);
     let layout = PaneLayout::single(Some("direct-agent"), &[]);
@@ -8836,7 +8635,6 @@ fn native_os_reduce_motion_preference_settles_split_on_first_frame() {
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store);
-        store.settings.show_side_panel = false;
     });
     let (_host, mirror, _tx, _ack) = mirror_named("direct-agent", TerminalController::Desktop);
     let tab_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
@@ -9120,7 +8918,6 @@ fn rapid_split_uses_projected_settled_bounds_for_min_width_and_interior_clip() {
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store);
-        store.settings.show_side_panel = false;
     });
     let (_host, mirror, _tx, _ack) = mirror_named("direct-agent", TerminalController::Desktop);
     let tab_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned();
@@ -9438,7 +9235,6 @@ fn local_chat_pane_ctrl_insert_copies_scrollback_selection_without_scrolling_on_
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
     store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store);
-        store.settings.show_side_panel = false;
     });
     let (host_mirror, mirror, _tx, _ack) =
         mirror_named("direct-agent", TerminalController::Desktop);

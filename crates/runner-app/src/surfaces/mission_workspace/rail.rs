@@ -82,9 +82,6 @@ impl MissionWorkspace {
         let Some(mission) = self.mission_view() else {
             return Default::default();
         };
-        if !settings.show_side_panel {
-            return Default::default();
-        }
         let context = self.rail_context(mission);
         let toggle = crate::surfaces::panes::side_panel_available(settings, PanelSurface::Mission);
         let show_files = settings.files_view;
@@ -93,6 +90,7 @@ impl MissionWorkspace {
         let search_files = !self.presentation.is_remote() && settings.files_view;
         side_panel::RightSidebarAvailability {
             toggle,
+            toggle_is_files_pane: false,
             show_files,
             show_changes,
             show_sessions: true,
@@ -237,9 +235,6 @@ impl MissionWorkspace {
         let Some(mission) = self.mission_view() else {
             return;
         };
-        if !settings.show_side_panel {
-            return;
-        }
         let context = self.rail_context(mission);
         match view {
             PanelViewId::Files => {
@@ -289,6 +284,7 @@ impl MissionWorkspace {
             PanelSubject::Mission(id) => {
                 runner_core::protocol::files::FilesSubject::Mission(id.clone())
             }
+            PanelSubject::PeerPane { .. } => return,
         };
         let work = cx.background_spawn(async move {
             let outcome = client
@@ -339,7 +335,7 @@ impl MissionWorkspace {
                         return None;
                     }
                     let settings = this.settings(cx);
-                    if !settings.show_side_panel || !settings.changes_view {
+                    if !settings.changes_view {
                         return None;
                     }
                     let current = this
@@ -418,10 +414,7 @@ impl MissionWorkspace {
     }
 
     pub(crate) fn rail_effectively_maximized(&self, cx: &App) -> bool {
-        !self.presentation.is_remote()
-            && self.settings(cx).show_side_panel
-            && self.rail_is_open(cx)
-            && self.rail_maximized
+        !self.presentation.is_remote() && self.rail_is_open(cx) && self.rail_maximized
     }
 
     pub(crate) fn set_rail_maximized(
@@ -430,9 +423,7 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let allowed = !self.presentation.is_remote()
-            && self.settings(cx).show_side_panel
-            && self.rail_is_open(cx);
+        let allowed = !self.presentation.is_remote() && self.rail_is_open(cx);
         let next = maximized && allowed;
         if self.rail_maximized == next {
             return;
@@ -503,6 +494,7 @@ impl MissionWorkspace {
             project: mission.project_id,
             remote: self.presentation.is_remote(),
             following: None,
+            peer_root: None,
         }
     }
 
@@ -560,18 +552,18 @@ impl MissionWorkspace {
     /// synchronously without creating a view or fetching its root.
     fn existing_link_files_view(&self, cx: &App) -> Option<Entity<FilesView>> {
         let settings = self.settings(cx);
-        if !settings.show_side_panel || !settings.files_view || self.presentation.is_remote() {
+        if !settings.files_view || self.presentation.is_remote() {
             return None;
         }
         let mission = self.mission_view()?;
         self.rail_files.view(&PanelSubject::Mission(mission.id))
     }
 
-    /// The rail's Files view while its preview can take a link: the panel
-    /// and Files on, and the mission local.
+    /// The rail's Files view while its preview can take a link: Files on and
+    /// the mission local.
     fn link_files_view(&mut self, cx: &mut Context<Self>) -> Option<Entity<FilesView>> {
         let settings = self.settings(cx);
-        if !settings.show_side_panel || !settings.files_view || self.presentation.is_remote() {
+        if !settings.files_view || self.presentation.is_remote() {
             return None;
         }
         let context = self.rail_context(self.mission_view()?);
@@ -624,7 +616,7 @@ impl MissionWorkspace {
         };
         if !show_rail {
             self.rail_files.hide(cx);
-            if self.settings(cx).show_side_panel && self.settings(cx).changes_view {
+            if self.settings(cx).changes_view {
                 if let Some(mission) = self.mission_view() {
                     let context = self.rail_context(mission);
                     self.rail_files

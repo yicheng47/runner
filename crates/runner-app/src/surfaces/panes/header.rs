@@ -1,6 +1,5 @@
 use super::*;
 use crate::file_links::FileLinkRoute;
-use crate::surfaces::files::FilesView;
 use crate::surfaces::side_panel::PanelViewId;
 
 pub(super) fn action_divider() -> Div {
@@ -146,6 +145,7 @@ impl NativeRoot {
                     cwd: None,
                     project: None,
                     remote: true,
+                    peer_root: None,
                 })
         } else {
             let detail = if self.showing_archived_chat() {
@@ -162,9 +162,6 @@ impl NativeRoot {
         cx: &App,
     ) -> side_panel::RightSidebarAvailability {
         let settings = self.settings(cx);
-        if !settings.show_side_panel {
-            return Default::default();
-        }
         let surface = if self.showing_archived_chat() {
             PanelSurface::Chat
         } else {
@@ -177,12 +174,11 @@ impl NativeRoot {
             && context
                 .as_ref()
                 .is_some_and(|ctx| self.side_panel.files.changes_available_for(ctx, cx));
-        let search_files = self.remote_client.is_local()
-            && !self.showing_archived_chat()
-            && settings.files_view
-            && self.active_focused_session_id().is_some();
+        let search_files =
+            self.remote_client.is_local() && settings.files_view && context.is_some();
         side_panel::RightSidebarAvailability {
             toggle,
+            toggle_is_files_pane: false,
             show_files,
             show_changes,
             show_sessions: false,
@@ -285,9 +281,6 @@ impl NativeRoot {
         self.sync_chat_panel(cx);
         self.side_panel.cancel_pending_show_changes();
         let settings = self.settings(cx);
-        if !settings.show_side_panel {
-            return;
-        }
         let Some(context) = self.active_chat_panel_context(cx) else {
             return;
         };
@@ -340,6 +333,7 @@ impl NativeRoot {
             side_panel::PanelSubject::Mission(id) => {
                 runner_core::protocol::files::FilesSubject::Mission(id.clone())
             }
+            side_panel::PanelSubject::PeerPane { .. } => return,
         };
         let work = cx.background_spawn(async move {
             let outcome = client
@@ -393,7 +387,7 @@ impl NativeRoot {
                     return;
                 }
                 let settings = this.settings(cx);
-                if !settings.show_side_panel || !settings.changes_view {
+                if !settings.changes_view {
                     return;
                 }
                 if this.active_chat_panel_context(cx).as_ref() != Some(&context) {
@@ -454,20 +448,14 @@ impl NativeRoot {
     }
 
     pub(crate) fn chat_panel_effectively_maximized(&self, cx: &App) -> bool {
-        if !self.side_panel.maximized
+        if self.route != AppRoute::ArchivedChat
+            || !self.side_panel.maximized
             || !self.remote_client.is_local()
             || !self.chat_panel_is_open(cx)
         {
             return false;
         }
-        let surface = if self.route == AppRoute::ArchivedChat {
-            PanelSurface::Chat
-        } else if !start_surface_visible(self.tabs.active()) && self.front_page_is_chat() {
-            side_panel_surface(self.active_tab_is_terminal(cx))
-        } else {
-            return false;
-        };
-        side_panel_available(self.settings(cx), surface)
+        side_panel_available(self.settings(cx), PanelSurface::Chat)
     }
 
     pub(crate) fn set_chat_panel_maximized(
@@ -506,68 +494,12 @@ impl NativeRoot {
         self.set_chat_panel_maximized(next, window, cx);
     }
 
-    pub(crate) fn active_chat_panel_surface(&self, cx: &App) -> (PanelSurface, bool) {
-        let terminal = self.active_tab_is_terminal(cx);
-        let surface = side_panel_surface(terminal);
-        let settings = self.settings(cx);
-        let available = side_panel_available(settings, surface);
-        (surface, available)
-    }
-
     fn active_chat_panel_selection(&self) -> side_panel::PanelSelection {
         if self.remote_client.is_active() {
             self.remote_client.chat_panel_selection()
         } else {
             self.side_panel.surfaces.selection
         }
-    }
-
-    pub(super) fn render_island_panel_toggle(
-        &self,
-        layout: &PaneLayout,
-        pane_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if start_surface_visible(Some(layout))
-            || self.chat_panel_is_open(cx)
-            || !self.active_chat_panel_surface(cx).1
-            || self
-                .panes
-                .maximized_leaf(layout)
-                .unwrap_or_else(|| top_right_pane(&layout.root))
-                .id
-                != pane_id
-        {
-            return None;
-        }
-        let root = cx.entity();
-        Some(
-            div()
-                .when(cfg!(test), |toggle| {
-                    toggle.debug_selector(|| "CHAT_PANEL_TOGGLE".into())
-                })
-                .flex_none()
-                .flex()
-                .items_center()
-                .child(action_divider().debug_selector(|| "CHAT_PANEL_DIVIDER".into()))
-                .child(
-                    IconButton::new("open-chat-panel", "panel-right-hidden.svg")
-                        .size(IconButtonSize::Sm)
-                        .tooltip(crate::i18n::text("ui.open_side_panel"))
-                        .tooltip_shortcut(crate::keymap::shortcut_hint(
-                            "toggle-right-sidebar",
-                            &self.settings(cx).keymap_overrides,
-                        ))
-                        .on_press(move |window, cx| {
-                            root.update(cx, |this, cx| {
-                                this.set_chat_panel_open(true, cx);
-                                this.focus_chat_panel_shown(window, cx);
-                                cx.notify();
-                            })
-                        }),
-                )
-                .into_any_element(),
-        )
     }
 
     pub(super) fn claude_account_details(
@@ -742,34 +674,29 @@ impl NativeRoot {
             project: detail.project_id.clone(),
             remote: !self.remote_client.is_local(),
             following: self.split_following_badge(&detail.session_id, cx),
+            peer_root: None,
         }
     }
 
     /// Where a ⌘-clicked file link in the terminal of `session`'s pane
-    /// opens: the panel's preview, beside the chat the panel follows once
-    /// that pane has focus, as the click gives it.
+    /// opens: on live local chat/terminal tabs, probes before opening the peer
+    /// Files pane (#1817).
     pub(crate) fn file_link_route(&self, session: &str, cx: &Context<Self>) -> FileLinkRoute {
-        let tab = self
-            .tabs
-            .tabs()
-            .iter()
-            .find(|tab| tab.contains_session(session))
-            .map(|tab| tab.id.clone());
-        let existing_session = session.to_owned();
+        let extra_session = session.to_owned();
+        let open_session = session.to_owned();
         let state_session = session.to_owned();
-        let session = session.to_owned();
-        FileLinkRoute::new(
+        FileLinkRoute::peer_pane(
             cx.weak_entity(),
-            move |this: &mut Self, cx| this.link_files_view(&session, cx),
-            move |this: &Self, cx| this.existing_link_files_view(&existing_session, cx),
-            move |this, cx| {
-                if let Some(tab) = tab.as_deref() {
-                    this.show_link_preview_in_tab(tab, cx);
-                }
+            move |this: &Self, cx| this.existing_peer_link_root(&extra_session, cx),
+            move |this: &mut Self, target, cx| {
+                this.open_peer_file_link(open_session.clone(), target, cx);
+            },
+            move |this: &mut Self, path, since, redraw, cx| {
+                this.peer_link_decision(path, since, redraw, cx)
             },
             move |this: &Self, cx| crate::file_links::FileLinkRouteState {
                 local: this.remote_client.is_local(),
-                panel_open: this.chat_panel_is_open(cx),
+                panel_open: false,
                 wsl: this.session_entry(&state_session, cx).and_then(|entry| {
                     match &entry.execution_target {
                         runner_core::wsl_paths::ExecutionTarget::Wsl2 { distro, user } => {
@@ -786,70 +713,38 @@ impl NativeRoot {
         )
     }
 
-    /// The already-created Files view while its preview can take a link, read
-    /// synchronously without creating a view or fetching its root.
-    fn existing_link_files_view(&self, session: &str, cx: &App) -> Option<Entity<FilesView>> {
-        let settings = self.settings(cx);
-        if !settings.show_side_panel || !settings.files_view || !self.remote_client.is_local() {
-            return None;
-        }
-        let (followed, _) = self.panel_session_for(Some(session), cx)?;
-        self.side_panel.files.view(&PanelSubject::Session(followed))
-    }
-
-    /// The panel's Files view while its preview can take a link: the panel
-    /// and Files on, and the chat local.
-    fn link_files_view(
-        &mut self,
-        session: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<FilesView>> {
-        let settings = self.settings(cx);
-        if !settings.show_side_panel || !settings.files_view || !self.remote_client.is_local() {
-            return None;
-        }
-        let (followed, _) = self.panel_session_for(Some(session), cx)?;
-        let detail = self
-            .active_chat_detail
-            .clone()
-            .filter(|detail| detail.session_id == followed)
-            .or_else(|| {
-                self.app_store
-                    .read(cx)
-                    .session_details
-                    .get(&followed)
-                    .cloned()
-            })?;
-        let surface = side_panel_surface(self.active_tab_is_terminal(cx));
-        let context = self.chat_panel_context(&detail, surface, cx);
-        Some(self.side_panel.files.link_view(&context, cx))
-    }
-
-    /// ⇧⌘O: opens the panel on Files, as a link does, and its finder. With no
-    /// view to search the key goes on, so a terminal program gets it.
+    /// ⇧⌘O: reveals the peer Files pane and its quick finder on live local
+    /// chat/terminal tabs, or the docked rail's Files finder on archived chats.
+    /// With no view to search, propagates so a terminal program receives the key.
     pub(crate) fn search_files_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self
-            .active_focused_session_id()
-            .and_then(|session| self.link_files_view(&session, cx));
-        let Some(view) = view else {
+        if self.showing_chat_panel_route() {
+            if !self.chat_right_sidebar_availability(cx).search_files {
+                cx.propagate();
+                return;
+            }
+            let Some(context) = self.active_chat_panel_context(cx) else {
+                cx.propagate();
+                return;
+            };
+            self.side_panel.cancel_pending_show_changes();
+            self.side_panel
+                .surfaces
+                .selection
+                .select(PanelViewId::Files);
+            self.side_panel.set_open(true);
+            let view = self.side_panel.files.link_view(&context, cx);
+            view.update(cx, |view, cx| view.toggle_finder(window, cx));
+            cx.notify();
+            return;
+        }
+        if !self
+            .live_chat_files_availability(Some(window), cx)
+            .search_files
+        {
             cx.propagate();
             return;
-        };
-        self.show_link_preview(cx);
-        view.update(cx, |view, cx| view.toggle_finder(window, cx));
-    }
-
-    /// A link opened in the preview: the panel opens Files, or switches to it.
-    fn show_link_preview(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.active_tab_id().map(str::to_owned) {
-            self.show_link_preview_in_tab(&tab, cx);
         }
-    }
-
-    fn show_link_preview_in_tab(&mut self, tab: &str, cx: &mut Context<Self>) {
-        self.sync_chat_panel(cx);
-        self.side_panel.open_files_in_tab(tab);
-        cx.notify();
+        self.open_peer_files_from_command(PeerFilesIntent::SearchFiles, window, cx);
     }
 
     pub(crate) fn active_chat_panel_layout(&self, cx: &App) -> side_panel::PanelLayout {
@@ -1170,7 +1065,7 @@ impl NativeRoot {
         };
         if !show_panel {
             self.side_panel.files.hide(cx);
-            if self.settings(cx).show_side_panel && self.settings(cx).changes_view {
+            if self.settings(cx).changes_view {
                 if let Some(context) = self.active_chat_panel_context(cx) {
                     self.side_panel
                         .files

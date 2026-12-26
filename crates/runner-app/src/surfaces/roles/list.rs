@@ -245,6 +245,11 @@ impl NativeRoot {
         } else {
             self.route.clone()
         };
+        if self.route == AppRoute::Settings || !matches!(route, AppRoute::Chat | AppRoute::Launcher)
+        {
+            self.peer_files.deactivate_except(None, None, cx);
+            self.sync_window_badge_consumers(window, cx);
+        }
         match route {
             AppRoute::Chat | AppRoute::Launcher => self.render_active_tab(window, cx),
             AppRoute::NewRole | AppRoute::RoleDetail(_) => self.render_role_detail(window, cx),

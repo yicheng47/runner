@@ -36,7 +36,21 @@ impl ChangesView {
             cx.notify();
             return;
         }
-        let subject = subject(&self.context);
+        if self.context.is_peer_pane() {
+            let Some(path) = self.context.peer_root_path().map(Path::to_path_buf) else {
+                self.apply_outcome(Ok(FilesRootOutcome::ChooseFolder), cx);
+                return;
+            };
+            self.request(
+                cx,
+                move |client| client.files_root_path(&path, false),
+                |this, result, cx| this.apply_outcome(result, cx),
+            );
+            return;
+        }
+        let Some(subject) = subject(&self.context) else {
+            return;
+        };
         self.request(
             cx,
             move |client| client.files_root(&subject),
@@ -44,16 +58,104 @@ impl ChangesView {
         );
     }
 
-    pub(super) fn set_root(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn set_root(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.context.remote {
             return;
         }
         self.base_picker = None;
         self.checkout_picker = None;
         self.removed_checkout_notice = None;
+        if self.context.is_peer_pane() {
+            let Some(chosen) = path else {
+                return;
+            };
+            let peer_token = match &self.peer_root_callback {
+                Some(cb) => {
+                    let Some(token) = (cb.begin)(cx) else {
+                        return;
+                    };
+                    Some(token)
+                }
+                None => None,
+            };
+            self.root_change += 1;
+            let change = self.root_change;
+            let client = self.client.clone();
+            let previous = self.root_chain.take();
+            let (reply, result) = futures::channel::oneshot::channel();
+            self.root_chain = Some(cx.background_spawn(async move {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                let _ = reply.send(client.files_root_path(&chosen, true));
+            }));
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = result.await else { return };
+                let _ = this.update(cx, |this, cx| {
+                    if this.root_change != change {
+                        return;
+                    }
+                    match result {
+                        Ok(outcome) => {
+                            let accepted = match (this.peer_root_callback.clone(), peer_token) {
+                                (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                                (Some(_), None) => false,
+                                (None, _) => true,
+                            };
+                            if !accepted {
+                                if matches!(&outcome, FilesRootOutcome::Missing { .. }) {
+                                    this.error = Some(
+                                        crate::i18n::text("ui.this_folder_no_longer_exists").into(),
+                                    );
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            match &outcome {
+                                FilesRootOutcome::Root(root) => {
+                                    this.context.peer_root =
+                                        Some(crate::surfaces::side_panel::PeerRootSpec {
+                                            root: root.path.clone(),
+                                            tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                        });
+                                }
+                                FilesRootOutcome::Missing { path }
+                                | FilesRootOutcome::WslStopped { path, .. } => {
+                                    this.context.peer_root =
+                                        Some(crate::surfaces::side_panel::PeerRootSpec {
+                                            root: path.clone(),
+                                            tree_filter: None,
+                                        });
+                                }
+                                FilesRootOutcome::ChooseFolder => {}
+                            }
+                            let panel_subject = this.context.subject.clone();
+                            let origin = cx.entity_id();
+                            let client = this.client.clone();
+                            this.apply_outcome(Ok(outcome), cx);
+                            files::hub(&client, cx).update(cx, |_, cx| {
+                                cx.emit(FilesEvent::RootChanged {
+                                    subject: panel_subject,
+                                    origin,
+                                });
+                            });
+                        }
+                        Err(error) => {
+                            this.error = Some(error.to_string().into());
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         self.root_change += 1;
         let change = self.root_change;
-        let subject = subject(&self.context);
+        let Some(subject) = subject(&self.context) else {
+            return;
+        };
         let client = self.client.clone();
         let previous = self.root_chain.take();
         let (reply, result) = futures::channel::oneshot::channel();
@@ -98,22 +200,28 @@ impl ChangesView {
         outcome: Result<FilesRootOutcome, ClientError>,
         cx: &mut Context<Self>,
     ) {
-        let old_removed_other: Option<String> = match &self.body {
-            Body::Root(old)
-                if is_viewing_other_checkout(&old.root)
-                    && runner_core::wsl_paths::parse_wsl_unc(&old.root.path.to_string_lossy())
+        let old_removed_other: Option<String> = if self.context.is_peer_pane() {
+            None
+        } else {
+            match &self.body {
+                Body::Root(old)
+                    if is_viewing_other_checkout(&old.root)
+                        && runner_core::wsl_paths::parse_wsl_unc(
+                            &old.root.path.to_string_lossy(),
+                        )
                         .is_none()
-                    && !runner_core::app_paths::is_existing_dir(&old.root.path) =>
-            {
-                Some(
-                    old.commits
-                        .as_ref()
-                        .and_then(|c| c.branch.clone())
-                        .or_else(|| old.root.git.as_ref().and_then(|g| g.branch.clone()))
-                        .unwrap_or_else(|| old.root.name.clone()),
-                )
+                        && !runner_core::app_paths::is_existing_dir(&old.root.path) =>
+                {
+                    Some(
+                        old.commits
+                            .as_ref()
+                            .and_then(|c| c.branch.clone())
+                            .or_else(|| old.root.git.as_ref().and_then(|g| g.branch.clone()))
+                            .unwrap_or_else(|| old.root.name.clone()),
+                    )
+                }
+                _ => None,
             }
-            _ => None,
         };
         let same = matches!(
             (&outcome, &self.body),
@@ -129,7 +237,7 @@ impl ChangesView {
         self.error = None;
         match outcome {
             Ok(FilesRootOutcome::Root(root)) => {
-                if is_viewing_other_checkout(&root) {
+                if self.context.is_peer_pane() || is_viewing_other_checkout(&root) {
                     self.removed_checkout_notice = None;
                 } else if let Some(removed) =
                     root.removed_checkout.clone().or(old_removed_other.clone())
@@ -234,10 +342,29 @@ impl ChangesView {
     }
 
     pub(super) fn wake_wsl_root(&mut self, cx: &mut Context<Self>) {
-        if let Body::WslStopped { waking, error, .. } = &mut self.body {
-            if *waking {
-                return;
+        let wake_path = match &self.body {
+            Body::WslStopped {
+                path,
+                waking: false,
+                ..
+            } => path.clone(),
+            _ => return,
+        };
+        let peer_pane = self.context.is_peer_pane();
+        let peer_token = if peer_pane {
+            match &self.peer_root_callback {
+                Some(cb) => {
+                    let Some(token) = (cb.begin)(cx) else {
+                        return;
+                    };
+                    Some(token)
+                }
+                None => None,
             }
+        } else {
+            None
+        };
+        if let Body::WslStopped { waking, error, .. } = &mut self.body {
             *waking = true;
             *error = None;
             cx.notify();
@@ -249,10 +376,40 @@ impl ChangesView {
         let origin = cx.entity_id();
         self.request(
             cx,
-            move |client| client.files_root_wake(&subject),
+            move |client| {
+                if peer_pane {
+                    client.files_root_wake_path(&wake_path)
+                } else {
+                    match subject {
+                        Some(subject) => client.files_root_wake(&subject),
+                        None => client.files_root_wake_path(&wake_path),
+                    }
+                }
+            },
             move |this, result, cx| match result {
                 Ok(outcome) => {
                     let woke_root = matches!(&outcome, FilesRootOutcome::Root(_));
+                    if peer_pane && woke_root {
+                        let accepted = match (this.peer_root_callback.clone(), peer_token) {
+                            (Some(cb), Some(token)) => (cb.commit)(token, &outcome, cx),
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        if !accepted {
+                            if let Body::WslStopped { waking, .. } = &mut this.body {
+                                *waking = false;
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if let FilesRootOutcome::Root(root) = &outcome {
+                            this.context.peer_root =
+                                Some(crate::surfaces::side_panel::PeerRootSpec {
+                                    root: root.path.clone(),
+                                    tree_filter: root.cwd.clone().filter(|s| !s.is_empty()),
+                                });
+                        }
+                    }
                     let client = this.client.clone();
                     this.apply_outcome(Ok(outcome), cx);
                     if woke_root {
@@ -281,6 +438,7 @@ impl ChangesView {
         self.body = Body::Choose;
         self.load_recent(cx);
         self.watched_root_changed(cx);
+        self.notify_owner(cx);
         cx.notify();
     }
 
@@ -648,6 +806,7 @@ impl ChangesView {
         if msg.contains("not inside a git checkout") || msg.contains("git is not on PATH") {
             self.body = Body::NotInGit;
             self.watched_root_changed(cx);
+            self.notify_owner(cx);
             cx.notify();
             return true;
         }

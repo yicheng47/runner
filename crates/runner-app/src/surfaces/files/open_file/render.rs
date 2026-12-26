@@ -493,6 +493,11 @@ impl UnifiedViewer {
             "viewer.hide_rail"
         };
         let macos_inset = self.chrome.macos_titlebar_inset.take();
+        let peer_leading = self.chrome.peer_leading.take();
+        let peer_trailing = self.chrome.peer_trailing.take();
+        let has_peer_trailing = peer_trailing.is_some();
+        let hide_rail_toggle = self.chrome.hide_rail_toggle;
+        let peer_toggle_navigator = self.chrome.peer_toggle_navigator.clone();
         let maximize_el = self.chrome.maximize_control.take().map(|control| {
             let settings = crate::app_store::global_app_store(cx)
                 .read(cx)
@@ -516,11 +521,13 @@ impl UnifiedViewer {
             .flex()
             .items_center()
             .gap(px(6.))
+            .when(has_peer_trailing, |header| header.group("pane-header"))
             .border_b_1()
             .border_color(theme::border())
             .when_some(macos_inset, |header, (pad, spacer)| {
                 header.pl(px(pad)).children(spacer)
             })
+            .children(peer_leading)
             .child(
                 div()
                     .relative()
@@ -589,24 +596,34 @@ impl UnifiedViewer {
                         ),
                 )
             })
-            .child(
-                strip_button("file-tree-toggle", !self.tree_hidden && show_rail_column)
-                    .tooltip(move |_, cx| {
-                        runner_app::ui::tooltip::tooltip_view(crate::i18n::t(rail_toggle_tip), cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tree_hidden = !this.tree_hidden;
-                        this.notify_owner(cx);
-                        cx.notify();
-                    }))
-                    .child(svg().size(px(14.)).path("list-tree.svg").text_color(
-                        if self.tree_hidden || !show_rail_column {
-                            theme::muted()
-                        } else {
-                            theme::text()
-                        },
-                    )),
-            )
+            .when(!hide_rail_toggle, |row| {
+                row.child(
+                    strip_button("file-tree-toggle", !self.tree_hidden && show_rail_column)
+                        .tooltip(move |_, cx| {
+                            runner_app::ui::tooltip::tooltip_view(
+                                crate::i18n::t(rail_toggle_tip),
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(toggle) = peer_toggle_navigator.clone() {
+                                cx.defer(move |cx| toggle(cx));
+                            } else {
+                                this.tree_hidden = !this.tree_hidden;
+                                this.notify_owner(cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(svg().size(px(14.)).path("list-tree.svg").text_color(
+                            if self.tree_hidden || !show_rail_column {
+                                theme::muted()
+                            } else {
+                                theme::text()
+                            },
+                        )),
+                )
+            })
+            .children(peer_trailing)
             .children(maximize_el)
             .children(collapse_el.map(|collapse| {
                 div()

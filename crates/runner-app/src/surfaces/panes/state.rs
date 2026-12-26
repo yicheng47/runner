@@ -118,6 +118,10 @@ pub(crate) struct PaneState {
     pub(crate) worktree_copies: HashMap<String, Entity<CopyValueButton>>,
     pub(crate) action_menus: HashMap<String, Entity<PopoverMenu>>,
     pub(crate) split_menus: HashMap<SplitMenuKey, Entity<PopoverMenu>>,
+    /// Source working directory captured when splitting a pane into a fresh
+    /// empty split launcher leaf, so splitting from Files preserves its
+    /// selected folder instead of inheriting an unrelated sibling session (#1817).
+    pub(crate) split_source_cwd: HashMap<PaneKey, PathBuf>,
     pub(crate) bounds: HashMap<PaneKey, Size<Pixels>>,
     pub(crate) hairline: Option<Pixels>,
     /// Tab id → the pane maximized in it; view state only, never persisted.

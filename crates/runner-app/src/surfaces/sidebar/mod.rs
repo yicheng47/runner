@@ -127,10 +127,12 @@ impl SidebarRow {
             Self::Tab {
                 layout, members, ..
             } => {
-                let target = sidebar_tab_target(layout, members);
+                let session_id = sidebar_tab_target(layout, members)
+                    .map(|target| target.session_id.clone())
+                    .unwrap_or_default();
                 SidebarActivationTarget::Tab {
                     tab_id: node.id.clone(),
-                    session_id: target.session_id.clone(),
+                    session_id,
                 }
             }
             Self::Mission { summary, .. } => SidebarActivationTarget::Mission {
@@ -279,6 +281,9 @@ enum SidebarMenuAction {
     CloseTerminalTab {
         tab_id: String,
         session_id: String,
+    },
+    CloseFilesTab {
+        tab_id: String,
     },
     ArchiveMission(String),
     /// Open the Link to chat picker for a mission (#748).

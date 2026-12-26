@@ -2058,6 +2058,7 @@ mod tests {
                     }),
                 },
                 shells: vec![],
+                has_local_files: false,
             },
             companion::Tab {
                 id: "tab-recents".into(),
@@ -2068,6 +2069,7 @@ mod tests {
                     session: Some("01C30000000000000000000003".into()),
                 },
                 shells: vec![],
+                has_local_files: false,
             },
             companion::Tab {
                 id: "tab-split-proj2".into(),
@@ -2083,6 +2085,7 @@ mod tests {
                     }),
                 },
                 shells: vec![],
+                has_local_files: false,
             },
             companion::Tab {
                 id: "tab-unknown".into(),
@@ -2093,6 +2096,7 @@ mod tests {
                     json!({"futureLayout": "01C50000000000000000000005"}),
                 ),
                 shells: vec![],
+                has_local_files: false,
             },
         ];
         overview

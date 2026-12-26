@@ -76,7 +76,8 @@ impl UnifiedViewer {
             cx.notify();
             return;
         }
-        self.tree_hidden = saved.tree_hidden;
+        self.tree_hidden =
+            saved.tree_hidden && (!self.context.is_peer_pane() || !saved.tabs.is_empty());
         let markdown_source = super::settings(cx)
             .is_some_and(|settings| settings.markdown_open_as == MarkdownOpenAs::Source);
         let has_head = self.root_has_head();

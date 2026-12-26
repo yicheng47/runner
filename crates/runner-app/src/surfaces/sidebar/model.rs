@@ -552,6 +552,7 @@ impl Sidebar {
             SidebarMenuAction::CloseTerminalTab { .. } => {
                 self.front_page.supports(&["close", "archive", "layout"])
             }
+            SidebarMenuAction::CloseFilesTab { .. } => false,
             SidebarMenuAction::ArchiveMission(_) => self.front_page.supports(&["archive"]),
             SidebarMenuAction::LinkToChat(_) => self.front_page.supports(&["linkMission"]),
             SidebarMenuAction::UnlinkMission(_) => self.front_page.supports(&["unlinkMission"]),

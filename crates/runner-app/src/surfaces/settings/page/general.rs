@@ -277,7 +277,7 @@ impl NativeRoot {
             effective_editor_destination, settings_panel_fallback, FileLinkPanelState,
         };
 
-        let (open_in, fallback, editor_destination) = {
+        let (open_in, fallback, files_pane_enabled, editor_destination) = {
             let store = self.app_store.read(cx);
             let settings = &store.settings;
             let editor = settings.file_link_editor;
@@ -292,6 +292,7 @@ impl NativeRoot {
             (
                 settings.file_link_open_in,
                 settings_panel_fallback(settings),
+                settings.files_pane_enabled(),
                 effective_editor_destination(editor, cli_found),
             )
         };
@@ -324,11 +325,14 @@ impl NativeRoot {
         .debug_selector("SETTINGS_FILE_LINK_OPEN_IN");
         let fallback_lines = fallback
             .into_iter()
-            .map(|panel| {
-                let key = match panel {
-                    FileLinkPanelState::FilesOff => "settings.file_link_files_off",
-                    _ => "settings.file_link_panel_off",
-                };
+            .filter_map(|panel| match panel {
+                FileLinkPanelState::FilesOff if !files_pane_enabled => {
+                    Some("settings.file_link_files_disabled")
+                }
+                FileLinkPanelState::FilesOff => Some("settings.file_link_files_off"),
+                FileLinkPanelState::Shown | FileLinkPanelState::Collapsed => None,
+            })
+            .map(|key| {
                 let text = crate::i18n::tf(key, &[("editor", editor_destination.to_owned())]);
                 div()
                     .when(cfg!(test), |el| {

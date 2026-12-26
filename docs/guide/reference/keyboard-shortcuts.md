@@ -14,7 +14,7 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 | --- | --- | --- |
 | New window | ⇧⌘N | Ctrl+Shift+N |
 | New tab: show the launcher page; the tab is created when something starts | ⌘N | Ctrl+N |
-| New terminal: use the open launcher or focused empty pane's folder, or open a new tab in home | ⌘T | Ctrl+Shift+T |
+| New terminal: use the open launcher or focused empty pane's folder, or open a new tab in home (including from an occupied Files pane) | ⌘T | Ctrl+Shift+T |
 | New mission: show the launcher page's crew step without creating a tab | ⇧⌘M | Ctrl+Shift+M |
 | Command palette (open Search pill directly) | ⌘K | Ctrl+Shift+K |
 | Commands (open root command palette directly) | ⇧⌘P | Ctrl+Shift+P |
@@ -45,7 +45,7 @@ Inside the command palette, **Backspace** on an empty query (or clicking **×** 
 | Split right | ⌘D | Ctrl+Shift+D |
 | Split down | ⇧⌘D | Alt+Shift+D |
 | Maximize the focused pane of a split tab or the focused right sidebar, or restore it | ⇧⌘↩ | Ctrl+Shift+Enter |
-| Close focused mission drawer shell, close focused pane, close chat tab, or close the launcher page | ⌘W | Ctrl+Shift+W |
+| Close focused document tab (in Files), mission drawer shell, focused pane, chat tab, or launcher page | ⌘W | Ctrl+Shift+W |
 | Stop focused chat or mission slot | ⇧⌘X | Ctrl+Shift+X |
 | Resume focused stopped chat or mission slot | ⇧⌘R | Ctrl+Shift+R |
 | Previous mission feed/session tab | ⌘[ | Ctrl+[ |
@@ -55,17 +55,17 @@ Inside the command palette, **Backspace** on an empty query (or clicking **×** 
 
 On Windows and Linux, **Ctrl+C** copies when terminal text is selected and clears the selection, so the next **Ctrl+C** reaches the terminal as an interrupt; without a selection it is an interrupt. On Windows, **Ctrl+Insert** also copies when terminal text is selected without clearing the selection or scrolling, and reaches the terminal normally when nothing is selected. **Ctrl+W**, **Ctrl+D**, **Ctrl+K**, **Ctrl+S** and **Ctrl+M** remain available to terminal programs: Runner uses **Ctrl+Shift+W** to close a pane or tab, **Ctrl+Shift+D** and **Alt+Shift+D** to split, **Ctrl+Shift+K** for Search, **Ctrl+Shift+P** for root commands and **Ctrl+B** for the left sidebar.
 
-## Right sidebar
+## Files pane and right sidebar
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
-| Toggle right sidebar | ⌘/ | Ctrl+/ |
+| Toggle Files pane (in live local tabs) or Toggle right sidebar (in missions and archived chats) | ⌘/ | Ctrl+/ |
 | Show Files | ⇧⌘E | Ctrl+Shift+E |
 | Show Changes | ⇧⌘G | Ctrl+Shift+G |
 | Show Sessions (in a mission) | ⇧⌘S | Ctrl+Shift+S |
-| Search files by name in the right sidebar's folder | ⇧⌘O | Ctrl+Shift+O |
+| Search files by name in the active checkout or folder | ⇧⌘O | Ctrl+Shift+O |
 
-**⌘/** / **Ctrl+/** opens a collapsed right sidebar on its last tool with focus, or collapses an open one (including a narrow window's overlay sheet) and returns focus to the pane. **⇧⌘E** / **Ctrl+Shift+E**, **⇧⌘G** / **Ctrl+Shift+G** and **⇧⌘S** / **Ctrl+Shift+S** open the right sidebar if collapsed, switch to that tool and focus it; pressing the same shortcut again while that tool has focus returns focus to the pane while keeping the right sidebar open. **Show Sessions** acts only in a mission. With **Show the right sidebar** off, a tool turned off in Settings, or **Changes** unavailable outside a Git repository, those shortcuts do nothing and their commands leave the command palette. While a terminal or file find bar has focus, **⇧⌘G** stays **Previous match**.
+In live local chat and terminal tabs, **⌘/** / **Ctrl+/** hides an open peer **Files** pane (preserving its open tabs and last view) or restores it; **⇧⌘E** / **Ctrl+Shift+E** opens or focuses the peer **Files** pane on **Files**, and **⇧⌘G** / **Ctrl+Shift+G** opens or focuses it on **Changes** (both also work directly from a local launcher or empty split pane, except while drafting a **New worktree…**). Pressing **⇧⌘E** or **⇧⌘G** again while that navigator already has focus returns focus to the last session pane. In missions and archived chats, **⌘/** / **Ctrl+/** toggles the docked right sidebar (or narrow overlay sheet); in missions, **⇧⌘S** / **Ctrl+Shift+S** also focuses **Sessions**. When a tool is turned off in Settings, **Changes** is unavailable outside a Git repository, or the window shows a remote computer, unavailable shortcuts do nothing and their commands leave the command palette. While a terminal or file find bar has focus, **⇧⌘G** stays **Previous match**.
 
 ## Ctrl keys in terminals
 
@@ -103,21 +103,21 @@ If you bind a Runner shortcut to one of these chords in **Settings → Keyboard 
 
 Find in terminal can be changed in **Settings → Keyboard shortcuts**; the keys inside the find bar are fixed. On Windows and Linux, **Ctrl+F** still reaches the terminal. Esc closes the find bar only while the bar has focus; once the terminal has focus, Esc goes to the program. See [Find in a terminal](../guides/chats-and-windows.md#find-in-a-terminal).
 
-## Files in the right sidebar
+## Files
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
 | Open the selected file in the tree | Space or Return | Space or Enter |
 | Next file tab | ⌃Tab | Ctrl+Tab |
 | Previous file tab | ⌃⇧Tab | Ctrl+Shift+Tab |
-| Close the active file tab | ⌘W | Ctrl+Shift+W |
+| Close the active file tab (or close the Files pane once no tabs remain) | ⌘W | Ctrl+Shift+W |
 | Find in the file | ⌘F | Ctrl+F |
 | Copy the selected text | ⌘C | Ctrl+C |
 | Larger or smaller text in the viewer | ⌘+ / ⌘− | Ctrl+= / Ctrl+− |
 
-These keys act while the right sidebar's Files view has focus and, except for zoom, are fixed. With focus elsewhere, or no file open, ⌘W (Ctrl+Shift+W) closes the pane as usual. In the file's find bar, Return and ⇧Return step through the matches and Esc closes the bar. The zoom keys change the viewer's text only while the file, its find bar or a rendered page has focus, and follow any rebinding of **Zoom in** and **Zoom out**; in the tree and elsewhere they zoom the app. **Reset zoom** resets the app's zoom everywhere, the viewer included. ⌘-click (Ctrl+click) on a file path in a terminal opens the file in a tab at its line when it is inside the Files view's folder. See [Read a file in the right sidebar](../guides/chats-and-windows.md#read-a-file-in-the-right-sidebar).
+These keys act while a peer **Files** pane or a mission right sidebar's Files view has focus and, except for zoom, are fixed. In a peer **Files** pane, ⌘W (Ctrl+Shift+W) closes the active document tab first and closes the pane when no document tabs remain; with focus elsewhere it closes the focused pane as usual. In the file's find bar, Return and ⇧Return step through the matches and Esc closes the bar. The zoom keys change the viewer's text only while the file, its find bar or a rendered page has focus, and follow any rebinding of **Zoom in** and **Zoom out**; in the tree and elsewhere they zoom the app. **Reset zoom** resets the app's zoom everywhere, the viewer included. ⌘-click (Ctrl+click) on a file path in a terminal opens the file in a tab at its line under **Runner preview**. See [Read a file](../guides/chats-and-windows.md#read-a-file).
 
-## Changes in the right sidebar
+## Changes
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
@@ -130,9 +130,9 @@ These keys act while the right sidebar's Files view has focus and, except for zo
 | Scroll the diff sideways | ← / → | ← / → |
 | Copy the selected diff text | ⌘C | Ctrl+C |
 | Larger or smaller text in the diff | ⌘+ / ⌘− | Ctrl+= / Ctrl+− |
-| Maximize or restore the right sidebar | ⇧⌘↩ | Ctrl+Shift+Enter |
+| Maximize or restore the Files pane or mission right sidebar | ⇧⌘↩ | Ctrl+Shift+Enter |
 
-These keys act only while the right sidebar's Changes view has focus and, except for zoom and maximize, are fixed; when a terminal has focus, `j`, `k`, `Space`, `[` and `]` reach the terminal as usual. Clicking a line in the diff also moves focus into the diff at that line, and **Mark <file> viewed** at the end of a diff is toggled by clicking rather than **Space**. **⇧⌘↩** (**Ctrl+Shift+Enter**) maximizes or restores the right sidebar across any of its views and follows any rebinding of **Toggle Maximize Pane**. The zoom keys change the viewer's text size only while the diff has focus, shared with Files, and follow any rebinding of **Zoom in** and **Zoom out**. See [Review changes in the right sidebar](../guides/chats-and-windows.md#review-changes-in-the-right-sidebar).
+These keys act only while a peer **Files** pane or mission right sidebar's Changes view has focus and, except for zoom and maximize, are fixed; when a terminal has focus, `j`, `k`, `Space`, `[` and `]` reach the terminal as usual. Clicking a line in the diff also moves focus into the diff at that line, and **Mark <file> viewed** at the end of a diff is toggled by clicking rather than **Space**. **⇧⌘↩** (**Ctrl+Shift+Enter**) maximizes or restores the focused peer **Files** pane (or mission right sidebar) and follows any rebinding of **Toggle Maximize Pane**. The zoom keys change the viewer's text size only while the diff has focus, shared with Files, and follow any rebinding of **Zoom in** and **Zoom out**. See [Review changes](../guides/chats-and-windows.md#review-changes).
 
 ## Dialogs
 
@@ -140,7 +140,7 @@ These keys act only while the right sidebar's Changes view has focus and, except
 | --- | --- | --- |
 | Add a role to a running mission in its dialog | ⌘Enter | Ctrl+Enter |
 
-The dialog confirmation binding is fixed. In the launcher, **↑**/**↓** move through rows, **Enter** starts the selected item, **1–9** launch the first nine entries while the search box is empty, **Tab** / **⇧Tab** (**Shift+Tab**) step across the project, checkout, and folder controls, and **Esc** returns to the previous step or tab. On the crew step, **⇧Enter** (**Shift+Enter**) starts an **Empty mission**; on the goal step, **Enter** starts the mission and **⇧Enter** inserts a new line. Command palette and left sidebar shortcuts also work directly from the launcher's search field.
+The dialog confirmation binding is fixed. In the launcher, **↑**/**↓** move through ranked rows and into the bottom tool footer (**←**/**→** switch between **Terminal**, **Files** / **Changes**, and **Mission** once a footer tile is highlighted, while keeping normal text editing inside the search input), **Enter** starts the selected item, **1–9** launch the first nine entries while the search box is empty, **⇧⌘E** / **⇧⌘G** (**Ctrl+Shift+E** / **Ctrl+Shift+G**) open **Files** or **Changes** directly on local launchers, **Tab** / **⇧Tab** (**Shift+Tab**) step across the project, checkout, and folder controls, and **Esc** returns to the previous step or tab. On the crew step, **⇧Enter** (**Shift+Enter**) starts an **Empty mission**; on the goal step, **Enter** starts the mission and **⇧Enter** inserts a new line. Command palette and left sidebar shortcuts also work directly from the launcher's search field.
 
 ## Remote access
 

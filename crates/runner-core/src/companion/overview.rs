@@ -91,6 +91,10 @@ pub struct Tab {
     pub pinned: bool,
     pub panes: Pane,
     pub shells: Vec<String>,
+    /// True when the host tab also contains local Files pane(s) omitted from
+    /// `panes` (#1817); older hosts omit the field and decode as false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_local_files: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -491,5 +495,35 @@ impl Checkout {
             Self::Plain { missing } => Some((WorktreeCheckout::Plain { missing: *missing }, None)),
             Self::Unknown(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_has_local_files_defaults_false_for_older_payloads_and_round_trips_true() {
+        let older_json = r#"{
+            "id": "tab-old",
+            "project": null,
+            "name": "Chat",
+            "pinned": false,
+            "panes": {"kind": "leaf", "session": "s1"},
+            "shells": []
+        }"#;
+        let older: Tab = serde_json::from_str(older_json).unwrap();
+        assert!(!older.has_local_files);
+        let older_encoded = serde_json::to_value(&older).unwrap();
+        assert!(older_encoded.get("hasLocalFiles").is_none());
+
+        let mixed = Tab {
+            has_local_files: true,
+            ..older
+        };
+        let mixed_encoded = serde_json::to_value(&mixed).unwrap();
+        assert_eq!(mixed_encoded["hasLocalFiles"], serde_json::json!(true));
+        let decoded: Tab = serde_json::from_value(mixed_encoded).unwrap();
+        assert!(decoded.has_local_files);
     }
 }

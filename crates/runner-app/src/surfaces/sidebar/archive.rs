@@ -163,7 +163,7 @@ pub(super) fn pane_close_after_archive<'a>(
     let emptied = leaves.len() > 1
         && leaves
             .iter()
-            .any(|leaf| leaf.id == pending.pane_id && leaf.session_id.is_none());
+            .any(|leaf| leaf.id == pending.pane_id && leaf.is_empty());
     emptied.then_some(layout)
 }
 
@@ -407,6 +407,7 @@ impl NativeRoot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn archive_all_sessions(
         &mut self,
         session_ids: Vec<String>,
@@ -465,6 +466,32 @@ impl NativeRoot {
         worktree_removals: Vec<WorktreeToRemove>,
         remote_cleanup: Option<RemoteArchiveCleanup>,
         force_with_missions: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.archive_workspace_sessions_with_cleanup_and_tab(
+            session_ids,
+            source,
+            pane_close,
+            worktree_removals,
+            remote_cleanup,
+            force_with_missions,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn archive_workspace_sessions_with_cleanup_and_tab(
+        &mut self,
+        session_ids: Vec<String>,
+        source: ArchiveAllSource,
+        pane_close: Option<PendingPaneClose>,
+        worktree_removals: Vec<WorktreeToRemove>,
+        remote_cleanup: Option<RemoteArchiveCleanup>,
+        force_with_missions: bool,
+        delete_tab_after_all_archived: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -631,6 +658,13 @@ impl NativeRoot {
                 let should_remove_worktrees = error.is_none()
                     && (!removed.is_empty() || !archived_missions.is_empty())
                     && !worktree_removals.is_empty();
+                let should_delete_tab = delete_tab_after_all_archived.filter(|_| {
+                    error.is_none()
+                        && !pending_ids.is_empty()
+                        && pending_ids
+                            .iter()
+                            .all(|id| removed.iter().any(|done| done == id))
+                });
                 let root = cx.entity();
                 window.defer(cx, move |window, cx| {
                     root.update(cx, |root, cx| {
@@ -647,7 +681,9 @@ impl NativeRoot {
                             window,
                             cx,
                         );
-                        if restore_focus && refreshed {
+                        if let Some(delete_tab_id) = should_delete_tab {
+                            root.close_files_tab(&delete_tab_id, window, cx);
+                        } else if restore_focus && refreshed {
                             root.settle_active_tab(window, cx);
                         }
                         if should_remove_worktrees {

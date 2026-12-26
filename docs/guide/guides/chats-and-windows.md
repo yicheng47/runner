@@ -1,6 +1,6 @@
 # Chats, tabs and windows
 
-Arrange agents and shells into split tabs, browse files and Git diffs in the right sidebar, isolate branches with Git worktrees, and organize work across multiple windows.
+Arrange agents, shells, and peer Files panes into split tabs, inspect files and Git diffs right beside an agent, isolate branches with Git worktrees, and organize work across multiple windows.
 
 [![Watch Files, Markdown preview, and Git diff review in the right sidebar](https://runnersh.dev/videos/docs/side-panel-en.webp)](https://runnersh.dev/videos/docs/side-panel-en.mp4)
 
@@ -10,46 +10,46 @@ Arrange agents and shells into split tabs, browse files and Git diffs in the rig
 | --- | --- |
 | **Window** | A real operating-system window (**⇧⌘N** / **Ctrl+Shift+N**) |
 | **Tab** | A group of one or more panes, shown as one row in the left sidebar (**⌘N** / **Ctrl+N**) |
-| **Pane** | One slot inside a tab holding a single chat or shell session |
+| **Pane** | One slot inside a tab holding a chat session, shell session, or peer **Files** pane |
 
-Press **⌘N** / **Ctrl+N** to open the launcher, pick a project, folder, or Git **Checkout** (**Main checkout**, an existing worktree, or **New worktree…** under `.worktrees/`), and choose an agent, saved role, **Terminal**, or **Mission**. No tab is saved until you launch. Press **⌘T** / **Ctrl+Shift+T** to start a shell directly.
+Press **⌘N** / **Ctrl+N** to open the launcher, pick a project, folder, or Git **Checkout** (**Main checkout**, an existing worktree, or **New worktree…** under `.worktrees/`), and choose an agent or saved role, or pick **Terminal**, **Files** (or **Changes**), or **Mission** from the bottom footer strip (typing an exact tool name promotes it into the ranked list; **Files** is disabled while drafting a **New worktree…** until you launch). No tab is saved until you launch. Press **⌘T** / **Ctrl+Shift+T** to start a shell directly (from an occupied **Files** pane it opens a new terminal tab in **Recents** at your home directory).
 
-Each chat pane header shows its icon, title with a **Title ▾** menu (**⌘I** / **Ctrl+Shift+I** for session metadata, Rename, Fork, Pin, and Archive), active Claude account when multiple accounts exist, live status, **Stop** / **Resume**, split and maximize controls, and close (**×**). Double-click a chat title to rename it inline. Closing a terminal pane with **×**, **⌘W** / **Ctrl+Shift+W**, or shell `exit` closes it immediately without archiving.
+Each chat pane header shows its icon, title with a **Title ▾** menu (**⌘I** / **Ctrl+Shift+I** for session metadata, Rename, Fork, Pin, and Archive), an amber Git changes chip when uncommitted changes are present, active Claude account when multiple accounts exist, live status, **Stop** / **Resume**, split (**Files** / **Changes**, **Split Right**, **Split Down**, and **Terminal**), maximize controls, and close (**×**). Double-click a chat title to rename it inline. Closing a terminal pane with **×**, **⌘W** / **Ctrl+Shift+W**, or shell `exit` closes it immediately without archiving.
 
-## Browse files in the right sidebar
+## Browse files
 
-Toggle the right sidebar anytime with **⌘/** / **Ctrl+/** (or jump directly to **Files** with **⇧⌘E** / **Ctrl+Shift+E**, **Changes** with **⇧⌘G** / **Ctrl+Shift+G**, or **Sessions** inside a mission with **⇧⌘S** / **Ctrl+Shift+S**). Each tab and mission remembers its own right sidebar state, active tool, and open file tabs independently. On narrow windows, the right sidebar opens as an overlay sheet so your terminals do not reflow; click **Maximize** (**⇧⌘↩** / **Ctrl+Shift+Enter**) to expand the right sidebar across the whole tab and click again to restore.
+In live local chat and terminal tabs, **Files** and **Changes** open as a peer pane in the tab layout—so you can drag its grip to rearrange it, resize its gutter, maximize it (**⇧⌘↩** / **Ctrl+Shift+Enter**), or open a standalone **Files** tab from the launcher. Open or focus a review pane from the header's amber changes chip, the **Split** menu, the launcher footer, or **⇧⌘E** / **Ctrl+Shift+E** (**Show Files**) and **⇧⌘G** / **Ctrl+Shift+G** (**Show Changes**); press **⌘/** / **Ctrl+/** (**Toggle Files pane**) to hide an open Files pane with its tabs intact or restore it to its last view. Each tab holds at most one **Files** pane per checkout, and closing the last session beside it preserves the Files pane as a standalone tab in **Projects** or **Recents** (with **Pin / Unpin** and **Close**). Missions keep their docked right sidebar rail (**◫**, **⇧⌘S** / **Ctrl+Shift+S** for **Sessions**, and **⌘/** / **Ctrl+/** to toggle), opening as an overlay sheet in narrow windows; archived chats keep the docked right sidebar rail (**◫** and **⌘/** / **Ctrl+/**) for **Files** and **Changes**.
 
-The **Files** view displays the current checkout or folder as a live tree with Git status indicators (**M** modified, **A** added, **R** renamed, **U** untracked, **!** unmerged), dimmed gitignored entries, and an **All files | Changed** filter toggle. For a chat outside a project, pick any folder directly in the Files view.
+The **Files** view displays the selected checkout or folder as a live tree with Git status indicators (**M** modified, **A** added, **R** renamed, **U** untracked, **!** unmerged), dimmed gitignored entries, and an **All files | Changed** filter toggle. On wide **Files** panes, the navigator stays on the right at its saved width with a draggable divider and an empty preview prompt on the left until you open a file (and again once you close the last document, restoring the navigator if hidden) so opening a file never shifts the tree. When a **Files** pane is too narrow for both columns, it switches cleanly to a single column and shows a toggle to step back to the navigator; in **Changes**, choosing **Split** diff inside a narrow peer pane maximizes the pane automatically and **Restore** returns to the split layout.
 
-Click the checkout name at the top of the tree to switch between the repository's main checkout and linked worktrees—showing each worktree's branch, status, and active sessions—or choose another folder. Right-click any item to **Copy path**, **Show files from here**, or reveal it in Finder / File Explorer / your file manager.
+Click the checkout name at the top of the tree to switch between the repository's main checkout and linked worktrees—showing each worktree's branch, status, and active sessions—or choose another folder. Right-click any item to **Copy path**, **Show files from here** (which scopes the tree with a **Show whole checkout** reset), or reveal it in Finder / File Explorer / your file manager.
 
-## Read a file in the right sidebar
+## Read a file
 
-Click any file in the tree—or press **⇧⌘O** / **Ctrl+Shift+O** to open the **Find files** picker—to open it in a pinned tab in the unified viewer beside the right rail. Press **⌃Tab** / **Ctrl+Tab** to switch open tabs and **⌘W** / **Ctrl+Shift+W** to close the active tab when the viewer has focus.
+Click any file in the tree—or press **⇧⌘O** / **Ctrl+Shift+O** to open the **Find files** picker—to open it in a pinned tab in the unified viewer beside the **Files** / **Changes** navigator. Press **⌃Tab** / **Ctrl+Tab** to switch open tabs and **⌘W** / **Ctrl+Shift+W** to close the active document tab first (or close the **Files** pane once no document tabs remain; clicking **×** always closes the pane).
 
 - **Code and text:** Read-only syntax-highlighted view with line numbers, in-file search (**⌘F** / **Ctrl+F** with case-sensitive and regex toggles), live reload on disk edits, and **⌘-click** / **Ctrl-click** on any line to open the file at that line in your editor. Use **⌘+** / **⌘−** (**Ctrl+=** / **Ctrl+−**) while focused in the viewer to adjust code text size.
 - **Markdown:** Opens rendered by default (with copyable code blocks, tables, links, project images, and HTTPS images—plain `http://` and broken sources fall back to alt-text chips without blocking the page). Leading YAML front matter between `---` lines renders above the body as an ordered key/value table—or as an indented YAML block for nested fields—with all values shown as plain text. Flip **Rendered | Source** in the viewer subbar anytime to inspect the original Markdown and YAML.
 - **Images and SVGs:** PNG, JPEG, GIF, WebP, BMP, and SVG files render inline with zoom and pan controls (SVGs include a **Rendered | Source** toggle). Large files (over 10 MB) and other binary files offer **Open in** / **Open in default app**.
 - **Flip between code and diff:** Any open file with uncommitted changes shows a **Code | Diff** (or **Image | Diff**) toggle right in the viewer header so you can switch in place without losing scroll position.
-- **Terminal file links:** **⌘-click** / **Ctrl-click** any local file path (including `:line` suffixes) in a terminal to open it directly at that line in the right sidebar under **Runner preview** (or in your external editor per [Settings → General → File links](appearance.md#file-links)).
+- **Terminal file links:** **⌘-click** / **Ctrl-click** any local file path (including `:line` suffixes) in a terminal to open it directly at that line in a peer **Files** pane on live local tabs (or in the right sidebar inside a mission) under **Runner preview**, or in your external editor per [Settings → General → File links](appearance.md#file-links); if the current tab is too narrow to split or is a passive mirror window, Runner opens or reuses a standalone **Files** tab without resizing the source tab.
 
-## Review changes in the right sidebar
+## Review changes
 
-Open **Changes** (**⇧⌘G** / **Ctrl+Shift+G**) to inspect Git diffs beside the agent that made them. Changes shares the same checkout as **Files**, and when a repository has multiple worktrees you can switch checkouts right from the branch row and jump back with **Back to this chat's checkout** (or **this mission's**).
+Open **Changes** (**⇧⌘G** / **Ctrl+Shift+G**) or click the amber dirty chip in a pane header to inspect Git diffs beside the agent that made them. **Changes** shares the same checkout as **Files** inside that pane or mission rail, and when a repository has multiple worktrees you can switch checkouts right from the branch row (with **Back to this mission's checkout** available inside missions).
 
 - **Comparison targets:** Choose **Uncommitted changes** (staged, unstaged, and untracked files against `HEAD`), **All changes** (branch commits from the merge base to `HEAD`), or any individual commit on the branch. Click the **Base** chip to change the base branch from **Auto** to any local or remote branch.
 - **Preview vs. pinned tabs:** Single-clicking a changed file opens a preview diff tab in the unified viewer; double-clicking, clicking **Pin**, or flipping **Diff → Code** promotes it to a permanent tab.
 - **Unified and Split views:** Switch between **Unified** and **Split** (side-by-side) diffs in the subbar. Changed images display Before and After previews that zoom and pan together; SVGs offer **Rendered | Source**.
 - **Viewed tracking and keyboard review:** Check off files as **Viewed** (or press **Space** in the list) to track review progress—if a viewed file changes again, its indicator turns amber. Navigate with `↑`/`↓` or `j`/`k`, jump between hunks with `]`/`[`, and return focus to the list with **Esc**.
 
-## Set up the right sidebar
+## Set up Files, Changes and the right sidebar
 
-Open **Settings → Right sidebar** to toggle the right sidebar on or off globally, enable or disable **Files** and **Changes** individually, and configure Files options: **File icons** (**Catppuccin**, **Material**, or **Minimal**), viewer **Font** and **Font size**, and whether Markdown files open **Rendered** or as **Source**.
+Open **Settings → Panes → Files** to turn **Enable Files** off or on (remembering your previous active views and custom viewer settings across restarts while keeping Mission **Sessions** available), enable or disable **File tree** and **Changes** independently for peer **Files** panes, archived chats and mission rails, and configure **File icons** (**Catppuccin**, **Material**, or **Minimal**), viewer **Font** (for code, diffs and Markdown code blocks) and **Font size**, whether Markdown files open **Rendered** or as **Source**, and **Diff layout** (**Unified** or **Split**, shared with the diff toolbar; narrow panes use Unified unless maximized).
 
 ## Split and navigate
 
-Split a chat tab with **⌘D** / **Ctrl+Shift+D** (right) or **⇧⌘D** / **Alt+Shift+D** (down), then launch another agent, role, or shell in the new pane. Drag a pane's six-dot grip to rearrange panes, use the layout picker for presets, or maximize the focused pane with **⇧⌘↩** / **Ctrl+Shift+Enter**.
+Split a chat tab with **⌘D** / **Ctrl+Shift+D** (right), **⇧⌘D** / **Alt+Shift+D** (down), or the header's **Split** menu (which also opens **Files** / **Changes** or a new **Terminal**), then launch another agent, role, shell, or **Files** pane in the new slot. Drag any pane's six-dot grip to rearrange panes, use the layout picker for presets, or maximize the focused pane with **⇧⌘↩** / **Ctrl+Shift+Enter**.
 
 - **Move focus:** **⌘[** / **Ctrl+[** and **⌘]** / **Ctrl+]** cycle panes (or mission feed and member tabs); **⌘1–9** / **Ctrl+1–9** jumps to visible left sidebar rows; **⇧⌘[** / **⇧⌘]** (**Ctrl+Shift+[** / **Ctrl+Shift+]**) moves through recently viewed pages.
 - **Drag files into prompts:** Drag files from Finder or File Explorer onto any terminal pane to insert their quoted paths at the prompt without executing them.
@@ -87,7 +87,7 @@ See [Keyboard shortcuts](../reference/keyboard-shortcuts.md) for all defaults an
 
 ## Work on another computer
 
-Click the **Computers** button in the left sidebar footer (or press **⇧⌘H** / **Ctrl+Shift+H**) to switch a window between **All Hosts** (when paired and enabled), **This computer**, and any paired remote computer. Returning to **All Hosts** from a single-host remote window keeps your open remote tab or mission live, and the **Computers** footer button tints with link quality only in single-host remote windows while staying calm and untinted in **All Hosts**. Chats, splits, shells, saved-crew missions, worktrees, and sidebar organization work just like local windows, while **Empty mission**, Settings, Archived, Files, and Changes remain on the host. See [Remote control](remote-access.md) and [Pair a computer or phone](../remote-control/pairing.md).
+Click the **Computers** button in the left sidebar footer (or press **⇧⌘H** / **Ctrl+Shift+H**) to switch a window between **All Hosts** (when paired and enabled), **This computer**, and any paired remote computer. Returning to **All Hosts** from a single-host remote window keeps your open remote tab or mission live, and the **Computers** footer button tints with link quality only in single-host remote windows while staying calm and untinted in **All Hosts**. Chats, splits, shells, saved-crew missions, worktrees, and sidebar organization work just like local windows, while **Empty mission**, Settings, Archived, **Files**, and **Changes** remain on the host (remote chat and terminal tabs have no right sidebar, standalone Files tabs stay local, and mixed tabs containing a host-only Files pane lock remote layout edits). See [Remote control](remote-access.md) and [Pair a computer or phone](../remote-control/pairing.md).
 
 ## Background tasks
 

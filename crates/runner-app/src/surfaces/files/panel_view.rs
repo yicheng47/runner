@@ -54,7 +54,7 @@ impl Render for FileTreeResizeDrag {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum TreeFilter {
+pub(crate) enum TreeFilter {
     #[default]
     All,
     Changed,
@@ -100,10 +100,21 @@ pub(super) struct Picker {
     _observe: Subscription,
 }
 
+pub(crate) type PeerRootBeginFn = Rc<dyn Fn(&mut App) -> Option<(u64, u64)>>;
+pub(crate) type PeerRootCommitFn = Rc<dyn Fn((u64, u64), &FilesRootOutcome, &mut App) -> bool>;
+
+#[derive(Clone)]
+pub(crate) struct PeerRootSelectCallback {
+    pub(crate) begin: PeerRootBeginFn,
+    pub(crate) commit: PeerRootCommitFn,
+}
+pub(crate) type PeerTreeFilterCallback = Rc<dyn Fn(Option<String>, &mut App)>;
+pub(crate) type PeerFinderReturnCallback = Rc<dyn Fn(FocusHandle, &mut Window, &mut App)>;
+
 #[derive(Clone, Debug)]
-pub(super) struct SavedFilesState {
-    pub(super) root: PathBuf,
-    pub(super) filter: TreeFilter,
+pub(crate) struct SavedFilesState {
+    pub(crate) root: PathBuf,
+    pub(crate) filter: TreeFilter,
 }
 
 pub(crate) struct FilesView {
@@ -112,7 +123,7 @@ pub(crate) struct FilesView {
     pub(crate) viewer: Entity<UnifiedViewer>,
     pub(super) focus: FocusHandle,
     /// The whole view, so focus lost inside it can be told from elsewhere.
-    pub(super) root_focus: FocusHandle,
+    pub(crate) root_focus: FocusHandle,
     _focus_lost: Option<Subscription>,
     body: Body,
     /// Bumped whenever the root changes, so a reply for an earlier root is dropped.
@@ -174,6 +185,12 @@ pub(crate) struct FilesView {
     pub(super) pending_restore: Option<SavedFilesState>,
     /// Settings → Side panel → Files as last drawn.
     pub(super) look: Option<super::Look>,
+    pub(super) peer_root_callback: Option<PeerRootSelectCallback>,
+    pub(super) peer_tree_filter_callback: Option<PeerTreeFilterCallback>,
+    pub(super) peer_close_callback: Option<crate::surfaces::side_panel::PanelCallback>,
+    pub(super) peer_finder_return_callback: Option<PeerFinderReturnCallback>,
+    #[cfg(test)]
+    pub(super) root_change_gate: Option<crate::surfaces::panes::files_pane::PendingPeerGate>,
     _hub: Subscription,
     _settings: Subscription,
 }
@@ -316,6 +333,12 @@ impl FilesView {
             status_stale: false,
             pending_restore: None,
             look: super::Look::current(cx),
+            peer_root_callback: None,
+            peer_tree_filter_callback: None,
+            peer_close_callback: None,
+            peer_finder_return_callback: None,
+            #[cfg(test)]
+            root_change_gate: None,
             _hub: hub_subscription,
             _settings: settings_subscription,
         };
@@ -345,11 +368,76 @@ impl FilesView {
         if self.context == context {
             return;
         }
-        let moved =
-            self.context.remote != context.remote || self.context.project != context.project;
+        let peer_root_changed = match (self.context.peer_root.as_ref(), context.peer_root.as_ref())
+        {
+            (Some(a), Some(b)) => !picker::same_checkout_path(&a.root, &b.root),
+            (None, None) => false,
+            _ => true,
+        };
+        let peer_filter_changed = self.context.peer_tree_filter() != context.peer_tree_filter();
+        let moved = self.context.remote != context.remote
+            || self.context.project != context.project
+            || peer_root_changed;
         self.context = context;
         if moved {
             self.resolve(cx);
+        } else if peer_filter_changed && self.context.is_peer_pane() {
+            let next_filter = self.context.peer_tree_filter().map(str::to_owned);
+            let loads = self
+                .tree_mut()
+                .map(|tree| tree.set_scope_prefix(next_filter))
+                .unwrap_or_default();
+            self.load(loads, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_peer_callbacks(
+        &mut self,
+        on_root: Option<PeerRootSelectCallback>,
+        on_tree_filter: Option<PeerTreeFilterCallback>,
+        on_close: Option<crate::surfaces::side_panel::PanelCallback>,
+    ) {
+        self.peer_root_callback = on_root;
+        self.peer_tree_filter_callback = on_tree_filter;
+        self.peer_close_callback = on_close;
+    }
+
+    pub(crate) fn set_peer_finder_return_callback(
+        &mut self,
+        on_return: Option<PeerFinderReturnCallback>,
+    ) {
+        self.peer_finder_return_callback = on_return;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_root_change_gate(
+        &mut self,
+    ) -> crate::surfaces::panes::files_pane::PeerOpenGateHandle {
+        let (handle, pending) = crate::surfaces::panes::files_pane::PeerOpenGateHandle::new_pair();
+        self.root_change_gate = Some(pending);
+        handle
+    }
+
+    pub(crate) fn apply_peer_tree_filter(
+        &mut self,
+        filter: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = filter
+            .map(|s| s.trim_matches('/').to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(peer_root) = &mut self.context.peer_root {
+            peer_root.tree_filter = normalized.clone();
+        }
+        if let Some(loads) = self
+            .tree_mut()
+            .map(|tree| tree.set_scope_prefix(normalized.clone()))
+        {
+            self.load(loads, cx);
+        }
+        if let Some(cb) = self.peer_tree_filter_callback.clone() {
+            cb(normalized, cx);
         }
         cx.notify();
     }
@@ -498,7 +586,72 @@ impl FilesView {
         }
     }
 
-    pub(super) fn saved_state(&self) -> Option<SavedFilesState> {
+    pub(crate) fn is_unavailable(&self) -> bool {
+        !matches!(self.body, Body::Root(_) | Body::Loading)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree_scroll_offset_y(&self) -> f32 {
+        f32::from(self.scroll.0.borrow().base_handle.offset().y)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tree_scroll_offset_y(&self, y: f32) {
+        self.scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui::point(px(0.), px(y)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_message(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wsl_stopped_for_test(
+        &mut self,
+        path: PathBuf,
+        distro: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.body = Body::WslStopped {
+            path,
+            distro: distro.to_owned(),
+            waking: false,
+            error: None,
+        };
+        self.notify_owner(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wsl_stopped_waking(&self) -> Option<bool> {
+        match &self.body {
+            Body::WslStopped { waking, .. } => Some(*waking),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_wake_wsl_for_test(&mut self, cx: &mut Context<Self>) {
+        self.wake_wsl_root(cx);
+    }
+
+    pub(crate) fn fresh_review_count(&self) -> Option<usize> {
+        if !self.shown || self.status_stale {
+            return None;
+        }
+        match &self.body {
+            Body::Root(state) if state.root.git.is_some() => {
+                state.tree.status().and_then(|status| status.review_count)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn saved_state(&self) -> Option<SavedFilesState> {
         match &self.body {
             Body::Root(state) => {
                 if self.filter == TreeFilter::All {
@@ -514,7 +667,7 @@ impl FilesView {
         }
     }
 
-    pub(super) fn restore_saved_state(&mut self, saved: SavedFilesState, cx: &mut Context<Self>) {
+    pub(crate) fn restore_saved_state(&mut self, saved: SavedFilesState, cx: &mut Context<Self>) {
         if matches!(self.body, Body::Root(_)) {
             self.apply_saved_files(saved, cx);
         } else {

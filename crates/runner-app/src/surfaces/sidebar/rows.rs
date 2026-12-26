@@ -210,7 +210,7 @@ impl Sidebar {
                         .into_iter()
                         .filter_map(|id| sessions.get(id.as_str()).copied())
                         .collect::<Vec<_>>();
-                    if members.is_empty() {
+                    if members.is_empty() && !layout.has_app_panes() {
                         return None;
                     }
                     let members = members

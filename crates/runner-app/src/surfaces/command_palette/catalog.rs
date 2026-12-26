@@ -98,7 +98,7 @@ pub(crate) enum PaletteGroup {
     LightThemes,
     // Settings groups (exact NAV_GROUPS order)
     SettingsApp,
-    SettingsSidePanel,
+    SettingsPanes,
     SettingsIntegrations,
     SettingsRemote,
     SettingsSystem,
@@ -125,7 +125,7 @@ impl PaletteGroup {
             Self::DarkThemes => crate::i18n::text("palette.heading.dark_themes").to_owned(),
             Self::LightThemes => crate::i18n::text("palette.heading.light_themes").to_owned(),
             Self::SettingsApp => crate::i18n::text("ui.app").to_uppercase(),
-            Self::SettingsSidePanel => crate::i18n::text("side_panel.group").to_uppercase(),
+            Self::SettingsPanes => crate::i18n::text("ui.panes").to_uppercase(),
             Self::SettingsIntegrations => crate::i18n::text("ui.integrations").to_uppercase(),
             Self::SettingsRemote => crate::i18n::text("ui.remote").to_uppercase(),
             Self::SettingsSystem => crate::i18n::text("ui.system").to_uppercase(),
@@ -150,7 +150,7 @@ impl PaletteGroup {
             Self::DarkThemes => "dark-themes",
             Self::LightThemes => "light-themes",
             Self::SettingsApp => "settings-app",
-            Self::SettingsSidePanel => "settings-side-panel",
+            Self::SettingsPanes => "settings-panes",
             Self::SettingsIntegrations => "settings-integrations",
             Self::SettingsRemote => "settings-remote",
             Self::SettingsSystem => "settings-system",
@@ -1551,15 +1551,22 @@ pub(crate) fn root_command_items(ctx: &RootCatalogContext<'_>) -> Vec<PaletteIte
         }
     }
     if ctx.right_sidebar.toggle {
-        if let Some(item) = keymap_item(
+        if let Some(mut item) = keymap_item(
             "toggle-right-sidebar",
             PaletteGroup::Commands,
             "panel-right-open.svg",
             KeymapCommand::ToggleRightSidebar,
             None,
-            "right sidebar collapse open panel",
+            "right sidebar collapse open panel files pane",
             settings,
         ) {
+            if ctx.right_sidebar.toggle_is_files_pane {
+                let label = crate::i18n::text("ui.toggle_files_pane").to_owned();
+                let en_label = i18n::text_for(i18n::Locale::English, "ui.toggle_files_pane");
+                item.search_text =
+                    format!("{} {label} {en_label}", item.search_text).to_lowercase();
+                item.label = label;
+            }
             items.push(item);
         }
     }
@@ -2007,7 +2014,7 @@ pub(crate) fn switch_theme_items(
 fn settings_group_for_key(group_key: &str) -> PaletteGroup {
     match group_key {
         "ui.app" => PaletteGroup::SettingsApp,
-        "side_panel.group" => PaletteGroup::SettingsSidePanel,
+        "ui.panes" => PaletteGroup::SettingsPanes,
         "ui.integrations" => PaletteGroup::SettingsIntegrations,
         "ui.remote" => PaletteGroup::SettingsRemote,
         _ => PaletteGroup::SettingsSystem,
@@ -2023,7 +2030,6 @@ fn settings_context_key(pane: SettingsPane) -> &'static str {
         SettingsPane::Terminal => "palette.settings.terminal",
         SettingsPane::Shortcuts => "palette.settings.shortcuts",
         SettingsPane::Archived => "palette.settings.archived",
-        SettingsPane::SidePanel => "palette.settings.side_panel",
         SettingsPane::Files => "palette.settings.files",
         SettingsPane::Agents | SettingsPane::Skills | SettingsPane::Mcp => {
             "palette.settings.agents"
@@ -2038,7 +2044,7 @@ fn settings_context_key(pane: SettingsPane) -> &'static str {
 }
 
 pub(crate) fn settings_items(ready_update_version: Option<&str>) -> Vec<PaletteItem> {
-    let mut items = Vec::with_capacity(16);
+    let mut items = Vec::with_capacity(15);
     let mut order = 0usize;
     for (group_key, panes) in NAV_GROUPS {
         let group = settings_group_for_key(group_key);

@@ -1,6 +1,7 @@
 //! Chat-surface rendering: the active tab, its split menus, and the pane tree.
 mod dialogs;
 mod drawer;
+pub(crate) mod files_pane;
 mod header;
 mod pane;
 mod panel;
@@ -13,6 +14,7 @@ mod tree;
 #[cfg(test)]
 pub(crate) use dialogs::{single_chat_with_missions_confirm_copy, tab_with_missions_confirm_copy};
 pub(crate) use drawer::*;
+pub(crate) use files_pane::{PeerFilesIntent, PeerFilesManager, PeerFilesOrigin};
 use panel::*;
 pub(crate) use panel::{
     ensure_info_branch_row, info_worktree_marker, remote_info_branch_row,
@@ -28,7 +30,7 @@ use crate::*;
 
 use gpui::{canvas, quad, svg, BorderStyle, Div, FontWeight, Pixels, Point, Size};
 
-use runner_app::ui::resize::{resize_strip, resize_strip_inset, ResizeAxis};
+use runner_app::ui::resize::{resize_strip, ResizeAxis};
 
 use runner_app::ui::{ButtonVariant, SessionOverlay, SessionOverlayKind};
 
@@ -130,7 +132,7 @@ fn split_tab_archiving(layout: &PaneLayout, archiving: impl Fn(&str) -> bool) ->
 pub(crate) fn start_surface_visible(layout: Option<&PaneLayout>) -> bool {
     layout.is_none_or(|layout| {
         let leaves = layout.root.leaves();
-        leaves.len() == 1 && leaves[0].session_id.is_none()
+        leaves.len() == 1 && leaves[0].is_empty()
     })
 }
 
@@ -222,39 +224,146 @@ pub(crate) fn split_decision(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SplitMenuAction {
+    SplitRight,
+    SplitDown,
+    Files,
+    Changes,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SplitMenuOptions {
+    pub(crate) remote: bool,
+    pub(crate) remote_layout_locked: bool,
+    pub(crate) supports_start_shell: bool,
+    pub(crate) files_enabled: bool,
+    pub(crate) changes_enabled: bool,
+    pub(crate) known_is_git: Option<bool>,
+    pub(crate) review_count: Option<usize>,
+}
+
+pub(crate) fn split_menu_items_and_actions(
+    pane: Option<Size<Pixels>>,
+    zoom: f32,
+    overrides: &keymap::KeymapOverrides,
+    opts: SplitMenuOptions,
+) -> (Vec<UiMenuItem>, Vec<SplitMenuAction>) {
+    let mut items = Vec::with_capacity(4);
+    let mut actions = Vec::with_capacity(4);
+
+    for (label_key, binding, orientation, action) in [
+        (
+            "ui.split_right",
+            "split-pane-right",
+            SplitOrientation::Row,
+            SplitMenuAction::SplitRight,
+        ),
+        (
+            "ui.split_down",
+            "split-pane-down",
+            SplitOrientation::Column,
+            SplitMenuAction::SplitDown,
+        ),
+    ] {
+        let locked_reason = opts
+            .remote_layout_locked
+            .then_some("ui.remote_mixed_tab_layout_locked");
+        let size_reason = match split_decision(pane, orientation, zoom) {
+            SplitDecision::Allowed => None,
+            SplitDecision::Blocked(_) => Some(TOO_SMALL_TO_SPLIT),
+        };
+        let reason = locked_reason.or(size_reason);
+        let mut item = UiMenuItem::new(crate::i18n::message(label_key)).disabled(reason.is_some());
+        if let Some(combo) = keymap::effective_binding(binding, overrides) {
+            item = item.shortcut(keymap::format_combo(&combo));
+        }
+        if let Some(reason_key) = reason {
+            item = item.tooltip(crate::i18n::message(reason_key));
+        }
+        items.push(item);
+        actions.push(action);
+    }
+
+    let mut added_separator = false;
+    if !opts.remote {
+        if opts.files_enabled {
+            let mut item = UiMenuItem::new(crate::i18n::message("ui.files"))
+                .icon("files.svg")
+                .separator_before(true);
+            if opts.changes_enabled
+                && let Some(count) = opts.review_count.filter(|&n| n > 0)
+            {
+                item = item.badge(count.to_string());
+            }
+            if let Some(combo) = keymap::effective_binding("show-files", overrides) {
+                item = item.shortcut(keymap::format_combo(&combo));
+            }
+            items.push(item);
+            actions.push(SplitMenuAction::Files);
+            added_separator = true;
+        } else if opts.changes_enabled && opts.known_is_git != Some(false) {
+            let mut item = UiMenuItem::new(crate::i18n::message("ui.changes"))
+                .icon("git-compare.svg")
+                .separator_before(true);
+            if let Some(count) = opts.review_count.filter(|&n| n > 0) {
+                item = item.badge(count.to_string());
+            }
+            if let Some(combo) = keymap::effective_binding("show-changes", overrides) {
+                item = item.shortcut(keymap::format_combo(&combo));
+            }
+            items.push(item);
+            actions.push(SplitMenuAction::Changes);
+            added_separator = true;
+        }
+    }
+
+    if !opts.remote || opts.supports_start_shell {
+        let locked_reason = opts
+            .remote_layout_locked
+            .then_some("ui.remote_mixed_tab_layout_locked");
+        let size_reason = match split_decision(pane, SplitOrientation::Row, zoom) {
+            SplitDecision::Allowed => None,
+            SplitDecision::Blocked(_) => Some(TOO_SMALL_TO_SPLIT),
+        };
+        let reason = locked_reason.or(size_reason);
+        // Spec refinement (#1817): Split -> Terminal omits the standalone ⌘T hint.
+        let mut item = UiMenuItem::new(crate::i18n::message("launcher.terminal"))
+            .icon("square-terminal.svg")
+            .separator_before(!added_separator)
+            .disabled(reason.is_some());
+        if let Some(reason_key) = reason {
+            item = item.tooltip(crate::i18n::message(reason_key));
+        }
+        items.push(item);
+        actions.push(SplitMenuAction::Terminal);
+    }
+
+    (items, actions)
+}
+
+#[cfg(test)]
 fn split_menu_items(
     pane: Option<Size<Pixels>>,
     zoom: f32,
     overrides: &keymap::KeymapOverrides,
 ) -> Vec<UiMenuItem> {
-    [
-        (
-            crate::i18n::message("ui.split_right"),
-            "split-pane-right",
-            SplitOrientation::Row,
-        ),
-        (
-            crate::i18n::message("ui.split_down"),
-            "split-pane-down",
-            SplitOrientation::Column,
-        ),
-    ]
-    .into_iter()
-    .map(|(label, binding, orientation)| {
-        let blocked = match split_decision(pane, orientation, zoom) {
-            SplitDecision::Allowed => None,
-            SplitDecision::Blocked(reason) => Some(reason),
-        };
-        let mut item = UiMenuItem::new(label).disabled(blocked.is_some());
-        if let Some(combo) = keymap::effective_binding(binding, overrides) {
-            item = item.shortcut(keymap::format_combo(&combo));
-        }
-        if blocked.is_some() {
-            item = item.tooltip(crate::i18n::message(TOO_SMALL_TO_SPLIT));
-        }
-        item
-    })
-    .collect()
+    split_menu_items_and_actions(
+        pane,
+        zoom,
+        overrides,
+        SplitMenuOptions {
+            remote: false,
+            remote_layout_locked: false,
+            supports_start_shell: true,
+            files_enabled: true,
+            changes_enabled: true,
+            known_is_git: None,
+            review_count: None,
+        },
+    )
+    .0
 }
 
 fn pane_body_opacity(grouped: bool, focused: bool) -> f32 {
@@ -303,10 +412,10 @@ pub(crate) fn side_panel_surface(terminal_tab: bool) -> PanelSurface {
     }
 }
 
-/// Whether `surface`'s panel can show at all: Settings → Side panel shows
-/// the panel and turns on at least one of its views.
+/// Whether `surface`'s panel can show at all: at least one of its views is
+/// enabled (missions always keep Sessions).
 pub(crate) fn side_panel_available(settings: &AppSettings, surface: PanelSurface) -> bool {
-    settings.show_side_panel && side_panel::views(surface, settings).next().is_some()
+    side_panel::views(surface, settings).next().is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -382,6 +491,7 @@ fn pane_lifecycle_action(
     }
 }
 
+#[cfg(test)]
 fn top_right_pane(node: &PaneNode) -> &PaneLeaf {
     match node {
         PaneNode::Leaf(leaf) => leaf,
@@ -552,5 +662,7 @@ pub(crate) fn adjacent_pane_index(
     Some((current as isize + direction).rem_euclid(pane_count as isize) as usize)
 }
 
+#[cfg(test)]
+mod files_pane_tests;
 #[cfg(test)]
 mod tests;

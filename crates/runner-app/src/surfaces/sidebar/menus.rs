@@ -203,6 +203,36 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let allow_pin = !self.pin_blocked_for_node(&node.id, cx);
+        if layout.is_app_only() {
+            let mut entries = Vec::new();
+            if allow_pin {
+                let pinned = node.pinned_position.is_some();
+                entries.push((
+                    UiMenuItem::new(if pinned {
+                        crate::i18n::message("ui.unpin")
+                    } else {
+                        crate::i18n::message("ui.pin")
+                    })
+                    .icon(if pinned { "pin-off.svg" } else { "pin.svg" }),
+                    SidebarMenuAction::TogglePin {
+                        node_id: node.id.clone(),
+                        pinned,
+                    },
+                ));
+            }
+            entries.push((
+                UiMenuItem::new(crate::i18n::message("ui.close"))
+                    .icon("close.svg")
+                    .separator_before(!entries.is_empty())
+                    .destructive(true),
+                SidebarMenuAction::CloseFilesTab {
+                    tab_id: node.id.clone(),
+                },
+            ));
+            self.open_sidebar_context_menu(position, entries, window, cx);
+            return;
+        }
         let multi_pane = layout.root.leaves().len() > 1;
         let archive_all = multi_pane || !layout.drawer_shells().is_empty();
         let terminal_session_id = (!multi_pane)
@@ -231,7 +261,6 @@ impl Sidebar {
                     .is_fork_pending(&target.session_id)
             })
         });
-        let allow_pin = !self.pin_blocked_for_node(&node.id, cx);
         let entries = tab_menu_entries(
             &node.id,
             node.pinned_position.is_some(),
@@ -733,6 +762,22 @@ impl Sidebar {
                     });
                 }
             }
+            SidebarMenuAction::CloseFilesTab { tab_id } => {
+                if let Some(shell) = self.shell.upgrade() {
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |shell, shell_cx| {
+                            if shell.remote_client.is_active() {
+                                shell.return_to_this_computer_inner(
+                                    shell.all_hosts_mode,
+                                    window,
+                                    shell_cx,
+                                );
+                            }
+                            shell.close_files_tab(&tab_id, window, shell_cx);
+                        });
+                    });
+                }
+            }
             SidebarMenuAction::LinkToChat(mission_id) => {
                 self.open_link_picker(
                     mission_id,
@@ -1044,6 +1089,18 @@ pub(super) fn tab_menu_entries(
             SidebarMenuAction::CloseTerminalTab {
                 tab_id: node_id.to_owned(),
                 session_id,
+            },
+        ));
+    } else if !tab_session_ids.is_empty() {
+        let item = UiMenuItem::new(crate::i18n::message("ui.close"))
+            .icon("close.svg")
+            .separator_before(true)
+            .destructive(true);
+        entries.push((
+            item,
+            SidebarMenuAction::ArchiveTab {
+                tab_id: node_id.to_owned(),
+                session_ids: tab_session_ids,
             },
         ));
     }

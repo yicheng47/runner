@@ -29,18 +29,12 @@ pub(super) use state::TerminalStart;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
     Chat(EntryKey),
+    Files,
+    Changes,
     Terminal,
     Mission,
     Crew(String),
     EmptyMission,
-}
-
-impl Choice {
-    /// Rows pinned below the ranked ones, which keep their shortcut while
-    /// searching.
-    fn pinned(&self) -> bool {
-        matches!(self, Self::Terminal | Self::Mission | Self::EmptyMission)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +69,8 @@ struct Row {
     runtime: Option<String>,
     avatar: Option<String>,
     crew: Option<Vec<SharedString>>,
+    pinned: bool,
+    count_badge: Option<usize>,
     unavailable: bool,
     dimmed: bool,
     used_at: Option<i64>,
@@ -89,6 +85,14 @@ pub(super) struct LaunchRequest {
     pub(super) cwd: Option<String>,
     pub(super) worktree: Option<WorktreeSpec>,
     pub(super) initial_prompt: Option<String>,
+}
+
+pub(crate) struct LauncherGuardSnapshot {
+    pub(crate) entity_id: gpui::EntityId,
+    pub(crate) blocked: bool,
+    pub(crate) nav_gen: u64,
+    pub(crate) project_id: Option<String>,
+    pub(crate) cwd: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -159,6 +163,8 @@ struct StartedChatKey {
 }
 
 pub(crate) struct ChatLauncher {
+    window_id: gpui::WindowId,
+    entity_id: gpui::EntityId,
     update_retry: Option<UpdateRetry>,
     root: WeakEntity<NativeRoot>,
     client: FrontPageClient,
@@ -225,6 +231,10 @@ pub(crate) struct ChatLauncher {
     #[cfg(test)]
     launch_test_gates: std::collections::VecDeque<crate::test_support::StagedReplyGate>,
     step: Step,
+    /// Monotonically incremented whenever the launcher leaves `Step::Start`,
+    /// opens `New worktree…`, or starts a chat/shell/mission launch so delayed
+    /// peer Files opens from an earlier state are cleanly superseded (#1817).
+    nav_gen: u64,
     crews: Vec<CrewEntry>,
     goal: Entity<TextField>,
     slots: Option<Vec<SlotLine>>,
@@ -396,8 +406,118 @@ impl ChatLauncher {
                         .and_then(|runtime| runtime.wsl_distro.clone())
                 })
             }
-            Choice::Terminal | Choice::Crew(_) | Choice::EmptyMission => None,
+            Choice::Files
+            | Choice::Changes
+            | Choice::Terminal
+            | Choice::Crew(_)
+            | Choice::EmptyMission => None,
         }
+    }
+
+    fn badge_key(&self, _cx: &App) -> crate::surfaces::files::badges::BadgeConsumerKey {
+        crate::surfaces::files::badges::BadgeConsumerKey::Launcher {
+            window_id: self.window_id,
+            launcher_id: self.entity_id,
+        }
+    }
+
+    /// True whenever the launcher cannot accept peer Files/Changes actions
+    /// (remote host, drafting a worktree, non-Start step, active/completed
+    /// launch, or waiting on a runtime update retry). Shared across shortcut/menu
+    /// availability and the async open guard (#1817).
+    pub(crate) fn files_actions_blocked(&self) -> bool {
+        self.client.is_remote()
+            || self.new_worktree.is_some()
+            || self.step != Step::Start
+            || self.pending.is_some()
+            || self.started.is_some()
+            || self.launched_session.is_some()
+            || self.update_retry.is_some()
+    }
+
+    /// Returns `(files_shortcut_avail, changes_shortcut_avail)` matching the
+    /// spec's availability matrix and launcher blocked states (#1817).
+    /// Matches `footer_files_tile`: Changes requires a confirmed Git checkout
+    /// (`known_is_git == Some(true)`), so keys, search promotion and tile never
+    /// disagree on unknown or plain folders.
+    pub(crate) fn files_shortcut_availability(&self, cx: &App) -> (bool, bool) {
+        if self.files_actions_blocked() {
+            return (false, false);
+        }
+        let settings = &self.store.read(cx).settings;
+        let known_git = self.known_is_git(cx);
+        let files = settings.files_view;
+        let changes = settings.changes_view && known_git == Some(true);
+        (files, changes)
+    }
+
+    fn known_is_git(&self, cx: &App) -> Option<bool> {
+        if self.client.is_remote() {
+            return Some(false);
+        }
+        if let Some(badges) = crate::surfaces::files::badges::try_checkout_badges(cx) {
+            if let Some(is_git) = badges.read(cx).is_git(&self.badge_key(cx)) {
+                return Some(is_git);
+            }
+        }
+        match &self.checkout {
+            Some(WorktreeCheckout::Git { .. }) => Some(true),
+            Some(WorktreeCheckout::Plain { .. }) => Some(false),
+            None => None,
+        }
+    }
+
+    fn review_count(&self, cx: &App) -> Option<usize> {
+        if self.client.is_remote() || !self.store.read(cx).settings.changes_view {
+            return None;
+        }
+        let badges = crate::surfaces::files::badges::try_checkout_badges(cx)?;
+        badges
+            .read(cx)
+            .review_count(&self.badge_key(cx))
+            .filter(|&n| n > 0)
+    }
+
+    /// Which file tile (if any) appears in the B2 footer, along with whether
+    /// it is disabled due to a pending **New worktree…** draft and its dirty count.
+    fn footer_files_tile(&self, cx: &App) -> Option<(Choice, bool, Option<usize>)> {
+        if self.client.is_remote() {
+            return None;
+        }
+        let settings = &self.store.read(cx).settings;
+        let pending_worktree = self.new_worktree.is_some();
+        let count = (!pending_worktree).then(|| self.review_count(cx)).flatten();
+        if settings.files_view {
+            Some((
+                Choice::Files,
+                pending_worktree,
+                settings.changes_view.then_some(count).flatten(),
+            ))
+        } else if settings.changes_view && self.known_is_git(cx) == Some(true) {
+            Some((Choice::Changes, pending_worktree, count))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_cwd(&mut self, value: String, cx: &mut Context<Self>) {
+        self.cwd.update(cx, |f, cx| f.reset(value, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cwd(&self, cx: &App) -> String {
+        self.cwd.read(cx).text().to_owned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_update_retry(&self) -> bool {
+        self.update_retry.is_some()
     }
 
     fn reload_recents(&mut self, cx: &mut Context<Self>) {
@@ -500,6 +620,24 @@ impl ChatLauncher {
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.field().read(cx).focus_handle().focus(window, cx);
+    }
+
+    fn sync_pane_focus(&self, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane.clone() else {
+            return;
+        };
+        let root = self.root.clone();
+        cx.defer(move |cx| {
+            let _ = root.update(cx, |root, cx| {
+                if root.front_page_layout().is_some_and(|layout| {
+                    layout.id == pane.tab_id && layout.focused_pane_id != pane.pane_id
+                }) && !root.panes.is_pane_closing(&pane)
+                    && !root.remote_client.pane_closing(&pane)
+                {
+                    root.focus_pane(&pane.pane_id, cx);
+                }
+            });
+        });
     }
 
     fn has_checkout_stop(&self) -> bool {
@@ -837,7 +975,10 @@ impl ChatLauncher {
             let (runtimes, _, error) = load_selectable_runtimes(root.core(cx), root.settings(cx));
             let choices = ProjectChoice::local(&root.app_store.read(cx).projects);
             let cwd = if locked {
-                root.terminal_start_location(cx).1
+                pane.as_ref()
+                    .and_then(|key| root.panes.split_source_cwd.get(key))
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .or_else(|| root.terminal_start_location(cx).1)
             } else {
                 scope
                     .as_deref()
@@ -937,6 +1078,12 @@ impl ChatLauncher {
         let (recent_revision, recents) = load_recents(&app_data_dir);
         let revisions = root.app_store.read(cx).revisions;
         let mut subscriptions = vec![subscription];
+        if !remote {
+            let root_for_cwd = root_entity.clone();
+            subscriptions.push(cx.observe(&cwd, move |_, _, cx| {
+                let _ = root_for_cwd.update(cx, |_, cx| cx.notify());
+            }));
+        }
         if remote || default_page {
             let remote_clients = root.app_store.read(cx).remote_clients.clone();
             subscriptions.push(cx.observe_in(
@@ -965,6 +1112,8 @@ impl ChatLauncher {
             }));
         }
         let mut this = Self {
+            window_id: window.window_handle().window_id(),
+            entity_id: cx.entity_id(),
             update_retry: None,
             root: root_entity,
             client,
@@ -1027,6 +1176,7 @@ impl ChatLauncher {
             #[cfg(test)]
             launch_test_gates: Default::default(),
             step: Step::Start,
+            nav_gen: 0,
             crews,
             goal,
             slots: None,
@@ -1036,6 +1186,20 @@ impl ChatLauncher {
             store: root.app_store.clone(),
             subscriptions,
         };
+        let pane_focus_handles = [
+            this.query.read(cx).focus_handle(),
+            this.goal.read(cx).focus_handle(),
+            this.project.select().read(cx).focus_handle(),
+            this.checkout_focus.clone(),
+            this.change_focus.clone(),
+            this.host_focus.clone(),
+        ];
+        for handle in pane_focus_handles {
+            this.subscriptions
+                .push(cx.on_focus_in(&handle, window, |this, _, cx| {
+                    this.sync_pane_focus(cx);
+                }));
+        }
         if remote {
             this.load_host(root.remote_client.computer().cloned(), window, cx);
         } else if default_page {
@@ -1182,6 +1346,7 @@ impl ChatLauncher {
 
     #[cfg(test)]
     pub(crate) fn set_update_retry_for_test(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
+        self.nav_gen = self.nav_gen.wrapping_add(1);
         self.update_retry = Some(UpdateRetry {
             runtime,
             gate: None,
@@ -1544,6 +1709,8 @@ impl ChatLauncher {
                     runtime: Some(entry.runtime.clone()),
                     avatar: role.map(|role| role.handle.clone()),
                     crew: None,
+                    pinned: false,
+                    count_badge: None,
                     unavailable,
                     dimmed: unavailable,
                     previously_used: recent.iter().any(|recent| recent.key == entry.key),
@@ -1579,7 +1746,7 @@ impl ChatLauncher {
             self.selected = index;
             self.role_preselect_missing = false;
             self.reveal_selected_in_column.set(true);
-            let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
+            let ranked = rows.iter().filter(|row| !row.pinned).count();
             if index < ranked && ranked > visible_ranked {
                 self.list_scroll.scroll_to_item(index);
             }
@@ -1639,12 +1806,82 @@ impl ChatLauncher {
                 if self.offers_missions() && !query.is_empty() {
                     rows.extend(self.typed_crew_rows(query, cx));
                 }
+                // Exact case-insensitive search promotion (#1817): promote the
+                // matching available tool to row 1 for Return.
+                if let Some(promoted) = model::exact_tool_promotion(query) {
+                    let (files_avail, changes_avail) = self.files_shortcut_availability(cx);
+                    let count = self.review_count(cx);
+                    let settings = &self.store.read(cx).settings;
+                    let promoted_row = match promoted {
+                        model::PromotedTool::Files if files_avail => Some(Row {
+                            choice: Choice::Files,
+                            name: crate::i18n::text("ui.files").into(),
+                            detail: crate::i18n::text("launcher.files_subtitle").into(),
+                            runtime: None,
+                            avatar: None,
+                            crew: None,
+                            pinned: false,
+                            count_badge: settings.changes_view.then_some(count).flatten(),
+                            unavailable: false,
+                            dimmed: false,
+                            used_at: None,
+                            previously_used: false,
+                        }),
+                        model::PromotedTool::Changes if changes_avail => Some(Row {
+                            choice: Choice::Changes,
+                            name: crate::i18n::text("ui.changes").into(),
+                            detail: crate::i18n::text("launcher.changes_subtitle").into(),
+                            runtime: None,
+                            avatar: None,
+                            crew: None,
+                            pinned: false,
+                            count_badge: count,
+                            unavailable: false,
+                            dimmed: false,
+                            used_at: None,
+                            previously_used: false,
+                        }),
+                        model::PromotedTool::Terminal
+                            if self.client.supports(&["startShell", "layout"]) =>
+                        {
+                            Some(Row {
+                                choice: Choice::Terminal,
+                                name: crate::i18n::text("launcher.terminal").into(),
+                                detail: String::new(),
+                                runtime: None,
+                                avatar: None,
+                                crew: None,
+                                pinned: false,
+                                count_badge: None,
+                                unavailable: false,
+                                dimmed: false,
+                                used_at: None,
+                                previously_used: false,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(row) = promoted_row {
+                        rows.insert(0, row);
+                    }
+                }
                 if self.client.supports(&["startShell", "layout"]) {
                     rows.push(Row::pinned(
                         Choice::Terminal,
                         crate::i18n::text("launcher.terminal"),
                         "",
                     ));
+                }
+                if let Some((choice, disabled_worktree, count)) = self.footer_files_tile(cx) {
+                    let label = match choice {
+                        Choice::Changes => crate::i18n::text("ui.changes"),
+                        _ => crate::i18n::text("ui.files"),
+                    };
+                    let mut tile = Row::pinned(choice, label, "");
+                    tile.count_badge = count;
+                    tile.unavailable = disabled_worktree;
+                    tile.dimmed = disabled_worktree;
+                    rows.push(tile);
                 }
                 if self.offers_missions() {
                     rows.push(Row::pinned(
@@ -1660,15 +1897,27 @@ impl ChatLauncher {
                 (rows, total)
             }
         };
-        let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
+        let ranked = rows.iter().filter(|row| !row.pinned).count();
         let pinned_count = rows.len() - ranked;
+        let horizontal_footer = self.step == Step::Start;
+        let fit_pinned_rows = if horizontal_footer {
+            usize::from(pinned_count > 0)
+        } else {
+            pinned_count
+        };
         let visible_ranked = if let (false, Some(height)) = (self.default_page, self.height) {
-            let (fit_ranked, keep_pinned) = model::fit_rows(height, ranked, pinned_count);
+            let (fit_ranked, keep_pinned) = model::fit_rows(height, ranked, fit_pinned_rows);
             let pinned = rows.split_off(ranked);
             if fit_ranked == 0 {
                 rows.clear();
             }
-            rows.extend(pinned.into_iter().take(keep_pinned));
+            if horizontal_footer {
+                if keep_pinned > 0 {
+                    rows.extend(pinned);
+                }
+            } else {
+                rows.extend(pinned.into_iter().take(keep_pinned));
+            }
             fit_ranked
         } else {
             ranked.min(model::MAX_VISIBLE_ROWS)
@@ -1727,9 +1976,17 @@ impl ChatLauncher {
             _ => {}
         }
         let (rows, _, visible_ranked) = self.rows_layout(cx);
-        let ranked = rows.iter().filter(|row| !row.choice.pinned()).count();
+        let ranked = rows.iter().filter(|row| !row.pinned).count();
         let selected = self.selected.min(rows.len().saturating_sub(1));
-        match model::key_result(key, empty, selected, ranked, rows.len() - ranked) {
+        let horizontal_footer = self.step == Step::Start;
+        match model::key_result_with_footer(
+            key,
+            empty,
+            selected,
+            ranked,
+            rows.len() - ranked,
+            horizontal_footer,
+        ) {
             KeyResult::Select(index) => {
                 let index = if self.role_preselect_missing && key == "down" {
                     0
@@ -1786,6 +2043,46 @@ impl ChatLauncher {
                 return;
             }
             Choice::Crew(id) => return self.pick_crew(id, window, cx),
+            Choice::Files | Choice::Changes => {
+                if self.files_actions_blocked() {
+                    return;
+                }
+                let Some(root) = self.root.upgrade() else {
+                    return;
+                };
+                let cwd = normalized_value(self.cwd.read(cx).text()).map(PathBuf::from);
+                let origin = if self.default_page {
+                    crate::surfaces::panes::PeerFilesOrigin::NewTabLauncher {
+                        empty_tab_id: self.pane.as_ref().map(|pane| pane.tab_id.clone()),
+                        project_id: self.scope().project_id().map(str::to_owned),
+                        cwd,
+                    }
+                } else if let Some(pane) = self.pane.as_ref() {
+                    crate::surfaces::panes::PeerFilesOrigin::SplitLauncher {
+                        tab_id: pane.tab_id.clone(),
+                        pane_id: pane.pane_id.clone(),
+                        cwd,
+                    }
+                } else {
+                    crate::surfaces::panes::PeerFilesOrigin::NewTabLauncher {
+                        empty_tab_id: None,
+                        project_id: self.scope().project_id().map(str::to_owned),
+                        cwd,
+                    }
+                };
+                let intent = match choice {
+                    Choice::Changes => crate::surfaces::panes::PeerFilesIntent::ShowChanges {
+                        force_uncommitted: true,
+                    },
+                    _ => crate::surfaces::panes::PeerFilesIntent::ShowFiles,
+                };
+                window.defer(cx, move |window, cx| {
+                    root.update(cx, |root, cx| {
+                        root.open_peer_files(origin, intent, window, cx);
+                    });
+                });
+                return;
+            }
             Choice::Chat(_) | Choice::Terminal => {}
         }
         let Some(root) = self.root.upgrade() else {
@@ -1793,6 +2090,7 @@ impl ChatLauncher {
         };
         self.error = None;
         self.error_wsl_hint = false;
+        self.nav_gen = self.nav_gen.wrapping_add(1);
         self.pending = Some(choice.clone());
         let scope = self.scope();
         let path = normalized_value(self.cwd.read(cx).text());
@@ -1801,7 +2099,11 @@ impl ChatLauncher {
         let pane = self.pane.clone();
         let launcher = cx.entity();
         match choice {
-            Choice::Mission | Choice::EmptyMission | Choice::Crew(_) => {}
+            Choice::Mission
+            | Choice::EmptyMission
+            | Choice::Crew(_)
+            | Choice::Files
+            | Choice::Changes => {}
             Choice::Terminal => {
                 let cwd = if worktree.is_some() {
                     worktree_cwd.or(path)
@@ -1852,6 +2154,11 @@ impl ChatLauncher {
             }
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn choose_project_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.choose_project(id, cx);
     }
 
     fn choose_project(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2151,7 +2458,7 @@ impl Render for ChatLauncher {
         let (rows, total, visible_ranked) = self.rows_layout(cx);
         let query = self.query.read(cx).text().to_owned();
         self.selected = self.selected.min(rows.len().saturating_sub(1));
-        let ranked_count = rows.iter().filter(|row| !row.choice.pinned()).count();
+        let ranked_count = rows.iter().filter(|row| !row.pinned).count();
         let overflows = ranked_count > visible_ranked && visible_ranked > 0;
         let overrides = self.keymap_overrides.clone();
         let split = !self.default_page;
@@ -2334,10 +2641,16 @@ impl Render for ChatLauncher {
                 card = card.child(div().h(px(1.)).mx_2().my_1().bg(theme::border()));
             }
         }
+        let horizontal_footer = self.step == Step::Start;
         let mut ranked_elements = Vec::with_capacity(ranked_count);
         let mut pinned_elements = Vec::with_capacity(rows.len().saturating_sub(ranked_count));
+        let mut footer_tiles: Vec<(usize, Row)> = Vec::new();
         for (index, row) in rows.into_iter().enumerate() {
-            let pinned = row.choice.pinned();
+            let pinned = row.pinned;
+            if pinned && horizontal_footer {
+                footer_tiles.push((index, row));
+                continue;
+            }
             let selected = !self.role_preselect_missing && index == self.selected;
             let pending = self.pending.as_ref() == Some(&row.choice);
             let badge_width = if pinned { 40. } else { 18. };
@@ -2345,11 +2658,16 @@ impl Render for ChatLauncher {
                 Choice::Chat(_) => (query.is_empty() && index < 9).then(|| (index + 1).to_string()),
                 Choice::Crew(_) => (self.step == Step::Crews && query.is_empty() && index < 9)
                     .then(|| (index + 1).to_string()),
-                Choice::Terminal => keymap::effective_binding("new-terminal", &overrides)
-                    .map(|key| keymap::format_combo(&key)),
+                Choice::Terminal => pinned
+                    .then(|| {
+                        keymap::effective_binding("new-terminal", &overrides)
+                            .map(|key| keymap::format_combo(&key))
+                    })
+                    .flatten(),
                 Choice::Mission => keymap::effective_binding("new-mission", &overrides)
                     .map(|key| keymap::format_combo(&key)),
                 Choice::EmptyMission => Some(mission::SHIFT_ENTER.into()),
+                Choice::Files | Choice::Changes => None,
             };
             let badge_slot = if let Some(badge) = badge {
                 Some(
@@ -2374,6 +2692,7 @@ impl Render for ChatLauncher {
                 None
             };
             let mark_size = 20.;
+            let dirty_promoted = row.count_badge.is_some();
             let mark = if let Some(handles) = &row.crew {
                 crate::surfaces::crews::crew_picture(handles, mark_size)
             } else if let Some(seed) = row.avatar {
@@ -2381,6 +2700,11 @@ impl Render for ChatLauncher {
             } else if let Some(runtime) = &row.runtime {
                 runtime_mark(runtime, mark_size)
             } else {
+                let icon_color = match row.choice {
+                    Choice::Changes => theme::warning(),
+                    Choice::Files if dirty_promoted => theme::warning(),
+                    _ => theme::muted(),
+                };
                 div()
                     .size(rems(mark_size / 16.))
                     .rounded(rems(5. / 16.))
@@ -2392,16 +2716,19 @@ impl Render for ChatLauncher {
                         svg()
                             .path(match row.choice {
                                 Choice::Terminal => "terminal.svg",
+                                Choice::Files => "files.svg",
+                                Choice::Changes => "git-compare.svg",
                                 Choice::EmptyMission => "plus.svg",
                                 _ => "users.svg",
                             })
                             .size(rems((mark_size - 8.) / 16.))
-                            .text_color(theme::muted()),
+                            .text_color(icon_color),
                     )
                     .into_any_element()
             };
             let choice = row.choice.clone();
             let unavailable = row.unavailable;
+            let count_badge = row.count_badge;
             let start_allowed = self.new_worktree_allows_start();
             let row_element = div()
                 .id(SharedString::from(format!("launcher-row-{index}")))
@@ -2560,6 +2887,22 @@ impl Render for ChatLauncher {
                         )
                     },
                 )
+                .children(count_badge.map(|count| {
+                    div()
+                        .flex_none()
+                        .h(rems(1.))
+                        .px(rems(5. / 16.))
+                        .flex()
+                        .items_center()
+                        .rounded(rems(4. / 16.))
+                        .bg(theme::with_alpha(theme::warning(), 0.14))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::warning(), 0.35))
+                        .text_size(rems(10. / 16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::warning())
+                        .child(count.to_string())
+                }))
                 .when(pending, |row| {
                     row.child(runner_app::ui::button::spinner(
                         "launcher-starting",
@@ -2711,7 +3054,265 @@ impl Render for ChatLauncher {
             self.list_scroll.scroll_to_top_of_item(0);
             card = card.children(ranked_elements);
         }
-        if !pinned_elements.is_empty() {
+        if !footer_tiles.is_empty() {
+            if ranked_count > 0 {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .px(rems(8. / 16.))
+                        .py(rems(3. / 16.))
+                        .child(div().h(px(1.)).w_full().bg(theme::border())),
+                );
+            }
+            let tile_count = footer_tiles.len();
+            let tile_gap = if tile_count >= 3 { 5. } else { 6. };
+            let start_allowed = self.new_worktree_allows_start();
+            let selected_idx = self.selected;
+            let role_missing = self.role_preselect_missing;
+            let pending_choice = self.pending.clone();
+            let this_entity = cx.entity();
+            let footer_has_selected =
+                !role_missing && footer_tiles.iter().any(|(index, _)| *index == selected_idx);
+            let tile_specs = footer_tiles
+                .into_iter()
+                .map(|(index, row)| {
+                    let shortcut = match &row.choice {
+                        Choice::Terminal => keymap::effective_binding("new-terminal", &overrides)
+                            .map(|key| keymap::format_combo(&key)),
+                        Choice::Files => keymap::effective_binding("show-files", &overrides)
+                            .map(|key| keymap::format_combo(&key)),
+                        Choice::Changes => keymap::effective_binding("show-changes", &overrides)
+                            .map(|key| keymap::format_combo(&key)),
+                        Choice::Mission => keymap::effective_binding("new-mission", &overrides)
+                            .map(|key| keymap::format_combo(&key)),
+                        _ => None,
+                    };
+                    let (icon, selector) = match &row.choice {
+                        Choice::Terminal => ("square-terminal.svg", "LAUNCHER_TILE_TERMINAL"),
+                        Choice::Files => ("files.svg", "LAUNCHER_TILE_FILES"),
+                        Choice::Changes => ("git-compare.svg", "LAUNCHER_TILE_CHANGES"),
+                        Choice::Mission => ("users.svg", "LAUNCHER_TILE_MISSION"),
+                        _ => ("plus.svg", "LAUNCHER_TILE_OTHER"),
+                    };
+                    (index, row, shortcut, icon, selector)
+                })
+                .collect::<Vec<_>>();
+            let footer = gpui::container_query(move |size, window, _| {
+                let zoom = f32::from(window.rem_size()) / 16.;
+                let tile_px = if tile_count >= 3 { 9. } else { 10. };
+                let strip_overhead =
+                    4. * zoom + (tile_count.saturating_sub(1) as f32) * (1. + 2. * tile_gap * zoom);
+                let tile_width =
+                    ((f32::from(size.width) - strip_overhead) / tile_count as f32).max(0.);
+                let text_width = |text: &str, font_size: f32, weight| {
+                    let mut style = window.text_style();
+                    style.font_weight = weight;
+                    f32::from(
+                        window
+                            .text_system()
+                            .shape_line(
+                                text.to_owned().into(),
+                                px(font_size * zoom),
+                                &[style.to_run(text.len())],
+                                None,
+                            )
+                            .width
+                            .ceil(),
+                    )
+                };
+                // Drop shortcut hints across the footer before any tile's label truncates.
+                let show_shortcuts = tile_specs.iter().all(|(_, row, shortcut, _, _)| {
+                    if pending_choice.as_ref() == Some(&row.choice) {
+                        return true;
+                    }
+                    let Some(hint) = shortcut.as_deref() else {
+                        return true;
+                    };
+                    let label_w = text_width(&row.name, 12., FontWeight::MEDIUM);
+                    let badge_w = row.count_badge.map_or(0., |n| {
+                        let digits = n.to_string();
+                        tile_gap * zoom
+                            + 10. * zoom
+                            + 2.
+                            + text_width(&digits, 10., FontWeight::SEMIBOLD)
+                    });
+                    let hint_w = 6. * zoom + text_width(hint, 10.5, FontWeight::NORMAL);
+                    let needed =
+                        (2. * tile_px + 13. + tile_gap + 2.) * zoom + label_w + badge_w + hint_w;
+                    tile_width >= needed
+                });
+                let mut strip = div()
+                    .debug_selector(|| "LAUNCHER_FOOTER".into())
+                    .w_full()
+                    .p(rems(2. / 16.))
+                    .flex()
+                    .items_center()
+                    .gap(rems(tile_gap / 16.));
+                for (pos, (index, row, shortcut, icon, selector)) in tile_specs.iter().enumerate() {
+                    if pos > 0 {
+                        strip = strip.child(
+                            div()
+                                .flex_none()
+                                .w(px(1.))
+                                .h(rems(18. / 16.))
+                                .bg(theme::border_strong()),
+                        );
+                    }
+                    let index = *index;
+                    let selected = !role_missing && index == selected_idx;
+                    let pending = pending_choice.as_ref() == Some(&row.choice);
+                    let disabled = row.unavailable || !start_allowed;
+                    let worktree_disabled =
+                        row.unavailable && matches!(row.choice, Choice::Files | Choice::Changes);
+                    let count = row.count_badge;
+                    let icon_color = match row.choice {
+                        Choice::Files | Choice::Changes if count.is_some() => theme::warning(),
+                        _ => theme::muted(),
+                    };
+                    let choice = row.choice.clone();
+                    let unavailable = row.unavailable;
+                    let entity = this_entity.clone();
+                    let mut tile = div()
+                        .id(SharedString::from(format!("launcher-tile-{index}")))
+                        .debug_selector(move || format!("LAUNCHER_ROW:{index}"))
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(rems(32. / 16.))
+                        .px(rems(if tile_count >= 3 { 9. } else { 10. } / 16.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(6. / 16.))
+                        .rounded(rems(6. / 16.))
+                        .bg(if selected {
+                            selected_row_bg
+                        } else {
+                            theme::raised()
+                        })
+                        .when(row.dimmed || disabled, |tile| tile.opacity(0.45))
+                        .when(!disabled, |tile| {
+                            tile.cursor_pointer()
+                                .hover(|tile| tile.bg(theme::surface_selected()))
+                                .on_click(move |_, window, cx| {
+                                    let choice = choice.clone();
+                                    entity.update(cx, |this, cx| {
+                                        this.start(choice, unavailable, window, cx);
+                                    });
+                                })
+                        })
+                        .child(
+                            div()
+                                .debug_selector(move || (*selector).into())
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .gap(rems(tile_gap / 16.))
+                                .child(
+                                    svg()
+                                        .path(*icon)
+                                        .size(rems(13. / 16.))
+                                        .flex_none()
+                                        .text_color(icon_color),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(rems(12. / 16.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text())
+                                        .child(row.name.clone()),
+                                )
+                                .children(count.map(|n| {
+                                    div()
+                                        .flex_none()
+                                        .h(rems(1.))
+                                        .px(rems(5. / 16.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(rems(4. / 16.))
+                                        .bg(theme::with_alpha(theme::warning(), 0.14))
+                                        .border_1()
+                                        .border_color(theme::with_alpha(theme::warning(), 0.35))
+                                        .text_size(rems(10. / 16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::warning())
+                                        .child(n.to_string())
+                                })),
+                        )
+                        .children(pending.then(|| {
+                            runner_app::ui::button::spinner(
+                                "launcher-tile-starting",
+                                12.,
+                                theme::accent(),
+                            )
+                        }))
+                        .children(
+                            (show_shortcuts && !pending)
+                                .then_some(shortcut.as_ref())
+                                .flatten()
+                                .map(|hint| {
+                                    div()
+                                        .debug_selector(move || format!("LAUNCHER_BADGE:{index}"))
+                                        .flex_none()
+                                        .text_size(rems(10.5 / 16.))
+                                        .text_color(theme::faint())
+                                        .child(hint.clone())
+                                }),
+                        );
+                    if worktree_disabled {
+                        tile = tile.tooltip(|_, cx| {
+                            runner_app::ui::tooltip::tooltip_view(
+                                crate::i18n::text("launcher.files_pending_worktree_tooltip"),
+                                cx,
+                            )
+                        });
+                    }
+                    strip = strip.child(tile);
+                }
+                strip
+            })
+            .w_full()
+            .h(rems(36. / 16.));
+            card = card.child(div().relative().w_full().child(footer).when(
+                footer_has_selected && self.reveal_selected_in_column.get(),
+                |row| {
+                    let column_scroll = self.column_scroll.clone();
+                    let reveal = self.reveal_selected_in_column.clone();
+                    row.child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let viewport = column_scroll.bounds();
+                                let max_y = column_scroll.max_offset().y;
+                                if max_y >= px(1.) && viewport.size.height > px(0.) {
+                                    let offset = column_scroll.offset();
+                                    let delta = if bounds.size.height > viewport.size.height
+                                        || bounds.top() < viewport.top()
+                                    {
+                                        viewport.top() - bounds.top()
+                                    } else if bounds.bottom() > viewport.bottom() {
+                                        viewport.bottom() - bounds.bottom()
+                                    } else {
+                                        px(0.)
+                                    };
+                                    let next_y = (offset.y + delta).clamp(-max_y, px(0.));
+                                    if (next_y - offset.y).abs() > px(0.5) {
+                                        column_scroll.set_offset(gpui::point(offset.x, next_y));
+                                        let view = window.current_view();
+                                        cx.defer(move |cx| cx.notify(view));
+                                    }
+                                }
+                                reveal.set(false);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            ));
+        } else if !pinned_elements.is_empty() {
             if ranked_count > 0 {
                 card = card.child(div().h(px(1.)).mx_2().my_1().bg(theme::border()));
             }
@@ -3004,6 +3605,23 @@ impl Render for ChatLauncher {
                     window.prevent_default();
                 }
             }))
+            .when_some(self.pane.clone(), |el, pane| {
+                let root = self.root.clone();
+                el.capture_any_mouse_down(move |event, _, cx| {
+                    if !matches!(event.button, MouseButton::Left | MouseButton::Right) {
+                        return;
+                    }
+                    let _ = root.update(cx, |root, cx| {
+                        if root.front_page_layout().is_some_and(|layout| {
+                            layout.id == pane.tab_id && layout.focused_pane_id != pane.pane_id
+                        }) && !root.panes.is_pane_closing(&pane)
+                            && !root.remote_client.pane_closing(&pane)
+                        {
+                            root.focus_pane(&pane.pane_id, cx);
+                        }
+                    });
+                })
+            })
             .relative()
             .flex_1()
             .min_h(px(0.))
@@ -3187,7 +3805,7 @@ impl Render for ChatLauncher {
                                         let (rows, _, visible_ranked) = launcher.rows_layout(cx);
                                         let ranked = rows
                                             .iter()
-                                            .filter(|row| !row.choice.pinned())
+                                            .filter(|row| !row.pinned)
                                             .count();
                                         if ranked > visible_ranked && launcher.selected < ranked {
                                             launcher.list_scroll.scroll_to_item(launcher.selected);
@@ -3369,6 +3987,7 @@ impl ChatLauncher {
         request: super::super::chat::ForkRequest,
         cx: &mut Context<Self>,
     ) {
+        self.nav_gen = self.nav_gen.wrapping_add(1);
         self.update_retry = Some(UpdateRetry {
             runtime: gate.runtime,
             gate: Some(gate),
@@ -3389,6 +4008,7 @@ impl ChatLauncher {
         cx: &mut Context<Self>,
     ) {
         self.pending = None;
+        self.nav_gen = self.nav_gen.wrapping_add(1);
         self.update_retry = Some(UpdateRetry {
             runtime,
             gate,
@@ -3512,6 +4132,11 @@ impl ChatLauncher {
         self.open_step(step, window, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_begin_terminal_start(&mut self, cx: &mut Context<Self>) -> bool {
+        self.begin_terminal_start(cx).is_some()
+    }
+
     fn begin_terminal_start(&mut self, cx: &mut Context<Self>) -> Option<LaunchRequest> {
         if !self.client.supports(&["startShell", "layout"])
             || self.pending.is_some()
@@ -3519,6 +4144,7 @@ impl ChatLauncher {
         {
             return None;
         }
+        self.nav_gen = self.nav_gen.wrapping_add(1);
         self.pending = Some(Choice::Terminal);
         cx.notify();
         let worktree = self.worktree_spec();
@@ -3712,7 +4338,7 @@ fn resolve_pane_placement(
                         .root
                         .leaves()
                         .iter()
-                        .any(|leaf| leaf.id == pane.pane_id && leaf.session_id.is_none())
+                        .any(|leaf| leaf.id == pane.pane_id && leaf.is_empty())
             })
             .map(|layout| (layout.clone(), pane.pane_id))
     })
@@ -3888,6 +4514,24 @@ impl NativeRoot {
         )
     }
 
+    pub(crate) fn focus_visible_launcher_if_idle(&self, window: &mut Window, cx: &mut App) -> bool {
+        let target = self.front_page_client(cx).target;
+        let pane = self
+            .front_page_layout()
+            .map(|layout| PaneKey::new(&layout.id, &layout.focused_pane_id));
+        if self
+            .launchers
+            .get(&target, pane.as_ref())
+            .is_some_and(|launcher| {
+                let view = launcher.read(cx);
+                view.any_picker_open(cx) || view.new_worktree.is_some()
+            })
+        {
+            return false;
+        }
+        self.focus_visible_launcher(window, cx)
+    }
+
     pub(crate) fn launcher_session_pending(&self, session: &str, cx: &App) -> bool {
         let target = self.front_page_client(cx).target;
         LauncherState::session_pending(
@@ -3903,6 +4547,137 @@ impl NativeRoot {
     pub(crate) fn launcher_tab_pending(&self, tab: &str, cx: &App) -> bool {
         let target = self.front_page_client(cx).target;
         LauncherState::tab_pending(&target, tab, &self.app_store, &self.remote_client, cx)
+    }
+
+    pub(crate) fn launcher_files_cwd(&self, pane: Option<&PaneKey>, cx: &App) -> Option<PathBuf> {
+        let launcher = self.launchers.get(&FrontPageTarget::Local, pane)?;
+        normalized_value(launcher.read(cx).cwd.read(cx).text()).map(PathBuf::from)
+    }
+
+    pub(crate) fn launcher_files_availability(
+        &self,
+        pane: Option<&PaneKey>,
+        cx: &App,
+    ) -> (bool, bool) {
+        if !self.remote_client.is_local() {
+            return (false, false);
+        }
+        if let Some(launcher) = self.launchers.get(&FrontPageTarget::Local, pane) {
+            return launcher.read(cx).files_shortcut_availability(cx);
+        }
+        let settings = self.settings(cx);
+        (settings.files_view, settings.changes_view)
+    }
+
+    pub(crate) fn launcher_files_target(
+        &self,
+        pane: Option<&PaneKey>,
+        cx: &App,
+    ) -> (Option<String>, Option<PathBuf>) {
+        if let Some(launcher) = self.launchers.get(&FrontPageTarget::Local, pane) {
+            let view = launcher.read(cx);
+            let project_id = view.scope().project_id().map(str::to_owned);
+            let cwd = normalized_value(view.cwd.read(cx).text()).map(PathBuf::from);
+            return (project_id, cwd);
+        }
+        let fallback_project = pane
+            .and_then(|key| self.tabs.tabs().iter().find(|tab| tab.id == key.tab_id))
+            .and_then(|layout| self.tab_project_id(layout, cx))
+            .or_else(|| self.active_project_id(cx));
+        (fallback_project, None)
+    }
+
+    pub(crate) fn launcher_split_menu_state(
+        &self,
+        pane: &PaneKey,
+        cx: &App,
+    ) -> Option<(bool, bool, Option<bool>, Option<usize>)> {
+        let launcher = self.launchers.get(&FrontPageTarget::Local, Some(pane))?;
+        let view = launcher.read(cx);
+        let (files_enabled, changes_enabled) = view.files_shortcut_availability(cx);
+        let blocked = view.files_actions_blocked();
+        let known_is_git = (!blocked).then(|| view.known_is_git(cx)).flatten();
+        let review_count = (!blocked).then(|| view.review_count(cx)).flatten();
+        Some((files_enabled, changes_enabled, known_is_git, review_count))
+    }
+
+    /// Captures launcher identity, blocked state (remote, pending worktree,
+    /// non-Start step, in-flight/completed launch, or runtime update wait),
+    /// navigation generation, project scope and normalized cwd so async peer
+    /// Files opens can verify the launcher did not move on before resolution
+    /// finished.
+    pub(crate) fn launcher_guard_snapshot(
+        &self,
+        pane: Option<&PaneKey>,
+        cx: &App,
+    ) -> Option<LauncherGuardSnapshot> {
+        let launcher = self.launchers.get(&FrontPageTarget::Local, pane)?;
+        let view = launcher.read(cx);
+        let blocked = view.files_actions_blocked();
+        let project_id = view.scope().project_id().map(str::to_owned);
+        let cwd = normalized_value(view.cwd.read(cx).text()).map(PathBuf::from);
+        Some(LauncherGuardSnapshot {
+            entity_id: launcher.entity_id(),
+            blocked,
+            nav_gen: view.nav_gen,
+            project_id,
+            cwd,
+        })
+    }
+
+    pub(crate) fn collect_visible_launcher_badge_consumers(
+        &self,
+        window_id: gpui::WindowId,
+        _owner: gpui::EntityId,
+        active: &mut Vec<(
+            crate::surfaces::files::badges::BadgeConsumerKey,
+            gpui::EntityId,
+            PathBuf,
+        )>,
+        cx: &App,
+    ) {
+        if !self.remote_client.is_local() || self.route == AppRoute::Settings {
+            return;
+        }
+        let page_visible = self.launcher_page_visible();
+        let active_layout = (self.route == AppRoute::Chat)
+            .then(|| self.tabs.active())
+            .flatten();
+        let maximized_pane_id = active_layout
+            .and_then(|layout| self.panes.maximized_leaf(layout))
+            .map(|leaf| leaf.id.as_str());
+        for launcher in self.launchers.snapshot() {
+            let view = launcher.read(cx);
+            if view.client.target != FrontPageTarget::Local
+                || view.step != Step::Start
+                || view.new_worktree.is_some()
+            {
+                continue;
+            }
+            let visible = match &view.pane {
+                None => {
+                    page_visible && self.launchers.page(&FrontPageTarget::Local) == Some(&launcher)
+                }
+                Some(pane) => active_layout.is_some_and(|layout| {
+                    layout.id == pane.tab_id
+                        && maximized_pane_id.is_none_or(|max_id| max_id == pane.pane_id)
+                        && layout.leaf(&pane.pane_id).is_some_and(PaneLeaf::is_empty)
+                }),
+            };
+            if !visible {
+                continue;
+            }
+            if let Some(cwd) = normalized_value(view.cwd.read(cx).text()).map(PathBuf::from) {
+                active.push((
+                    crate::surfaces::files::badges::BadgeConsumerKey::Launcher {
+                        window_id,
+                        launcher_id: launcher.entity_id(),
+                    },
+                    launcher.entity_id(),
+                    cwd,
+                ));
+            }
+        }
     }
 
     pub(crate) fn render_launcher(
@@ -4374,9 +5149,11 @@ impl NativeRoot {
                     let placed = place
                         && root.tabs.tabs().iter().any(|tab| {
                             tab.id == target.tab_id
-                                && tab.root.leaves().iter().any(|leaf| {
-                                    leaf.id == target.pane_id && leaf.session_id.is_some()
-                                })
+                                && tab
+                                    .root
+                                    .leaves()
+                                    .iter()
+                                    .any(|leaf| leaf.id == target.pane_id && leaf.is_occupied())
                         });
                     inline_error =
                         result.is_err() && !placed && root.launcher_target_available(launcher, cx);
@@ -4470,7 +5247,7 @@ impl NativeRoot {
                             .root
                             .leaves()
                             .iter()
-                            .any(|leaf| leaf.id == pane.pane_id && leaf.session_id.is_none())
+                            .any(|leaf| leaf.id == pane.pane_id && leaf.is_empty())
                 })
             })
     }
@@ -4497,6 +5274,19 @@ impl NativeRoot {
             || (client.target != self.front_page_client(cx).target
                 && (!background || client.is_remote()))
         {
+            return;
+        }
+        if client.is_remote()
+            && request
+                .pane
+                .as_ref()
+                .is_some_and(|pane| self.remote_client.tab_has_local_files(&pane.tab_id, cx))
+        {
+            launcher.update(cx, |view, cx| {
+                view.pending = None;
+                view.error = Some(crate::i18n::text("ui.remote_mixed_tab_layout_locked").into());
+                cx.notify();
+            });
             return;
         }
         let initial_prompt = request.key.as_ref().and_then(|_| {
@@ -4622,7 +5412,7 @@ impl NativeRoot {
                                     && root.front_page_layout().is_some_and(|layout| {
                                         layout.id == pane.tab_id
                                             && layout.root.leaves().iter().any(|leaf| {
-                                                leaf.id == pane.pane_id && leaf.session_id.is_none()
+                                                leaf.id == pane.pane_id && leaf.is_empty()
                                             })
                                             && root
                                                 .panes
@@ -4923,6 +5713,38 @@ impl NativeRoot {
         let layout = self.front_page_layout().unwrap();
         let pane = PaneKey::new(&layout.id, pane_id);
         self.render_launcher(Some(pane), false, window, cx);
+    }
+
+    pub(crate) fn test_start_gated_codex_in_pane(
+        &mut self,
+        pane: PaneKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ChatLauncher> {
+        let launcher = self.render_launcher(Some(pane.clone()), false, window, cx);
+        launcher.update(cx, |view, _| {
+            let mut agent = RuntimeCatalogEntry::for_runtime(Runtime::Codex).unwrap();
+            agent.available = true;
+            let mut runtime: RuntimeChoice = agent.into();
+            runtime.below_minimum = true;
+            runtime.installed_version = Some("0.1.0".into());
+            view.runtimes = vec![runtime];
+        });
+        self.launch_from_launcher(
+            launcher.clone(),
+            LaunchRequest {
+                key: Some(EntryKey::Agent("codex".into())),
+                pane: Some(pane),
+                scope: ProjectScope::Root,
+                cwd: None,
+                worktree: None,
+                initial_prompt: None,
+            },
+            false,
+            window,
+            cx,
+        );
+        launcher
     }
 
     pub(crate) fn test_start_local_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {

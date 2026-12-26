@@ -914,8 +914,22 @@ impl DaemonCore {
                             return Ok(json!({"archivedMissions": archived}));
                         }
                     }
-                    ActionKind::Tab => ops::node::node_tab_delete(core, &node_id(core, &target)?)
-                        .map_err(failed)?,
+                    ActionKind::Tab => {
+                        ops::node::node_tab_delete_preserving_apps(core, &node_id(core, &target)?)
+                            .map_err(|error| {
+                            if error.to_string().contains(
+                                "tab has local Files panes; layout changes require the host",
+                            ) {
+                                Failure(
+                                ErrorCode::Failed,
+                                "This tab has a local Files pane. Change its layout on the host.",
+                                None,
+                            )
+                            } else {
+                                failed(error)
+                            }
+                        })?
+                    }
                     ActionKind::Mission => {
                         let mission = crate::daemon::block_on(ops::mission::mission_archive_impl(
                             core, target.id,
@@ -947,7 +961,7 @@ impl DaemonCore {
                         let mut slots = vec![];
                         let tree = pane_layout(panes, &mut slots)?;
                         let layout = json!({"tree":tree,"slots":slots}).to_string();
-                        ops::node::node_tab_upsert(
+                        ops::node::node_tab_upsert_preserving_apps(
                             core,
                             p::NodeTabUpsertInput {
                                 id: target.id.clone(),
@@ -956,7 +970,19 @@ impl DaemonCore {
                                 layout,
                             },
                         )
-                        .map_err(failed)?;
+                        .map_err(|error| {
+                            if error.to_string().contains(
+                                "tab has local Files panes; layout changes require the host",
+                            ) {
+                                Failure(
+                                    ErrorCode::Failed,
+                                    "This tab has a local Files pane. Change its layout on the host.",
+                                    None,
+                                )
+                            } else {
+                                failed(error)
+                            }
+                        })?;
                     }
                     ActionKind::Mission => {
                         let node = node_id(core, &target)?;
@@ -995,7 +1021,7 @@ impl DaemonCore {
                 order,
                 ..
             } => {
-                ops::node::node_move(
+                ops::node::node_move_companion(
                     core,
                     node_id(core, &target)?,
                     project_node(core, project)?,
@@ -1005,7 +1031,8 @@ impl DaemonCore {
                 Ok(Value::Null)
             }
             ReorderPinned { order, .. } => {
-                ops::node::node_reorder_pinned(core, nodes(core, &order)?).map_err(failed)?;
+                ops::node::node_reorder_pinned_companion(core, nodes(core, &order)?)
+                    .map_err(failed)?;
                 Ok(Value::Null)
             }
             CreateProject { name, path, .. } => {
@@ -1044,9 +1071,11 @@ impl DaemonCore {
                 let result = if keep_members {
                     ops::project::project_delete_keep_members(core, project)
                 } else {
-                    crate::daemon::block_on(ops::project::project_delete_checked(
-                        core, project, force,
-                    ))
+                    crate::daemon::block_on(
+                        ops::project::project_delete_checked_preserving_app_tabs(
+                            core, project, force,
+                        ),
+                    )
                 }
                 .map_err(|error| {
                     if error.to_string() == "project has running members" {
@@ -5837,6 +5866,497 @@ mod tests {
                 .is_none());
             conn.execute_batch("DROP TRIGGER fail_node_insert_1807;")
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn companion_projects_mixed_tabs_protects_host_files_and_merges_hidden_sidebar_orders() {
+        use crate::companion::core::Core;
+        use runner_core::companion::Pane;
+        use runner_core::pane_layout::{
+            DropSide, FilesPaneNavigator, FilesPaneState, PaneApp, PaneLayout, SplitOrientation,
+        };
+
+        let core = std::sync::Arc::new(crate::test_support::test_core());
+        let project_dir = tempfile::tempdir().unwrap();
+        let files_only_root = project_dir.path().join("only-root");
+        let files_mixed_root = project_dir.path().join("mixed-root");
+        std::fs::create_dir_all(&files_only_root).unwrap();
+        std::fs::create_dir_all(&files_mixed_root).unwrap();
+
+        let (
+            project_id,
+            project_node_id,
+            tab_a,
+            tab_files,
+            tab_mixed,
+            tab_b,
+            tab_files_unpinned,
+            tab_c,
+        ) = {
+            let conn = core.db.get().unwrap();
+            let project = repo::project::create(
+                &conn,
+                "Host Project",
+                Some(project_dir.path().to_str().unwrap()),
+            )
+            .unwrap();
+            let pnode = repo::node::ensure_project_node(&conn, &project.id).unwrap();
+
+            for (id, rt, cmd) in [
+                ("sa", "codex", "codex"),
+                ("s1", "codex", "codex"),
+                ("s2", "shell", "zsh"),
+                ("sb", "codex", "codex"),
+                ("sc", "codex", "codex"),
+            ] {
+                let mut row = repo::session::SessionRowDb::new_running(id.into());
+                row.status = crate::model::SessionStatus::Stopped;
+                row.agent_runtime = Some(rt.into());
+                row.agent_command = Some(cmd.into());
+                row.project_id = Some(project.id.clone());
+                row.cwd = Some(project_dir.path().to_string_lossy().into_owned());
+                repo::session::insert(&conn, &row).unwrap();
+            }
+
+            let layout_a = PaneLayout::single(Some("sa"), &["sa".into()]);
+            let tab_a = repo::node::create_tab(
+                &conn,
+                Some(&pnode.id),
+                "A",
+                0,
+                &layout_a.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let layout_files = PaneLayout::single_app(PaneApp::Files(FilesPaneState {
+                root: files_only_root.clone(),
+                tree_filter: Some("src".into()),
+                navigator: FilesPaneNavigator::Files,
+            }));
+            let tab_files = repo::node::create_tab(
+                &conn,
+                Some(&pnode.id),
+                "",
+                1,
+                &layout_files.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let mut layout_mixed = PaneLayout::single(Some("s1"), &["s1".into()]);
+            let files_pane = layout_mixed
+                .split_with_app(
+                    "p1",
+                    DropSide::Right,
+                    [50., 50.],
+                    PaneApp::Files(FilesPaneState {
+                        root: files_mixed_root.clone(),
+                        tree_filter: None,
+                        navigator: FilesPaneNavigator::Changes,
+                    }),
+                )
+                .unwrap();
+            let s2_pane = layout_mixed
+                .split(&files_pane, SplitOrientation::Row)
+                .unwrap();
+            layout_mixed.assign_session(&s2_pane, "s2").unwrap();
+            let tab_mixed = repo::node::create_tab(
+                &conn,
+                Some(&pnode.id),
+                "Mixed",
+                2,
+                &layout_mixed.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            // Unpinned project siblings: tab_b (pos 0), tab_files_unpinned (pos 1), tab_c (pos 2).
+            let layout_b = PaneLayout::single(Some("sb"), &["sb".into()]);
+            let tab_b = repo::node::create_tab(
+                &conn,
+                Some(&pnode.id),
+                "B",
+                0,
+                &layout_b.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let layout_files_unpinned = PaneLayout::single_app(PaneApp::Files(FilesPaneState {
+                root: files_only_root.clone(),
+                tree_filter: None,
+                navigator: FilesPaneNavigator::Files,
+            }));
+            let tab_files_unpinned = repo::node::create_tab(
+                &conn,
+                Some(&pnode.id),
+                "",
+                1,
+                &layout_files_unpinned.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let layout_c = PaneLayout::single(Some("sc"), &["sc".into()]);
+            let tab_c = repo::node::create_tab(
+                &conn,
+                Some(&pnode.id),
+                "C",
+                2,
+                &layout_c.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            // Pin A (0), hidden Files-only (1), Mixed (2).
+            repo::node::set_pinned(&conn, &tab_a, true).unwrap();
+            repo::node::set_pinned(&conn, &tab_files, true).unwrap();
+            repo::node::set_pinned(&conn, &tab_mixed, true).unwrap();
+
+            (
+                project.id,
+                pnode.id,
+                tab_a,
+                tab_files,
+                tab_mixed,
+                tab_b,
+                tab_files_unpinned,
+                tab_c,
+            )
+        };
+
+        let daemon = DaemonCore::new(std::sync::Arc::downgrade(&core));
+
+        // 1. Overview omits Files-only tabs & their sidebar nodes, collapses Files out of mixed tab
+        //    with `has_local_files: true`, and never leaks local roots.
+        let ov = daemon.overview().unwrap();
+        let tab_ids: Vec<&str> = ov.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert!(!tab_ids.contains(&tab_files.as_str()));
+        assert!(!tab_ids.contains(&tab_files_unpinned.as_str()));
+        assert!(tab_ids.contains(&tab_a.as_str()));
+        assert!(tab_ids.contains(&tab_mixed.as_str()));
+        assert!(tab_ids.contains(&tab_b.as_str()));
+        assert!(tab_ids.contains(&tab_c.as_str()));
+        if let Some(sidebar) = &ov.sidebar {
+            assert!(!sidebar
+                .iter()
+                .any(|n| n.id == tab_files || n.id == tab_files_unpinned));
+        }
+        let proj_mixed = ov.tabs.iter().find(|t| t.id == tab_mixed).unwrap();
+        assert!(proj_mixed.has_local_files);
+        assert!(matches!(
+            &proj_mixed.panes,
+            Pane::Split { a, b, .. }
+                if matches!(a.as_ref(), Pane::Leaf { session: Some(s) } if s == "s1")
+                && matches!(b.as_ref(), Pane::Leaf { session: Some(s) } if s == "s2")
+        ));
+        assert!(
+            !ov.tabs
+                .iter()
+                .find(|t| t.id == tab_a)
+                .unwrap()
+                .has_local_files
+        );
+
+        // 2. Older/stale client layout replace or tab delete on mixed/files tab is rejected
+        //    without mutating the host layout.
+        let err_layout = daemon
+            .action(ActionRequest::Layout {
+                id: 1,
+                target: ActionTarget {
+                    kind: ActionKind::Tab,
+                    id: tab_mixed.clone(),
+                },
+                project: Some(project_id.clone()),
+                name: "Mixed".into(),
+                panes: ActionPane::Leaf {
+                    id: "p1".into(),
+                    session: Some("s1".into()),
+                },
+                shells: Vec::new(),
+            })
+            .unwrap_err();
+        assert_eq!(err_layout.0, ErrorCode::Failed);
+
+        let err_delete = daemon
+            .action(ActionRequest::Archive {
+                id: 2,
+                target: ActionTarget {
+                    kind: ActionKind::Tab,
+                    id: tab_mixed.clone(),
+                },
+                with_missions: false,
+            })
+            .unwrap_err();
+        assert_eq!(err_delete.0, ErrorCode::Failed);
+
+        // 3. Closing shell s2 in the mixed tab collapses only s2 on the host while keeping s1 + Files;
+        //    a stale follow-up layout write from an older client is rejected without undoing the close.
+        daemon
+            .action(ActionRequest::Close {
+                id: 3,
+                session: "s2".into(),
+            })
+            .unwrap();
+        let stale_after_close = daemon
+            .action(ActionRequest::Layout {
+                id: 4,
+                target: ActionTarget {
+                    kind: ActionKind::Tab,
+                    id: tab_mixed.clone(),
+                },
+                project: Some(project_id.clone()),
+                name: "Mixed".into(),
+                panes: ActionPane::Leaf {
+                    id: "p1".into(),
+                    session: Some("s1".into()),
+                },
+                shells: Vec::new(),
+            })
+            .unwrap_err();
+        assert_eq!(stale_after_close.0, ErrorCode::Failed);
+        {
+            let conn = core.db.get().unwrap();
+            assert!(repo::session::get_row(&conn, "s2").unwrap().is_none());
+            let row = repo::node::get(&conn, &tab_mixed).unwrap().unwrap();
+            let parsed = PaneLayout::from_node_row(&row).unwrap();
+            assert_eq!(parsed.session_ids(), ["s1"]);
+            assert!(parsed.has_app_panes());
+        }
+
+        // 4. Companion `Move` merges hidden `tab_files_unpinned` back into its relative position
+        //    and still rejects missing/duplicate visible IDs.
+        let bad_move = daemon.action(ActionRequest::Move {
+            id: 5,
+            target: ActionTarget {
+                kind: ActionKind::Tab,
+                id: tab_b.clone(),
+            },
+            project: Some(project_id.clone()),
+            order: vec![ActionTarget {
+                kind: ActionKind::Tab,
+                id: tab_b.clone(),
+            }],
+        });
+        assert!(bad_move.is_err(), "missing visible sibling tab_c must fail");
+
+        daemon
+            .action(ActionRequest::Move {
+                id: 6,
+                target: ActionTarget {
+                    kind: ActionKind::Tab,
+                    id: tab_c.clone(),
+                },
+                project: Some(project_id.clone()),
+                order: vec![
+                    ActionTarget {
+                        kind: ActionKind::Tab,
+                        id: tab_c.clone(),
+                    },
+                    ActionTarget {
+                        kind: ActionKind::Tab,
+                        id: tab_b.clone(),
+                    },
+                ],
+            })
+            .unwrap();
+        {
+            let conn = core.db.get().unwrap();
+            let mut unpinned_children: Vec<_> = repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .filter(|n| {
+                    n.parent_id.as_deref() == Some(project_node_id.as_str())
+                        && n.pinned_position.is_none()
+                })
+                .collect();
+            unpinned_children.sort_by_key(|n| n.position);
+            let ordered: Vec<&str> = unpinned_children.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(ordered, vec![&tab_c, &tab_files_unpinned, &tab_b]);
+        }
+
+        // 5. Companion `ReorderPinned` rejects missing visible pins and merges hidden pinned
+        //    `tab_files` back at index 1.
+        let bad_pin_order = daemon.action(ActionRequest::ReorderPinned {
+            id: 7,
+            order: vec![ActionTarget {
+                kind: ActionKind::Tab,
+                id: tab_mixed.clone(),
+            }],
+        });
+        assert!(
+            bad_pin_order.is_err(),
+            "missing visible pinned tab_a must fail"
+        );
+
+        daemon
+            .action(ActionRequest::ReorderPinned {
+                id: 8,
+                order: vec![
+                    ActionTarget {
+                        kind: ActionKind::Tab,
+                        id: tab_mixed.clone(),
+                    },
+                    ActionTarget {
+                        kind: ActionKind::Tab,
+                        id: tab_a.clone(),
+                    },
+                ],
+            })
+            .unwrap();
+        {
+            let conn = core.db.get().unwrap();
+            let mut pinned: Vec<_> = repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.pinned_position.is_some())
+                .collect();
+            pinned.sort_by_key(|n| n.pinned_position.unwrap());
+            let ids: Vec<&str> = pinned.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(ids, vec![&tab_mixed, &tab_files, &tab_a]);
+        }
+
+        // 6. Companion `DeleteProject { keep_members: false }` archives visible sessions,
+        //    deletes session-only tabs, and preserves BOTH hidden Files-only tabs and the surviving
+        //    Files pane from mixed tab in Recents (`parent_id: None`) with pin state & roots intact!
+        daemon
+            .action(ActionRequest::DeleteProject {
+                id: 9,
+                project: project_id.clone(),
+                force: true,
+                keep_members: false,
+            })
+            .unwrap();
+        {
+            let conn = core.db.get().unwrap();
+            assert!(repo::node::get(&conn, &tab_a).unwrap().is_none());
+            assert!(repo::node::get(&conn, &tab_b).unwrap().is_none());
+            assert!(repo::node::get(&conn, &tab_c).unwrap().is_none());
+
+            let kept_only = repo::node::get(&conn, &tab_files).unwrap().unwrap();
+            assert_eq!(kept_only.parent_id, None);
+            assert!(kept_only.pinned_position.is_some());
+            let parsed_only = PaneLayout::from_node_row(&kept_only).unwrap();
+            assert!(parsed_only.is_app_only());
+            assert_eq!(
+                parsed_only
+                    .focused_leaf()
+                    .and_then(|l| l.files_app())
+                    .map(|f| &f.root),
+                Some(&files_only_root)
+            );
+
+            let kept_unpinned = repo::node::get(&conn, &tab_files_unpinned)
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept_unpinned.parent_id, None);
+            assert!(kept_unpinned.pinned_position.is_none());
+
+            let kept_mixed = repo::node::get(&conn, &tab_mixed).unwrap().unwrap();
+            assert_eq!(kept_mixed.parent_id, None);
+            assert!(kept_mixed.pinned_position.is_some());
+            let parsed_mixed = PaneLayout::from_node_row(&kept_mixed).unwrap();
+            assert!(parsed_mixed.is_app_only());
+            assert_eq!(
+                parsed_mixed
+                    .focused_leaf()
+                    .and_then(|l| l.files_app())
+                    .map(|f| &f.root),
+                Some(&files_mixed_root)
+            );
+        }
+
+        // 7. Companion `Move` in Recents (`project: None`) merges omitted Files-only Recents
+        //    tabs (`kept_unpinned` at its relative index) and still rejects missing visible IDs.
+        let (rec_vis_1, rec_vis_2) = {
+            let conn = core.db.get().unwrap();
+            for sid in ["sr1", "sr2"] {
+                let mut row = repo::session::SessionRowDb::new_running(sid.into());
+                row.status = crate::model::SessionStatus::Stopped;
+                row.agent_runtime = Some("shell".into());
+                row.agent_command = Some("zsh".into());
+                repo::session::insert(&conn, &row).unwrap();
+            }
+            let r1 = repo::node::create_tab(
+                &conn,
+                None,
+                "Recent 1",
+                0,
+                &PaneLayout::single(Some("sr1"), &["sr1".into()])
+                    .serialize()
+                    .unwrap(),
+            )
+            .unwrap();
+            let r2 = repo::node::create_tab(
+                &conn,
+                None,
+                "Recent 2",
+                2,
+                &PaneLayout::single(Some("sr2"), &["sr2".into()])
+                    .serialize()
+                    .unwrap(),
+            )
+            .unwrap();
+            // Arrange unpinned Recents as [r1 (0), tab_files_unpinned (1), r2 (2)].
+            conn.execute(
+                "UPDATE nodes SET position = 1 WHERE id = ?1",
+                [&tab_files_unpinned],
+            )
+            .unwrap();
+            (r1.id, r2.id)
+        };
+        let bad_recents_move = daemon.action(ActionRequest::Move {
+            id: 10,
+            target: ActionTarget {
+                kind: ActionKind::Tab,
+                id: rec_vis_1.clone(),
+            },
+            project: None,
+            order: vec![ActionTarget {
+                kind: ActionKind::Tab,
+                id: rec_vis_1.clone(),
+            }],
+        });
+        assert!(
+            bad_recents_move.is_err(),
+            "missing visible Recents sibling must fail"
+        );
+        daemon
+            .action(ActionRequest::Move {
+                id: 11,
+                target: ActionTarget {
+                    kind: ActionKind::Tab,
+                    id: rec_vis_2.clone(),
+                },
+                project: None,
+                order: vec![
+                    ActionTarget {
+                        kind: ActionKind::Tab,
+                        id: rec_vis_2.clone(),
+                    },
+                    ActionTarget {
+                        kind: ActionKind::Tab,
+                        id: rec_vis_1.clone(),
+                    },
+                ],
+            })
+            .unwrap();
+        {
+            let conn = core.db.get().unwrap();
+            let mut recents_unpinned: Vec<_> = repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .filter(|n| {
+                    n.parent_id.is_none()
+                        && n.pinned_position.is_none()
+                        && n.node_type == runner_core::protocol::node::NodeType::Tab
+                })
+                .collect();
+            recents_unpinned.sort_by_key(|n| n.position);
+            let ordered: Vec<&str> = recents_unpinned.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(ordered, vec![&rec_vis_2, &tab_files_unpinned, &rec_vis_1]);
         }
     }
 }

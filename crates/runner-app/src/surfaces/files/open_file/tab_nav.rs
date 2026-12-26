@@ -27,7 +27,7 @@ impl UnifiedViewer {
         if self.tabs.is_empty() {
             let was_maximized = self.maximized;
             self.reset_tabs(Some(window), cx);
-            if was_maximized {
+            if was_maximized && !self.context.is_peer_pane() {
                 self.maximized = false;
                 if let Some(request) = self.on_request_maximize.clone() {
                     request(false, window, cx);
@@ -103,6 +103,9 @@ impl UnifiedViewer {
         }
         self.tabs = FileTabs::default();
         self.docs.clear();
+        if self.context.is_peer_pane() {
+            self.tree_hidden = false;
+        }
         self.find = None;
         self.list_open = false;
         self.open_in_open = false;
@@ -129,6 +132,9 @@ impl UnifiedViewer {
         }
         if self.tabs.is_empty() {
             self.ignored_refresh = None;
+            if self.context.is_peer_pane() {
+                self.tree_hidden = false;
+            }
         }
     }
 

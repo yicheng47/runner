@@ -991,7 +991,7 @@ pub(crate) fn close_shell_row(conn: &mut rusqlite::Connection, session_id: &str)
                 layout.remove_session(session_id);
             }
         }
-        if layout.all_session_ids().is_empty() {
+        if !layout.has_members() {
             repo::node::delete(&tx, &row.id)?;
         } else {
             repo::node::set_layout(
@@ -1042,10 +1042,19 @@ pub(crate) fn retire_chat_drawers(conn: &mut rusqlite::Connection) -> Result<Vec
                 removed.push(id.to_owned());
             }
         }
-        if repo::node::get(&tx, &row.id)?.is_some() {
+        if let Some(current) = repo::node::get(&tx, &row.id)? {
+            let mut current_layout: serde_json::Value = current
+                .layout
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or(layout);
+            if let Some(obj) = current_layout.as_object_mut() {
+                obj.remove("drawer");
+            }
             tx.execute(
                 "UPDATE nodes SET layout = ?2 WHERE id = ?1",
-                rusqlite::params![row.id, layout.to_string()],
+                rusqlite::params![row.id, current_layout.to_string()],
             )?;
         }
     }

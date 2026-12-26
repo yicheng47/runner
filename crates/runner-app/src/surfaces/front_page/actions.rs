@@ -150,6 +150,11 @@ impl WorkspaceAction {
                 if let Some(tab_id) = action_key.strip_prefix("layout:") {
                     root.panes.clear_transition_for_tab(tab_id);
                 }
+                if let Some(computer_id) = computer_id.as_ref() {
+                    if action_key.starts_with("layout:") || action_key == "archive-sessions" {
+                        root.remote_client.refresh_overview(computer_id.clone(), cx);
+                    }
+                }
             }
             if let Some(computer_id) = computer_id {
                 if let Some(error) = remote_error {
@@ -192,10 +197,15 @@ impl WorkspaceAction {
         } else {
             (None, true)
         };
+        let skip_layout = client.is_remote()
+            && draft
+                .as_ref()
+                .is_some_and(|draft| root.remote_client.tab_has_local_files(&draft.id, cx));
         let mut required = vec![if shell { "close" } else { "archive" }];
-        if draft
-            .as_ref()
-            .is_some_and(|draft| !draft.all_session_ids().is_empty())
+        if !skip_layout
+            && draft
+                .as_ref()
+                .is_some_and(|draft| !draft.all_session_ids().is_empty())
         {
             required.push("layout");
         }
@@ -220,15 +230,17 @@ impl WorkspaceAction {
                 })
             }
             .map_err(|error| error.to_string())?;
-            if let Some(draft) = &draft {
-                if !draft.all_session_ids().is_empty() {
-                    client
-                        .layout(draft, draft.parent_id.clone())
-                        .map_err(|error| error.to_string())?;
+            if !skip_layout {
+                if let Some(draft) = &draft {
+                    if !draft.all_session_ids().is_empty() {
+                        client
+                            .layout(draft, draft.parent_id.clone())
+                            .map_err(|error| error.to_string())?;
+                    }
                 }
             }
             Ok(Completion {
-                layout: draft,
+                layout: if skip_layout { None } else { draft },
                 ..Default::default()
             })
         };
@@ -384,15 +396,23 @@ impl WorkspaceAction {
                 }
             }
         }
-        let mut required = vec!["archive"];
-        if pane_close.is_none()
-            || layouts.iter().any(|layout| {
-                layout
-                    .all_session_ids()
-                    .iter()
-                    .any(|session| !ids.contains(session))
+        let tagged_layouts: Vec<(PaneLayout, bool)> = layouts
+            .into_iter()
+            .map(|layout| {
+                let skip = remote_target && root.remote_client.tab_has_local_files(&layout.id, cx);
+                (layout, skip)
             })
-        {
+            .collect();
+        let mut required = vec!["archive"];
+        let any_layout_write = tagged_layouts.iter().any(|(layout, skip)| {
+            !skip
+                && (pane_close.is_none()
+                    || layout
+                        .all_session_ids()
+                        .iter()
+                        .any(|session| !ids.contains(session)))
+        });
+        if any_layout_write {
             required.push("layout");
         }
         if plan
@@ -427,7 +447,10 @@ impl WorkspaceAction {
         }
         if remote_target {
             if let Some(close) = &pane_close {
-                if let Some(layout) = layouts.iter().find(|layout| layout.id == close.tab_id) {
+                if let Some((layout, _)) = tagged_layouts
+                    .iter()
+                    .find(|(layout, _)| layout.id == close.tab_id)
+                {
                     root.remote_client.track_pane_close(layout);
                 }
             }
@@ -442,17 +465,19 @@ impl WorkspaceAction {
                 }
             }
             let mut completed = Vec::new();
-            for mut layout in layouts {
+            for (mut layout, skip_layout) in tagged_layouts {
                 for id in &ids {
                     layout.remove_session(id);
                     layout.remove_drawer_shell(id);
                 }
-                if !layout.all_session_ids().is_empty() {
+                if !skip_layout && !layout.all_session_ids().is_empty() {
                     client
                         .layout(&layout, layout.parent_id.clone())
                         .map_err(|error| error.to_string())?;
                 }
-                completed.push(layout);
+                if !skip_layout {
+                    completed.push(layout);
+                }
             }
             Ok(ArchiveCompletion {
                 planned,

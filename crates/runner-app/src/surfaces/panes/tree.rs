@@ -22,7 +22,17 @@ impl NativeRoot {
         self.panes
             .rendered_statuses
             .retain(|id, _| panes.contains(id.as_str()));
+        let empty_panes = layout
+            .root
+            .leaves()
+            .into_iter()
+            .filter(|leaf| leaf.is_empty())
+            .map(|leaf| leaf.id.as_str())
+            .collect::<HashSet<_>>();
         self.panes.retain_split_menus_for_tab(tab_id, &panes);
+        self.panes
+            .split_source_cwd
+            .retain(|key, _| key.tab_id == tab_id && empty_panes.contains(key.pane_id.as_str()));
         self.front_page_pane_bounds_mut()
             .retain(|key, _| key.tab_id == tab_id && panes.contains(key.pane_id.as_str()));
     }
@@ -48,24 +58,13 @@ impl NativeRoot {
                 pane_id: key.pane_id.clone(),
             })
             .or_insert_with(|| {
-                let root = cx.entity();
-                let target = pane_id.to_owned();
                 let id = SharedString::from(format!("split-menu-{}-{pane_id}", surface.key()));
                 cx.new(move |menu_cx| {
                     let menu = PopoverMenu::new(
                         id,
                         menu_cx.focus_handle(),
                         Vec::new(),
-                        Rc::new(move |index, window, cx| {
-                            let pane_id = target.clone();
-                            root.update(cx, |this, cx| match index {
-                                0 => this.split_pane(&pane_id, SplitOrientation::Row, window, cx),
-                                1 => {
-                                    this.split_pane(&pane_id, SplitOrientation::Column, window, cx)
-                                }
-                                _ => {}
-                            });
-                        }),
+                        Rc::new(|_, _, _| {}),
                         menu_cx,
                     )
                     .min_width(px(196.))
@@ -80,12 +79,123 @@ impl NativeRoot {
         let settings = self.settings(cx);
         let zoom = settings.app_zoom;
         let overrides = settings.keymap_overrides.clone();
-        let items = split_menu_items(
+        let mut files_enabled = settings.files_view;
+        let mut changes_enabled = settings.changes_view;
+        let remote = self.remote_client.is_active();
+        let remote_layout_locked = self.remote_tab_layout_locked(tab_id, cx);
+        let supports_start_shell = self.front_page_client(cx).supports(&["startShell"]);
+        let layout = self
+            .front_page_layout()
+            .filter(|layout| layout.id == tab_id);
+        let empty_leaf =
+            layout.is_some_and(|layout| layout.leaf(pane_id).is_some_and(PaneLeaf::is_empty));
+        let (known_is_git, review_count) = if empty_leaf && !remote {
+            if let Some((l_files, l_changes, l_git, l_count)) =
+                self.launcher_split_menu_state(&key, cx)
+            {
+                files_enabled = l_files;
+                changes_enabled = l_changes;
+                (l_git, l_count)
+            } else {
+                (
+                    layout.and_then(|layout| {
+                        self.pane_source_is_git(layout, pane_id, Some(window), cx)
+                    }),
+                    layout.and_then(|layout| self.pane_review_count(layout, pane_id, window, cx)),
+                )
+            }
+        } else {
+            (
+                layout
+                    .and_then(|layout| self.pane_source_is_git(layout, pane_id, Some(window), cx)),
+                layout.and_then(|layout| self.pane_review_count(layout, pane_id, window, cx)),
+            )
+        };
+        let (items, actions) = split_menu_items_and_actions(
             self.split_pane_bounds(tab_id, pane_id, window, cx),
             zoom,
             &overrides,
+            SplitMenuOptions {
+                remote,
+                remote_layout_locked,
+                supports_start_shell,
+                files_enabled,
+                changes_enabled,
+                known_is_git,
+                review_count,
+            },
         );
-        menu.update(cx, |menu, menu_cx| menu.set_items(items, menu_cx));
+        let root = cx.entity();
+        let target_tab = tab_id.to_owned();
+        let target_pane = pane_id.to_owned();
+        menu.update(cx, |menu, menu_cx| {
+            menu.set_items_and_handler(
+                items,
+                Rc::new(move |index, window, cx| {
+                    let Some(action) = actions.get(index).copied() else {
+                        return;
+                    };
+                    let tab_id = target_tab.clone();
+                    let pane_id = target_pane.clone();
+                    root.update(cx, |this, cx| match action {
+                        SplitMenuAction::SplitRight => {
+                            this.split_pane(&pane_id, SplitOrientation::Row, window, cx);
+                        }
+                        SplitMenuAction::SplitDown => {
+                            this.split_pane(&pane_id, SplitOrientation::Column, window, cx);
+                        }
+                        SplitMenuAction::Files | SplitMenuAction::Changes => {
+                            let intent = if action == SplitMenuAction::Files {
+                                PeerFilesIntent::ShowFiles
+                            } else {
+                                PeerFilesIntent::ShowChanges {
+                                    force_uncommitted: false,
+                                }
+                            };
+                            let layout = this
+                                .tabs
+                                .tabs()
+                                .iter()
+                                .find(|layout| layout.id == tab_id)
+                                .cloned();
+                            let is_empty = layout
+                                .as_ref()
+                                .and_then(|layout| layout.leaf(&pane_id))
+                                .is_some_and(PaneLeaf::is_empty);
+                            let origin = if is_empty {
+                                let pane_key = PaneKey::new(&tab_id, &pane_id);
+                                if start_surface_visible(layout.as_ref()) {
+                                    let (project_id, cwd) =
+                                        this.launcher_files_target(Some(&pane_key), cx);
+                                    PeerFilesOrigin::NewTabLauncher {
+                                        empty_tab_id: Some(tab_id),
+                                        project_id,
+                                        cwd,
+                                    }
+                                } else {
+                                    PeerFilesOrigin::SplitLauncher {
+                                        tab_id,
+                                        pane_id,
+                                        cwd: this.launcher_files_cwd(Some(&pane_key), cx),
+                                    }
+                                }
+                            } else {
+                                PeerFilesOrigin::TabPane {
+                                    tab_id,
+                                    source_pane_id: pane_id,
+                                    from_click: true,
+                                }
+                            };
+                            this.open_peer_files(origin, intent, window, cx);
+                        }
+                        SplitMenuAction::Terminal => {
+                            this.split_pane_terminal(&pane_id, window, cx);
+                        }
+                    });
+                }),
+                menu_cx,
+            );
+        });
         menu
     }
 
@@ -209,6 +319,8 @@ impl NativeRoot {
                     split_id: split.id.clone(),
                     orientation,
                 };
+                let layout_editable = self.front_page_client(cx).supports(&["layout"])
+                    && !self.remote_tab_layout_locked(&layout.id, cx);
                 let gutter = resize_strip(
                     "pane-gutter",
                     match orientation {
@@ -222,15 +334,22 @@ impl NativeRoot {
                     false,
                 )
                 .id(SharedString::from(format!("gutter-{}", split.id)))
-                .when(self.front_page_client(cx).supports(&["layout"]), |gutter| {
+                .when(layout_editable, |gutter| {
                     gutter.on_drag(drag, |drag: &SplitResizeDrag, _, _, cx: &mut App| {
                         cx.new(|_| drag.clone())
                     })
                 })
-                .when(
-                    !self.front_page_client(cx).supports(&["layout"]),
-                    |gutter| gutter.cursor(CursorStyle::Arrow),
-                );
+                .when(!layout_editable, |gutter| {
+                    let locked = self.remote_tab_layout_locked(&layout.id, cx);
+                    gutter.cursor(CursorStyle::Arrow).when(locked, |gutter| {
+                        gutter.tooltip(|_, cx| {
+                            runner_app::ui::tooltip::tooltip_view(
+                                crate::i18n::t("ui.remote_mixed_tab_layout_locked"),
+                                cx,
+                            )
+                        })
+                    })
+                });
                 let content = match split_bloom {
                     Some((anim_sizes, anim_gutter, scale, opacity, progress)) => {
                         let anim_first = anim_sizes[0] / 100.;
@@ -630,6 +749,20 @@ impl NativeRoot {
             .leaves()
             .into_iter()
             .find(|leaf| leaf.id == pane_id)?;
+        if let Some(files) = leaf.files_app() {
+            let target_size = self
+                .front_page_pane_bounds()
+                .get(&PaneKey::new(&layout.id, pane_id))
+                .copied();
+            return Some(ClosingPaneGhost {
+                icon: ChatIcon::generic("files.svg"),
+                live: false,
+                label: crate::surfaces::files::picker::folder_name(&files.root),
+                shell_bg: theme::bg(),
+                body_bg: theme::bg(),
+                target_size,
+            });
+        }
         let entry = leaf
             .session_id
             .as_deref()

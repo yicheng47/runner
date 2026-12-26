@@ -115,9 +115,7 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
         };
         let card = visual.debug_bounds(card_selector).unwrap();
         let chrome = visual.debug_bounds(chrome_selector).unwrap();
-        if path.starts_with("/chats/") {
-            assert_fill(&mut visual, "CHAT_PANEL_HEADER", None);
-        } else if path.starts_with("/missions/") {
+        if path.starts_with("/missions/") {
             assert_fill(&mut visual, "MISSION_HEADER_ROW", None);
             assert_fill(&mut visual, "MISSION_RAIL_HEADER", None);
         }
@@ -125,17 +123,13 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
             let first = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
             let second = visual.debug_bounds("PANE_ISLAND:p3").unwrap();
             let third = visual.debug_bounds("PANE_ISLAND:p5").unwrap();
-            let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
+            assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
             assert_eq!(
                 third.top() - second.bottom(),
                 px(runner_app::ui::work_card::ISLAND_GAP)
             );
             assert_eq!(
                 second.left() - first.right(),
-                px(runner_app::ui::work_card::ISLAND_GAP)
-            );
-            assert_eq!(
-                panel.left() - second.right(),
                 px(runner_app::ui::work_card::ISLAND_GAP)
             );
         }
@@ -169,7 +163,7 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
             "{path}"
         );
         for selector in if path.starts_with("/chats/") {
-            &["PANE_ISLAND:p1", "CHAT_SIDE_PANEL"][..]
+            &["PANE_ISLAND:p1", "PANE_ISLAND:p3"][..]
         } else if path.starts_with("/missions/") {
             &["MISSION_HEADER", "MISSION_RAIL"][..]
         } else {
@@ -834,16 +828,13 @@ fn capped_banner_stays_in_each_windows_main_content() {
     let banner = chat_visual.debug_bounds("DAEMON_CRASH_BANNER").unwrap();
     let area = chat_visual.debug_bounds("APP_CONTENT_COLUMN").unwrap();
     let sidebar = chat_visual.debug_bounds("APP_SIDEBAR").unwrap();
-    let panel = chat_visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
+    assert!(chat_visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
     assert_eq!(banner.top(), area.top());
     assert_eq!(
         banner.left(),
         sidebar.right() + px(runner_app::ui::work_card::ISLAND_GAP)
     );
-    assert_eq!(
-        banner.right(),
-        panel.left() - px(runner_app::ui::work_card::ISLAND_GAP)
-    );
+    assert_eq!(banner.right(), area.right());
     assert!(banner.size.height >= px(40.));
     let text = chat_visual.debug_bounds("DAEMON_CRASH_MESSAGE").unwrap();
     let log = chat_visual.debug_bounds("DAEMON_OPEN_LOG").unwrap();

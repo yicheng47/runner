@@ -66,28 +66,53 @@ pub fn node_rename(state: &AppCore, id: String, name: String) -> Result<NodeRow>
 }
 
 pub fn node_tab_upsert(state: &AppCore, input: NodeTabUpsertInput) -> Result<NodeRow> {
-    let (row, unlinked) = persist_tab_layout(state, input)?;
+    node_tab_upsert_with_options(state, input, false)
+}
+
+pub(crate) fn node_tab_upsert_preserving_apps(
+    state: &AppCore,
+    input: NodeTabUpsertInput,
+) -> Result<NodeRow> {
+    node_tab_upsert_with_options(state, input, true)
+}
+
+fn node_tab_upsert_with_options(
+    state: &AppCore,
+    input: NodeTabUpsertInput,
+    reject_discarding_apps: bool,
+) -> Result<NodeRow> {
+    let (row, unlinked) = persist_tab_layout(state, input, reject_discarding_apps)?;
     emit_unlinked(state, unlinked);
     state.sessions.reconcile_tab_control(&row.id, &state.db)?;
     emit_layout_changed(state);
     Ok(row)
 }
 
-fn persist_tab_layout(state: &AppCore, input: NodeTabUpsertInput) -> Result<(NodeRow, usize)> {
+fn persist_tab_layout(
+    state: &AppCore,
+    input: NodeTabUpsertInput,
+    reject_discarding_apps: bool,
+) -> Result<(NodeRow, usize)> {
     validate_layout(&input.layout)?;
     ulid::Ulid::from_string(&input.id)
         .map_err(|_| Error::msg(format!("invalid node id: {}", input.id)))?;
     let mut conn = state.db.get()?;
-    let existing = repo::node::get(&conn, &input.id)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let existing = repo::node::get(&tx, &input.id)?;
     if let Some(existing) = existing.as_ref() {
         if existing.node_type != NodeType::Tab {
             return Err(Error::msg(format!("node {} is not a tab", input.id)));
+        }
+        if reject_discarding_apps && repo::node::has_app_panes(existing) {
+            return Err(Error::msg(
+                "tab has local Files panes; layout changes require the host",
+            ));
         }
     }
     let (parent_id, position) = match existing.as_ref() {
         Some(row) => (row.parent_id.clone(), row.position),
         None => {
-            let position = repo::node::new_node_position(&conn, input.parent_id.as_deref())?;
+            let position = repo::node::new_node_position(&tx, input.parent_id.as_deref())?;
             (input.parent_id, position)
         }
     };
@@ -109,7 +134,6 @@ fn persist_tab_layout(state: &AppCore, input: NodeTabUpsertInput) -> Result<(Nod
             .map(|row| row.created_at.clone())
             .unwrap_or_else(|| Utc::now().to_rfc3339()),
     };
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     repo::node::upsert_move_not_copy(&tx, &row)?;
     let project_id = repo::node::effective_project(&tx, row.parent_id.as_deref())?;
     let unlinked = repo::node::write_layout_project(
@@ -123,12 +147,29 @@ fn persist_tab_layout(state: &AppCore, input: NodeTabUpsertInput) -> Result<(Nod
 }
 
 pub fn node_tab_delete(state: &AppCore, node_id: &str) -> Result<()> {
+    node_tab_delete_with_options(state, node_id, false)
+}
+
+pub(crate) fn node_tab_delete_preserving_apps(state: &AppCore, node_id: &str) -> Result<()> {
+    node_tab_delete_with_options(state, node_id, true)
+}
+
+fn node_tab_delete_with_options(
+    state: &AppCore,
+    node_id: &str,
+    reject_discarding_apps: bool,
+) -> Result<()> {
     let mut conn = state.db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let node = repo::node::get(&tx, node_id)?
         .ok_or_else(|| Error::msg(format!("node not found: {node_id}")))?;
     if node.node_type != NodeType::Tab {
         return Err(Error::msg(format!("node {node_id} is not a tab")));
+    }
+    if reject_discarding_apps && repo::node::has_app_panes(&node) {
+        return Err(Error::msg(
+            "tab has local Files panes; layout changes require the host",
+        ));
     }
     if !repo::node::session_ids(&node).is_empty() {
         return Err(Error::msg(format!("tab {node_id} still has sessions")));
@@ -203,6 +244,25 @@ pub fn node_move(
     parent_id: Option<String>,
     ordered_ids: Vec<String>,
 ) -> Result<Vec<NodeRow>> {
+    node_move_with_options(state, id, parent_id, ordered_ids, false)
+}
+
+pub(crate) fn node_move_companion(
+    state: &AppCore,
+    id: String,
+    parent_id: Option<String>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<NodeRow>> {
+    node_move_with_options(state, id, parent_id, ordered_ids, true)
+}
+
+fn node_move_with_options(
+    state: &AppCore,
+    id: String,
+    parent_id: Option<String>,
+    ordered_ids: Vec<String>,
+    merge_hidden_apps: bool,
+) -> Result<Vec<NodeRow>> {
     let mut conn = state.db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let moved_type = repo::node::get(&tx, &id)?
@@ -213,8 +273,12 @@ pub fn node_move(
             return Err(Error::msg(format!("node not found: {parent_id}")));
         }
     }
-    let unlinked = repo::node::move_and_reorder(&tx, &id, parent_id.as_deref(), &ordered_ids)
-        .map_err(|error| Error::msg(format!("move node: {error}")))?;
+    let unlinked = if merge_hidden_apps {
+        repo::node::move_and_reorder_merging_hidden(&tx, &id, parent_id.as_deref(), &ordered_ids)
+    } else {
+        repo::node::move_and_reorder(&tx, &id, parent_id.as_deref(), &ordered_ids)
+    }
+    .map_err(|error| Error::msg(format!("move node: {error}")))?;
     let rows = repo::node::list(&tx)?;
     tx.commit()?;
     drop(conn);
@@ -240,10 +304,29 @@ pub fn node_move(
 /// Rewrite the complete global PINNED order. Parent-scoped positions remain
 /// dormant and untouched until each row is unpinned.
 pub fn node_reorder_pinned(state: &AppCore, ordered_ids: Vec<String>) -> Result<Vec<NodeRow>> {
+    node_reorder_pinned_with_options(state, ordered_ids, false)
+}
+
+pub(crate) fn node_reorder_pinned_companion(
+    state: &AppCore,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<NodeRow>> {
+    node_reorder_pinned_with_options(state, ordered_ids, true)
+}
+
+fn node_reorder_pinned_with_options(
+    state: &AppCore,
+    ordered_ids: Vec<String>,
+    merge_hidden_apps: bool,
+) -> Result<Vec<NodeRow>> {
     let mut conn = state.db.get()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    repo::node::reorder_pinned(&tx, &ordered_ids)
-        .map_err(|error| Error::msg(format!("reorder pinned nodes: {error}")))?;
+    if merge_hidden_apps {
+        repo::node::reorder_pinned_merging_hidden(&tx, &ordered_ids)
+    } else {
+        repo::node::reorder_pinned(&tx, &ordered_ids)
+    }
+    .map_err(|error| Error::msg(format!("reorder pinned nodes: {error}")))?;
     let rows = repo::node::list(&tx)?;
     tx.commit()?;
     emit_layout_changed(state);
@@ -469,9 +552,18 @@ pub(crate) fn kill_running_children(state: &AppCore, session_ids: &[String]) -> 
 /// their terminals. The project node itself deletes afterwards (a node with
 /// children cannot be deleted). Returns the archived chat ids followed by the
 /// deleted terminal ids.
+#[cfg(test)]
 pub(crate) fn delete_container_tabs_and_archive(
     tx: &rusqlite::Transaction<'_>,
     container_id: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    delete_container_tabs_and_archive_with_options(tx, container_id, false)
+}
+
+pub(crate) fn delete_container_tabs_and_archive_with_options(
+    tx: &rusqlite::Transaction<'_>,
+    container_id: &str,
+    preserve_app_tabs: bool,
 ) -> Result<(Vec<String>, Vec<String>)> {
     repo::node::check_container_tabs_removable(tx, container_id)?;
     let rows = repo::node::container_tabs(tx, container_id)?;
@@ -493,7 +585,31 @@ pub(crate) fn delete_container_tabs_and_archive(
     }
     super::session::delete_rows(tx, &deleted_ids)?;
     for row in &rows {
-        repo::node::delete(tx, &row.id)?;
+        if preserve_app_tabs && repo::node::has_app_panes(row) {
+            let mut parsed = runner_core::pane_layout::PaneLayout::from_node_row(row)
+                .map_err(|error| Error::msg(error.to_string()))?;
+            let non_app_panes: Vec<String> = parsed
+                .root
+                .leaves()
+                .into_iter()
+                .filter(|leaf| !leaf.is_app())
+                .map(|leaf| leaf.id.clone())
+                .collect();
+            for pane_id in non_app_panes {
+                parsed.close_pane(&pane_id);
+            }
+            let serialized = parsed
+                .serialize()
+                .map_err(|error| Error::msg(error.to_string()))?;
+            let position = repo::node::next_position(tx, None)?;
+            // Reparent to Recents while preserving pinned_position and Files roots.
+            tx.execute(
+                "UPDATE nodes SET parent_id = NULL, position = ?2, layout = ?3 WHERE id = ?1",
+                rusqlite::params![row.id, position, serialized],
+            )?;
+        } else {
+            repo::node::delete(tx, &row.id)?;
+        }
     }
     Ok((archived_ids, deleted_ids))
 }
