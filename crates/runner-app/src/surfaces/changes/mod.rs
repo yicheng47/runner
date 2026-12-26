@@ -182,6 +182,8 @@ pub(crate) struct ChangesView {
     held_snapshots: Vec<futures::channel::oneshot::Sender<()>>,
     #[cfg(test)]
     snapshot_launches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) assert_no_foreground_canon: bool,
     _hub: Subscription,
     _settings: Subscription,
 }
@@ -284,6 +286,8 @@ impl ChangesView {
             held_snapshots: Vec::new(),
             #[cfg(test)]
             snapshot_launches: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            assert_no_foreground_canon: false,
             _hub: hub_subscription,
             _settings: settings_subscription,
         };
@@ -298,13 +302,19 @@ impl ChangesView {
         view
     }
 
+    pub(crate) fn stamp_peer_root_normalized(&mut self, raw_root: &Path, normalized_root: &Path) {
+        if let Some(peer_root) = &mut self.context.peer_root {
+            peer_root.stamp_normalized_root(raw_root, normalized_root);
+        }
+    }
+
     pub(crate) fn set_context(&mut self, context: PanelContext, cx: &mut Context<Self>) {
         if self.context == context {
             return;
         }
         let peer_root_changed = match (self.context.peer_root.as_ref(), context.peer_root.as_ref())
         {
-            (Some(a), Some(b)) => !picker::same_checkout_path(&a.root, &b.root),
+            (Some(a), Some(b)) => !a.same_root(b),
             (None, None) => false,
             _ => true,
         };

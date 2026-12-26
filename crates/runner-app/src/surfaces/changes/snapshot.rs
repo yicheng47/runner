@@ -38,54 +38,65 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) {
         let settings_snapshot = files::settings(cx).cloned();
-        let Body::Root(state) = &mut self.body else {
-            return;
-        };
-        if state.in_flight_snapshot_seq.is_some() {
-            match &mut state.pending_snapshot {
-                Some(pending) => {
-                    pending.reload_same_diff |= reload_same_diff;
-                    pending.clear_error |= clear_error;
-                    pending.allow_preview_replace |= allow_preview_replace;
-                    pending.flush_token = flush_token;
+        let (root_path, known_top_and_branch, commit_ids, seq, files_seq) = {
+            let mut prepare = || -> Option<_> {
+                let Body::Root(state) = &mut self.body else {
+                    return None;
+                };
+                if state.in_flight_snapshot_seq.is_some() {
+                    match &mut state.pending_snapshot {
+                        Some(pending) => {
+                            pending.reload_same_diff |= reload_same_diff;
+                            pending.clear_error |= clear_error;
+                            pending.allow_preview_replace |= allow_preview_replace;
+                            pending.flush_token = flush_token;
+                        }
+                        None => {
+                            state.pending_snapshot = Some(PendingSnapshot {
+                                reload_same_diff,
+                                clear_error,
+                                allow_preview_replace,
+                                flush_token,
+                            });
+                        }
+                    }
+                    return None;
                 }
-                None => {
-                    state.pending_snapshot = Some(PendingSnapshot {
-                        reload_same_diff,
-                        clear_error,
-                        allow_preview_replace,
-                        flush_token,
-                    });
-                }
-            }
-            return;
-        }
-        state.snapshot_seq += 1;
-        state.files_seq += 1;
-        let seq = state.snapshot_seq;
-        let files_seq = state.files_seq;
-        state.in_flight_snapshot_seq = Some(seq);
-        let root_path = state.root.path.clone();
-        let known_top_and_branch = state
-            .commits
-            .as_ref()
-            .map(|c| (c.checkout_top.clone(), c.branch.clone()))
-            .or_else(|| {
-                state
-                    .root
-                    .git
+                state.snapshot_seq += 1;
+                state.files_seq += 1;
+                let seq = state.snapshot_seq;
+                let files_seq = state.files_seq;
+                state.in_flight_snapshot_seq = Some(seq);
+                let root_path = state.root.path.clone();
+                let known_top_and_branch = state
+                    .commits
                     .as_ref()
-                    .map(|g| (g.top.clone(), g.branch.clone()))
-            });
-        let initial_base = known_top_and_branch.and_then(|(top, branch)| {
-            settings_snapshot
-                .as_ref()?
-                .changes_base(&top, branch.as_deref())
-                .map(str::to_owned)
-        });
-        let commit_ids: Vec<String> = match &state.selected_target {
-            SelectedTarget::Commit(id) => vec![id.clone()],
-            _ => Vec::new(),
+                    .map(|c| (c.checkout_top.clone(), c.branch.clone()))
+                    .or_else(|| {
+                        state
+                            .root
+                            .git
+                            .as_ref()
+                            .map(|g| (g.top.clone(), g.branch.clone()))
+                    });
+                let commit_ids: Vec<String> = match &state.selected_target {
+                    SelectedTarget::Commit(id) => vec![id.clone()],
+                    _ => Vec::new(),
+                };
+                Some((root_path, known_top_and_branch, commit_ids, seq, files_seq))
+            };
+            #[cfg(test)]
+            let prepared = if self.assert_no_foreground_canon {
+                runner_core::app_paths::test_hooks::assert_no_fs_syscalls(prepare)
+            } else {
+                prepare()
+            };
+            #[cfg(not(test))]
+            let prepared = prepare();
+            let Some(prepared) = prepared else {
+                return;
+            };
+            prepared
         };
         #[cfg(test)]
         let hold_rx = {
@@ -100,6 +111,12 @@ impl ChangesView {
         let client = self.client.clone();
         let generation = self.generation;
         let task = cx.background_spawn(async move {
+            let initial_base = known_top_and_branch.and_then(|(top, branch)| {
+                settings_snapshot
+                    .as_ref()?
+                    .changes_base(&top, branch.as_deref())
+                    .map(str::to_owned)
+            });
             let first = client.changes_snapshot(
                 &root_path,
                 initial_base.as_deref(),

@@ -755,6 +755,7 @@ pub(crate) struct UnifiedViewer {
     pub(crate) viewer_focus: FocusHandle,
     _focus_lost: Option<Subscription>,
     root: Option<FilesRoot>,
+    root_normalized: Option<PathBuf>,
     generation: u64,
     shown: bool,
     rail_watches: bool,
@@ -870,7 +871,7 @@ impl UnifiedViewer {
         };
         let watch = super::watch::WatchRegistration::new(
             super::watch::WatchConnection::new(client.clone(), connection_pin),
-            super::watch::PathMatch::SameCheckout,
+            super::watch::PathMatch::SameNormalized,
             cx.background_executor().clone(),
         );
         let hub = super::hub(&client, cx);
@@ -886,6 +887,7 @@ impl UnifiedViewer {
             viewer_focus: cx.focus_handle(),
             _focus_lost: None,
             root: None,
+            root_normalized: None,
             generation: 0,
             shown: false,
             rail_watches: false,
@@ -975,13 +977,30 @@ impl UnifiedViewer {
         viewer
     }
 
+    pub(crate) fn stamp_peer_root_normalized(&mut self, raw_root: &Path, normalized_root: &Path) {
+        if let Some(peer_root) = &mut self.context.peer_root {
+            peer_root.stamp_normalized_root(raw_root, normalized_root);
+        }
+    }
+
+    pub(crate) fn normalized_root_for(&self, raw_root: &Path) -> Option<PathBuf> {
+        let norm = self.root_normalized.as_ref()?;
+        let root_path = self.root_path()?;
+        let alias = runner_core::app_paths::checkout_alias_lookup_key(raw_root);
+        let matches_root = runner_core::app_paths::checkout_alias_lookup_key(root_path) == alias;
+        let matches_peer = self.context.peer_root.as_ref().is_some_and(|spec| {
+            runner_core::app_paths::checkout_alias_lookup_key(&spec.root) == alias
+        });
+        (matches_root || matches_peer).then(|| norm.clone())
+    }
+
     pub(crate) fn set_context(&mut self, context: PanelContext, cx: &mut Context<Self>) {
         if self.context == context {
             return;
         }
         let peer_root_changed = match (self.context.peer_root.as_ref(), context.peer_root.as_ref())
         {
-            (Some(a), Some(b)) => !runner_core::app_paths::same_checkout_path(&a.root, &b.root),
+            (Some(a), Some(b)) => !a.same_root(b),
             (None, None) => false,
             _ => true,
         };

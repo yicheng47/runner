@@ -4154,6 +4154,74 @@ fn peer_files_review_picker_missing_duplicate_focus_split_location_and_project()
             .unwrap()
         },
     );
+    // 1e. Held duplicate picker selection while focus moves to terminal `p1` (without bumping
+    //     `open_seq`): releasing the root-change gate drops the stale focus transfer so `p1`
+    //     retains both layout focus and GPUI keyboard focus!
+    host.update(&mut visual, |root, window, cx| {
+        root.switch_peer_files_navigator(
+            &tab_id,
+            &files_pane_id,
+            FilesPaneNavigator::Files,
+            false,
+            true,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let files_view_dup = host
+        .read_with(&visual, |r, _| {
+            r.peer_files.view(&tab_id, &files_pane_id).unwrap()
+        })
+        .unwrap();
+    let mut dup_focus_gate = visual.update(|_, cx| {
+        files_view_dup.update(cx, |v, cx| {
+            let gate = v.stage_root_change_gate();
+            v.set_root(Some(repo_a.clone()), cx);
+            gate
+        })
+    });
+    wait_until(
+        &mut visual,
+        "duplicate picker selection enters root-change gate",
+        |_| dup_focus_gate.is_entered(),
+    );
+    let chat_focus = host
+        .read_with(&visual, |r, _| r.chat_focus.clone())
+        .unwrap();
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_terminal("p1", "shell-a", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    dup_focus_gate.release();
+    wait_until(
+        &mut visual,
+        "stale duplicate picker selection completes and drops",
+        |_| dup_focus_gate.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.update(&mut visual, |root, window, cx| {
+            let layout = root.tabs.active().unwrap();
+            let still_repo_b = layout
+                .leaf(&files_pane_id)
+                .and_then(PaneLeaf::files_app)
+                .is_some_and(|s| canon_norm(&s.root) == repo_b_norm);
+            (
+                still_repo_b,
+                layout.focused_pane_id.clone(),
+                window.focused(cx) == Some(chat_focus.clone()),
+                root.peer_files
+                    .contains_focus(&tab_id, &pane_a_files, window, cx),
+            )
+        })
+        .unwrap(),
+        (true, "p1".to_owned(), true, false),
+        "stale duplicate picker completion must not steal focus from terminal p1"
+    );
+
     host.update(&mut visual, |root, window, cx| {
         root.close_peer_files_pane(&tab_id, &pane_a_files, window, cx);
     })
@@ -4712,7 +4780,9 @@ fn peer_files_review_availability_plain_folder_disabled_tree_hidden_focus_and_di
 #[test]
 fn peer_files_wsl_wake_rejected_callback_clears_waking() {
     use crate::surfaces::changes::ChangesView;
-    use crate::surfaces::files::{FilesView, PeerRootSelectCallback, UnifiedViewer};
+    use crate::surfaces::files::{
+        FilesView, PeerRootRequest, PeerRootSelectCallback, UnifiedViewer,
+    };
     use crate::surfaces::side_panel::{PanelContext, PanelSubject, PanelSurface, PeerRootSpec};
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -4741,6 +4811,7 @@ fn peer_files_wsl_wake_rejected_callback_clears_waking() {
         peer_root: Some(PeerRootSpec {
             root: repo.clone(),
             tree_filter: None,
+            normalized_root: None,
         }),
     };
     let (files_view, changes_view) = cx.update(|cx| {
@@ -4757,14 +4828,19 @@ fn peer_files_wsl_wake_rejected_callback_clears_waking() {
                 begins.fetch_add(1, Ordering::SeqCst);
                 None
             }),
-            commit: std::rc::Rc::new(move |_, _, _| {
+            commit: std::rc::Rc::new(move |_, _| {
                 commits.store(true, Ordering::SeqCst);
                 false
             }),
         };
     let reject_commit_cb = |committed: Arc<AtomicBool>| PeerRootSelectCallback {
-        begin: std::rc::Rc::new(|_| Some((1, 1))),
-        commit: std::rc::Rc::new(move |_, _, _| {
+        begin: std::rc::Rc::new(|_| {
+            Some(PeerRootRequest {
+                token: (1, 1),
+                batch: PathResolutionBatch::default(),
+            })
+        }),
+        commit: std::rc::Rc::new(move |_, _| {
             committed.store(true, Ordering::SeqCst);
             false
         }),
@@ -7135,4 +7211,1557 @@ fn peer_files_open_link_viewer_only_first_doc_preserves_visibility_and_restores_
         visual.debug_bounds(fallback_nav).is_some(),
         "reused standalone fallback tab must keep manually revealed explorer visible"
     );
+}
+
+// ---------------------------------------------------------------------------
+// #1852 Phase 2A — Off-thread path resolution, foreground responsiveness,
+// stale link/tab-switch guards, and equivalent-path restore
+// ---------------------------------------------------------------------------
+
+#[test]
+fn peer_files_path_resolution_keeps_foreground_responsive_and_zero_fs_on_completion() {
+    use runner_core::app_paths::test_hooks::assert_no_fs_syscalls;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    let outside = temp.path().join("outside-note.txt");
+    init_git_repo(
+        &repo_a,
+        &[
+            ("root.rs", "pub fn root() {}\n"),
+            ("sub/mod.rs", "pub fn sub() {}\n"),
+        ],
+    );
+    init_git_repo(&repo_b, &[("b.rs", "pub fn b() {}\n")]);
+    std::fs::write(&outside, "outside preview body\n").unwrap();
+
+    #[cfg(unix)]
+    let alias_a = {
+        let link = temp.path().join("alias-repo-a");
+        std::os::unix::fs::symlink(&repo_a, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let alias_a = repo_a.join(".").join("sub").join("..");
+
+    let repo_a_norm = canon_norm(&repo_a);
+    let repo_b_norm = canon_norm(&repo_b);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_main, pane_alias, _pane_b, tab_legacy_alias) = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        for (id, cwd) in [
+            ("resp-a", repo_a.to_string_lossy().into_owned()),
+            ("resp-alias", alias_a.to_string_lossy().into_owned()),
+            ("resp-b", repo_b.to_string_lossy().into_owned()),
+            ("resp-legacy-a", repo_a.to_string_lossy().into_owned()),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                 VALUES (?1, ?1, 'stopped', 'codex', 'codex', ?2, ?2)",
+                [id, &cwd],
+            )
+            .unwrap();
+        }
+        let mut layout = PaneLayout::single(Some("resp-a"), &["resp-a".into()]);
+        let pane_alias = layout.split("p1", SplitOrientation::Row).unwrap();
+        layout.assign_session(&pane_alias, "resp-alias").unwrap();
+        let pane_b = layout.split(&pane_alias, SplitOrientation::Column).unwrap();
+        layout.assign_session(&pane_b, "resp-b").unwrap();
+        layout.focus_pane("p1");
+        let main_row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Responsive",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+
+        // A second tab pre-populated with an UNNORMALIZED symlink/alias root as if
+        // restored from disk before canonicalization. Uses its own session so
+        // `upsert_move_not_copy` on `tab_main` never moves its session away.
+        let mut legacy = PaneLayout::single(Some("resp-legacy-a"), &["resp-legacy-a".into()]);
+        let _ = legacy
+            .split_with_app(
+                "p1",
+                DropSide::Right,
+                [50., 50.],
+                PaneApp::Files(FilesPaneState {
+                    root: alias_a.clone(),
+                    tree_filter: Some("sub".into()),
+                    navigator: FilesPaneNavigator::Files,
+                }),
+            )
+            .unwrap();
+        legacy.focus_pane("p1");
+        let legacy_row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "LegacyAlias",
+            1,
+            &legacy.serialize().unwrap(),
+        )
+        .unwrap();
+
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (main_row.id, pane_alias, pane_b, legacy_row.id)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "phase2a-responsive".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.peer_files.assert_no_foreground_fs = true;
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_main);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1800.), px(1000.)));
+    visual.run_until_parked();
+
+    // 1. Hold path resolution on background thread and prove unrelated foreground
+    //    actions complete immediately while resolution is parked.
+    let mut resolve_gate = host
+        .update(&mut visual, |root, window, cx| {
+            let gate = root.peer_files.stage_open_resolve_gate();
+            assert_no_fs_syscalls(|| {
+                root.open_peer_files(
+                    PeerFilesOrigin::TabPane {
+                        tab_id: tab_main.clone(),
+                        source_pane_id: "p1".into(),
+                        from_click: true,
+                    },
+                    PeerFilesIntent::ShowFiles,
+                    window,
+                    cx,
+                );
+            });
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "open path resolution enters gate", |_| {
+        resolve_gate.is_entered()
+    });
+    assert!(
+        !resolve_gate.is_completed(),
+        "path resolution must stay held before foreground action"
+    );
+
+    // Unrelated non-focus foreground action (toggle sidebar collapse) completes
+    // immediately while path resolution is held, and releasing the gate opens
+    // the requested Files pane cleanly with zero foreground FS syscalls.
+    let collapsed_before = host
+        .read_with(&visual, |r, _| r.front_page_sidebar_collapsed())
+        .unwrap();
+    host.update(&mut visual, |root, _, cx| {
+        assert_no_fs_syscalls(|| {
+            root.set_sidebar_collapsed(!collapsed_before, false, cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(
+        !resolve_gate.is_completed(),
+        "unrelated foreground action must complete while path resolution remains held"
+    );
+    assert_eq!(
+        host.read_with(&visual, |r, _| {
+            (
+                r.tabs.active().unwrap().focused_pane_id.clone(),
+                r.front_page_sidebar_collapsed(),
+            )
+        })
+        .unwrap(),
+        ("p1".to_owned(), !collapsed_before)
+    );
+    // Restore sidebar before releasing gate so layout geometry stays spacious.
+    host.update(&mut visual, |root, _, cx| {
+        root.set_sidebar_collapsed(collapsed_before, false, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    resolve_gate.release();
+    wait_until(
+        &mut visual,
+        "held open completes with zero foreground FS syscalls",
+        |v| {
+            resolve_gate.is_completed()
+                && host
+                    .read_with(v, |r, _| {
+                        r.tabs
+                            .active()
+                            .unwrap()
+                            .root
+                            .leaves()
+                            .into_iter()
+                            .any(|l| l.files_app().is_some())
+                    })
+                    .unwrap()
+        },
+    );
+    let files_pane_id = host
+        .read_with(&visual, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+
+    // 2. Open a file, hide with zero foreground FS syscalls, then restore via the
+    //    equivalent symlink/alias pane — preserving open document without duplicate pane!
+    wait_until(&mut visual, "root.rs visible in Files tree", |v| {
+        v.debug_bounds("FILES_ROW root.rs").is_some()
+    });
+    click(&mut visual, "FILES_ROW root.rs");
+    wait_until(&mut visual, "root.rs opened in viewer", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        assert_no_fs_syscalls(|| {
+            root.hide_peer_files_pane(&tab_main, &files_pane_id, true, window, cx);
+        });
+    })
+    .unwrap();
+    wait_until(&mut visual, "Files pane hidden", |v| {
+        host.read_with(v, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .iter()
+                .all(|l| l.files_app().is_none())
+                && r.peer_files.hidden.len() == 1
+        })
+        .unwrap()
+    });
+
+    // Restore from the alias pane (equivalent checkout path) with zero foreground FS!
+    host.update(&mut visual, |root, window, cx| {
+        assert_no_fs_syscalls(|| {
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_main.clone(),
+                    source_pane_id: pane_alias.clone(),
+                    from_click: true,
+                },
+                PeerFilesIntent::Toggle,
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "hidden bundle restored via equivalent alias path with open document intact",
+        |v| {
+            host.read_with(v, |r, cx| {
+                let tab = r.tabs.active().unwrap();
+                let files_leaves: Vec<_> = tab
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .filter(|l| l.files_app().is_some())
+                    .collect();
+                files_leaves.len() == 1
+                    && r.peer_files.hidden.is_empty()
+                    && r.peer_files
+                        .viewer(&tab_main, &files_leaves[0].id)
+                        .and_then(|vw| vw.read(cx).active_tab())
+                        .as_deref()
+                        == Some("root.rs")
+            })
+            .unwrap()
+        },
+    );
+    let restored_pane_id = host
+        .read_with(&visual, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+
+    // 3. In-root and outside-root file link previews complete with zero foreground FS syscalls.
+    let route = host
+        .update(&mut visual, |root, _, cx| {
+            root.file_link_route("resp-alias", cx)
+        })
+        .unwrap();
+    visual.update(|_, cx| {
+        assert_no_fs_syscalls(|| {
+            route.open(
+                FileLinkTarget {
+                    path: alias_a.join("sub").join("mod.rs"),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+        });
+    });
+    wait_until(
+        &mut visual,
+        "in-root link via alias opens checkout-relative sub/mod.rs",
+        |v| {
+            host.read_with(v, |r, cx| {
+                r.peer_files
+                    .viewer(&tab_main, &restored_pane_id)
+                    .and_then(|vw| vw.read(cx).active_tab())
+                    .as_deref()
+                    == Some("sub/mod.rs")
+            })
+            .unwrap()
+        },
+    );
+    visual.update(|_, cx| {
+        assert_no_fs_syscalls(|| {
+            route.open(
+                FileLinkTarget {
+                    path: outside.clone(),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+        });
+    });
+    let outside_tab_label = canon_norm(&outside).to_string_lossy().into_owned();
+    wait_until(&mut visual, "outside link opens as outside tab", |v| {
+        host.read_with(v, |r, cx| {
+            r.peer_files
+                .viewer(&tab_main, &restored_pane_id)
+                .and_then(|vw| vw.read(cx).active_tab())
+                .as_deref()
+                == Some(outside_tab_label.as_str())
+        })
+        .unwrap()
+    });
+
+    // 4. Root picker commit (switching to repo_b) runs with zero foreground FS syscalls.
+    let files_view = host
+        .read_with(&visual, |r, _| {
+            r.peer_files.view(&tab_main, &restored_pane_id).unwrap()
+        })
+        .unwrap();
+    visual.update(|_, cx| {
+        files_view.update(cx, |v, cx| v.set_root(Some(repo_b.clone()), cx));
+    });
+    wait_until(&mut visual, "picker root commit switches to repo_b", |v| {
+        host.read_with(v, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .leaf(&restored_pane_id)
+                .and_then(PaneLeaf::files_app)
+                .is_some_and(|s| canon_norm(&s.root) == repo_b_norm)
+        })
+        .unwrap()
+    });
+
+    // 5. Legacy tab whose saved `FilesPaneState.root` is an unnormalized alias:
+    //    opening from canonical `resp-a` reuses the existing pane (1 Files pane, not 2!),
+    //    and hiding before canonicalization then restoring via canonical path preserves tree_filter!
+    host.update(&mut visual, |root, _, cx| {
+        root.tabs.activate(&tab_legacy_alias);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let legacy_files_id = host
+        .read_with(&visual, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    host.update(&mut visual, |root, window, cx| {
+        assert_no_fs_syscalls(|| {
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_legacy_alias.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "canonical open deduplicates legacy alias Files pane",
+        |v| {
+            host.read_with(v, |r, _| {
+                let tab = r.tabs.active().unwrap();
+                let files_leaves: Vec<_> = tab
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .filter(|l| l.files_app().is_some())
+                    .collect();
+                files_leaves.len() == 1
+                    && files_leaves[0].id == legacy_files_id
+                    && tab.focused_pane_id == legacy_files_id
+            })
+            .unwrap()
+        },
+    );
+
+    // Hide the legacy alias pane and restore via canonical `p1` — preserves `sub` tree_filter.
+    host.update(&mut visual, |root, window, cx| {
+        assert_no_fs_syscalls(|| {
+            root.hide_peer_files_pane(&tab_legacy_alias, &legacy_files_id, true, window, cx);
+        });
+    })
+    .unwrap();
+    wait_until(&mut visual, "legacy alias pane hidden cleanly", |v| {
+        host.read_with(v, |r, _| {
+            let tab = r.tabs.active().unwrap();
+            tab.id == tab_legacy_alias
+                && tab.root.leaves().len() == 1
+                && tab.root.leaves().iter().all(|l| l.files_app().is_none())
+                && r.peer_files.hidden.len() == 1
+        })
+        .unwrap()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        assert_no_fs_syscalls(|| {
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_legacy_alias.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "hidden legacy alias pane restores via canonical path preserving sub filter",
+        |v| {
+            host.read_with(v, |r, _| {
+                let tab = r.tabs.active().unwrap();
+                tab.id == tab_legacy_alias
+                    && tab.root.leaves().len() == 2
+                    && tab.root.leaves().into_iter().any(|l| {
+                        l.files_app().is_some_and(|s| {
+                            canon_norm(&s.root) == repo_a_norm
+                                && s.tree_filter.as_deref() == Some("sub")
+                        })
+                    })
+            })
+            .unwrap()
+        },
+    );
+
+    // 6. Close Files pane performs zero foreground FS syscalls.
+    let final_legacy_pane = host
+        .read_with(&visual, |r, _| {
+            let tab = r.tabs.active().unwrap();
+            assert_eq!(tab.id, tab_legacy_alias);
+            tab.root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some())
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    host.update(&mut visual, |root, window, cx| {
+        assert_no_fs_syscalls(|| {
+            root.close_peer_files_pane(&tab_legacy_alias, &final_legacy_pane, window, cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(host
+        .read_with(&visual, |r, _| {
+            let tab = r.tabs.active().unwrap();
+            tab.id == tab_legacy_alias
+                && tab.root.leaves().len() == 1
+                && tab.root.leaves().iter().all(|l| l.files_app().is_none())
+        })
+        .unwrap());
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_stale_link_and_tab_switch_mid_resolution_never_steal_focus() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo_a, &[("a.rs", "pub fn a() {}\n")]);
+    init_git_repo(&repo_b, &[("b.rs", "pub fn b() {}\n")]);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_a, pane_a2, tab_b) = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        for (id, cwd) in [
+            ("stale-a", repo_a.to_string_lossy().into_owned()),
+            ("stale-a2", repo_b.to_string_lossy().into_owned()),
+            ("stale-b", repo_b.to_string_lossy().into_owned()),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                 VALUES (?1, ?1, 'stopped', 'codex', 'codex', ?2, ?2)",
+                [id, &cwd],
+            )
+            .unwrap();
+        }
+        let mut layout_a = PaneLayout::single(Some("stale-a"), &["stale-a".into()]);
+        let pane_a2 = layout_a.split("p1", SplitOrientation::Row).unwrap();
+        layout_a.assign_session(&pane_a2, "stale-a2").unwrap();
+        assert!(layout_a.focus_pane("p1"));
+        let ta = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "TabA",
+            0,
+            &layout_a.serialize().unwrap(),
+        )
+        .unwrap();
+        let tb = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "TabB",
+            1,
+            &PaneLayout::single(Some("stale-b"), &["stale-b".into()])
+                .serialize()
+                .unwrap(),
+        )
+        .unwrap();
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (ta.id, pane_a2, tb.id)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "stale-link-switch".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.peer_files.assert_no_foreground_fs = true;
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_a);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    // 1. Switch tabs while link probe is held -> releasing probe drops cleanly without
+    //    stealing active tab or splitting either tab.
+    let mut probe_gate = host
+        .update(&mut visual, |root, _, cx| {
+            let gate = root.peer_files.stage_link_probe_gate();
+            root.open_peer_file_link(
+                "stale-a".into(),
+                FileLinkTarget {
+                    path: repo_a.join("a.rs"),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "link probe enters gate", |_| {
+        probe_gate.is_entered()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&tab_b, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| r.tabs.active_tab_id().map(str::to_owned))
+            .unwrap()
+            .as_deref(),
+        Some(tab_b.as_str())
+    );
+    probe_gate.release();
+    wait_until(&mut visual, "stale link probe completes and drops", |_| {
+        probe_gate.is_completed()
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| {
+            (
+                r.tabs.active_tab_id().map(str::to_owned),
+                r.tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == tab_a)
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .len(),
+                r.tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == tab_b)
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .len(),
+            )
+        })
+        .unwrap(),
+        (Some(tab_b.clone()), 2, 1)
+    );
+
+    // 2. Link probe passes, enters open_resolve_gate, THEN user switches tabs mid-resolution ->
+    //    releasing open_resolve_gate drops the stale link completion without stealing focus!
+    let mut resolve_gate = host
+        .update(&mut visual, |root, window, cx| {
+            root.activate_tab(&tab_a, window, cx);
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_file_link(
+                "stale-a".into(),
+                FileLinkTarget {
+                    path: repo_a.join("a.rs"),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "link open enters resolve gate", |_| {
+        resolve_gate.is_entered()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&tab_b, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    resolve_gate.release();
+    wait_until(
+        &mut visual,
+        "stale link resolve completes and drops after tab switch",
+        |_| resolve_gate.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.read_with(&visual, |r, _| {
+            (
+                r.tabs.active_tab_id().map(str::to_owned),
+                r.tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == tab_a)
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .len(),
+                r.tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == tab_b)
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .len(),
+            )
+        })
+        .unwrap(),
+        (Some(tab_b.clone()), 2, 1),
+        "stale link completion after mid-resolution tab switch must not split or steal focus"
+    );
+
+    // 3. Same-tab focus move while open_peer_files is gated: moving focus from p1 to pane_a2's
+    //    terminal rejects the stale completion and pane_a2's terminal keeps GPUI focus.
+    host.update(&mut visual, |root, window, cx| {
+        root.activate_tab(&tab_a, window, cx);
+        root.focus_terminal("p1", "stale-a", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    let mut same_tab_open_gate = host
+        .update(&mut visual, |root, window, cx| {
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_a.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "same-tab open enters resolve gate", |_| {
+        same_tab_open_gate.is_entered()
+    });
+    let chat_focus = host
+        .read_with(&visual, |r, _| r.chat_focus.clone())
+        .unwrap();
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_terminal(&pane_a2, "stale-a2", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    same_tab_open_gate.release();
+    wait_until(
+        &mut visual,
+        "stale same-tab open completes and drops",
+        |_| same_tab_open_gate.is_completed(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        host.update(&mut visual, |r, window, cx| {
+            let tab = r.tabs.active().unwrap();
+            (
+                tab.focused_pane_id.clone(),
+                tab.root.leaves().len(),
+                window.focused(cx) == Some(chat_focus.clone()),
+            )
+        })
+        .unwrap(),
+        (pane_a2.clone(), 2, true),
+        "stale same-tab open must not split or steal focus from pane_a2 terminal"
+    );
+
+    // 4. Same-tab focus move during a delayed file link (both probe gate and resolve gate):
+    //    moving focus from p1 to pane_a2 rejects the delayed link and pane_a2 retains focus.
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_terminal("p1", "stale-a", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let mut same_tab_probe_gate = host
+        .update(&mut visual, |root, _, cx| {
+            let gate = root.peer_files.stage_link_probe_gate();
+            root.open_peer_file_link(
+                "stale-a".into(),
+                FileLinkTarget {
+                    path: repo_a.join("a.rs"),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "same-tab link enters probe gate", |_| {
+        same_tab_probe_gate.is_entered()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_terminal(&pane_a2, "stale-a2", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    same_tab_probe_gate.release();
+    wait_until(&mut visual, "same-tab link probe drops", |_| {
+        same_tab_probe_gate.is_completed()
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        host.update(&mut visual, |r, window, cx| {
+            let tab = r.tabs.active().unwrap();
+            (
+                tab.focused_pane_id.clone(),
+                tab.root.leaves().len(),
+                window.focused(cx) == Some(chat_focus.clone()),
+            )
+        })
+        .unwrap(),
+        (pane_a2.clone(), 2, true),
+        "delayed link probe must not steal focus after same-tab focus move"
+    );
+
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_terminal("p1", "stale-a", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let mut same_tab_link_resolve_gate = host
+        .update(&mut visual, |root, _, cx| {
+            let gate = root.peer_files.stage_open_resolve_gate();
+            root.open_peer_file_link(
+                "stale-a".into(),
+                FileLinkTarget {
+                    path: repo_a.join("a.rs"),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+            gate
+        })
+        .unwrap();
+    wait_until(&mut visual, "same-tab link enters resolve gate", |_| {
+        same_tab_link_resolve_gate.is_entered()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_terminal(&pane_a2, "stale-a2", window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    same_tab_link_resolve_gate.release();
+    wait_until(&mut visual, "same-tab link resolve drops", |_| {
+        same_tab_link_resolve_gate.is_completed()
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        host.update(&mut visual, |r, window, cx| {
+            let tab = r.tabs.active().unwrap();
+            (
+                tab.focused_pane_id.clone(),
+                tab.root.leaves().len(),
+                window.focused(cx) == Some(chat_focus.clone()),
+            )
+        })
+        .unwrap(),
+        (pane_a2.clone(), 2, true),
+        "delayed link resolution must not steal focus after same-tab focus move"
+    );
+
+    // 5. Targeting a non-focused source pane (pane_a2 stays focused while opening p1)
+    //    succeeds when focus does not move mid-flight.
+    host.update(&mut visual, |root, window, cx| {
+        root.open_peer_files(
+            PeerFilesOrigin::TabPane {
+                tab_id: tab_a.clone(),
+                source_pane_id: "p1".into(),
+                from_click: true,
+            },
+            PeerFilesIntent::ShowFiles,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    let repo_a_norm = canon_norm(&repo_a);
+    wait_until(
+        &mut visual,
+        "non-focused source open succeeds when focus stays put",
+        |v| {
+            host.read_with(v, |r, _| {
+                r.tabs.active().unwrap().root.leaves().into_iter().any(|l| {
+                    l.files_app()
+                        .is_some_and(|s| canon_norm(&s.root) == repo_a_norm)
+                })
+            })
+            .unwrap()
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_hidden_identity_survives_alias_retarget_and_symlink_parent_close() {
+    use runner_core::app_paths::test_hooks::assert_no_fs_syscalls;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo_a, &[("a.rs", "pub fn a() {}\n")]);
+    init_git_repo(&repo_b, &[("b.rs", "pub fn b() {}\n")]);
+    for (repo, branch) in [(&repo_a, "base-a"), (&repo_b, "base-b")] {
+        assert!(Command::new("git")
+            .current_dir(repo)
+            .args(["branch", branch])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo_a.join("a.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+    std::fs::write(repo_b.join("b.rs"), "pub fn b() { let _ = 2; }\n").unwrap();
+
+    let repo_a_norm = canon_norm(&repo_a);
+    let repo_b_norm = canon_norm(&repo_b);
+
+    #[cfg(unix)]
+    let alias_a = {
+        let link = temp.path().join("alias-a");
+        std::os::unix::fs::symlink(&repo_a, &link).unwrap();
+        link
+    };
+    #[cfg(unix)]
+    let (nested_target, via_symlink_parent) = {
+        let deep_sub = temp.path().join("deep").join("sub");
+        let deep_target = temp.path().join("deep").join("target");
+        let nested = temp.path().join("nested");
+        let nested_target = nested.join("target");
+        init_git_repo(&deep_target, &[("deep.rs", "pub fn deep() {}\n")]);
+        init_git_repo(&nested_target, &[("nested.rs", "pub fn nested() {}\n")]);
+        std::fs::create_dir_all(&deep_sub).unwrap();
+        let via_deep = nested.join("via-deep");
+        std::os::unix::fs::symlink(&deep_sub, &via_deep).unwrap();
+        (nested_target, via_deep.join("..").join("target"))
+    };
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    // Seed a saved Changes base (including a symlink alias key on Unix) to also
+    // prove peer Changes open & picker completion resolve saved bases off GPUI
+    // without foreground canonicalization.
+    store.update(&mut cx, |store, cx| {
+        store.update_settings(
+            |settings| {
+                #[cfg(unix)]
+                {
+                    settings.changes_bases.insert(
+                        format!("{}::main", alias_a.to_string_lossy()),
+                        "refs/heads/base-a".into(),
+                    );
+                }
+                #[cfg(not(unix))]
+                {
+                    settings.set_changes_base(&repo_a, Some("main"), Some("refs/heads/base-a"));
+                }
+                settings.set_changes_base(&repo_b, Some("main"), Some("refs/heads/base-b"));
+                true
+            },
+            false,
+            cx,
+        );
+    });
+
+    let (tab_main, pane_b, tab_symlink_parent) = store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        for (id, cwd) in [
+            ("hid-a", repo_a.to_string_lossy().into_owned()),
+            ("hid-b", repo_b.to_string_lossy().into_owned()),
+            ("hid-sp", repo_a.to_string_lossy().into_owned()),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+                 VALUES (?1, ?1, 'stopped', 'codex', 'codex', ?2, ?2)",
+                [id, &cwd],
+            )
+            .unwrap();
+        }
+        let mut layout = PaneLayout::single(Some("hid-a"), &["hid-a".into()]);
+        let pane_b = layout.split("p1", SplitOrientation::Row).unwrap();
+        layout.assign_session(&pane_b, "hid-b").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = layout
+                .split_with_app(
+                    "p1",
+                    DropSide::Right,
+                    [50., 50.],
+                    PaneApp::Files(FilesPaneState {
+                        root: alias_a.clone(),
+                        tree_filter: None,
+                        navigator: FilesPaneNavigator::Files,
+                    }),
+                )
+                .unwrap();
+        }
+        assert!(layout.focus_pane("p1"));
+        let tab_main = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "HiddenMain",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+
+        let tab_sp = {
+            #[cfg(unix)]
+            {
+                let mut sp_layout = PaneLayout::single(Some("hid-sp"), &["hid-sp".into()]);
+                let _ = sp_layout
+                    .split_with_app(
+                        "p1",
+                        DropSide::Right,
+                        [50., 50.],
+                        PaneApp::Files(FilesPaneState {
+                            root: nested_target.clone(),
+                            tree_filter: None,
+                            navigator: FilesPaneNavigator::Files,
+                        }),
+                    )
+                    .unwrap();
+                let _ = sp_layout
+                    .split_with_app(
+                        "p1",
+                        DropSide::Down,
+                        [50., 50.],
+                        PaneApp::Files(FilesPaneState {
+                            root: via_symlink_parent.clone(),
+                            tree_filter: None,
+                            navigator: FilesPaneNavigator::Files,
+                        }),
+                    )
+                    .unwrap();
+                Some(
+                    runner_daemon::repo::node::create_tab(
+                        &conn,
+                        None,
+                        "SymlinkParent",
+                        1,
+                        &sp_layout.serialize().unwrap(),
+                    )
+                    .unwrap()
+                    .id,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                None::<String>
+            }
+        };
+
+        runner_daemon::db::mark_onboarding_completed(&store.test_core.db).unwrap();
+        store.onboarding.completed = true;
+        store.replace_nodes(runner_daemon::repo::node::list(&conn).unwrap(), cx);
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (tab_main.id, pane_b, tab_sp)
+    });
+    #[cfg(not(unix))]
+    let _ = (&pane_b, &tab_symlink_parent);
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "hidden-identity-and-changes".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.peer_files.assert_no_foreground_fs = true;
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab_main);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1800.), px(1000.)));
+    visual.run_until_parked();
+
+    // Part A (Unix): Resolve legacy alias_a -> repo_a, open a.rs, hide it; also open repo_b,
+    // open b.rs, hide it. Then retarget alias_a -> repo_b (and also test unlink). Reopening
+    // repo_a via canonical p1 restores a.rs, and repo_b's hidden bundle is NOT displaced!
+    #[cfg(unix)]
+    {
+        wait_until(&mut visual, "legacy alias_a tree loaded a.rs", |v| {
+            v.debug_bounds("FILES_ROW a.rs").is_some()
+        });
+        click(&mut visual, "FILES_ROW a.rs");
+        wait_until(&mut visual, "a.rs opened in alias_a viewer", |v| {
+            v.debug_bounds("FILE_CODE").is_some()
+        });
+        let alias_pane_id = host
+            .read_with(&visual, |r, _| {
+                r.tabs
+                    .active()
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| l.files_app().is_some())
+                    .unwrap()
+                    .id
+                    .clone()
+            })
+            .unwrap();
+        host.update(&mut visual, |root, window, cx| {
+            assert_no_fs_syscalls(|| {
+                root.hide_peer_files_pane(&tab_main, &alias_pane_id, true, window, cx);
+            });
+        })
+        .unwrap();
+        wait_until(&mut visual, "alias_a hidden", |v| {
+            host.read_with(v, |r, _| r.peer_files.hidden.len() == 1)
+                .unwrap()
+        });
+
+        // Open repo_b, open b.rs, and hide it too (2 distinct hidden checkouts).
+        host.update(&mut visual, |root, window, cx| {
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_main.clone(),
+                    source_pane_id: pane_b.clone(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        wait_until(&mut visual, "repo_b tree loaded b.rs", |v| {
+            v.debug_bounds("FILES_ROW b.rs").is_some()
+        });
+        click(&mut visual, "FILES_ROW b.rs");
+        wait_until(&mut visual, "b.rs opened in repo_b viewer", |v| {
+            v.debug_bounds("FILE_CODE").is_some()
+        });
+        let pane_files_b = host
+            .read_with(&visual, |r, _| {
+                r.tabs
+                    .active()
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| l.files_app().is_some())
+                    .unwrap()
+                    .id
+                    .clone()
+            })
+            .unwrap();
+        host.update(&mut visual, |root, window, cx| {
+            assert_no_fs_syscalls(|| {
+                root.hide_peer_files_pane(&tab_main, &pane_files_b, true, window, cx);
+            });
+        })
+        .unwrap();
+        wait_until(&mut visual, "both repo_a and repo_b hidden", |v| {
+            host.read_with(v, |r, _| r.peer_files.hidden.len() == 2)
+                .unwrap()
+        });
+
+        // Retarget alias_a from repo_a -> repo_b!
+        std::fs::remove_file(&alias_a).unwrap();
+        std::os::unix::fs::symlink(&repo_b, &alias_a).unwrap();
+
+        // Reopen repo_a via canonical p1 -> must still restore repo_a's bundle (a.rs),
+        // and repo_b's hidden bundle must remain intact!
+        host.update(&mut visual, |root, window, cx| {
+            assert_no_fs_syscalls(|| {
+                root.open_peer_files(
+                    PeerFilesOrigin::TabPane {
+                        tab_id: tab_main.clone(),
+                        source_pane_id: "p1".into(),
+                        from_click: true,
+                    },
+                    PeerFilesIntent::ShowFiles,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        wait_until(
+            &mut visual,
+            "repo_a restored with a.rs after alias retarget",
+            |v| {
+                host.read_with(v, |r, cx| {
+                    let tab = r.tabs.active().unwrap();
+                    let pane = tab
+                        .root
+                        .leaves()
+                        .into_iter()
+                        .find(|l| l.files_app().is_some())?;
+                    Some((
+                        r.peer_files.hidden.len(),
+                        r.peer_files
+                            .viewer(&tab_main, &pane.id)
+                            .and_then(|vw| vw.read(cx).active_tab()),
+                    ))
+                })
+                .unwrap()
+                    == Some((1, Some("a.rs".into())))
+            },
+        );
+
+        // Reopen repo_b -> must restore b.rs (proving it was never displaced!).
+        host.update(&mut visual, |root, window, cx| {
+            assert_no_fs_syscalls(|| {
+                root.open_peer_files(
+                    PeerFilesOrigin::TabPane {
+                        tab_id: tab_main.clone(),
+                        source_pane_id: pane_b.clone(),
+                        from_click: true,
+                    },
+                    PeerFilesIntent::ShowFiles,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        wait_until(&mut visual, "repo_b restored with b.rs undisplaced", |v| {
+            host.read_with(v, |r, cx| {
+                let tab = r.tabs.active().unwrap();
+                let b_pane = tab.root.leaves().into_iter().find(|l| {
+                    l.files_app()
+                        .is_some_and(|s| canon_norm(&s.root) == repo_b_norm)
+                })?;
+                Some((
+                    r.peer_files.hidden.len(),
+                    r.peer_files
+                        .viewer(&tab_main, &b_pane.id)
+                        .and_then(|vw| vw.read(cx).active_tab()),
+                ))
+            })
+            .unwrap()
+                == Some((0, Some("b.rs".into())))
+        });
+
+        // Also unlink alias_a entirely and re-point it back to repo_a for Part C's saved-base test
+        // after verifying hide/restore with unlinked alias.
+        let a_pane_id = host
+            .read_with(&visual, |r, _| {
+                r.tabs
+                    .active()
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| {
+                        l.files_app()
+                            .is_some_and(|s| canon_norm(&s.root) == repo_a_norm)
+                    })
+                    .unwrap()
+                    .id
+                    .clone()
+            })
+            .unwrap();
+        host.update(&mut visual, |root, window, cx| {
+            root.hide_peer_files_pane(&tab_main, &a_pane_id, true, window, cx);
+        })
+        .unwrap();
+        std::fs::remove_file(&alias_a).unwrap();
+        host.update(&mut visual, |root, window, cx| {
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_main.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowFiles,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        wait_until(&mut visual, "repo_a restored after alias unlink", |v| {
+            host.read_with(v, |r, cx| {
+                let tab = r.tabs.active().unwrap();
+                let a_pane = tab.root.leaves().into_iter().find(|l| {
+                    l.files_app()
+                        .is_some_and(|s| canon_norm(&s.root) == repo_a_norm)
+                })?;
+                r.peer_files
+                    .viewer(&tab_main, &a_pane.id)
+                    .and_then(|vw| vw.read(cx).active_tab())
+            })
+            .unwrap()
+                == Some("a.rs".into())
+        });
+        std::os::unix::fs::symlink(&repo_a, &alias_a).unwrap();
+    }
+
+    // Part B (Unix): Symlink-parent distinct paths (`nested/via-deep/../target` vs `nested/target`).
+    // Hiding unresolved `nested/target` and closing unresolved `nested/via-deep/../target`
+    // MUST preserve hidden `nested/target`!
+    #[cfg(unix)]
+    if let Some(tab_sp) = tab_symlink_parent {
+        host.update(&mut visual, |root, window, cx| {
+            let sp_layout = root
+                .tabs
+                .tabs()
+                .iter()
+                .find(|t| t.id == tab_sp)
+                .unwrap()
+                .clone();
+            let nested_pane = sp_layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some_and(|s| s.root == nested_target))
+                .unwrap()
+                .id
+                .clone();
+            let via_pane = sp_layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.files_app().is_some_and(|s| s.root == via_symlink_parent))
+                .unwrap()
+                .id
+                .clone();
+            // Ensure bundles exist with unresolved provisional state before hiding/closing.
+            for (pid, path) in [
+                (&nested_pane, &nested_target),
+                (&via_pane, &via_symlink_parent),
+            ] {
+                let state = FilesPaneState {
+                    root: path.clone(),
+                    tree_filter: None,
+                    navigator: FilesPaneNavigator::Files,
+                };
+                let ctx = root.peer_files_context(&tab_sp, pid, None, &state, None);
+                root.peer_files.bundles.insert(
+                    PaneKey::new(&tab_sp, pid),
+                    crate::surfaces::panes::files_pane::PeerFilesBundle::new(ctx, cx),
+                );
+            }
+            assert_no_fs_syscalls(|| {
+                root.hide_peer_files_pane(&tab_sp, &nested_pane, false, window, cx);
+                root.close_peer_files_pane(&tab_sp, &via_pane, window, cx);
+            });
+        })
+        .unwrap();
+        let hidden_in_sp = host
+            .read_with(&visual, |r, _| {
+                r.peer_files
+                    .hidden
+                    .keys()
+                    .filter(|(tid, _)| tid == &tab_sp)
+                    .count()
+            })
+            .unwrap();
+        assert_eq!(
+            hidden_in_sp, 1,
+            "closing nested/via-deep/../target must not evict hidden nested/target"
+        );
+    }
+
+    // Part C: Peer Changes open and picker completion resolve saved `changes_base`
+    // off GPUI without foreground canonicalization (`assert_no_foreground_canon` is
+    // enforced inside `ChangesView::{apply_outcome_resolved, load_snapshot_with_flush,
+    // settings_changed}` via `root.peer_files.assert_no_foreground_fs = true`).
+    use runner_core::app_paths::same_lexical_checkout_path;
+    host.update(&mut visual, |root, window, cx| {
+        assert_no_fs_syscalls(|| {
+            root.open_peer_files(
+                PeerFilesOrigin::TabPane {
+                    tab_id: tab_main.clone(),
+                    source_pane_id: "p1".into(),
+                    from_click: true,
+                },
+                PeerFilesIntent::ShowChanges {
+                    force_uncommitted: false,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    wait_until(
+        &mut visual,
+        "peer Changes pane opened on repo_a with saved base",
+        |v| {
+            host.read_with(v, |r, cx| {
+                let tab = r.tabs.active().unwrap();
+                let pane = tab.root.leaves().into_iter().find(|l| {
+                    l.files_app().is_some_and(|s| {
+                        same_lexical_checkout_path(&s.root, &repo_a_norm)
+                            && s.navigator == FilesPaneNavigator::Changes
+                    })
+                })?;
+                let changes = r.peer_files.changes_view(&tab_main, &pane.id)?;
+                Some(changes.read(cx).chosen_base().map(str::to_owned))
+            })
+            .unwrap()
+                == Some(Some("refs/heads/base-a".into()))
+        },
+    );
+    let changes_pane_id = host
+        .read_with(&visual, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| {
+                    l.files_app()
+                        .is_some_and(|s| same_lexical_checkout_path(&s.root, &repo_a_norm))
+                })
+                .unwrap()
+                .id
+                .clone()
+        })
+        .unwrap();
+    // Close any second repo_b Files pane so picker switch from repo_a -> repo_b mutates in place.
+    let extra_b_pane = host
+        .read_with(&visual, |r, _| {
+            r.tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| {
+                    l.id != changes_pane_id
+                        && l.files_app()
+                            .is_some_and(|s| same_lexical_checkout_path(&s.root, &repo_b_norm))
+                })
+                .map(|l| l.id.clone())
+        })
+        .unwrap();
+    if let Some(pid) = extra_b_pane {
+        host.update(&mut visual, |root, window, cx| {
+            assert_no_fs_syscalls(|| {
+                root.close_peer_files_pane(&tab_main, &pid, window, cx);
+            });
+        })
+        .unwrap();
+        visual.run_until_parked();
+    }
+    let changes_view = host
+        .read_with(&visual, |r, _| {
+            r.peer_files
+                .changes_view(&tab_main, &changes_pane_id)
+                .unwrap()
+        })
+        .unwrap();
+    assert!(changes_view.read_with(&visual, |v, _| v.assert_no_foreground_canon));
+    visual.update(|_, cx| {
+        changes_view.update(cx, |v, cx| v.set_root(Some(repo_b.clone()), cx));
+    });
+    wait_until(
+        &mut visual,
+        "Changes picker switch to repo_b restores saved base",
+        |v| {
+            host.read_with(v, |r, cx| {
+                let tab = r.tabs.active().unwrap();
+                tab.leaf(&changes_pane_id)
+                    .and_then(PaneLeaf::files_app)
+                    .is_some_and(|s| same_lexical_checkout_path(&s.root, &repo_b_norm))
+                    && changes_view.read(cx).chosen_base() == Some("refs/heads/base-b")
+            })
+            .unwrap()
+        },
+    );
+    // Also exercise `settings_changed` on `ChangesView` while `assert_no_foreground_canon` is armed.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.changes_tree_view = !settings.changes_tree_view;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.run_until_parked();
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn peer_files_live_dir_source_spec_falls_back_off_thread_when_deleted() {
+    use super::files_pane::resolve_source_candidates_off_thread;
+    use super::files_placement::SourcePathSpec;
+    use runner_core::protocol::files::FilesRootOutcome;
+
+    let temp = tempfile::tempdir().unwrap();
+    let live_dir = temp.path().join("live-dir");
+    let spawn_dir = temp.path().join("spawn-dir");
+    let deleted_dir = temp.path().join("deleted-dir");
+    init_git_repo(&live_dir, &[("live.rs", "pub fn live() {}\n")]);
+    init_git_repo(&spawn_dir, &[("spawn.rs", "pub fn spawn() {}\n")]);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let client = store.read_with(&cx, |s, _| s.client.clone());
+
+    let mut spec_live = SourcePathSpec::default();
+    spec_live.push_live_dir(live_dir.clone());
+    spec_live.push_direct(spawn_dir.clone());
+    match resolve_source_candidates_off_thread(&client, &spec_live, false).unwrap() {
+        FilesRootOutcome::Root(root) => {
+            assert_eq!(canon_norm(&root.path), canon_norm(&live_dir));
+        }
+        other => panic!("expected live_dir root, got {other:?}"),
+    }
+
+    let mut spec_deleted = SourcePathSpec::default();
+    spec_deleted.push_live_dir(deleted_dir.clone());
+    spec_deleted.push_direct(spawn_dir.clone());
+    match resolve_source_candidates_off_thread(&client, &spec_deleted, false).unwrap() {
+        FilesRootOutcome::Root(root) => {
+            assert_eq!(canon_norm(&root.path), canon_norm(&spawn_dir));
+        }
+        other => panic!("expected spawn_dir fallback root, got {other:?}"),
+    }
+
+    let mut spec_only_deleted = SourcePathSpec::default();
+    spec_only_deleted.push_live_dir(deleted_dir);
+    assert!(matches!(
+        resolve_source_candidates_off_thread(&client, &spec_only_deleted, false).unwrap(),
+        FilesRootOutcome::ChooseFolder
+    ));
 }
