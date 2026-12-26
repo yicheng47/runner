@@ -7482,13 +7482,20 @@ fn opening_modified_file_from_files_runs_one_hunk_load_and_reconciles_intervenin
 fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_and_viewer() {
     use runner_core::protocol::files::{FileStatus, GitStatus, StatusEntry};
 
+    // Keep the drained watcher alive across the rail's unwatch. A fresh watcher would
+    // also send an initial Status through FilesHub, independently of the held reply.
+    fn show_with_shared_watch(h: &mut Harness) {
+        wait_for_startup_watcher(h, chat("in-project"));
+        let root = h.read(|v| v.root().unwrap().path.clone());
+        h.store.read_with(&h.visual, |store, _| {
+            store.test_core.files.watch(0, root).unwrap()
+        });
+    }
+
     // Part A: FilesView holds baseline `files_watched_status`; manual `refresh_tree` delivers
     // newer modified status; releasing the delayed baseline must not overwrite it.
     let mut h = harness(None);
-    h.show(Some(chat("in-project")));
-    h.wait("FilesView root resolved", |h| {
-        h.read(|v| v.root().is_some())
-    });
+    show_with_shared_watch(&mut h);
     let view = h.view();
     let root = h.read(|v| v.root().unwrap().path.clone());
 
@@ -7497,10 +7504,11 @@ fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_a
     view.update(&mut h.visual, |v, _| v.set_hold_watched_status(true));
     h.show(Some(chat("in-project")));
     h.wait("FilesView baseline watched_status ready and held", |h| {
-        view.read_with(&h.visual, |v, _| v.held_watched_status_ready_len() == 1)
+        h.read(|v| v.watched().as_ref() == Some(&root) && v.held_watched_status_ready_len() == 1)
     });
 
-    // Mutate disk and trigger manual refresh_tree (`files_status`), which applies newer status.
+    // Only the manual refresh should report this edit.
+    h.stop_real_watches();
     std::fs::write(h.repo.join("a.txt"), "a\nnewer manual status\n").unwrap();
     view.update(&mut h.visual, |v, cx| v.refresh_tree(cx));
     h.wait("manual refresh_tree applied newer status", |h| {
@@ -7512,27 +7520,30 @@ fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_a
             })
         })
     });
-    // Release the stale baseline reply: must be discarded by watch_status_seq.
+    let manual = h.read(|v| v.git_status().unwrap());
     view.update(&mut h.visual, |v, _| {
         v.set_hold_watched_status(false);
         assert_eq!(v.release_held_watched_status(), 1);
     });
-    h.settle();
-    assert!(
-        h.read(|v| {
-            v.git_status().is_some_and(|s| {
-                s.entries
-                    .iter()
-                    .any(|e| e.path == "a.txt" && e.status == FileStatus::Modified)
-            })
-        }),
+    h.wait("FilesView baseline callback ran", |h| {
+        h.read(|v| v.delivered_watched_status.is_some())
+    });
+    let baseline = h.read(|v| v.delivered_watched_status.clone().unwrap());
+    assert!(baseline.status.entries.is_empty());
+    assert_eq!(
+        h.read(|v| v.git_status()),
+        Some(manual.clone()),
         "delayed files_watched_status baseline must not overwrite newer manual files_status"
     );
 
     // Part B: UnifiedViewer owning its own watch (`rail_watches = false`) holds baseline
     // `files_watched_status`; a newer FilesEvent::Status arrives; releasing baseline keeps newer.
-    // Drop Part A's real watches first so no background FSEvents race Part B's synthetic marker.
-    h.stop_real_watches();
+    // Retire the rail's Part A registration before watching the modified checkout.
+    h.show(None);
+    h.wait("Part A rail unwatch finished", |h| {
+        view.read_with(&h.visual, |v, _| v.is_watch_settled())
+    });
+    show_with_shared_watch(&mut h);
     let viewer = h.read(|v| v.viewer.clone());
     h.open("a.txt");
     h.wait("tab open in viewer", |h| h.has("FILE_CODE"));
@@ -7547,7 +7558,12 @@ fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_a
         .unwrap();
     h.wait(
         "UnifiedViewer baseline watched_status ready and held",
-        |h| viewer.read_with(&h.visual, |v, _| v.held_watched_status_ready_len() == 1),
+        |h| {
+            h.read(|v| v.watched().is_none())
+                && viewer.read_with(&h.visual, |v, _| {
+                    v.watched().as_ref() == Some(&root) && v.held_watched_status_ready_len() == 1
+                })
+        },
     );
     // Stop the live watch UnifiedViewer just installed before injecting synthetic marker.
     h.stop_real_watches();
@@ -7578,7 +7594,13 @@ fn delayed_watched_status_baseline_never_overwrites_newer_status_in_files_view_a
         v.set_hold_watched_status(false);
         assert_eq!(v.release_held_watched_status(), 1);
     });
-    h.settle();
+    h.wait("UnifiedViewer baseline callback ran", |h| {
+        viewer.read_with(&h.visual, |v, _| v.delivered_watched_status.is_some())
+    });
+    let baseline = viewer.read_with(&h.visual, |v, _| {
+        v.delivered_watched_status.clone().unwrap()
+    });
+    assert_eq!(baseline.status, manual);
     assert_eq!(
         viewer.read_with(&h.visual, |v, _| v.git_status()),
         Some(marker),

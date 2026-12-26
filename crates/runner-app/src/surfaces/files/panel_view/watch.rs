@@ -94,7 +94,7 @@ impl FilesView {
         self.watch_status_seq += 1;
         let status_seq = self.watch_status_seq;
         #[cfg(test)]
-        let hold_gate = self.hold_watched_status.then(|| {
+        let mut hold_gate = self.hold_watched_status.then(|| {
             let (tx, rx) = futures::channel::oneshot::channel();
             let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.held_watched_status
@@ -122,11 +122,16 @@ impl FilesView {
                 Err(error) => Err(error),
             };
             #[cfg(test)]
-            if let Some((rx, ready)) = hold_gate {
+            if let Some((rx, ready)) = &mut hold_gate {
                 ready.store(true, std::sync::atomic::Ordering::Release);
                 let _ = rx.await;
             }
             let _ = this.update(cx, |this, cx| {
+                #[cfg(test)]
+                if hold_gate.is_some() {
+                    this.delivered_watched_status =
+                        Some(result.as_ref().expect("held FilesView baseline").clone());
+                }
                 if this.generation != generation || this.watch_status_seq != status_seq {
                     return;
                 }

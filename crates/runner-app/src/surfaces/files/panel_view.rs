@@ -161,6 +161,8 @@ pub(crate) struct FilesView {
     #[cfg(test)]
     pub(super) resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
     #[cfg(test)]
+    pub(super) delivered_watched_status: Option<Arc<PreparedStatus>>,
+    #[cfg(test)]
     pub(super) hold_watched_status: bool,
     #[cfg(test)]
     pub(super) held_watched_status: Vec<(
@@ -323,6 +325,8 @@ impl FilesView {
             root_gate: None,
             #[cfg(test)]
             resolve_gate,
+            #[cfg(test)]
+            delivered_watched_status: None,
             #[cfg(test)]
             hold_watched_status: false,
             #[cfg(test)]
