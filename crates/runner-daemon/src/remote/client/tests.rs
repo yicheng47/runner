@@ -537,12 +537,14 @@ async fn deliver(
         _ => {}
     }
 }
+type ResizeEvent = (u64, u16, u16, &'static str);
 #[derive(Default)]
 struct TestCore {
     backend: std::sync::OnceLock<Arc<dyn Core>>,
     fake: crate::companion::tests::Fake,
     streams: StdMutex<Vec<std::sync::mpsc::Sender<TerminalFrame>>>,
     sizes: StdMutex<Vec<(u16, u16, &'static str)>>,
+    resize_log: StdMutex<Option<mpsc::UnboundedSender<ResizeEvent>>>,
     detach_calls: StdMutex<Vec<(String, u64, bool)>>,
     attaches: AtomicU32,
     resumes: AtomicU32,
@@ -571,6 +573,7 @@ struct TestCore {
     upload_paste_count_override: StdMutex<Option<u32>>,
     upload_paste_error_override: StdMutex<Option<(c::ErrorCode, &'static str)>>,
     last_attach_channel: AtomicU64,
+    last_reattach_channel: AtomicU64,
 }
 struct ActionGate {
     fork_only: bool,
@@ -786,6 +789,7 @@ impl crate::companion::core::Core for TestCore {
             let _ = gate.entered.send(());
             let _ = gate.release.recv();
         }
+        self.last_reattach_channel.store(channel, Ordering::SeqCst);
         self.resumes.fetch_add(1, Ordering::Relaxed);
         self.resume_notify.notify_waiters();
         Ok(true)
@@ -811,6 +815,9 @@ impl crate::companion::core::Core for TestCore {
             crate::companion::core::Control::Viewport => "viewport",
         };
         self.sizes.lock().unwrap().push((size.0, size.1, mode));
+        if let Some(tx) = self.resize_log.lock().unwrap().as_ref() {
+            let _ = tx.send((channel, size.0, size.1, mode));
+        }
         if matches!(control, crate::companion::core::Control::Viewport) {
             let gate = self.viewport_gate.lock().unwrap().take();
             if let Some(gate) = gate {
@@ -2363,12 +2370,81 @@ async fn two_subscribers_recover_repeatedly_and_settle_without_a_resync_loop() {
         assert_eq!(fixture.core.streams.lock().unwrap().len(), round + 2);
     }
 }
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn reconnect_uses_the_latest_viewport_from_ipc_resize_and_take_control() {
+    async fn wait_connection(
+        events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+        wanted: &'static str,
+        take: bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap_or_else(|err| {
+                    panic!(
+                        "take={take}: event stream failed waiting for remote/connection state={wanted}: {err}"
+                    )
+                });
+                if event.name == "remote/connection" && event.payload["state"] == wanted {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("take={take}: timed out waiting for remote/connection state={wanted}")
+        });
+    }
+
+    async fn flush_session_terminal(
+        fixture: &Fixture,
+        label: &'static str,
+        payload: &[u8],
+        take: bool,
+    ) {
+        fixture
+            .client
+            .active_route("2")
+            .unwrap_or_else(|| panic!("take={take}: route missing before {label} terminal barrier"))
+            .request(|id| {
+                c::ClientMessage::Input(c::InputRequest {
+                    id,
+                    session: "session".into(),
+                    data: c::TerminalBytes(payload.to_vec()),
+                })
+            })
+            .await
+            .unwrap_or_else(|(dispatch, err)| {
+                panic!("take={take}: {label} terminal barrier failed ({dispatch:?}): {err}")
+            });
+    }
+
     for take in [false, true] {
         let fixture = Fixture::new().await;
         fixture.pair().await;
-        let _attachment = fixture.client.attach(terminal_config()).await.unwrap();
+        let (resize_tx, mut resize_rx) = mpsc::unbounded_channel();
+        *fixture.core.resize_log.lock().unwrap() = Some(resize_tx);
+
+        let mut attachment = fixture.client.attach(terminal_config()).await.unwrap();
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
+        assert!(attachment
+            .frames
+            .install_sink(Box::new(move |frame| frame_tx.send(frame).is_ok())));
+
+        let old_channel = fixture.core.last_attach_channel.load(Ordering::SeqCst);
+        assert_ne!(
+            old_channel, 0,
+            "take={take}: initial attach must record channel"
+        );
+        let mut observed_resizes = Vec::new();
+        while let Ok(entry) = resize_rx.try_recv() {
+            observed_resizes.push(entry);
+        }
+        assert_eq!(
+            observed_resizes,
+            vec![(old_channel, 80, 24, "take")],
+            "take={take}: unexpected initial attach resizes"
+        );
+
         if take {
             fixture
                 .client
@@ -2381,28 +2457,137 @@ async fn reconnect_uses_the_latest_viewport_from_ipc_resize_and_take_control() {
                 .queue_viewport("2".into(), "session".into(), 120, 50, 0, 0)
                 .await
                 .unwrap();
+            // Observe the queued IPC viewport reaching the host before sending a
+            // same-session request barrier, because queued viewports only pop when
+            // the route command queue is empty.
+            let queued = tokio::time::timeout(Duration::from_secs(5), resize_rx.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "take={take}: timed out waiting for queued IPC viewport on channel {old_channel}; observed={observed_resizes:?}"
+                    )
+                })
+                .expect("resize_log sender must stay open");
+            observed_resizes.push(queued);
+            flush_session_terminal(&fixture, "pre-disconnect", b"pre-disconnect", take).await;
         }
-        fixture.client.overview("2".into()).await.unwrap();
-        let mut events = fixture.client.0.events.subscribe();
-        fixture.drop_route().await;
-        loop {
-            let event = events.recv().await.unwrap();
-            if event.name == "remote/connection" && event.payload["state"] == "reconnecting" {
-                break;
-            }
+        while let Ok(entry) = resize_rx.try_recv() {
+            observed_resizes.push(entry);
         }
-        tokio::time::advance(Duration::from_secs(2)).await;
-        loop {
-            let event = events.recv().await.unwrap();
-            if event.name == "remote/connection" && event.payload["state"] == "connected" {
-                break;
-            }
-        }
-        fixture.client.overview("2".into()).await.unwrap();
+        let expected_old_sizes = if take {
+            vec![(80, 24, "take"), (120, 50, "take")]
+        } else {
+            vec![(80, 24, "take"), (120, 50, "viewport")]
+        };
+        let old_sizes = |entries: &[ResizeEvent]| {
+            entries
+                .iter()
+                .filter(|(ch, ..)| *ch == old_channel)
+                .map(|(_, cols, rows, mode)| (*cols, *rows, *mode))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            fixture.core.sizes.lock().unwrap().last().copied(),
-            Some((120, 50, "ifFree"))
+            old_sizes(&observed_resizes),
+            expected_old_sizes,
+            "take={take}: pre-disconnect channel {old_channel} resizes mismatch"
         );
+        fixture.client.overview("2".into()).await.unwrap();
+
+        let mut events = fixture.client.0.events.subscribe();
+        tokio::time::pause();
+        fixture.drop_route().await;
+        wait_connection(&mut events, "reconnecting", take).await;
+        let park_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fixture.linger.len() != 1 {
+            assert!(
+                std::time::Instant::now() < park_deadline,
+                "take={take}: timed out waiting for disconnected stream to park in LingerStore (linger.len()={})",
+                fixture.linger.len()
+            );
+            tokio::task::yield_now().await;
+        }
+        let tx = fixture.core.streams.lock().unwrap()[0].clone();
+        tx.send(TerminalFrame::Output {
+            seq: 1,
+            bytes: b"reattached".to_vec().into(),
+        })
+        .unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        wait_connection(&mut events, "connected", take).await;
+
+        // Receiving post-reconnect stream output proves both host TerminalJob::Attach
+        // (resume + IfFree resize) and client attach_result have completed.
+        let frame = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "take={take}: timed out waiting for resumed terminal output; attaches={}, resumes={}, sizes={:?}",
+                    fixture.core.attaches.load(Ordering::Relaxed),
+                    fixture.core.resumes.load(Ordering::Relaxed),
+                    *fixture.core.sizes.lock().unwrap(),
+                )
+            })
+            .expect("frame_tx sender must stay open")
+            .unwrap_or_else(|| {
+                panic!(
+                    "take={take}: terminal frame sink closed before resumed output; attaches={}, resumes={}, sizes={:?}",
+                    fixture.core.attaches.load(Ordering::Relaxed),
+                    fixture.core.resumes.load(Ordering::Relaxed),
+                    *fixture.core.sizes.lock().unwrap(),
+                )
+            });
+        assert!(
+            matches!(frame, TerminalFrame::Output { seq: 11, ref bytes } if bytes == b"reattached"),
+            "take={take}: expected resumed output without Resync, got {frame:?}"
+        );
+        let new_channel = fixture.core.last_reattach_channel.load(Ordering::SeqCst);
+        assert_ne!(
+            new_channel, 0,
+            "take={take}: reconnect must record new reattach channel"
+        );
+        assert_ne!(
+            new_channel, old_channel,
+            "take={take}: reconnect must use a distinct host channel"
+        );
+        // Serialize behind any post-reattach terminal work on the new route so late
+        // overwrites or duplicate resizes execute before asserting final state.
+        flush_session_terminal(&fixture, "post-reconnect", b"post-reconnect", take).await;
+        fixture.client.overview("2".into()).await.unwrap();
+
+        while let Ok(entry) = resize_rx.try_recv() {
+            observed_resizes.push(entry);
+        }
+        let new_sizes: Vec<_> = observed_resizes
+            .iter()
+            .filter(|(ch, ..)| *ch == new_channel)
+            .map(|(_, cols, rows, mode)| (*cols, *rows, *mode))
+            .collect();
+        assert_eq!(fixture.core.attaches.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.core.resumes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            old_sizes(&observed_resizes),
+            expected_old_sizes,
+            "take={take}: old channel {old_channel} received unexpected post-disconnect resizes"
+        );
+        assert_eq!(
+            new_sizes,
+            vec![(120, 50, "ifFree")],
+            "take={take}: new channel {new_channel} must record only the latest geometry with ifFree"
+        );
+        let mut expected_all_sizes = expected_old_sizes;
+        expected_all_sizes.push((120, 50, "ifFree"));
+        assert_eq!(
+            *fixture.core.sizes.lock().unwrap(),
+            expected_all_sizes,
+            "take={take}: overall host size log mismatch"
+        );
+        assert_eq!(
+            observed_resizes.len(),
+            expected_all_sizes.len(),
+            "take={take}: unexpected resize on another channel: {observed_resizes:?}"
+        );
+        drop(attachment);
     }
 }
 #[tokio::test]
