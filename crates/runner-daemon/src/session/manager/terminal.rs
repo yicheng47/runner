@@ -633,10 +633,7 @@ pub(super) fn session_terminal_binding(
         .as_deref()
         .and_then(Runtime::parse);
     let row = crate::repo::session::get_row(conn, id)?;
-    let plain_shell = runtime.is_some_and(Runtime::is_shell)
-        && row
-            .as_ref()
-            .is_some_and(|row| row.role_id.is_none() && row.mission_id.is_none());
+    let plain_shell = row.as_ref().is_some_and(|row| row.is_terminal_shell());
     let agent = runtime.is_some_and(|runtime| !runtime.is_shell());
     let cwd = row.as_ref().and_then(|row| row.cwd.clone());
     let initial_title = row
@@ -762,7 +759,13 @@ impl SessionManager {
         events: &Arc<dyn SessionEvents>,
     ) -> Result<(Arc<TerminalModel>, TerminalStartedAt)> {
         let started_at = Arc::new(Mutex::new(binding.started_at.clone()));
-        if let Some(runtime) = binding.runtime {
+        if binding.plain_shell {
+            self.session_state_or_insert(id)
+                .lock()
+                .unwrap()
+                .model
+                .set_shell(true);
+        } else if let Some(runtime) = binding.runtime {
             let semantics = self.runtime_adapter(runtime.key()).status_semantics();
             let state = self.session_state_or_insert(id);
             let mut state = state.lock().unwrap();
@@ -771,7 +774,7 @@ impl SessionManager {
                 .as_ref()
                 .and_then(|handle| handle.startup.as_ref())
                 .is_none_or(|startup| startup.status_hooks_enabled());
-            state.model.set_shell(binding.plain_shell);
+            state.model.set_shell(false);
             state.model.set_program_status_authority(
                 semantics.program_status_authoritative(status_hooks_enabled),
             );

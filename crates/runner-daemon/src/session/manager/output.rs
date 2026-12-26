@@ -237,11 +237,13 @@ impl SessionManager {
         output: OutputStream,
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
-        role: Role,
+        role: impl Into<Option<Role>>,
         resume_check: Option<ConversationCheck>,
         emit_activity: bool,
         emit_ctx: Option<ForwarderEmitCtx>,
     ) -> thread::JoinHandle<()> {
+        // Only a terminal pane or drawer runs without a role.
+        let role = role.into();
         let manager_t: Arc<SessionManager> = Arc::clone(self);
         let started_at = std::time::Instant::now();
         // Capture the cancellation flag before moving `output` into
@@ -266,13 +268,22 @@ impl SessionManager {
             let mut pending = None;
             let mut startup_tail = Vec::new();
             let mut turn_started = false;
-            let mut first_turn_pending = true;
+            let runtime = role
+                .as_ref()
+                .map_or(Runtime::Shell.key(), |role| role.runtime.as_str());
+            let mut first_turn_pending = role.is_some();
             loop {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                manager_t.expire_submit_busy(&session_id, &stop, events.as_ref());
-                manager_t.release_settled_startup(&session_id, &stop, super::super::clock::now());
+                if role.is_some() {
+                    manager_t.expire_submit_busy(&session_id, &stop, events.as_ref());
+                    manager_t.release_settled_startup(
+                        &session_id,
+                        &stop,
+                        super::super::clock::now(),
+                    );
+                }
                 // recv_timeout also drives the first-turn deadline when output is silent.
                 if first_turn_pending {
                     first_turn_pending = manager_t.deliver_pending_first_turn(&session_id, &[]);
@@ -310,18 +321,20 @@ impl SessionManager {
                                 Err(_) => break,
                             }
                         }
-                        if started_at.elapsed() < Duration::from_secs(10) {
-                            startup_tail.extend_from_slice(&bytes);
-                            if startup_tail.len() > 8192 {
-                                startup_tail.drain(..startup_tail.len() - 8192);
+                        if role.is_some() {
+                            if started_at.elapsed() < Duration::from_secs(10) {
+                                startup_tail.extend_from_slice(&bytes);
+                                if startup_tail.len() > 8192 {
+                                    startup_tail.drain(..startup_tail.len() - 8192);
+                                }
                             }
+                            manager_t.startup_output(
+                                &session_id,
+                                &stop,
+                                &bytes,
+                                super::super::clock::now(),
+                            );
                         }
-                        manager_t.startup_output(
-                            &session_id,
-                            &stop,
-                            &bytes,
-                            super::super::clock::now(),
-                        );
                         manager_t.ingest_output_for_launch(
                             &session_id,
                             mission_id.as_deref(),
@@ -511,7 +524,7 @@ impl SessionManager {
                     "{}",
                     early_resume_exit_warning(
                         &session_id,
-                        &role.runtime,
+                        runtime,
                         elapsed,
                         exit_code,
                         conversation,
@@ -544,9 +557,7 @@ impl SessionManager {
                         Utc::now(),
                     )?
                 };
-                if Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell)
-                    && mission_id.is_none()
-                {
+                if Runtime::parse(runtime).is_some_and(Runtime::is_shell) && mission_id.is_none() {
                     let resume: bool = conn
                         .query_row(
                             "SELECT resume_on_launch != 0 FROM sessions WHERE id = ?1",
@@ -622,7 +633,7 @@ impl SessionManager {
                     kind: "resume_failed".into(),
                     message: format!(
                         "Could not resume the previous {} conversation; the next launch will start fresh.",
-                        role.runtime
+                        runtime
                     ),
                 });
             } else if early_resume_exit {
@@ -632,12 +643,12 @@ impl SessionManager {
                     kind: "resume_exited".into(),
                     message: format!(
                         "The {} agent exited while resuming its conversation; Resume will try it again.",
-                        role.runtime
+                        runtime
                     ),
                 });
             }
-            if emit_activity {
-                emit_role_activity(&pool, &role, events.as_ref());
+            if let Some(role) = role.as_ref().filter(|_| emit_activity) {
+                emit_role_activity(&pool, role, events.as_ref());
             }
             manager_t.record_exit_status(
                 &session_id,
@@ -645,13 +656,14 @@ impl SessionManager {
                 final_status == crate::model::SessionStatus::Crashed,
             );
             let mut runtime_probe_cleared = false;
-            if exit_code.is_some_and(|code| code != 0)
+            if role.is_some()
+                && exit_code.is_some_and(|code| code != 0)
                 && !was_killed
                 && elapsed < Duration::from_secs(10)
                 && !turn_started
             {
                 let output = String::from_utf8_lossy(&startup_tail);
-                let adapter = manager_t.runtime_adapter(&role.runtime);
+                let adapter = manager_t.runtime_adapter(runtime);
                 if let Some(error) = adapter.classify_startup_error(&output) {
                     if adapter.catalog().is_some_and(|catalog| {
                         crate::runtime_status::withholds_below_minimum(&catalog)

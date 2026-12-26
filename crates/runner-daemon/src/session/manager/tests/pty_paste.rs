@@ -89,7 +89,7 @@ static POSITIONAL_NONE_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
 };
 static POSITIONAL_NONE_ADAPTER: GenericAdapter = GenericAdapter(&POSITIONAL_NONE_SPEC);
 
-static FILE_FLAG_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
+pub(super) static FILE_FLAG_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpec {
     first_turn: FirstTurnDelivery::Positional,
     system_prompt: SystemPromptDelivery::FileFlag("--append-system-prompt"),
     resume: ResumeStrategy::SessionId {

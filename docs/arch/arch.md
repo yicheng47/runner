@@ -180,11 +180,11 @@ Concurrent missions on the same crew are allowed — a crew is a reusable templa
 
 A persisted session records a working directory, runtime, lifecycle and, for an agent, the launch inputs and conversation identity needed for continuation. The live PTY belongs to one process generation. Installer and update tasks use unlisted PTYs outside this table.
 
-The session’s mission ID and runtime distinguish three cases.
+The session’s mission ID, role ID and runtime distinguish three cases.
 
 - **Mission session** — joins at mission start or when added later. Its slot handle identifies the sender on the mission bus.
 - **Direct-chat session** — spawned ad-hoc without a parent mission, backed by a role or a bare runtime selection. `mission_id` is null and the working directory lives on the session row. The agent is **not on any coordination bus**. Role-backed chats keep `role_id`; runtime-only chats store `role_id = NULL`. Both record their runtime in `agent_runtime` and their configured launch inputs in a versioned launch definition, so later role edits never change an existing session.
-- **Shell session** — has no mission and uses the shell runtime. Closing its terminal removes the shell row and pane. Shells have no agent conversation to resume.
+- **Shell session** — a terminal pane or drawer shell has no mission or role and records `agent_runtime = "shell"`. Closing its terminal removes the shell row and pane. A role-backed chat or mission slot that uses the shell runtime retains its role and follows the chat or member launch path.
 
 At spawn, each agent session records its configured command, args (including permission flags), env, effective model, effort and Codex speed, and the role's own prompt text. Resume and fork replay that definition; null model, effort or speed means the agent's default. Mission-slot Restart is the explicit way to use the current role and the mission roster slot's overrides, and records a new definition. A direct chat uses role edits by starting a new chat. The chat header, side panel and `runner session show` show the recorded command, model, effort and speed; CLI JSON omits the definition because env can hold keys.
 
@@ -393,7 +393,7 @@ SessionManager:
   drain final output, reconcile the row and publish session/exit
 ```
 
-**Terminal shells report their directory** ([#575](../guide/guides/chats-and-windows.md#split-and-navigate)). The OSC 7 integration is injected only into Runner's own terminal shells: the runtime-only `runtime:shell` role outside a mission, on Unix, when the command is `zsh` or `bash`. `apply_runtime_args` calls `shell_integration::inject`. That writes the scripts embedded from `crates/runner-daemon/shell-integration/` to `$APPDATA/shell-integration/`, compared first and replaced through a rename, and adds environment variables. Argv stays as it is.
+**Terminal shells report their directory** ([#575](../guide/guides/chats-and-windows.md#split-and-navigate)). On Unix, [terminal preparation](../../crates/runner-daemon/src/session/manager/shell.rs) calls `shell_integration::inject` for `zsh` and `bash` on both launch and restore. That writes the scripts embedded from `crates/runner-daemon/shell-integration/` to `$APPDATA/shell-integration/`, compared first and replaced through a rename, and adds environment variables. Argv stays as it is.
 
 - **zsh:** `ZDOTDIR` points at a wrapper `.zshenv`. It restores the user's `ZDOTDIR` (passed as `RUNNER_ZSH_ZDOTDIR`) or unsets it, then sources the user's `.zshenv`, so zsh reads the rest of the user's startup files itself.
 - **bash:** `PROMPT_COMMAND` carries a bootstrap, `. "$RUNNER_BASH_INTEGRATION"`. At the first prompt, after bash has read its own startup files, the bootstrap swaps itself for the hook and stops exporting `PROMPT_COMMAND`.

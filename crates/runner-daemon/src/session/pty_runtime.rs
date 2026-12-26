@@ -289,8 +289,8 @@ impl PtyRuntime {
         launch::adapt_windows_batch_command(&mut cmd)
             .map_err(|error| RuntimeError::Msg(error.to_string()))?;
 
-        let mut hook_status = spec
-            .agent_runtime
+        let agent = spec.agent_runtime.filter(|runtime| !runtime.is_shell());
+        let mut hook_status = agent
             .and_then(|runtime| crate::runtimes::adapter(runtime).status_hooks())
             .and_then(|hooks| {
                 if let Some(generation) = spec.env.get(runner_core::protocol::hook::GENERATION_ENV)
@@ -361,7 +361,7 @@ impl PtyRuntime {
         let child_slot: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
             Arc::new(Mutex::new(Some(child)));
 
-        let terminal_adapter = spec.agent_runtime.and_then(|runtime| {
+        let terminal_adapter = agent.and_then(|runtime| {
             self.runtime_adapter(runtime)
                 .terminal_adapter(spec.pending_turn)
         });
@@ -370,7 +370,7 @@ impl PtyRuntime {
         if spec.agent_runtime == Some(crate::model::Runtime::Shell) {
             idle_detector.read_shell_marks();
         }
-        let program_status_primary = spec.agent_runtime.is_some_and(|runtime| {
+        let program_status_primary = agent.is_some_and(|runtime| {
             self.runtime_adapter(runtime)
                 .status_semantics()
                 .program_status_authority

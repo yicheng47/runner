@@ -241,18 +241,18 @@ fn every_session_names_its_daemons_runner_and_a_slot_names_its_shim() {
     assert_eq!(session_cli(), Some(bundled.clone()), "chat");
     mgr.kill(&spawned.id).unwrap();
 
-    let shell = runtime_direct_role("shell", Some("/bin/sh"), None, None).unwrap();
     let terminal = mgr
-        .spawn_direct(
-            &shell,
-            DirectLaunch {
+        .spawn_terminal(
+            TerminalLaunch {
+                command: "/bin/sh".into(),
+                project_id: None,
                 cwd: Some(cwd.into()),
-                runtime_direct: true,
-                ..Default::default()
+                size: None,
             },
             data.path(),
             Arc::clone(&pool),
             capture(),
+            || {},
         )
         .unwrap();
     assert_eq!(session_cli(), Some(bundled), "terminal pane");

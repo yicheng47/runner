@@ -216,6 +216,12 @@ pub struct SessionRowDb {
 }
 
 impl SessionRowDb {
+    pub(crate) fn is_terminal_shell(&self) -> bool {
+        self.mission_id.is_none()
+            && self.role_id.is_none()
+            && self.agent_runtime.as_deref() == Some(crate::model::Runtime::Shell.key())
+    }
+
     /// Fresh `running` row with every optional column NULL — spawn sites
     /// fill in what they persist and leave the rest.
     pub fn new_running(id: String) -> Self {

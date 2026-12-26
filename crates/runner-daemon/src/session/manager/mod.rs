@@ -68,8 +68,9 @@ pub(crate) mod windows_shutdown;
 pub use direct_spawn::DirectLaunch;
 pub use events::*;
 use events::{drop_streak_is_loggable, emit_role_activity, open_mission_event_log, AppendOutcome};
-use shell::{is_terminal_shell, resolve_shell_resume_cwd};
+pub(crate) use shell::TerminalLaunch;
 use spawn::delete_session_row;
+use spawn::{AgentAttachment, PreparedProcess, StartedProcess};
 pub(crate) use spawn_spec::{resolve_runtime_override, runtime_direct_role};
 
 #[cfg(test)]
