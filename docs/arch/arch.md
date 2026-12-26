@@ -611,7 +611,7 @@ Mission messaging is a small durable queue with push delivery. This section name
 | Producer | Anything that appends: the `runner` CLI, the daemon's mission operations, the router. | `EventLog::append` |
 | Message | An event with `kind: "message"`. Signals are not messages and are not queued for subscribers. | `EventKind::Message` |
 | Subscriber | One mission member, addressed by its handle. The person is not a subscriber; a message to `human` is in no subscription. | roster handle |
-| Subscription | The messages a subscriber receives: `from ≠ h` and (`to` is empty or contains `h`), starting at the subscriber's `role_joined`, or at mission start for an original member. | bus `RoleInbox` |
+| Subscription | The messages a subscriber receives: `from ≠ h` and (`to` is empty or contains `h`), starting at the subscriber's `role_joined`, or at mission start for an original member. | bus `SlotInbox` |
 | Ack | A cumulative acknowledgement written by or for the subscriber: every message in its subscription with an ID at or below `up_to` is consumed. Acks only move forward; the bus ignores a stale one. | `inbox_read { up_to }` signal |
 | Backlog | The subscription's messages after the latest ack. The router publishes the unread count and latest addressed ID together at `caught_up`. | `InboxUpdate.unread_count`, `InboxUpdate.last_id` |
 | Notified through | The latest message ID covered by a confirmed notice for this subscriber's current agent process. | `Subscriber.notified_through` |

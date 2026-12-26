@@ -6,6 +6,7 @@ Dependency notes name the crate version they were written against; internal code
 
 ## Notes
 
+- [Core code reading](./core-code-reading/README.md) — dated walkthroughs of the daemon code, starting with EventBus ownership, inbox replay and read cursors.
 - [`mission-message-delivery.md`](./mission-message-delivery.md) — the current mission message path from append through inbox projection, terminal readiness, submission confirmation, read acknowledgment and recovery, with timing constants, a sequence diagram and debugging pointers.
 - [`sessions-and-routing.md`](./sessions-and-routing.md) — runnerd's local and remote process models, session ownership and lifecycle, mission startup, inbox projection, notification delivery and acknowledgment, with recovery boundaries, diagrams, and a code reading path.
 - [`remote-control.md`](./remote-control.md) — how a Runner client reaches another computer's terminal through the relay (#836): two outbound connections, the three layers a byte is wrapped in, who holds which key, PIN pairing with CPace inside Noise `XXpsk3`, reconnecting with `IK`, records and credit, the adapter, the terminal-size controller, the client's routes, a keystroke hop by hop and where its latency goes, with Mermaid diagrams, a table of timing constants and a reading path; `snow` 0.9.6 at `main` `0d5ef17a`.
