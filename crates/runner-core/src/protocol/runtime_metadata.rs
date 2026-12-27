@@ -1070,6 +1070,7 @@ pub fn model_discovery_runtimes() -> Vec<Runtime> {
         Runtime::Cursor,
         Runtime::Grok,
         Runtime::OpenCode,
+        Runtime::Omp,
     ]
 }
 

@@ -123,6 +123,13 @@ impl RuntimeAdapter for GenericAdapter {
         }
     }
 
+    fn model_discovery(&self) -> Option<&'static super::ModelDiscoverySource> {
+        match self.0.runtime {
+            runner_core::runtime::Runtime::Omp => Some(&super::omp_models::DISCOVERY),
+            _ => None,
+        }
+    }
+
     fn catalog(&self) -> Option<RuntimeCatalog> {
         Some(self.0.catalog())
     }
