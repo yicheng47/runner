@@ -2042,8 +2042,10 @@ impl MirrorActor {
     }
 
     fn save_primary_selection_to_pane(&mut self, pane_id: u64) {
+        let had_deferred = !self.deferred_selection_ops.is_empty();
+        self.deferred_selection_ops.clear();
         let active_span = self.term.active_selection_span(GridPointTag::Screen);
-        if let Some(primary) = self.selection.take() {
+        if !had_deferred && let Some(primary) = self.selection.take() {
             let (start_ref, end_ref, rectangle) = match active_span {
                 Some(span) => (
                     self.term
@@ -2069,10 +2071,10 @@ impl MirrorActor {
                 },
             );
         } else {
+            self.selection = None;
             self.pane_selections.remove(&pane_id);
         }
         let _ = self.term.clear_selection();
-        self.deferred_selection_ops.clear();
     }
 
     fn restore_pane_selection_to_primary(&mut self, promoted: PaneSelectionState) {
@@ -2094,9 +2096,11 @@ impl MirrorActor {
 
     fn primary_selection_contains(&self, point: GridPoint) -> bool {
         if let Some(hold) = self.hold_state.as_ref() {
-            hold.frozen_viewport
-                .selection()
-                .is_some_and(|range| range.contains(point))
+            self.selection.is_some()
+                && hold
+                    .frozen_viewport
+                    .selection()
+                    .is_some_and(|range| range.contains(point))
         } else if let Some(sel) = self.term.selection() {
             let history = self.term.scrollback_rows() as i64;
             let total = self.term.total_rows() as i64;
@@ -2114,14 +2118,18 @@ impl MirrorActor {
         }
     }
 
-    fn capture_pane_selection_text_live(&self, pane_id: u64) -> Option<String> {
-        let state = self.pane_selections.get(&pane_id)?;
-        let (start, end, rectangle) = self.resolve_pane_selection_points(state)?;
+    fn format_selection_span(
+        &self,
+        kind: SelectionKind,
+        start: (u16, u32),
+        end: (u16, u32),
+        rectangle: bool,
+    ) -> Option<String> {
         let sel = self
             .term
             .selection_from_points(GridPointTag::Screen, start, end, rectangle)
             .ok()?;
-        let is_block = state.kind == SelectionKind::Block;
+        let is_block = kind == SelectionKind::Block;
         self.term
             .format_selection(
                 FormatOptions {
@@ -2135,12 +2143,28 @@ impl MirrorActor {
             .ok()
             .map(|bytes| {
                 let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                if state.kind == SelectionKind::Lines && !text.ends_with('\n') {
+                if kind == SelectionKind::Lines && !text.ends_with('\n') {
                     text.push('\n');
                 }
                 text
             })
             .filter(|text| !text.is_empty())
+    }
+
+    fn capture_pane_selection_text_live(&self, pane_id: u64) -> Option<String> {
+        let state = self.pane_selections.get(&pane_id)?;
+        let (start, end, rectangle) = self.resolve_pane_selection_points(state)?;
+        self.format_selection_span(state.kind, start, end, rectangle)
+    }
+
+    fn select_line_span(&self, point: (u16, u32)) -> Option<((u16, u32), (u16, u32))> {
+        let gref = self.term.grid_ref(GridPointTag::Screen, point.0, point.1)?;
+        let sel = self.term.select_line(gref, None, false).ok()??;
+        let span = self
+            .term
+            .selection_span(&sel, GridPointTag::Screen)
+            .ok()??;
+        Some((span.start, span.end))
     }
 
     fn compute_start_selection_points(
@@ -2167,18 +2191,8 @@ impl MirrorActor {
                 })
                 .map(|span| (span.start, span.end, false)),
             SelectionKind::Lines => {
-                let span = self
-                    .term
-                    .grid_ref(GridPointTag::Screen, x, y)
-                    .and_then(|gref| self.term.select_line(gref, None, false).ok().flatten())
-                    .and_then(|sel| {
-                        self.term
-                            .selection_span(&sel, GridPointTag::Screen)
-                            .ok()
-                            .flatten()
-                    });
-                if let Some(span) = span {
-                    Some((span.start, span.end, false))
+                if let Some((start, end)) = self.select_line_span((x, y)) {
+                    Some((start, end, false))
                 } else {
                     let last_col = self.term.cols().saturating_sub(1);
                     Some(((0, y), (last_col, y), false))
@@ -2239,11 +2253,7 @@ impl MirrorActor {
         ScreenData::from_terminal_full(&self.term, cursor, self.default_cursor_hidden)
     }
 
-    fn capture_selection_text_live(&self) -> Option<String> {
-        #[cfg(test)]
-        self.shared
-            .selection_formats
-            .fetch_add(1, Ordering::Relaxed);
+    fn format_primary_selection_text(&self) -> Option<String> {
         // Preserve per-row trailing-whitespace trimming for block (Alt-drag)
         // selections while keeping explicitly written spaces for simple/line
         // selections (Ghostty still drops unwritten `cp == 0` cells).
@@ -2273,6 +2283,14 @@ impl MirrorActor {
                 text
             })
             .filter(|text| !text.is_empty())
+    }
+
+    fn capture_selection_text_live(&self) -> Option<String> {
+        #[cfg(test)]
+        self.shared
+            .selection_formats
+            .fetch_add(1, Ordering::Relaxed);
+        self.format_primary_selection_text()
     }
 
     fn apply_restore_viewport_anchor_live(&mut self, id: u64) {
@@ -3413,10 +3431,145 @@ impl MirrorActor {
         true
     }
 
+    fn resolve_tracked_screen_point(&self, tracked: &vt::TrackedGridRef) -> Option<(u16, u32)> {
+        let gref = tracked.snapshot(&self.term).ok()??;
+        self.term
+            .point_from_grid_ref(&gref, GridPointTag::Screen)
+            .ok()?
+    }
+
+    fn rederive_lines_span(
+        &self,
+        start: (u16, u32),
+        end: (u16, u32),
+    ) -> Option<((u16, u32), (u16, u32))> {
+        let (start_a, end_a) = self.select_line_span(start)?;
+        let (start_b, end_b) = self.select_line_span(end)?;
+        let key = |(x, y): (u16, u32)| (y, x);
+        let merged_start = if key(start_a) <= key(start_b) {
+            start_a
+        } else {
+            start_b
+        };
+        let merged_end = if key(end_a) >= key(end_b) {
+            end_a
+        } else {
+            end_b
+        };
+        Some((merged_start, merged_end))
+    }
+
+    /// Ghostty's `PageList::resizeCols` clamps any tracked pin in trailing empty cells
+    /// (`p.x >= cols_len`) down to `new_cols - 1`, which truncates a wrapped linear
+    /// selection before its continuation rows when columns shrink. Pulling a linear
+    /// selection's trailing-empty endpoint back to the last non-empty cell on that row
+    /// keeps the pin anchored on the actual final glyph while preserving exact text.
+    fn clamp_trailing_empty_endpoint(&self, point: (u16, u32)) -> (u16, u32) {
+        let Some(gref) = self.term.grid_ref(GridPointTag::Screen, point.0, point.1) else {
+            return point;
+        };
+        if gref.row().is_ok_and(|row| row.wrap) {
+            return point;
+        }
+        let cols = self.term.cols();
+        let mut last_written: Option<u16> = None;
+        for x in (0..cols).rev() {
+            if let Some(cell_ref) = self.term.grid_ref(GridPointTag::Screen, x, point.1)
+                && let Ok(cell) = cell_ref.cell()
+                && (cell.codepoint != 0
+                    || cell.has_text
+                    || cell.has_styling
+                    || cell.has_hyperlink
+                    || cell.wide != vt::CellWide::Narrow)
+            {
+                last_written = Some(x);
+                break;
+            }
+        }
+        match last_written {
+            Some(last) if point.0 > last => (last, point.1),
+            _ => point,
+        }
+    }
+
+    fn clamp_non_block_anchor_for_reflow(
+        &self,
+        anchor_ref: Option<&vt::TrackedGridRef>,
+    ) -> Option<(vt::TrackedGridRef, Side)> {
+        let pt = self.resolve_tracked_screen_point(anchor_ref?)?;
+        let clamped = self.clamp_trailing_empty_endpoint(pt);
+        if clamped == pt {
+            return None;
+        }
+        // The original anchor sat strictly right of the row's last written cell, so
+        // clamping it onto that last written cell with `Side::Right` keeps backward
+        // drags inclusive of that cell and forward drags exclusive of it.
+        let tracked = self
+            .term
+            .track_grid_ref(GridPointTag::Screen, clamped.0, clamped.1)
+            .ok()?;
+        Some((tracked, Side::Right))
+    }
+
     fn resize_local(&mut self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
+        #[derive(Clone, Copy)]
+        struct BlockGeometry {
+            cols_delta: u16,
+            rows_delta: u32,
+            anchor_dx: i32,
+            anchor_dy: i64,
+        }
+
+        impl BlockGeometry {
+            fn capture(start: (u16, u32), end: (u16, u32), anchor: (u16, u32)) -> Self {
+                let (left, right) = if start.0 <= end.0 {
+                    (start.0, end.0)
+                } else {
+                    (end.0, start.0)
+                };
+                let (top, bottom) = if start.1 <= end.1 {
+                    (start.1, end.1)
+                } else {
+                    (end.1, start.1)
+                };
+                Self {
+                    cols_delta: right - left,
+                    rows_delta: bottom - top,
+                    anchor_dx: i32::from(anchor.0) - i32::from(left),
+                    anchor_dy: i64::from(anchor.1) - i64::from(top),
+                }
+            }
+
+            fn matches(self, start: (u16, u32), end: (u16, u32), anchor: (u16, u32)) -> bool {
+                start.0 <= end.0
+                    && start.1 <= end.1
+                    && end.0 - start.0 == self.cols_delta
+                    && end.1 - start.1 == self.rows_delta
+                    && i32::from(anchor.0) - i32::from(start.0) == self.anchor_dx
+                    && i64::from(anchor.1) - i64::from(start.1) == self.anchor_dy
+            }
+        }
+
+        struct PrimaryResizeSnapshot {
+            kind: SelectionKind,
+            start_ref: vt::TrackedGridRef,
+            end_ref: vt::TrackedGridRef,
+            rectangle: bool,
+            block_geom: Option<BlockGeometry>,
+            text: String,
+        }
+
+        struct PaneResizeSnapshot {
+            block_geom: Option<BlockGeometry>,
+            text: String,
+        }
+
         let old = (self.term.cols(), self.term.rows());
-        let rows_changed = old.1 != rows;
+        let size_changed = old != (cols, rows);
+        let cols_changed = old.0 != cols;
+        let before_screen = self.term.active_screen();
         let held = self.render_hold_deadline.is_some() || self.hold_state.is_some();
+        let had_deferred_primary_ops = !self.deferred_selection_ops.is_empty();
         let current_cell = CellSize::from_px(self.term.cell_size_px());
         let requested_cell = CellSize::normalized(cell_width, cell_height);
         let target_cell = if requested_cell.is_known() {
@@ -3424,6 +3577,136 @@ impl MirrorActor {
         } else {
             current_cell
         };
+
+        // Clamp non-block drag anchors sitting in trailing empty cells before column
+        // resize so extending a reflowed backward drag stays anchored on the row's
+        // actual final written cell rather than clamping to `new_cols - 1`.
+        if size_changed && cols_changed {
+            if !had_deferred_primary_ops
+                && self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.kind != SelectionKind::Block)
+                && let Some((tracked, side)) = self.clamp_non_block_anchor_for_reflow(
+                    self.selection.as_ref().and_then(|s| s.anchor_ref.as_ref()),
+                )
+                && let Some(state) = self.selection.as_mut()
+            {
+                state.anchor_ref = Some(tracked);
+                state.anchor_side = side;
+            }
+            let pane_anchor_clamps: Vec<(u64, vt::TrackedGridRef, Side)> = self
+                .pane_selections
+                .iter()
+                .filter(|(_, state)| state.kind != SelectionKind::Block)
+                .filter_map(|(&pane_id, state)| {
+                    let (tracked, side) =
+                        self.clamp_non_block_anchor_for_reflow(state.anchor_ref.as_ref())?;
+                    Some((pane_id, tracked, side))
+                })
+                .collect();
+            for (pane_id, tracked, side) in pane_anchor_clamps {
+                if let Some(state) = self.pane_selections.get_mut(&pane_id) {
+                    state.anchor_ref = Some(tracked);
+                    state.anchor_side = side;
+                }
+            }
+        }
+
+        // Snapshot tracked endpoints, anchor geometry, and exact formatted text before
+        // resize so selections survive only when tracked pins remain valid (not
+        // garbage/evicted), geometry/anchor stay faithful, and formatted bytes match
+        // identically. If primary has queued deferred hold drags, invalidate primary
+        // rather than restoring the superseded pre-hold selection.
+        let primary_snapshot = if size_changed && !had_deferred_primary_ops {
+            self.selection.as_ref().and_then(|state| {
+                let anchor_screen =
+                    self.resolve_tracked_screen_point(state.anchor_ref.as_ref()?)?;
+                let span = self.term.active_selection_span(GridPointTag::Screen)?;
+                let text = self.format_primary_selection_text()?;
+                let end = if cols_changed && !span.rectangle {
+                    let clamped = self.clamp_trailing_empty_endpoint(span.end);
+                    if clamped.1 > span.start.1 || clamped.0 >= span.start.0 {
+                        clamped
+                    } else {
+                        span.end
+                    }
+                } else {
+                    span.end
+                };
+                let block_geom = span
+                    .rectangle
+                    .then(|| BlockGeometry::capture(span.start, end, anchor_screen));
+                let start_ref = self
+                    .term
+                    .track_grid_ref(GridPointTag::Screen, span.start.0, span.start.1)
+                    .ok()?;
+                let end_ref = self
+                    .term
+                    .track_grid_ref(GridPointTag::Screen, end.0, end.1)
+                    .ok()?;
+                Some(PrimaryResizeSnapshot {
+                    kind: state.kind,
+                    start_ref,
+                    end_ref,
+                    rectangle: span.rectangle,
+                    block_geom,
+                    text,
+                })
+            })
+        } else {
+            None
+        };
+        let mut pane_snapshots: HashMap<u64, PaneResizeSnapshot> = HashMap::new();
+        let mut pane_endpoint_clamps: Vec<(u64, bool, (u16, u32))> = Vec::new();
+        if size_changed {
+            for (&pane_id, state) in &self.pane_selections {
+                let Some(anchor_screen) = state
+                    .anchor_ref
+                    .as_ref()
+                    .and_then(|r| self.resolve_tracked_screen_point(r))
+                else {
+                    continue;
+                };
+                let Some((start, end, rectangle)) = self.resolve_pane_selection_points(state)
+                else {
+                    continue;
+                };
+                let Some(text) = self.format_selection_span(state.kind, start, end, rectangle)
+                else {
+                    continue;
+                };
+                let block_geom =
+                    rectangle.then(|| BlockGeometry::capture(start, end, anchor_screen));
+                if cols_changed && !rectangle {
+                    let end_is_later = (end.1, end.0) >= (start.1, start.0);
+                    let (first, second) = if end_is_later {
+                        (start, end)
+                    } else {
+                        (end, start)
+                    };
+                    let clamped = self.clamp_trailing_empty_endpoint(second);
+                    if clamped != second && (clamped.1 > first.1 || clamped.0 >= first.0) {
+                        pane_endpoint_clamps.push((pane_id, end_is_later, clamped));
+                    }
+                }
+                pane_snapshots.insert(pane_id, PaneResizeSnapshot { block_geom, text });
+            }
+            for (pane_id, replace_end, point) in pane_endpoint_clamps {
+                if let Ok(tracked) =
+                    self.term
+                        .track_grid_ref(GridPointTag::Screen, point.0, point.1)
+                    && let Some(state) = self.pane_selections.get_mut(&pane_id)
+                {
+                    if replace_end {
+                        state.end_ref = Some(tracked);
+                    } else {
+                        state.start_ref = Some(tracked);
+                    }
+                }
+            }
+        }
+
         let _ = self.term.resize(
             cols,
             rows,
@@ -3436,15 +3719,165 @@ impl MirrorActor {
             let _ = self.term.set_mode(vt::dec_mode(2026), true);
             let _ = self.term.take_effects();
         }
-        if old != (cols, rows) {
+        if size_changed {
             self.scroll_tracker.reset(&self.term);
-        }
-        if rows_changed {
-            let _ = self.term.clear_selection();
-            self.selection = None;
-            self.pane_selections.clear();
-            self.sync_pane_selection_kinds();
+            // Deferred selection ops hold raw pre-resize GridPoints and are unmappable.
             self.deferred_selection_ops.clear();
+            if let Some(hold) = self.hold_state.as_mut() {
+                hold.skip_queued_updates = true;
+            }
+            let same_screen = self.term.active_screen() == before_screen;
+
+            let updated_primary_anchor = if same_screen {
+                self.selection
+                    .as_ref()
+                    .and_then(|s| s.anchor_ref.as_ref())
+                    .and_then(|r| self.resolve_tracked_screen_point(r))
+            } else {
+                None
+            };
+            let primary_preserved = match (primary_snapshot.as_ref(), updated_primary_anchor) {
+                (Some(snap), Some(anchor_screen)) => {
+                    if let (Some(start), Some(end)) = (
+                        self.resolve_tracked_screen_point(&snap.start_ref),
+                        self.resolve_tracked_screen_point(&snap.end_ref),
+                    ) {
+                        let geom_ok = snap
+                            .block_geom
+                            .is_none_or(|geom| geom.matches(start, end, anchor_screen));
+                        let direct_ok = geom_ok
+                            && self
+                                .term
+                                .set_selection_points(
+                                    GridPointTag::Screen,
+                                    start,
+                                    end,
+                                    snap.rectangle,
+                                )
+                                .is_ok()
+                            && self.format_primary_selection_text().as_deref()
+                                == Some(snap.text.as_str());
+                        if direct_ok {
+                            true
+                        } else if snap.kind == SelectionKind::Lines {
+                            self.rederive_lines_span(start, end).is_some_and(
+                                |(new_start, new_end)| {
+                                    self.term
+                                        .set_selection_points(
+                                            GridPointTag::Screen,
+                                            new_start,
+                                            new_end,
+                                            false,
+                                        )
+                                        .is_ok()
+                                        && self.format_primary_selection_text().as_deref()
+                                            == Some(snap.text.as_str())
+                                },
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            drop(primary_snapshot);
+            if primary_preserved && let Some(anchor_screen) = updated_primary_anchor {
+                let anchor_grid = self.screen_to_grid(anchor_screen.0, anchor_screen.1);
+                if let Some(state) = self.selection.as_mut() {
+                    state.anchor = anchor_grid;
+                }
+            } else {
+                let _ = self.term.clear_selection();
+                self.selection = None;
+            }
+
+            let pane_ids: Vec<u64> = self.pane_selections.keys().copied().collect();
+            for pane_id in pane_ids {
+                let updated_anchor = if same_screen {
+                    self.pane_selections
+                        .get(&pane_id)
+                        .and_then(|s| s.anchor_ref.as_ref())
+                        .and_then(|r| self.resolve_tracked_screen_point(r))
+                } else {
+                    None
+                };
+                let preserved = match (pane_snapshots.get(&pane_id), updated_anchor) {
+                    (Some(snap), Some(anchor_screen)) => {
+                        let direct_ok = self
+                            .pane_selections
+                            .get(&pane_id)
+                            .and_then(|state| {
+                                let (start, end, rectangle) =
+                                    self.resolve_pane_selection_points(state)?;
+                                if let Some(geom) = snap.block_geom
+                                    && !geom.matches(start, end, anchor_screen)
+                                {
+                                    return Some(false);
+                                }
+                                Some(
+                                    self.format_selection_span(state.kind, start, end, rectangle)
+                                        .as_deref()
+                                        == Some(snap.text.as_str()),
+                                )
+                            })
+                            .unwrap_or(false);
+                        if direct_ok {
+                            true
+                        } else {
+                            let rederived = self.pane_selections.get(&pane_id).and_then(|state| {
+                                if state.kind != SelectionKind::Lines {
+                                    return None;
+                                }
+                                let (start, end, _) = self.resolve_pane_selection_points(state)?;
+                                let (new_start, new_end) = self.rederive_lines_span(start, end)?;
+                                let text = self.format_selection_span(
+                                    SelectionKind::Lines,
+                                    new_start,
+                                    new_end,
+                                    false,
+                                )?;
+                                (text == snap.text).then_some((new_start, new_end))
+                            });
+                            if let Some((new_start, new_end)) = rederived {
+                                let new_start_ref = self
+                                    .term
+                                    .track_grid_ref(GridPointTag::Screen, new_start.0, new_start.1)
+                                    .ok();
+                                let new_end_ref = self
+                                    .term
+                                    .track_grid_ref(GridPointTag::Screen, new_end.0, new_end.1)
+                                    .ok();
+                                if let (Some(sr), Some(er), Some(state)) = (
+                                    new_start_ref,
+                                    new_end_ref,
+                                    self.pane_selections.get_mut(&pane_id),
+                                ) {
+                                    state.start_ref = Some(sr);
+                                    state.end_ref = Some(er);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                if preserved && let Some(anchor_screen) = updated_anchor {
+                    let anchor_grid = self.screen_to_grid(anchor_screen.0, anchor_screen.1);
+                    if let Some(state) = self.pane_selections.get_mut(&pane_id) {
+                        state.anchor = anchor_grid;
+                    }
+                } else {
+                    self.pane_selections.remove(&pane_id);
+                }
+            }
+            self.sync_pane_selection_kinds();
         }
         self.last_visible_text_hash = None;
         if held {
@@ -3914,42 +4347,16 @@ impl MirrorActor {
             SelectionKind::Lines => {
                 let (ax, ay) = self.grid_to_screen(anchor);
                 let (tx, ty) = self.grid_to_screen(target);
-                let span_a = self
-                    .term
-                    .grid_ref(GridPointTag::Screen, ax, ay)
-                    .and_then(|gref| self.term.select_line(gref, None, false).ok().flatten())
-                    .and_then(|sel| {
-                        self.term
-                            .selection_span(&sel, GridPointTag::Screen)
-                            .ok()
-                            .flatten()
-                    });
-                let span_b = self
-                    .term
-                    .grid_ref(GridPointTag::Screen, tx, ty)
-                    .and_then(|gref| self.term.select_line(gref, None, false).ok().flatten())
-                    .and_then(|sel| {
-                        self.term
-                            .selection_span(&sel, GridPointTag::Screen)
-                            .ok()
-                            .flatten()
-                    });
+                let span_a = self.select_line_span((ax, ay));
+                let span_b = self.select_line_span((tx, ty));
                 match (span_a, span_b) {
-                    (Some(a), Some(b)) => {
+                    (Some((sa, ea)), Some((sb, eb))) => {
                         let ord = |(x, y): (u16, u32)| (y, x);
-                        let start = if ord(a.start) <= ord(b.start) {
-                            a.start
-                        } else {
-                            b.start
-                        };
-                        let end = if ord(a.end) >= ord(b.end) {
-                            a.end
-                        } else {
-                            b.end
-                        };
+                        let start = if ord(sa) <= ord(sb) { sa } else { sb };
+                        let end = if ord(ea) >= ord(eb) { ea } else { eb };
                         Some((start, end, false))
                     }
-                    (Some(s), None) | (None, Some(s)) => Some((s.start, s.end, false)),
+                    (Some((s, e)), None) | (None, Some((s, e))) => Some((s, e, false)),
                     (None, None) => None,
                 }
             }

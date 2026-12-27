@@ -12202,3 +12202,413 @@ fn sync_pane_selection_owner_suppresses_noop_wakes_and_wakes_on_selection_handof
     assert_eq!(mirror.selection_text_for(pane_b), None);
     assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some("second"));
 }
+
+#[test]
+fn independent_owner_and_passive_selections_preserve_exact_bytes_across_row_change_and_reflow_and_clear_unmappable_boundaries(
+) {
+    let (mirror, frames, _) = scripted_mirror(false);
+    let _view = mirror.view();
+    let resize_to = |seq: u64, cols: u16, rows: u16| {
+        frames
+            .send(Ok(TerminalFrame::Resized {
+                seq,
+                cols,
+                rows,
+                cell_width: 10,
+                cell_height: 20,
+                controller: TerminalController::Desktop,
+            }))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            mirror.size() == (cols, rows)
+        }));
+    };
+
+    resize_to(1, 40, 10);
+    // Emit distinct ASCII + multibyte UTF-8 lines plus a long line that wraps at 20 cols.
+    let body = concat!(
+        "ROW0_OWNER_caf\u{00e9}_中文\r\n",
+        "ROW1_PASSIVE_emoji_😀_line\r\n",
+        "ROW2_LONG_WRAP_0123456789_ABCDEFGHIJKLMN\r\n",
+        "ROW3_BLOCK_1111_2222\r\n",
+        "ROW4_BLOCK_3333_4444\r\n",
+        "ROW5_TAIL_PROMPT"
+    );
+    mirror.test_feed(2, body.as_bytes());
+
+    let pane_a: u64 = 101;
+    let pane_b: u64 = 202;
+    let pane_c: u64 = 303;
+    mirror.sync_pane_selection_owner(pane_a, true);
+
+    // Owner (pane_a) selects ROW0 (with multibyte UTF-8); passive (pane_b) selects ROW1;
+    // passive (pane_c) triple-clicks ROW2 (a 40-char line that will wrap onto 2 rows at 20 cols).
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(20)), Side::Right);
+    mirror.start_selection_for(
+        pane_b,
+        SelectionKind::Simple,
+        GridPoint::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_b, GridPoint::new(Line(1), Column(26)), Side::Right);
+    mirror.start_selection_for(
+        pane_c,
+        SelectionKind::Lines,
+        GridPoint::new(Line(2), Column(3)),
+        Side::Left,
+    );
+
+    let expect_a = "ROW0_OWNER_caf\u{00e9}_中文";
+    let expect_b = "ROW1_PASSIVE_emoji_😀_line";
+    let expect_c = "ROW2_LONG_WRAP_0123456789_ABCDEFGHIJKLMN\n";
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some(expect_a));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some(expect_b));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some(expect_c));
+
+    // 1. Fixed-grid takeover: transfer primary ownership A -> B -> A.
+    mirror.sync_pane_selection_owner(pane_b, true);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some(expect_a));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some(expect_b));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some(expect_c));
+    mirror.sync_pane_selection_owner(pane_a, true);
+
+    // 2. Measured row-only change (shrink 40x10 -> 40x4 pushing top rows into scrollback, then grow 40x12).
+    resize_to(3, 40, 4);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some(expect_a));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some(expect_b));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some(expect_c));
+    resize_to(4, 40, 12);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some(expect_a));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some(expect_b));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some(expect_c));
+
+    // 3. Column reflow (40x12 -> 20x12 -> 12x12 -> 40x12):
+    //    - Linear and triple-click wrapped selections preserve exact unwrapped UTF-8 bytes.
+    //    - A rectangular block whose selected rows fit inside 20 cols preserves exact bytes
+    //      and geometry at 20 cols, then clears cleanly at 12 cols when its rows wrap/split.
+    let pane_block: u64 = 404;
+    mirror.start_selection_for(
+        pane_block,
+        SelectionKind::Block,
+        GridPoint::new(Line(3), Column(5)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_block, GridPoint::new(Line(4), Column(14)), Side::Right);
+    assert_eq!(
+        mirror.selection_text_for(pane_block).as_deref(),
+        Some("BLOCK_1111\nBLOCK_3333")
+    );
+
+    resize_to(5, 20, 12);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some(expect_a));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some(expect_b));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some(expect_c));
+    assert_eq!(
+        mirror.selection_text_for(pane_block).as_deref(),
+        Some("BLOCK_1111\nBLOCK_3333"),
+        "rectangular block whose selected rows remain unreflowed at 20 cols must be preserved"
+    );
+
+    // Narrow further to 12 cols: ROW3/ROW4 wrap across columns, breaking block geometry.
+    resize_to(6, 12, 12);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some(expect_a));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some(expect_b));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some(expect_c));
+    assert_eq!(
+        mirror.selection_text_for(pane_block),
+        None,
+        "rectangular block whose rows wrap on column shrink is unmappable and must clear"
+    );
+
+    resize_to(7, 40, 12);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some(expect_a));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some(expect_b));
+    assert_eq!(mirror.selection_text_for(pane_c).as_deref(), Some(expect_c));
+
+    // 4. Backward drag anchor started in trailing unwritten blank space stays anchored on the
+    //    row's final written cell across column reflow so extending the drag in BOTH owner and
+    //    passive panes never truncates at `new_cols - 1`.
+    mirror.test_feed(8, b"\x1b[2J\x1b[Habcdefghijklmnopqrstuvwxyz\r\n");
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(30)),
+        Side::Right,
+    );
+    mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(0)), Side::Left);
+    mirror.start_selection_for(
+        pane_b,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(30)),
+        Side::Right,
+    );
+    mirror.update_selection_for(pane_b, GridPoint::new(Line(0), Column(0)), Side::Left);
+    assert_eq!(
+        mirror.selection_text_for(pane_a).as_deref(),
+        Some("abcdefghijklmnopqrstuvwxyz")
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("abcdefghijklmnopqrstuvwxyz")
+    );
+    resize_to(9, 20, 12);
+    assert_eq!(
+        mirror.selection_text_for(pane_a).as_deref(),
+        Some("abcdefghijklmnopqrstuvwxyz")
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("abcdefghijklmnopqrstuvwxyz")
+    );
+    assert!(mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(1)), Side::Left));
+    assert!(mirror.update_selection_for(pane_b, GridPoint::new(Line(0), Column(1)), Side::Left));
+    assert_eq!(
+        mirror.selection_text_for(pane_a).as_deref(),
+        Some("bcdefghijklmnopqrstuvwxyz"),
+        "owner drag extension after reflow must keep trailing anchor on 'z', not clamped 't'"
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("bcdefghijklmnopqrstuvwxyz"),
+        "passive drag extension after reflow must keep trailing anchor on 'z', not clamped 't'"
+    );
+
+    // 5. Alternate screen: preserve selections whose rows/cols stay intact, and prove the
+    //    concrete unsafe boundaries (column clipping + row eviction into erased history).
+    resize_to(10, 40, 12);
+    mirror.test_feed(11, b"\x1b[?1049h\x1b[HALT_LINE_ONE\r\nALT_LINE_TWO");
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(11)), Side::Right);
+    mirror.start_selection_for(
+        pane_b,
+        SelectionKind::Simple,
+        GridPoint::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_b, GridPoint::new(Line(1), Column(11)), Side::Right);
+    assert_eq!(
+        mirror.selection_text_for(pane_a).as_deref(),
+        Some("ALT_LINE_ONE")
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("ALT_LINE_TWO")
+    );
+
+    // Stable alternate-screen row shrink (40x12 -> 40x8): both lines remain inside the grid.
+    resize_to(12, 40, 8);
+    assert_eq!(
+        mirror.selection_text_for(pane_a).as_deref(),
+        Some("ALT_LINE_ONE"),
+        "intact alternate-screen owner selection must survive non-evicting resize"
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("ALT_LINE_TWO"),
+        "intact alternate-screen passive selection must survive non-evicting resize"
+    );
+
+    // Column-clipping boundary on alternate screen (40x8 -> 6x8): truncation breaks byte identity.
+    resize_to(13, 6, 8);
+    assert_eq!(
+        mirror.selection_text_for(pane_a),
+        None,
+        "column-clipped alternate-screen owner selection must clear rather than copy truncated text"
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b),
+        None,
+        "column-clipped alternate-screen passive selection must clear rather than copy truncated text"
+    );
+
+    // Row-eviction boundary on alternate screen: cursor on row 5, shrink 40x8 -> 40x2 erases
+    // top rows (no scrollback), marking their tracked pins garbage while keeping bottom rows.
+    resize_to(14, 40, 8);
+    mirror.test_feed(
+        15,
+        b"\x1b[2J\x1b[HALT_R0\r\nALT_R1\r\nALT_R2\r\nALT_R3\r\nALT_R4\r\nALT_R5",
+    );
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(5)), Side::Right);
+    mirror.start_selection_for(
+        pane_b,
+        SelectionKind::Simple,
+        GridPoint::new(Line(5), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_b, GridPoint::new(Line(5), Column(5)), Side::Right);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("ALT_R0"));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some("ALT_R5"));
+    resize_to(16, 40, 2);
+    assert_eq!(
+        mirror.selection_text_for(pane_a),
+        None,
+        "evicted alternate-screen row must clear cleanly"
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("ALT_R5"),
+        "surviving alternate-screen row must preserve exact bytes"
+    );
+
+    // 6. Synchronized-output (DEC 2026) replacement drag boundary: with "alpha" selected on
+    //    owner pane_a and "cello" on passive pane_b before hold, queuing a replacement drag
+    //    over "bravo" on pane_a during hold and resizing must invalidate pane_a (no stale
+    //    "alpha" copy during hold OR after release) while keeping independent pane_b intact.
+    resize_to(17, 40, 10);
+    mirror.test_feed(18, b"\x1b[?1049l\x1b[2J\x1b[Halpha\r\nbravo\r\ncello");
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(4)), Side::Right);
+    mirror.start_selection_for(
+        pane_b,
+        SelectionKind::Simple,
+        GridPoint::new(Line(2), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_b, GridPoint::new(Line(2), Column(4)), Side::Right);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("alpha"));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some("cello"));
+
+    let t0 = Instant::now() + Duration::from_secs(30);
+    mirror.test_feed_at(19, b"\x1b[?2026h\r\ndelta", t0);
+    assert!(mirror.is_render_held());
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    assert!(!mirror.update_selection_for(pane_a, GridPoint::new(Line(1), Column(4)), Side::Right));
+    resize_to(20, 40, 6);
+    assert_eq!(
+        mirror.selection_text_for(pane_a),
+        None,
+        "discarding a queued replacement drag on resize must invalidate the superseded selection during hold"
+    );
+    assert_eq!(
+        mirror.selection_type_for(pane_a),
+        None,
+        "superseded primary selection kind must clear during hold"
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("cello"),
+        "independent passive pane selection must survive primary hold-drag invalidation"
+    );
+    mirror.test_feed_at(21, b"\x1b[?2026l", t0 + Duration::from_millis(10));
+    assert_eq!(
+        mirror.selection_text_for(pane_a),
+        None,
+        "invalidated primary selection must stay cleared after DEC 2026 release"
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("cello"),
+        "independent passive pane selection must stay intact after DEC 2026 release"
+    );
+
+    // 7. Takeover during DEC 2026 hold after a queued replacement drag and BEFORE resize:
+    //    demoting pane_a with pending deferred ops must discard superseded "alpha" (not save
+    //    it to pane_selections), keep frozen snapshot data/owner/ranges consistent during hold
+    //    (never pairing pane_b with pane_a's frozen "alpha" range), and publish pane_b's
+    //    surviving "cello" cleanly on release.
+    resize_to(22, 40, 10);
+    mirror.test_feed(23, b"\x1b[2J\x1b[Halpha\r\nbravo\r\ncello");
+    mirror.sync_pane_selection_owner(pane_a, true);
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(0), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_a, GridPoint::new(Line(0), Column(4)), Side::Right);
+    mirror.start_selection_for(
+        pane_b,
+        SelectionKind::Simple,
+        GridPoint::new(Line(2), Column(0)),
+        Side::Left,
+    );
+    mirror.update_selection_for(pane_b, GridPoint::new(Line(2), Column(4)), Side::Right);
+    assert_eq!(mirror.selection_text_for(pane_a).as_deref(), Some("alpha"));
+    assert_eq!(mirror.selection_text_for(pane_b).as_deref(), Some("cello"));
+    let pre_hold_snap = mirror.viewport_snapshot();
+    let alpha_range = pre_hold_snap.pane_selection(pane_a).unwrap();
+    let cello_range = pre_hold_snap.pane_selection(pane_b).unwrap();
+    assert_ne!(alpha_range, cello_range);
+
+    let t1 = Instant::now() + Duration::from_secs(40);
+    mirror.test_feed_at(24, b"\x1b[?2026h\r\ndelta", t1);
+    assert!(mirror.is_render_held());
+    mirror.start_selection_for(
+        pane_a,
+        SelectionKind::Simple,
+        GridPoint::new(Line(1), Column(0)),
+        Side::Left,
+    );
+    assert!(!mirror.update_selection_for(pane_a, GridPoint::new(Line(1), Column(4)), Side::Right));
+    mirror.sync_pane_selection_owner(pane_b, true);
+    resize_to(25, 40, 6);
+
+    assert_eq!(
+        mirror.selection_text_for(pane_a),
+        None,
+        "demoting pane_a with queued hold drag must discard superseded alpha during hold"
+    );
+    assert_eq!(mirror.selection_type_for(pane_a), None);
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("cello"),
+        "promoted pane_b must keep cello during hold"
+    );
+    let held_snap = mirror.viewport_snapshot();
+    assert_eq!(
+        held_snap.primary_selection_owner(),
+        Some(pane_a),
+        "frozen viewport snapshot must stay consistent with pre-hold owner until release"
+    );
+    assert_eq!(
+        held_snap.pane_selection(pane_b),
+        Some(cello_range),
+        "held snapshot must never pair pane_b with pane_a's frozen alpha range"
+    );
+    assert_ne!(held_snap.pane_selection(pane_b), Some(alpha_range));
+
+    mirror.test_feed_at(26, b"\x1b[?2026l", t1 + Duration::from_millis(10));
+    assert_eq!(
+        mirror.selection_text_for(pane_a),
+        None,
+        "discarded superseded alpha must stay cleared after DEC 2026 release"
+    );
+    assert_eq!(
+        mirror.selection_text_for(pane_b).as_deref(),
+        Some("cello"),
+        "promoted pane_b must copy exact cello after DEC 2026 release"
+    );
+    let released_snap = mirror.viewport_snapshot();
+    assert_eq!(released_snap.primary_selection_owner(), Some(pane_b));
+    assert_eq!(released_snap.pane_selection(pane_a), None);
+    assert!(released_snap.pane_selection(pane_b).is_some());
+
+    drop(frames);
+}

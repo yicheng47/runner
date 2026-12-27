@@ -5475,12 +5475,9 @@ fn local_mission_take_control_refits_hidden_member_and_drawer_with_distinct_grid
         })
         .unwrap();
     assert_eq!(
-        active_host.sizes.lock().unwrap().first().copied(),
-        Some(expected_member)
-    );
-    assert_eq!(
-        active_host.sizes.lock().unwrap().last().copied(),
-        Some(post_take_member)
+        active_host.sizes.lock().unwrap().as_slice(),
+        &[post_take_member],
+        "visible active member must push only its post-ControlBar grid size without a transient shrunk resize"
     );
     assert_eq!(
         hidden_host.sizes.lock().unwrap().last().copied(),

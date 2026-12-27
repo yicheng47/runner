@@ -382,9 +382,26 @@ impl NativeRoot {
                 crate::terminal::control::take_back(&chats, cx);
             }
         } else if was_secondary {
+            let mut visible_ids: HashSet<String> = if self.chat_panel_effectively_maximized(cx) {
+                HashSet::new()
+            } else if let Some(max_leaf) = self.panes.maximized_leaf(&layout) {
+                max_leaf.session_id.clone().into_iter().collect()
+            } else {
+                layout.session_ids().into_iter().collect()
+            };
+            if !self.chat_panel_effectively_maximized(cx) && layout.drawer_open() {
+                if let Some(drawer) = layout.active_drawer_shell() {
+                    visible_ids.insert(drawer.to_owned());
+                }
+            }
             let drawer_shells = layout.drawer_shells();
             let estimated_drawer = self.estimated_drawer_terminal_size(&layout, window, cx);
             for id in &running_ids {
+                // Visible panes immediately prepaint on this frame without the 34 px
+                // ControlBar; deferring avoids a transient ControlBar-shrunk resize.
+                if visible_ids.contains(id) {
+                    continue;
+                }
                 let Some(chat) = self.attached.get(id) else {
                     continue;
                 };
