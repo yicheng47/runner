@@ -2434,6 +2434,460 @@ fn hard_wrapped_rows_that_must_not_join_stay_separate_and_bounded() {
 }
 
 #[test]
+fn hard_wrapped_location_suffixes_stay_separate_from_numeric_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = test_root(&temp);
+    let twenty_four_lines: String = (1..=24).map(|n| format!("line {n}\n")).collect();
+    let alpha = native_path(&root, "alpha.txt");
+    let src_alpha = native_path(&root, "src/alpha.txt");
+    let dir_beta = native_path(&root, "src/dir/beta.txt");
+    let lib = native_path(&root, "src/lib.rs");
+    let numeric_dir_file = native_path(&root, "34/other.rs");
+    let numeric_path_file = native_path(&root, "src/build-20261227/report.md");
+    for path in [
+        &alpha,
+        &src_alpha,
+        &dir_beta,
+        &lib,
+        &numeric_dir_file,
+        &numeric_path_file,
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &twenty_four_lines).unwrap();
+    }
+    let cwds = [root.as_path()];
+
+    let assert_hard_break = |term: &crate::replay::Terminal, row: i32, cols: usize| {
+        assert!(
+            !term
+                .screen()
+                .cell(Point::new(Line(row), Column(cols - 1)))
+                .unwrap()
+                .flags()
+                .contains(CellFlags::WRAPLINE),
+            "expected explicit hard break on row {row}"
+        );
+    };
+
+    // 1. Whole numeric row after a completed line suffix (`./alpha.txt:12` + `34`):
+    //    must parse line 12 directly rather than joining into 1234 (which a 24-line viewer clamps to 24).
+    let whole_num = link_term_sized(40, 8, b"./alpha.txt:12\r\n34");
+    assert_hard_break(&whole_num, 0, 40);
+    for col in [2, 13] {
+        let link = terminal_link_at(&whole_num, Point::new(Line(0), Column(col)), &cwds).unwrap();
+        assert_eq!(
+            link.target,
+            LinkTarget::File {
+                path: alpha.clone(),
+                line: Some(12),
+                column: None,
+            }
+        );
+        assert_eq!(link.start, Point::new(Line(0), Column(0)));
+        assert_eq!(link.end, Point::new(Line(0), Column(13)));
+        assert!(!link.contains(Point::new(Line(1), Column(0))));
+        assert!(!link.contains(Point::new(Line(1), Column(1))));
+    }
+    for col in [0, 1] {
+        assert!(
+            terminal_link_at(&whole_num, Point::new(Line(1), Column(col)), &cwds).is_none(),
+            "independent numeric row col {col} must not select preceding link"
+        );
+    }
+
+    // 2. Mixed row with leading digits (`src/alpha.txt:12` + `46 145` from `stty size`).
+    let mixed_num = link_term_sized(40, 8, b"src/alpha.txt:12\r\n46 145");
+    assert_hard_break(&mixed_num, 0, 40);
+    for col in [4, 15] {
+        let link = terminal_link_at(&mixed_num, Point::new(Line(0), Column(col)), &cwds).unwrap();
+        assert_eq!(
+            link.target,
+            LinkTarget::File {
+                path: src_alpha.clone(),
+                line: Some(12),
+                column: None,
+            }
+        );
+        assert_eq!(link.start, Point::new(Line(0), Column(0)));
+        assert_eq!(link.end, Point::new(Line(0), Column(15)));
+        assert!(!link.contains(Point::new(Line(1), Column(0))));
+    }
+    for col in [0, 1, 2, 3] {
+        assert!(
+            terminal_link_at(&mixed_num, Point::new(Line(1), Column(col)), &cwds).is_none(),
+            "mixed numeric row col {col} must not select preceding link"
+        );
+    }
+
+    // 3. Completed line and column suffixes followed by whole or leading-fragment digits.
+    for (label, bytes, expected_path, end_col) in [
+        (
+            "whole row",
+            b"./alpha.txt:12:5\r\n67".as_slice(),
+            &alpha,
+            15,
+        ),
+        (
+            "mixed row",
+            b"src/alpha.txt:12:5\r\n67 89".as_slice(),
+            &src_alpha,
+            17,
+        ),
+    ] {
+        let term = link_term_sized(40, 8, bytes);
+        assert_hard_break(&term, 0, 40);
+        for col in [4, end_col] {
+            let link = terminal_link_at(&term, Point::new(Line(0), Column(col)), &cwds).unwrap();
+            assert_eq!(
+                link.target,
+                LinkTarget::File {
+                    path: expected_path.clone(),
+                    line: Some(12),
+                    column: Some(5),
+                },
+                "{label}"
+            );
+            assert_eq!(link.start, Point::new(Line(0), Column(0)), "{label}");
+            assert_eq!(link.end, Point::new(Line(0), Column(end_col)), "{label}");
+            assert!(!link.contains(Point::new(Line(1), Column(0))), "{label}");
+        }
+        for col in [0, 1] {
+            assert!(
+                terminal_link_at(&term, Point::new(Line(1), Column(col)), &cwds).is_none(),
+                "{label} col {col}"
+            );
+        }
+    }
+
+    // 4. Completed range suffixes also stay separate from following digits.
+    for (bytes, exp_col, end_col) in [
+        (b"./alpha.txt:12-20\r\n34".as_slice(), None, 16),
+        (b"./alpha.txt:12:5-20\r\n34".as_slice(), Some(5), 18),
+        (b"./alpha.txt:12:5-14:8\r\n34".as_slice(), Some(5), 20),
+    ] {
+        let term = link_term_sized(40, 8, bytes);
+        assert_hard_break(&term, 0, 40);
+        let link = terminal_link_at(&term, Point::new(Line(0), Column(4)), &cwds).unwrap();
+        assert_eq!(
+            link.target,
+            LinkTarget::File {
+                path: alpha.clone(),
+                line: Some(12),
+                column: exp_col,
+            }
+        );
+        assert_eq!(link.start, Point::new(Line(0), Column(0)));
+        assert_eq!(link.end, Point::new(Line(0), Column(end_col)));
+        assert!(terminal_link_at(&term, Point::new(Line(1), Column(0)), &cwds).is_none());
+    }
+
+    // 5. Multi-row hard-wrapped paths and explicit suffixes keep their line when row 2 has digits.
+    for (bytes, expected_path, row1_end) in [
+        (
+            b"src/dir/\r\nbeta.txt:12\r\n34".as_slice(),
+            &dir_beta,
+            10usize,
+        ),
+        (
+            b"src/dir/\r\nbeta.txt:12\r\n46 145".as_slice(),
+            &dir_beta,
+            10usize,
+        ),
+        (b"src/lib.rs\r\n:12\r\n34".as_slice(), &lib, 2usize),
+    ] {
+        let term = link_term_sized(40, 8, bytes);
+        assert_hard_break(&term, 0, 40);
+        assert_hard_break(&term, 1, 40);
+        let row0 = terminal_link_at(&term, Point::new(Line(0), Column(3)), &cwds).unwrap();
+        let row1 = terminal_link_at(&term, Point::new(Line(1), Column(1)), &cwds).unwrap();
+        assert_eq!(row0, row1);
+        assert_eq!(
+            row0.target,
+            LinkTarget::File {
+                path: expected_path.clone(),
+                line: Some(12),
+                column: None,
+            }
+        );
+        assert_eq!(row0.start, Point::new(Line(0), Column(0)));
+        assert_eq!(row0.end, Point::new(Line(1), Column(row1_end)));
+        assert!(!row0.contains(Point::new(Line(2), Column(0))));
+        assert!(terminal_link_at(&term, Point::new(Line(2), Column(0)), &cwds).is_none());
+    }
+
+    // 6. Prefixed paths (`@` and `b/`) followed by independent digits keep their suffix on row 0.
+    for (bytes, expected_path, start_col, end_col) in [
+        (b"@./alpha.txt:12\r\n34".as_slice(), &alpha, 1usize, 14usize),
+        (
+            b"b/src/alpha.txt:12\r\n46 145".as_slice(),
+            &src_alpha,
+            2usize,
+            17usize,
+        ),
+    ] {
+        let term = link_term_sized(40, 8, bytes);
+        assert_hard_break(&term, 0, 40);
+        let link =
+            terminal_link_at(&term, Point::new(Line(0), Column(start_col + 2)), &cwds).unwrap();
+        assert_eq!(
+            link.target,
+            LinkTarget::File {
+                path: expected_path.clone(),
+                line: Some(12),
+                column: None,
+            }
+        );
+        assert_eq!(link.start, Point::new(Line(0), Column(start_col)));
+        assert_eq!(link.end, Point::new(Line(0), Column(end_col)));
+        assert!(terminal_link_at(&term, Point::new(Line(1), Column(0)), &cwds).is_none());
+    }
+
+    // 7. Adjacent path starting with digits stays independent from the preceding link.
+    let adj_numeric = link_term_sized(40, 8, b"./alpha.txt:12\r\n34/other.rs");
+    assert_hard_break(&adj_numeric, 0, 40);
+    let top = terminal_link_at(&adj_numeric, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    assert_eq!(
+        top.target,
+        LinkTarget::File {
+            path: alpha.clone(),
+            line: Some(12),
+            column: None,
+        }
+    );
+    assert_eq!(top.start, Point::new(Line(0), Column(0)));
+    assert_eq!(top.end, Point::new(Line(0), Column(13)));
+    for col in [0, 5] {
+        let bottom =
+            terminal_link_at(&adj_numeric, Point::new(Line(1), Column(col)), &cwds).unwrap();
+        assert_eq!(
+            bottom.target,
+            LinkTarget::File {
+                path: numeric_dir_file.clone(),
+                line: None,
+                column: None,
+            }
+        );
+        assert_eq!(bottom.start, Point::new(Line(1), Column(0)));
+        assert_eq!(bottom.end, Point::new(Line(1), Column(10)));
+    }
+
+    // 8. Nonnumeric control keeps line 12 on row 0 and leaves row 1 unlinked.
+    let control = link_term_sized(40, 8, b"./alpha.txt:12\r\nEND");
+    assert_hard_break(&control, 0, 40);
+    let link = terminal_link_at(&control, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    assert_eq!(
+        link.target,
+        LinkTarget::File {
+            path: alpha.clone(),
+            line: Some(12),
+            column: None,
+        }
+    );
+    assert_eq!(link.start, Point::new(Line(0), Column(0)));
+    assert_eq!(link.end, Point::new(Line(0), Column(13)));
+    assert!(terminal_link_at(&control, Point::new(Line(1), Column(0)), &cwds).is_none());
+
+    // 9. Positive soft-wrap control: a genuine terminal soft wrap inside `:12` stays line 12
+    //    while a following hard-broken `34` remains separate.
+    let soft_wrapped = link_term_sized(13, 8, b"./alpha.txt:12\r\n34");
+    assert!(soft_wrapped
+        .screen()
+        .cell(Point::new(Line(0), Column(12)))
+        .unwrap()
+        .flags()
+        .contains(CellFlags::WRAPLINE));
+    assert_hard_break(&soft_wrapped, 1, 13);
+    let soft_row0 = terminal_link_at(&soft_wrapped, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    let soft_row1 = terminal_link_at(&soft_wrapped, Point::new(Line(1), Column(0)), &cwds).unwrap();
+    assert_eq!(soft_row0, soft_row1);
+    assert_eq!(
+        soft_row0.target,
+        LinkTarget::File {
+            path: alpha.clone(),
+            line: Some(12),
+            column: None,
+        }
+    );
+    assert_eq!(soft_row0.start, Point::new(Line(0), Column(0)));
+    assert_eq!(soft_row0.end, Point::new(Line(1), Column(0)));
+    assert!(!soft_row0.contains(Point::new(Line(2), Column(0))));
+    assert!(terminal_link_at(&soft_wrapped, Point::new(Line(2), Column(0)), &cwds).is_none());
+
+    // 10. Positive hard-wrap controls:
+    //     - explicitly introduced `:5` column suffix after `:12` still joins, while row 2 `67` stays separate;
+    //     - explicitly delimited split ranges (`-25`, `-14:9`, `-14:9 details`) still join across rows while keeping a following numeric row separate;
+    //     - completed line+column rejects an extra `:8` on the next row;
+    //     - numeric path fragments without a location suffix still join across hard breaks.
+    let explicit_col = link_term_sized(40, 8, b"./alpha.txt:12\r\n:5\r\n67");
+    assert_hard_break(&explicit_col, 0, 40);
+    assert_hard_break(&explicit_col, 1, 40);
+    let col_row0 = terminal_link_at(&explicit_col, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    let col_row1 = terminal_link_at(&explicit_col, Point::new(Line(1), Column(1)), &cwds).unwrap();
+    assert_eq!(col_row0, col_row1);
+    assert_eq!(
+        col_row0.target,
+        LinkTarget::File {
+            path: alpha.clone(),
+            line: Some(12),
+            column: Some(5),
+        }
+    );
+    assert_eq!(col_row0.start, Point::new(Line(0), Column(0)));
+    assert_eq!(col_row0.end, Point::new(Line(1), Column(1)));
+    assert!(terminal_link_at(&explicit_col, Point::new(Line(2), Column(0)), &cwds).is_none());
+
+    let split_line_range = link_term_sized(40, 8, b"src/lib.rs:10\r\n-25\r\n34");
+    assert_hard_break(&split_line_range, 0, 40);
+    assert_hard_break(&split_line_range, 1, 40);
+    let range_row0 =
+        terminal_link_at(&split_line_range, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    let range_row1 =
+        terminal_link_at(&split_line_range, Point::new(Line(1), Column(1)), &cwds).unwrap();
+    assert_eq!(range_row0, range_row1);
+    assert_eq!(
+        range_row0.target,
+        LinkTarget::File {
+            path: lib.clone(),
+            line: Some(10),
+            column: None,
+        }
+    );
+    assert_eq!(range_row0.start, Point::new(Line(0), Column(0)));
+    assert_eq!(range_row0.end, Point::new(Line(1), Column(2)));
+    assert!(!range_row0.contains(Point::new(Line(2), Column(0))));
+    assert!(terminal_link_at(&split_line_range, Point::new(Line(2), Column(0)), &cwds).is_none());
+
+    let split_col_range_mixed = link_term_sized(40, 8, b"src/lib.rs:10:5\r\n-14:9 details");
+    assert_hard_break(&split_col_range_mixed, 0, 40);
+    let col_range_row0 = terminal_link_at(
+        &split_col_range_mixed,
+        Point::new(Line(0), Column(4)),
+        &cwds,
+    )
+    .unwrap();
+    let col_range_row1 = terminal_link_at(
+        &split_col_range_mixed,
+        Point::new(Line(1), Column(2)),
+        &cwds,
+    )
+    .unwrap();
+    assert_eq!(col_range_row0, col_range_row1);
+    assert_eq!(
+        col_range_row0.target,
+        LinkTarget::File {
+            path: lib.clone(),
+            line: Some(10),
+            column: Some(5),
+        }
+    );
+    assert_eq!(col_range_row0.start, Point::new(Line(0), Column(0)));
+    assert_eq!(col_range_row0.end, Point::new(Line(1), Column(4)));
+    assert!(terminal_link_at(
+        &split_col_range_mixed,
+        Point::new(Line(1), Column(6)),
+        &cwds
+    )
+    .is_none());
+
+    let split_col_range_num = link_term_sized(40, 8, b"src/lib.rs:10:5\r\n-14:9\r\n34");
+    assert_hard_break(&split_col_range_num, 0, 40);
+    assert_hard_break(&split_col_range_num, 1, 40);
+    let col_range_num_row0 =
+        terminal_link_at(&split_col_range_num, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    let col_range_num_row1 =
+        terminal_link_at(&split_col_range_num, Point::new(Line(1), Column(2)), &cwds).unwrap();
+    assert_eq!(col_range_num_row0, col_range_num_row1);
+    assert_eq!(
+        col_range_num_row0.target,
+        LinkTarget::File {
+            path: lib,
+            line: Some(10),
+            column: Some(5),
+        }
+    );
+    assert_eq!(col_range_num_row0.start, Point::new(Line(0), Column(0)));
+    assert_eq!(col_range_num_row0.end, Point::new(Line(1), Column(4)));
+    assert!(!col_range_num_row0.contains(Point::new(Line(2), Column(0))));
+    assert!(
+        terminal_link_at(&split_col_range_num, Point::new(Line(2), Column(0)), &cwds).is_none()
+    );
+
+    let extra_colon = link_term_sized(40, 8, b"./alpha.txt:12:5\r\n:8");
+    assert_hard_break(&extra_colon, 0, 40);
+    let extra_row0 = terminal_link_at(&extra_colon, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    assert_eq!(
+        extra_row0.target,
+        LinkTarget::File {
+            path: alpha,
+            line: Some(12),
+            column: Some(5),
+        }
+    );
+    assert_eq!(extra_row0.start, Point::new(Line(0), Column(0)));
+    assert_eq!(extra_row0.end, Point::new(Line(0), Column(15)));
+    assert!(terminal_link_at(&extra_colon, Point::new(Line(1), Column(1)), &cwds).is_none());
+
+    let numeric_path = link_term_sized(40, 8, b"src/build-2026\r\n1227/report.md:12");
+    assert_hard_break(&numeric_path, 0, 40);
+    let np_row0 = terminal_link_at(&numeric_path, Point::new(Line(0), Column(4)), &cwds).unwrap();
+    let np_row1 = terminal_link_at(&numeric_path, Point::new(Line(1), Column(2)), &cwds).unwrap();
+    assert_eq!(np_row0, np_row1);
+    assert_eq!(
+        np_row0.target,
+        LinkTarget::File {
+            path: numeric_path_file,
+            line: Some(12),
+            column: None,
+        }
+    );
+    assert_eq!(np_row0.start, Point::new(Line(0), Column(0)));
+    assert_eq!(np_row0.end, Point::new(Line(1), Column(16)));
+
+    // 11. Windows drive-path and bare-drive boundary checks on the join predicate.
+    assert!(!links::can_join_hard_wrapped_fragment(
+        r"C:\dir\alpha.txt:12",
+        "34",
+        true,
+    ));
+    assert!(!links::can_join_hard_wrapped_fragment(
+        r"C:\dir\alpha.txt:12",
+        "46",
+        true,
+    ));
+    assert!(links::can_join_hard_wrapped_fragment(
+        r"C:\dir\alpha.txt:12",
+        ":5",
+        true,
+    ));
+    assert!(links::can_join_hard_wrapped_fragment(
+        r"C:\dir\alpha.txt:12",
+        "-25",
+        true,
+    ));
+    assert!(!links::can_join_hard_wrapped_fragment(
+        r"C:\dir\alpha.txt:12:5",
+        "67",
+        true,
+    ));
+    assert!(links::can_join_hard_wrapped_fragment(
+        r"C:\dir\alpha.txt:12:5",
+        "-14:9",
+        true,
+    ));
+    assert!(links::can_join_hard_wrapped_fragment(
+        "src/my-file.rs:12",
+        ":5",
+        false,
+    ));
+    assert!(links::can_join_hard_wrapped_fragment(
+        "C:",
+        r"\dir\alpha.txt",
+        true,
+    ));
+    assert!(links::can_join_hard_wrapped_fragment("C:12", "34", true));
+}
+
+#[test]
 fn path_allow_list_brackets_closers_prefixes_and_location_suffixes() {
     let temp = tempfile::tempdir().unwrap();
     let root = test_root(&temp);
