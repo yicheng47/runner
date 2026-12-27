@@ -1689,4 +1689,35 @@ mod tests {
             );
         });
     }
+
+    #[gpui::test]
+    fn paste_delivers_exact_decomposed_precomposed_cjk_and_emoji_bytes_plain_and_bracketed(
+        cx: &mut TestAppContext,
+    ) {
+        let payload = "D:e\u{0301} P:\u{00e9} Z:中文 E:😀";
+        let raw_bytes: &[u8] =
+            b"D:e\xcc\x81 P:\xc3\xa9 Z:\xe4\xb8\xad\xe6\x96\x87 E:\xf0\x9f\x98\x80";
+        let mut bracketed_bytes = b"\x1b[200~".to_vec();
+        bracketed_bytes.extend_from_slice(raw_bytes);
+        bracketed_bytes.extend_from_slice(b"\x1b[201~");
+
+        // Bracketed paste mode (enabled by default in fixture): exact bytes inside markers.
+        let (host, terminal) = fixture();
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(payload.to_owned()));
+            paste_text_from_clipboard(&terminal, cx).unwrap();
+            let sent = host.inputs.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].as_slice(), bracketed_bytes.as_slice());
+        });
+
+        // Plain paste mode (bracketed paste disabled): exact raw UTF-8 bytes without normalization.
+        terminal.test_feed(1, b"\x1b[?2004l");
+        cx.update(|cx| {
+            paste_text_from_clipboard(&terminal, cx).unwrap();
+            let sent = host.inputs.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[1].as_slice(), raw_bytes);
+        });
+    }
 }

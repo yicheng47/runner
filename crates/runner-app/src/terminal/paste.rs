@@ -261,4 +261,18 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn resolve_terminal_paste_preserves_exact_decomposed_and_multibyte_utf8_bytes() {
+        let payload = "D:e\u{0301} P:\u{00e9} Z:中文 E:😀";
+        let item = ClipboardItem::new_string(payload.to_owned());
+        let resolved = resolve_terminal_paste(Some(&item), Vec::new);
+        let Some(TerminalPaste::Text(text)) = resolved else {
+            panic!("expected TerminalPaste::Text");
+        };
+        assert_eq!(
+            text.as_bytes(),
+            b"D:e\xcc\x81 P:\xc3\xa9 Z:\xe4\xb8\xad\xe6\x96\x87 E:\xf0\x9f\x98\x80"
+        );
+    }
 }

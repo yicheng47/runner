@@ -1962,4 +1962,24 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn encode_paste_preserves_exact_utf8_bytes_including_decomposed_accents_cjk_and_emoji() {
+        let payload = "D:e\u{0301} P:\u{00e9} Z:中文 E:😀";
+        let expected_raw: &[u8] =
+            b"D:e\xcc\x81 P:\xc3\xa9 Z:\xe4\xb8\xad\xe6\x96\x87 E:\xf0\x9f\x98\x80";
+        assert_eq!(payload.as_bytes(), expected_raw);
+        assert_eq!(encode_paste(payload, false), expected_raw);
+
+        let mut expected_bracketed = b"\x1b[200~".to_vec();
+        expected_bracketed.extend_from_slice(expected_raw);
+        expected_bracketed.extend_from_slice(b"\x1b[201~");
+        assert_eq!(encode_paste(payload, true), expected_bracketed);
+
+        let with_escape = "D:e\u{0301}\x1b[31m P:\u{00e9}";
+        assert_eq!(
+            encode_paste(with_escape, true),
+            b"\x1b[200~D:e\xcc\x81[31m P:\xc3\xa9\x1b[201~"
+        );
+    }
 }
