@@ -90,25 +90,16 @@ impl NativeRoot {
             Ok(session_id) => {
                 self.sync_chat_panel(cx);
                 self.side_panel.surfaces.reset(Default::default());
-                let started_role_id = self
-                    .tabs
-                    .active()
-                    .filter(|layout| layout.root.leaves().len() == 1)
-                    .and_then(|_| {
-                        self.app_store
-                            .read(cx)
-                            .sessions
-                            .iter()
-                            .find(|session| session.session_id == session_id)
-                            .filter(|session| {
-                                session
-                                    .handle
-                                    .as_deref()
-                                    .is_some_and(|handle| !handle.trim().is_empty())
-                            })
-                            .and_then(|session| session.role_id.clone())
-                            .filter(|id| !id.trim().is_empty())
-                    });
+                let started_role_id = self.tabs.active().and_then(|layout| {
+                    let sidebar = self.sidebar.read(cx);
+                    let grouped_active = !self.all_hosts_mode
+                        && sidebar.active_session_view(cx).shows_roles_section();
+                    if layout.root.leaves().len() == 1 || grouped_active {
+                        sidebar.role_key_for_tab(&layout.id, Some(layout), cx)
+                    } else {
+                        None
+                    }
+                });
                 self.reveal_started_chat(
                     started_role_id,
                     &ProjectScope::or_root(self.active_tab_project_id(cx)),

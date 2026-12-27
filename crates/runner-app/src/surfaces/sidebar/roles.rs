@@ -8,7 +8,6 @@ use runner_app::ui::{focus_ring, RoleAvatar};
 
 use super::elements::{
     project_children, project_row_action_with_focus, sidebar_row_chevron, sidebar_row_shell,
-    sidebar_tab_target,
 };
 use super::*;
 use crate::app_settings::SidebarView;
@@ -36,6 +35,8 @@ pub(super) struct ProjectedRoleGroup<R> {
     pub(super) identity: RoleIdentity,
     /// Role chats listed beneath the role header in this view.
     pub(super) visible_items: Vec<ProjectedItem<R>>,
+    /// Count of matching non-archived direct role chats across `visible_items`.
+    pub(super) chat_count: usize,
     /// `(tab_id, session_id)` activated when selecting the role header.
     pub(super) target: (String, String),
 }
@@ -91,54 +92,193 @@ pub(super) struct WorkspaceProjection {
     pub(super) all_rows: Vec<SidebarRow>,
 }
 
-fn created_at_sort_key(row: &SidebarRow) -> (Option<chrono::DateTime<chrono::Utc>>, String) {
-    let node = row.node();
-    let session_id = match row {
-        SidebarRow::Tab { members, .. } if members.len() == 1 => {
-            Some(members[0].session_id.as_str())
-        }
-        _ => None,
-    };
-    let created = session_id
-        .filter(|id| {
-            id.as_bytes()
-                .first()
-                .is_some_and(|b| matches!(b, b'0'..=b'7'))
-        })
-        .and_then(|id| ulid::Ulid::from_string(id).ok())
-        .map(|id| chrono::DateTime::<chrono::Utc>::from(id.datetime()))
-        .or_else(|| {
-            node.created_at
-                .as_deref()
-                .and_then(|created| chrono::DateTime::parse_from_rfc3339(created).ok())
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-        });
-    let tie = session_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| node.id.clone());
-    (created, tie)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RoleMemberRef<'a> {
+    /// Local: role_id; remote: role_handle.
+    key: &'a str,
+    handle: &'a str,
 }
 
-fn single_pane_session_id(layout: &PaneLayout) -> Option<String> {
-    if layout.root.leaves().len() != 1 {
+fn is_shell_runtime(runtime: &str) -> bool {
+    runner_core::protocol::model::Runtime::parse(runtime)
+        .is_some_and(runner_core::protocol::model::Runtime::is_shell)
+}
+
+fn direct_session_role_ref(session: &DirectSessionEntry) -> Option<RoleMemberRef<'_>> {
+    if session.archived_at.is_some() || is_shell_runtime(&session.agent_runtime) {
         return None;
     }
-    let mut ids = layout.session_ids();
-    (ids.len() == 1).then(|| ids.pop().unwrap())
+    let handle = session
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())?;
+    let key = session
+        .role_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    Some(RoleMemberRef { key, handle })
 }
 
-fn tab_session_target(row: &SidebarRow) -> Option<(String, String)> {
-    let SidebarRow::Tab {
-        node,
-        layout,
-        members,
-        ..
-    } = row
-    else {
+fn session_display_role_ref<'a>(
+    member: &'a SessionDisplay,
+    is_remote: bool,
+) -> Option<RoleMemberRef<'a>> {
+    if member.archived_at.is_some() || is_shell_runtime(&member.identity.runtime) {
         return None;
+    }
+    let handle = member
+        .identity
+        .role_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())?;
+    if is_remote {
+        return Some(RoleMemberRef {
+            key: handle,
+            handle,
+        });
+    }
+    let key = member
+        .local
+        .as_ref()?
+        .role_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    Some(RoleMemberRef { key, handle })
+}
+
+fn remote_overview_session_role_ref(
+    session: &runner_core::companion::Session,
+) -> Option<RoleMemberRef<'_>> {
+    use runner_core::companion::SessionKind;
+    if matches!(session.kind, SessionKind::Agent | SessionKind::Shell) {
+        return None;
+    }
+    let handle = session
+        .role_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())?;
+    Some(RoleMemberRef {
+        key: handle,
+        handle,
+    })
+}
+
+/// Resolves the single distinct saved role across a tab's non-archived direct
+/// chats. Returns `None` when no role chat is present or two or more distinct
+/// saved roles appear in the same tab.
+fn unique_role_ref<'a>(
+    roles: impl IntoIterator<Item = Option<RoleMemberRef<'a>>>,
+) -> Option<RoleMemberRef<'a>> {
+    let mut found: Option<RoleMemberRef<'a>> = None;
+    for role in roles.into_iter().flatten() {
+        match found {
+            None => found = Some(role),
+            Some(existing) if existing.key == role.key => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+fn collect_remote_pane_session_ids<'a>(
+    pane: &'a runner_core::companion::Pane,
+    out: &mut Vec<&'a str>,
+) {
+    match pane {
+        runner_core::companion::Pane::Split { a, b, .. } => {
+            collect_remote_pane_session_ids(a, out);
+            collect_remote_pane_session_ids(b, out);
+        }
+        runner_core::companion::Pane::Leaf {
+            session: Some(session),
+        } => out.push(session.as_str()),
+        runner_core::companion::Pane::Leaf { session: None }
+        | runner_core::companion::Pane::Unknown(_) => {}
+    }
+}
+
+pub(crate) fn unique_local_tab_role_key(
+    layout: &PaneLayout,
+    sessions: &[DirectSessionEntry],
+) -> Option<String> {
+    let session_ids = layout.session_ids();
+    unique_role_ref(session_ids.iter().map(|id| {
+        sessions
+            .iter()
+            .find(|session| session.session_id == *id)
+            .and_then(direct_session_role_ref)
+    }))
+    .map(|role| role.key.to_owned())
+}
+
+pub(crate) fn unique_remote_pane_role_key(
+    panes: &runner_core::companion::Pane,
+    sessions: &std::collections::BTreeMap<String, runner_core::companion::Session>,
+) -> Option<String> {
+    let mut session_ids = Vec::new();
+    collect_remote_pane_session_ids(panes, &mut session_ids);
+    unique_role_ref(
+        session_ids
+            .into_iter()
+            .map(|id| sessions.get(id).and_then(remote_overview_session_role_ref)),
+    )
+    .map(|role| role.key.to_owned())
+}
+
+fn ulid_created_at(session_id: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    session_id
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'0'..=b'7'))
+        .then(|| ulid::Ulid::from_string(session_id).ok())
+        .flatten()
+        .map(|id| chrono::DateTime::<chrono::Utc>::from(id.datetime()))
+}
+
+fn node_created_at(node: &NodeRow) -> Option<chrono::DateTime<chrono::Utc>> {
+    node.created_at
+        .as_deref()
+        .and_then(|created| chrono::DateTime::parse_from_rfc3339(created).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn role_chat_created_at_sort_key(
+    node: &NodeRow,
+    member: &SessionDisplay,
+) -> (Option<chrono::DateTime<chrono::Utc>>, String) {
+    let created = ulid_created_at(&member.session_id).or_else(|| node_created_at(node));
+    (created, member.session_id.clone())
+}
+
+fn matching_role_members<'a>(
+    row: &'a SidebarRow,
+    role_key: &'a str,
+    is_remote: bool,
+) -> impl Iterator<Item = &'a SessionDisplay> + 'a {
+    let members = match row {
+        SidebarRow::Tab { members, .. } => members.as_slice(),
+        SidebarRow::Mission { .. } => &[],
     };
-    let target = sidebar_tab_target(layout, members)?;
-    Some((node.id.clone(), target.session_id.clone()))
+    members.iter().filter(move |member| {
+        session_display_role_ref(member, is_remote).is_some_and(|role| role.key == role_key)
+    })
+}
+
+fn tab_role_created_at_sort_key(
+    row: &SidebarRow,
+    role_key: &str,
+    is_remote: bool,
+) -> (Option<chrono::DateTime<chrono::Utc>>, String) {
+    let node = row.node();
+    matching_role_members(row, role_key, is_remote)
+        .map(|member| role_chat_created_at_sort_key(node, member))
+        .min()
+        .unwrap_or_else(|| (node_created_at(node), node.id.clone()))
 }
 
 fn chat_history_ranks(history: &[String]) -> HashMap<&str, usize> {
@@ -152,27 +292,30 @@ fn chat_history_ranks(history: &[String]) -> HashMap<&str, usize> {
 fn resolve_role_target_with_ranks<R>(
     visible_items: &[ProjectedItem<R>],
     history_rank: &HashMap<&str, usize>,
+    role_key: &str,
+    is_remote: bool,
     as_row: impl Fn(&R) -> &SidebarRow,
 ) -> (String, String) {
     let mut best_viewed = None;
     let mut newest = None;
     for item in visible_items {
         let row = as_row(&item.head);
-        let Some(target) = tab_session_target(row) else {
-            continue;
-        };
-        if let Some(&rank) = history_rank.get(target.1.as_str()) {
-            // Strictly `<` preserves first-match order when duplicate session IDs exist.
-            if best_viewed.as_ref().is_none_or(|(best, _)| rank < *best) {
-                best_viewed = Some((rank, target.clone()));
+        let node = row.node();
+        for member in matching_role_members(row, role_key, is_remote) {
+            let target = (node.id.clone(), member.session_id.clone());
+            if let Some(&rank) = history_rank.get(member.session_id.as_str()) {
+                // Strictly `<` preserves first-match order when duplicate session IDs exist.
+                if best_viewed.as_ref().is_none_or(|(best, _)| rank < *best) {
+                    best_viewed = Some((rank, target.clone()));
+                }
             }
-        }
-        let sort_key = created_at_sort_key(row);
-        if newest
-            .as_ref()
-            .is_none_or(|(best_key, _)| sort_key >= *best_key)
-        {
-            newest = Some((sort_key, target));
+            let sort_key = role_chat_created_at_sort_key(node, member);
+            if newest
+                .as_ref()
+                .is_none_or(|(best_key, _)| sort_key >= *best_key)
+            {
+                newest = Some((sort_key, target));
+            }
         }
     }
     best_viewed
@@ -182,71 +325,61 @@ fn resolve_role_target_with_ranks<R>(
 }
 
 impl Sidebar {
-    /// Resolves a row's direct role identity if it is a single-pane role chat tab.
-    /// Multi-pane split tabs, plain agent chats, terminals, missions, and tabs
-    /// from older hosts lacking role identity return `None`.
-    pub(super) fn role_identity_for_row(&self, row: &SidebarRow, cx: &App) -> Option<RoleIdentity> {
-        let index = self.projection_index(cx);
-        self.role_identity_for_row_in(row, &index)
+    fn role_member_ref_for_row<'a>(&self, row: &'a SidebarRow) -> Option<RoleMemberRef<'a>> {
+        let SidebarRow::Tab { members, .. } = row else {
+            return None;
+        };
+        let is_remote = self.front_page.is_remote();
+        unique_role_ref(
+            members
+                .iter()
+                .map(|member| session_display_role_ref(member, is_remote)),
+        )
     }
 
+    pub(super) fn role_key_for_row(&self, row: &SidebarRow) -> Option<String> {
+        self.role_member_ref_for_row(row)
+            .map(|role| role.key.to_owned())
+    }
+
+    /// Resolves a row's direct role identity when all non-archived direct role
+    /// chats in the tab share one saved role. Mixed-role tabs, plain agent
+    /// chats, terminals, missions, and tabs from older hosts lacking role
+    /// identity return `None`.
     pub(super) fn role_identity_for_row_in(
         &self,
         row: &SidebarRow,
         index: &SidebarProjectionIndex,
     ) -> Option<RoleIdentity> {
-        let SidebarRow::Tab {
-            layout, members, ..
-        } = row
-        else {
-            return None;
-        };
-        if layout.root.leaves().len() != 1 || members.len() != 1 {
-            return None;
-        }
-        let member = &members[0];
-        if member.archived_at.is_some() {
-            return None;
-        }
-        let handle = member
-            .identity
-            .role_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())?;
+        let role = self.role_member_ref_for_row(row)?;
         if self.front_page.is_remote() {
             let label = self
                 .remote_role_names
-                .get(handle)
+                .get(role.handle)
                 .map(|name| name.trim().to_owned())
                 .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| handle.to_owned());
+                .unwrap_or_else(|| role.handle.to_owned());
             return Some(RoleIdentity {
-                key: handle.to_owned(),
-                handle: handle.to_owned(),
+                key: role.key.to_owned(),
+                handle: role.handle.to_owned(),
                 label,
             });
         }
-        let role_id = member
-            .local
-            .as_ref()?
-            .role_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())?;
         let label = index
-            .local_role_label(role_id)
+            .local_role_label(role.key)
             .map(str::to_owned)
-            .unwrap_or_else(|| handle.to_owned());
+            .unwrap_or_else(|| role.handle.to_owned());
         Some(RoleIdentity {
-            key: role_id.to_owned(),
-            handle: handle.to_owned(),
+            key: role.key.to_owned(),
+            handle: role.handle.to_owned(),
             label,
         })
     }
 
     pub(super) fn is_grouped_role_chat(&self, node_id: &str, cx: &App) -> bool {
-        self.active_session_view(cx).shows_roles_section() && self.is_role_chat_node(node_id, cx)
+        !self.all_hosts_override
+            && self.active_session_view(cx).shows_roles_section()
+            && self.is_role_chat_node(node_id, cx)
     }
 
     /// Whether individual Pin / Unpin is suppressed in the current view
@@ -363,7 +496,7 @@ impl Sidebar {
         self.role_key_for_tab(node_id, None, cx)
     }
 
-    fn role_key_for_tab(
+    pub(crate) fn role_key_for_tab(
         &self,
         node_id: &str,
         live_layout: Option<&PaneLayout>,
@@ -387,52 +520,64 @@ impl Sidebar {
             if !has_tab_node {
                 return None;
             }
-            let session_id = live_layout
-                .or_else(|| self.remote_layouts.get(node_id))
-                .and_then(single_pane_session_id)?;
-            let member = self.remote_sessions.get(&session_id)?;
-            if member.archived_at.is_some() {
-                return None;
-            }
-            return member
-                .identity
-                .role_handle
-                .as_deref()
-                .map(str::trim)
-                .filter(|handle| !handle.is_empty())
-                .map(str::to_owned);
+            let layout = live_layout.or_else(|| self.remote_layouts.get(node_id))?;
+            let session_ids = layout.session_ids();
+            return unique_role_ref(session_ids.iter().map(|id| {
+                self.remote_sessions
+                    .get(id)
+                    .and_then(|member| session_display_role_ref(member, true))
+            }))
+            .map(|role| role.key.to_owned());
         }
         let store = self.app_store.read(cx);
         let node = store
             .nodes
             .iter()
             .find(|node| node.id == node_id && node.node_type == NodeType::Tab)?;
-        let session_id = if let Some(layout) = live_layout {
-            single_pane_session_id(layout)
-        } else {
-            PaneLayout::from_node_row(node)
-                .ok()
-                .and_then(|layout| single_pane_session_id(&layout))
-        }?;
-        let session = store
-            .sessions
-            .iter()
-            .find(|session| session.session_id == session_id)?;
-        if session.archived_at.is_some() {
-            return None;
+        if let Some(layout) = live_layout {
+            return unique_local_tab_role_key(layout, &store.sessions);
         }
-        let handle = session
-            .handle
-            .as_deref()
+        let layout = PaneLayout::from_node_row(node).ok()?;
+        unique_local_tab_role_key(&layout, &store.sessions)
+    }
+
+    pub(crate) fn remote_launch_role_key(
+        &self,
+        layout: Option<&PaneLayout>,
+        launched_session: &str,
+        launched_role_handle: Option<&str>,
+    ) -> Option<String> {
+        let launched_role = launched_role_handle
             .map(str::trim)
-            .filter(|handle| !handle.is_empty())?;
-        let _ = handle;
-        session
-            .role_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
+            .filter(|handle| !handle.is_empty())
+            .map(|handle| RoleMemberRef {
+                key: handle,
+                handle,
+            });
+        let Some(layout) = layout else {
+            return launched_role.map(|role| role.key.to_owned());
+        };
+        let session_ids = layout.session_ids();
+        let has_launched = session_ids.iter().any(|id| id == launched_session);
+        unique_role_ref(
+            session_ids
+                .iter()
+                .map(|id| {
+                    if id == launched_session {
+                        launched_role.or_else(|| {
+                            self.remote_sessions
+                                .get(id)
+                                .and_then(|member| session_display_role_ref(member, true))
+                        })
+                    } else {
+                        self.remote_sessions
+                            .get(id)
+                            .and_then(|member| session_display_role_ref(member, true))
+                    }
+                })
+                .chain((!has_launched).then_some(launched_role)),
+        )
+        .map(|role| role.key.to_owned())
     }
 
     pub(super) fn partition_role_groups_in<R: Clone>(
@@ -469,6 +614,7 @@ impl Sidebar {
                 remaining.push(item);
             }
         }
+        let is_remote = self.front_page.is_remote();
         let store = self.app_store.read(cx);
         let history_rank = chat_history_ranks(
             store
@@ -477,13 +623,26 @@ impl Sidebar {
         );
         let mut roles = Vec::with_capacity(by_role.len());
         for (_, mut bucket) in by_role {
-            bucket
+            let role_key = bucket.identity.key.clone();
+            bucket.visible.sort_by_cached_key(|item| {
+                tab_role_created_at_sort_key(as_row(&item.head), &role_key, is_remote)
+            });
+            let chat_count = bucket
                 .visible
-                .sort_by_cached_key(|item| created_at_sort_key(as_row(&item.head)));
-            let target = resolve_role_target_with_ranks(&bucket.visible, &history_rank, &as_row);
+                .iter()
+                .map(|item| matching_role_members(as_row(&item.head), &role_key, is_remote).count())
+                .sum();
+            let target = resolve_role_target_with_ranks(
+                &bucket.visible,
+                &history_rank,
+                &role_key,
+                is_remote,
+                &as_row,
+            );
             roles.push(ProjectedRoleGroup {
                 identity: bucket.identity,
                 visible_items: bucket.visible,
+                chat_count,
                 target,
             });
         }
@@ -895,7 +1054,7 @@ impl Sidebar {
         let role_key = group.identity.key.clone();
         let handle = group.identity.handle.clone();
         let label = group.identity.label.clone();
-        let chat_count = group.visible_items.len();
+        let chat_count = group.chat_count;
         let count_label = crate::i18n::tn("count.chats", chat_count);
         let role_tooltip: SharedString = format!("{label} · {count_label}").into();
         let (target_tab, target_session) = group.target.clone();

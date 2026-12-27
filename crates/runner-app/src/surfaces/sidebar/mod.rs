@@ -51,6 +51,7 @@ pub(crate) use location::{
 pub(crate) use logic::{row_matches_status, AttentionState, SidebarActivationTarget};
 #[cfg(test)]
 pub(crate) use projection_index::metrics as projection_metrics;
+pub(crate) use roles::{unique_local_tab_role_key, unique_remote_pane_role_key};
 pub(crate) use worktree_archive::{
     checked_worktrees_to_remove, remote_archive_overview_fingerprint,
     render_worktree_remove_options, RemoteArchiveCleanup, WorktreeCleanScope, WorktreeRemoveOption,

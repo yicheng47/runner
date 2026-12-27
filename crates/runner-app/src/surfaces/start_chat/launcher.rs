@@ -5582,20 +5582,17 @@ impl NativeRoot {
                         );
                     });
                     if let Ok(output) = result {
-                        let single_pane_role = output
-                            .layout
-                            .as_ref()
-                            .is_none_or(|layout| layout.root.leaves().len() == 1)
-                            .then(|| match &key {
-                                EntryKey::Role(id) => launcher
-                                    .read(cx)
-                                    .roles
-                                    .iter()
-                                    .find(|role| &role.id == id)
-                                    .map(|role| role.handle.clone()),
-                                EntryKey::Agent(_) => None,
-                            })
-                            .flatten();
+                        let launched_role = match &key {
+                            EntryKey::Role(id) => launcher
+                                .read(cx)
+                                .roles
+                                .iter()
+                                .find(|role| &role.id == id)
+                                .map(|role| role.handle.clone()),
+                            EntryKey::Agent(_) => None,
+                        };
+                        let launched_session = output.session.clone();
+                        let launched_layout = output.layout.clone();
                         root.remote_client.complete_chat_launch(
                             action,
                             output.session,
@@ -5603,7 +5600,27 @@ impl NativeRoot {
                             cx,
                         );
                         root.sync_remote_state(cx);
-                        root.reveal_started_chat(single_pane_role, &scope, cx);
+                        let started_role = {
+                            let is_single_pane = launched_layout
+                                .as_ref()
+                                .is_none_or(|layout| layout.root.leaves().len() == 1);
+                            let grouped_active = !root.all_hosts_mode
+                                && root
+                                    .front_page_sidebar()
+                                    .read(cx)
+                                    .active_session_view(cx)
+                                    .shows_roles_section();
+                            if is_single_pane || grouped_active {
+                                root.active_host_sidebar().read(cx).remote_launch_role_key(
+                                    launched_layout.as_ref(),
+                                    &launched_session,
+                                    launched_role.as_deref(),
+                                )
+                            } else {
+                                None
+                            }
+                        };
+                        root.reveal_started_chat(started_role, &scope, cx);
                     }
                 } else {
                     if root.remote_client.is_local() {

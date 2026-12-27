@@ -305,9 +305,7 @@ impl Sidebar {
             .as_deref()
             .and_then(|head_id| rows.iter().find(|candidate| candidate.node().id == head_id))
             .unwrap_or(row);
-        let role_key = self
-            .role_identity_for_row(head_row, cx)
-            .map(|identity| identity.key);
+        let role_key = self.role_key_for_row(head_row);
         let project = node_project_id(&self.source_nodes(cx), row.node());
         let head_pinned = head_row.node().pinned_position.is_some();
         let active_group_key = if matches!(head_row, SidebarRow::Tab { .. }) {

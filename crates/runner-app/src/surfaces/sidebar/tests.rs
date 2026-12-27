@@ -1362,6 +1362,14 @@ fn tab_and_mission_menus_have_the_trimmed_item_lists() {
                 sidebar_tab_icon(panes, Some(&role), false).asset_path(),
                 "columns-2.svg"
             );
+            assert_eq!(
+                sidebar_tab_icon(panes, Some(&role), true).asset_path(),
+                "columns-2.svg"
+            );
+            assert_eq!(
+                sidebar_tab_icon(panes, None, true).asset_path(),
+                "columns-2.svg"
+            );
         }
     }
 
