@@ -137,6 +137,19 @@ impl NativeEntry {
         }
     }
 
+    fn disabled(&self, client: McpClientId) -> bool {
+        match (client, self) {
+            (McpClientId::Codex, Self::Toml(table)) => {
+                table.get("enabled").and_then(toml_edit::Item::as_bool) == Some(false)
+            }
+            (
+                McpClientId::OpenCode | McpClientId::Antigravity,
+                Self::Claude(value) | Self::Json(value, _),
+            ) => value.get("disabled").and_then(serde_json::Value::as_bool) == Some(true),
+            _ => false,
+        }
+    }
+
     fn text(&self, name: &str) -> String {
         match self {
             Self::Claude(value) | Self::Json(value, _) => {
@@ -234,6 +247,7 @@ fn catalog_at(paths: &BTreeMap<McpClientId, PathBuf>) -> McpCatalog {
                         client,
                         McpServerClientEntry {
                             registered: true,
+                            disabled: native.disabled(client),
                             native_text: native.text(name),
                             definition: native.definition(),
                             ..Default::default()
@@ -1307,4 +1321,197 @@ fn account_mcp_catalog_keeps_own_servers_and_scopes_shared_writes() {
     assert!(std::fs::read_to_string(work.join(".claude.json"))
         .unwrap()
         .contains("own"));
+}
+
+#[test]
+fn codex_and_json_mcp_catalog_distinguishes_enabled_omitted_and_disabled_flags_and_preserves_runner_edits(
+) {
+    let home = tempfile::tempdir().unwrap();
+    let codex_dir = home.path().join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let codex_path = codex_dir.join("config.toml");
+    let initial = concat!(
+        "# user comment\n",
+        "[models]\n",
+        "default = \"gpt-5\"\n\n",
+        "[mcp_servers.explicit_on]\n",
+        "command = \"srv-on\"\n",
+        "enabled = true\n\n",
+        "[mcp_servers.codex_custom_disabled]\n",
+        "command = \"srv-extra\"\n",
+        "enabled = true\n",
+        "disabled = true\n\n",
+        "[mcp_servers.omitted_flag]\n",
+        "command = \"srv-default\"\n\n",
+        "[mcp_servers.explicit_off]\n",
+        "command = \"srv-off\"\n",
+        "enabled = false\n",
+        "custom_note = \"keep-me\"\n\n",
+        "[mcp_servers.runner]\n",
+        "command = \"ordinary-runner-mcp\"\n",
+        "enabled = false\n",
+        "extra_tag = 42\n",
+    );
+    std::fs::write(&codex_path, initial).unwrap();
+
+    let opencode_dir = home.path().join(".config/opencode");
+    std::fs::create_dir_all(&opencode_dir).unwrap();
+    std::fs::write(
+        opencode_dir.join("opencode.jsonc"),
+        r#"{
+  "mcp": {
+    "servers": {
+      "oc_off": { "type": "local", "command": ["oc-off"], "disabled": true },
+      "oc_on": { "type": "local", "command": ["oc-on"], "disabled": false },
+      "oc_custom_enabled": { "type": "local", "command": ["oc-custom"], "enabled": false }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let agy_dir = home.path().join(".gemini/config");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    std::fs::write(
+        agy_dir.join("mcp_config.json"),
+        r#"{
+  "mcpServers": {
+    "agy_off": { "command": "agy-off", "disabled": true },
+    "agy_custom_enabled": { "command": "agy-custom", "enabled": false }
+  }
+}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "claude_custom_flags": { "command": "claude-srv", "disabled": true, "enabled": false }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let env = BTreeMap::from([(
+        "XDG_CONFIG_HOME".to_owned(),
+        home.path().join(".config").to_string_lossy().into_owned(),
+    )]);
+    let catalog = mcp_catalog_with_env(home.path(), &env).unwrap();
+    let slot = |catalog: &McpCatalog, name: &str, client: McpClientId| {
+        catalog
+            .servers
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+            .clients[&client]
+            .clone()
+    };
+
+    let on = slot(&catalog, "explicit_on", McpClientId::Codex);
+    assert!(on.registered && !on.disabled);
+    let custom_codex = slot(&catalog, "codex_custom_disabled", McpClientId::Codex);
+    assert!(custom_codex.registered && !custom_codex.disabled);
+    let omitted = slot(&catalog, "omitted_flag", McpClientId::Codex);
+    assert!(omitted.registered && !omitted.disabled);
+    let off = slot(&catalog, "explicit_off", McpClientId::Codex);
+    assert!(off.registered && off.disabled);
+    let runner_entry = slot(&catalog, "runner", McpClientId::Codex);
+    assert!(runner_entry.registered && runner_entry.disabled);
+
+    let oc_off = slot(&catalog, "oc_off", McpClientId::OpenCode);
+    assert!(oc_off.registered && oc_off.disabled);
+    let oc_on = slot(&catalog, "oc_on", McpClientId::OpenCode);
+    assert!(oc_on.registered && !oc_on.disabled);
+    let oc_custom = slot(&catalog, "oc_custom_enabled", McpClientId::OpenCode);
+    assert!(oc_custom.registered && !oc_custom.disabled);
+
+    let agy_off = slot(&catalog, "agy_off", McpClientId::Antigravity);
+    assert!(agy_off.registered && agy_off.disabled);
+    let agy_custom = slot(&catalog, "agy_custom_enabled", McpClientId::Antigravity);
+    assert!(agy_custom.registered && !agy_custom.disabled);
+
+    let claude_custom = slot(&catalog, "claude_custom_flags", McpClientId::ClaudeCode);
+    assert!(claude_custom.registered && !claude_custom.disabled);
+
+    // Edit the custom-field Codex entry and confirm its unknown `disabled = true` stays intact
+    // without marking the entry disabled.
+    mcp_edit_server_with_env(
+        home.path(),
+        &env,
+        McpClientId::Codex,
+        "codex_custom_disabled",
+        &custom_codex
+            .native_text
+            .replace("srv-extra", "srv-extra-v2"),
+        &[],
+    )
+    .unwrap();
+    let custom_after = slot(
+        &mcp_catalog_with_env(home.path(), &env).unwrap(),
+        "codex_custom_disabled",
+        McpClientId::Codex,
+    );
+    assert!(custom_after.registered && !custom_after.disabled);
+    assert!(custom_after.native_text.contains("disabled = true"));
+    assert!(custom_after.native_text.contains("srv-extra-v2"));
+
+    // Edit ordinary `runner` entry while keeping `enabled = false` and custom fields intact.
+    mcp_edit_server_with_env(
+        home.path(),
+        &env,
+        McpClientId::Codex,
+        "runner",
+        "[mcp_servers.runner]\ncommand = \"ordinary-runner-mcp-v2\"\nenabled = false\nextra_tag = 42\n",
+        &[],
+    )
+    .unwrap();
+    let written = std::fs::read_to_string(&codex_path).unwrap();
+    assert!(written.contains("# user comment"), "{written}");
+    assert!(written.contains("[models]"), "{written}");
+    assert!(written.contains("custom_note = \"keep-me\""), "{written}");
+    assert!(
+        written.contains("command = \"ordinary-runner-mcp-v2\""),
+        "{written}"
+    );
+    assert!(written.contains("extra_tag = 42"), "{written}");
+
+    let refreshed = mcp_catalog_with_env(home.path(), &env).unwrap();
+    let runner_after = slot(&refreshed, "runner", McpClientId::Codex);
+    assert!(runner_after.registered && runner_after.disabled);
+    assert_eq!(
+        runner_after.definition,
+        Some(McpServerDefinition::Stdio {
+            command: "ordinary-runner-mcp-v2".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+        })
+    );
+    let off_after = slot(&refreshed, "explicit_off", McpClientId::Codex);
+    assert!(off_after.registered && off_after.disabled);
+
+    // Re-enabling `explicit_off` in native TOML clears `disabled` on refresh.
+    mcp_edit_server_with_env(
+        home.path(),
+        &env,
+        McpClientId::Codex,
+        "explicit_off",
+        "[mcp_servers.explicit_off]\ncommand = \"srv-off\"\nenabled = true\ncustom_note = \"keep-me\"\n",
+        &[],
+    )
+    .unwrap();
+    let refreshed2 = mcp_catalog_with_env(home.path(), &env).unwrap();
+    let off_reenabled = slot(&refreshed2, "explicit_off", McpClientId::Codex);
+    assert!(off_reenabled.registered && !off_reenabled.disabled);
+
+    // Backwards compatibility: omitted `disabled` field in wire JSON defaults to false.
+    let decoded: McpServerClientEntry = serde_json::from_value(json!({
+        "registered": true,
+        "native_text": "",
+        "definition": null,
+        "conflicting": false,
+        "error": null
+    }))
+    .unwrap();
+    assert!(decoded.registered && !decoded.disabled);
 }

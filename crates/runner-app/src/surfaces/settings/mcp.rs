@@ -75,6 +75,46 @@ fn server_toggle_on(entry: &McpServerEntry, client: McpClientId) -> bool {
         .is_some_and(|slot| slot.registered)
 }
 
+fn server_disabled(entry: &McpServerEntry, client: McpClientId) -> bool {
+    entry
+        .clients
+        .get(&client)
+        .is_some_and(|slot| slot.registered && slot.disabled)
+}
+
+fn catalog_meta(config_file: &str, catalog: &McpCatalog, client: McpClientId) -> String {
+    let off = catalog
+        .servers
+        .iter()
+        .filter(|entry| !server_toggle_on(entry, client))
+        .count();
+    let disabled = catalog
+        .servers
+        .iter()
+        .filter(|entry| server_disabled(entry, client))
+        .count();
+    if disabled > 0 {
+        crate::i18n::tf(
+            "format.servers_disabled_off",
+            &[
+                ("config_file", config_file.to_owned()),
+                ("server_count", catalog.servers.len().to_string()),
+                ("disabled", disabled.to_string()),
+                ("off", off.to_string()),
+            ],
+        )
+    } else {
+        crate::i18n::tf(
+            "format.servers_off",
+            &[
+                ("config_file", config_file.to_owned()),
+                ("server_count", catalog.servers.len().to_string()),
+                ("off", off.to_string()),
+            ],
+        )
+    }
+}
+
 fn definition_for(entry: &McpServerEntry, client: McpClientId) -> Option<&McpServerDefinition> {
     let slot = entry
         .clients
@@ -337,11 +377,13 @@ impl McpPane {
     ) -> AnyElement {
         let state = self.detail.read(cx);
         let registered = server_toggle_on(entry, client);
+        let disabled = server_disabled(entry, client);
         let hint = copy_hint(entry, client);
         let error = entry.clients.get(&client).and_then(|s| s.error.clone());
         let open = self.detail.clone();
         let toggle = open.clone();
         let name = entry.name.clone();
+        let disabled_name = name.clone();
         let toggle_name = name.clone();
         div()
             .id(("mcp-row", index))
@@ -379,7 +421,19 @@ impl McpPane {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(entry.name.clone()),
                             )
-                            .child(Badge::new(transport_badge(entry, client), Tone::Muted)),
+                            .child(Badge::new(transport_badge(entry, client), Tone::Muted))
+                            .when(disabled, |row| {
+                                row.child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("MCP_ROW_DISABLED_{disabled_name}")
+                                        })
+                                        .child(Badge::new(
+                                            crate::i18n::text("ui.disabled_in_config"),
+                                            Tone::Warning,
+                                        )),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -441,11 +495,6 @@ impl Render for McpPane {
                 .enumerate()
                 .map(|(i, entry)| self.row(entry, client, i, cx))
                 .collect();
-            let off = catalog
-                .servers
-                .iter()
-                .filter(|entry| !server_toggle_on(entry, client))
-                .count();
             let config_file = if client == McpClientId::ClaudeCode {
                 let accounts = &self.app_store.read(cx).claude_accounts;
                 let id = state.account_id.as_deref().unwrap_or(&accounts.main_id);
@@ -481,14 +530,7 @@ impl Render for McpPane {
                     client,
                 )
             };
-            meta = Some(crate::i18n::tf(
-                "format.servers_off",
-                &[
-                    ("config_file", config_file.clone()),
-                    ("server_count", (catalog.servers.len()).to_string()),
-                    ("off", (off).to_string()),
-                ],
-            ));
+            meta = Some(catalog_meta(&config_file, catalog, client));
             if self.search.read(cx).text().trim().is_empty()
                 && !catalog
                     .servers
@@ -1050,35 +1092,42 @@ impl McpDetail {
         let backdrop_owner = owner.clone();
         let toggle_owner = owner.clone();
         let name = entry.name.clone();
-        let title = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().min_w_0().truncate().child(name.clone()))
-            .child(Badge::new(transport_badge(entry, client), Tone::Muted))
-            .when(self.editing, |d| {
-                d.child(Badge::new(crate::i18n::text("word.editing"), Tone::Accent))
-            })
-            .child(div().flex_1())
-            .when(!self.editing, |d| {
-                d.child(
-                    Button::new("mcp-modal-edit", crate::i18n::text("ui.edit"))
-                        .icon("square-pen.svg")
-                        .size(ButtonSize::Sm)
-                        .disabled(self.busy || !entry.clients[&client].registered)
+        let viewing_disabled = server_disabled(entry, client);
+        let title =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().min_w_0().truncate().child(name.clone()))
+                .child(Badge::new(transport_badge(entry, client), Tone::Muted))
+                .when(viewing_disabled, |d| {
+                    d.child(div().debug_selector(|| "MCP_DETAIL_DISABLED".into()).child(
+                        Badge::new(crate::i18n::text("ui.disabled_in_config"), Tone::Warning),
+                    ))
+                })
+                .when(self.editing, |d| {
+                    d.child(Badge::new(crate::i18n::text("word.editing"), Tone::Accent))
+                })
+                .child(div().flex_1())
+                .when(!self.editing, |d| {
+                    d.child(
+                        Button::new("mcp-modal-edit", crate::i18n::text("ui.edit"))
+                            .icon("square-pen.svg")
+                            .size(ButtonSize::Sm)
+                            .disabled(self.busy || !entry.clients[&client].registered)
+                            .on_press(move |window, cx| {
+                                edit_owner.update(cx, |this, cx| this.edit(window, cx))
+                            }),
+                    )
+                })
+                .child(
+                    IconButton::new("mcp-modal-close", "close.svg")
+                        .size(IconButtonSize::Sm)
+                        .disabled(self.busy)
                         .on_press(move |window, cx| {
-                            edit_owner.update(cx, |this, cx| this.edit(window, cx))
+                            close_owner.update(cx, |this, cx| this.request_dismiss(window, cx))
                         }),
-                )
-            })
-            .child(
-                IconButton::new("mcp-modal-close", "close.svg")
-                    .size(IconButtonSize::Sm)
-                    .disabled(self.busy)
-                    .on_press(move |window, cx| {
-                        close_owner.update(cx, |this, cx| this.request_dismiss(window, cx))
-                    }),
-            );
+                );
         let home = self.app_store.read(cx).home_dir.as_deref();
         let path = resolved_config_path(self.catalog.as_ref(), home, client)?;
         let viewing_config_file = display_config_file(self.catalog.as_ref(), home, client);
@@ -1091,6 +1140,7 @@ impl McpDetail {
         };
         let clients = registered_clients(entry);
         let registered = server_toggle_on(entry, runtime);
+        let runtime_disabled = server_disabled(entry, runtime);
         let copy_hint = copy_hint(entry, runtime);
         let overview = div()
             .id("mcp-overview")
@@ -1150,7 +1200,16 @@ impl McpDetail {
                     .text_size(theme::text_caption())
                     .text_color(theme::faint())
                     .child(crate::i18n::text("ui.registered_in"))
-                    .children(clients.iter().map(|c| Badge::new(c.label(), Tone::Muted)))
+                    .children(clients.iter().map(|c| {
+                        if server_disabled(entry, *c) {
+                            Badge::new(
+                                format!("{} ({})", c.label(), crate::i18n::text("word.disabled")),
+                                Tone::Warning,
+                            )
+                        } else {
+                            Badge::new(c.label(), Tone::Muted)
+                        }
+                    }))
                     .when(clients.is_empty(), |d| {
                         d.child(crate::i18n::text("ui.no_agents"))
                     })
@@ -1197,6 +1256,18 @@ impl McpDetail {
                                             ],
                                         )),
                                 )
+                                .when(runtime_disabled, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(|| "MCP_DETAIL_DISABLED_NOTE".into())
+                                            .text_size(theme::text_caption())
+                                            .text_color(theme::warning())
+                                            .child(crate::i18n::tf(
+                                                "format.registered_but_disabled_in_config",
+                                                &[("runtime", runtime.label().to_string())],
+                                            )),
+                                    )
+                                })
                                 .children(copy_hint.clone().map(|hint| {
                                     div()
                                         .text_size(theme::text_caption())
@@ -1554,6 +1625,7 @@ mod tests {
                     client,
                     McpServerClientEntry {
                         registered,
+                        disabled: false,
                         native_text: text,
                         definition: Some(definition),
                         conflicting: differs && registered,
@@ -2291,5 +2363,201 @@ mod tests {
         let written = std::fs::read_to_string(&custom_config).unwrap();
         assert!(written.contains("docs-mcp-v2"), "{written}");
         assert!(!home.join(".trae/traecli.toml").exists());
+    }
+
+    #[test]
+    fn codex_disabled_mcp_servers_distinguish_registration_from_native_disabled_status_and_stay_editable(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let codex_dir = home.join(".codex");
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let codex_config = codex_dir.join("config.toml");
+        std::fs::write(
+            &codex_config,
+            concat!(
+                "# keep header comment\n",
+                "[models]\n",
+                "default = \"gpt-5\"\n\n",
+                "[mcp_servers.enabled_true]\n",
+                "command = \"srv-true\"\n",
+                "enabled = true\n\n",
+                "[mcp_servers.enabled_omitted]\n",
+                "command = \"srv-omitted\"\n\n",
+                "[mcp_servers.enabled_false]\n",
+                "command = \"srv-false\"\n",
+                "enabled = false\n",
+                "custom_flag = \"keep\"\n\n",
+                "[mcp_servers.runner]\n",
+                "command = \"user-runner-mcp\"\n",
+                "enabled = false\n",
+                "custom_runner = 9\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"claude_only":{"command":"srv-claude"}}}"#,
+        )
+        .unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let store = test_store_with_shell_env(
+            temp.path(),
+            BTreeMap::from([
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    home.join(".config").to_string_lossy().into_owned(),
+                ),
+                (
+                    "GROK_HOME".into(),
+                    home.join(".grok").to_string_lossy().into_owned(),
+                ),
+                (
+                    "TRAE_HOME".into(),
+                    home.join(".trae").to_string_lossy().into_owned(),
+                ),
+            ]),
+            &mut cx,
+        );
+        // Isolate Claude main account folder so the host's real ~/.claude.json never leaks in.
+        store.read_with(&cx, |store, _| {
+            let state = serde_json::json!({
+                "accounts": [{"id": "native", "name": "Native", "folder": claude_dir, "native": true}],
+                "main_id": "native",
+                "active_id": "native",
+            });
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO _app_state (key, value) VALUES ('claude_accounts', ?1)",
+                    [state.to_string()],
+                )
+                .unwrap();
+        });
+        let host = cx.add_window(|_, cx| Host(cx.new(|cx| McpPane::new(store, cx))));
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(gpui::size(px(960.), px(760.)));
+        host.update(&mut visual, |host, _, cx| {
+            host.0.update(cx, |pane, cx| {
+                pane.scope(runner_core::Runtime::Codex, cx);
+                pane.refresh(cx);
+            });
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        host.read_with(&visual, |host, cx| {
+            let detail = host.0.read(cx).detail.read(cx);
+            let catalog = detail.catalog.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "catalog none; loading={} error={:?}",
+                    detail.loading, detail.error
+                )
+            });
+            let meta = catalog_meta("~/.codex/config.toml", catalog, McpClientId::Codex);
+            assert!(meta.contains("5 servers"), "{meta}");
+            assert!(meta.contains("2 disabled in config"), "{meta}");
+            assert!(meta.contains("1 not registered"), "{meta}");
+            for (name, expected_registered, expected_disabled) in [
+                ("enabled_true", true, false),
+                ("enabled_omitted", true, false),
+                ("enabled_false", true, true),
+                ("runner", true, true),
+                ("claude_only", false, false),
+            ] {
+                let entry = catalog.servers.iter().find(|e| e.name == name).unwrap();
+                assert_eq!(
+                    server_toggle_on(entry, McpClientId::Codex),
+                    expected_registered,
+                    "{name}"
+                );
+                assert_eq!(
+                    server_disabled(entry, McpClientId::Codex),
+                    expected_disabled,
+                    "{name}"
+                );
+            }
+        })
+        .unwrap();
+
+        assert!(visual.debug_bounds("MCP_ROW_enabled_true").is_some());
+        assert!(visual.debug_bounds("MCP_ROW_claude_only").is_some());
+        assert!(visual
+            .debug_bounds("MCP_ROW_DISABLED_enabled_true")
+            .is_none());
+        assert!(visual
+            .debug_bounds("MCP_ROW_DISABLED_enabled_omitted")
+            .is_none());
+        assert!(visual
+            .debug_bounds("MCP_ROW_DISABLED_claude_only")
+            .is_none());
+        assert!(visual
+            .debug_bounds("MCP_ROW_DISABLED_enabled_false")
+            .is_some());
+        assert!(visual.debug_bounds("MCP_ROW_DISABLED_runner").is_some());
+
+        // Open ordinary `runner` entry: detail distinguishes registration from native disabled
+        // status, stays editable, and preserves `enabled = false` + custom fields on save/refresh.
+        host.update(&mut visual, |host, window, cx| {
+            let detail = host.0.read(cx).detail.clone();
+            detail.update(cx, |detail, cx| {
+                detail.open(McpClientId::Codex, "runner", window, cx);
+            });
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("MCP_DETAIL_DISABLED").is_some());
+        assert!(visual.debug_bounds("MCP_DETAIL_DISABLED_NOTE").is_some());
+
+        host.update(&mut visual, |host, window, cx| {
+            let detail = host.0.read(cx).detail.clone();
+            detail.update(cx, |detail, cx| {
+                detail.edit(window, cx);
+                assert!(
+                    detail.editing,
+                    "disabled registered server must remain editable"
+                );
+                let loaded = detail.editor.read(cx).text().to_owned();
+                assert!(loaded.contains("user-runner-mcp"), "{loaded}");
+                assert!(loaded.contains("enabled = false"), "{loaded}");
+                assert!(loaded.contains("custom_runner = 9"), "{loaded}");
+                let edited = loaded.replace("user-runner-mcp", "user-runner-mcp-v2");
+                detail.editor.update(cx, |editor, cx| {
+                    editor.reset(edited, cx);
+                });
+                detail.save(cx);
+            });
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        let written = std::fs::read_to_string(&codex_config).unwrap();
+        assert!(written.contains("# keep header comment"), "{written}");
+        assert!(written.contains("[models]"), "{written}");
+        assert!(written.contains("custom_flag = \"keep\""), "{written}");
+        let parsed: toml::Value = toml::from_str(&written).unwrap();
+        let runner_table = parsed["mcp_servers"]["runner"].as_table().unwrap();
+        assert_eq!(
+            runner_table.get("command").and_then(toml::Value::as_str),
+            Some("user-runner-mcp-v2")
+        );
+        assert_eq!(
+            runner_table.get("enabled").and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            runner_table
+                .get("custom_runner")
+                .and_then(toml::Value::as_integer),
+            Some(9)
+        );
+        assert!(visual.debug_bounds("MCP_DETAIL_DISABLED").is_some());
+        assert!(visual.debug_bounds("MCP_DETAIL_DISABLED_NOTE").is_some());
     }
 }
