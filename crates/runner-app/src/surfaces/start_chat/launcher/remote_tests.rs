@@ -98,17 +98,36 @@ fn no_tab_remote_terminal_click_and_shortcut_send_a_nonempty_tab_id() {
 }
 
 #[test]
-fn remote_role_launch_reveals_the_destination_only_for_single_pane_tabs() {
+fn remote_role_launch_reveals_the_destination_only_for_single_role_tabs() {
     use crate::app_settings::{PresetKind, SidebarSelection};
     use runner_core::companion::{Pane, SplitDirection};
     let _theme = crate::theme_snapshot::ThemeGuard::new();
-    for (grouped, split) in [(true, false), (false, false), (true, true)] {
+    // (grouped, split, sibling_role_handle, expect_role_revealed, expect_sessions_revealed)
+    for (grouped, split, sibling_role, expect_role_revealed, expect_sessions_revealed) in [
+        (true, false, None, true, false),
+        (false, false, None, false, true),
+        (true, true, None, true, false),
+        (true, true, Some("host-coder"), true, false),
+        (true, true, Some("other-role"), false, false),
+        (false, true, None, false, false),
+        (false, true, Some("host-coder"), false, false),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let mut cx = TestAppContext::single();
         let (store, fake, _) = fixture(&mut cx, temp.path());
         enable_front_page(&fake);
         let mut data = overview();
         data.tabs[0].pinned = false;
+        if let Some(handle) = sibling_role {
+            if let Pane::Leaf {
+                session: Some(sibling_id),
+            } = &data.tabs[0].panes
+            {
+                if let Some(session) = data.sessions.get_mut(sibling_id) {
+                    session.role_handle = Some(handle.into());
+                }
+            }
+        }
         let empty = Pane::Leaf { session: None };
         data.tabs[0].panes = if split {
             Pane::Split {
@@ -173,17 +192,266 @@ fn remote_role_launch_reveals_the_destination_only_for_single_pane_tabs() {
             let settings = sidebar.settings(cx);
             assert_eq!(
                 settings.sidebar_collapsed_roles.contains("host-coder"),
-                !grouped || split
+                !expect_role_revealed
             );
             assert_eq!(
                 settings.sidebar_collapsed_active_groups.contains("roles"),
-                !grouped || split
+                !expect_role_revealed
             );
             assert_eq!(
                 settings
                     .sidebar_collapsed_active_groups
                     .contains("sessions"),
-                grouped
+                !expect_sessions_revealed
+            );
+        });
+    }
+}
+
+#[test]
+fn split_role_launch_in_all_hosts_unfolds_folded_host_without_mutating_active_sessions() {
+    use crate::app_settings::{PresetKind, SidebarSelection};
+    use crate::surfaces::sidebar::LOCAL_HOST_COLLAPSE_KEY;
+    use runner_core::companion::{Pane, SplitDirection};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+
+    // 1. Remote split launch of a same-role chat in All Hosts while the remote host is folded.
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, _) = fixture(&mut cx, temp.path());
+        enable_front_page(&fake);
+        let mut data = overview();
+        data.tabs[0].pinned = false;
+        if let Pane::Leaf {
+            session: Some(sibling_id),
+        } = &data.tabs[0].panes
+        {
+            if let Some(session) = data.sessions.get_mut(sibling_id) {
+                session.role_handle = Some("host-coder".into());
+            }
+        }
+        data.tabs[0].panes = Pane::Split {
+            split: SplitDirection::Row,
+            sizes: [0.5, 0.5],
+            a: Box::new(Pane::Leaf { session: None }),
+            b: Box::new(data.tabs[0].panes.clone()),
+        };
+        fake.set_overview(data);
+        let window = add_window(
+            &mut cx,
+            &store,
+            temp.path(),
+            "all-hosts-remote-split-reveal",
+        );
+        window.update(&mut cx, choose_host).unwrap();
+        cx.run_until_parked();
+        let (local_sidebar, remote_sidebar, view) = window
+            .update(&mut cx, |root, window, cx| {
+                root.all_hosts_mode = true;
+                let local_sidebar = root.sidebar.clone();
+                let remote_sidebar = root.active_host_sidebar();
+                local_sidebar.update(cx, |sidebar, cx| {
+                    sidebar.update_app_settings(cx, false, |settings| {
+                        settings.sidebar.current = SidebarSelection::View(PresetKind::AllHosts);
+                        settings.sidebar_collapsed_hosts.insert("host".into());
+                        settings
+                            .sidebar_collapsed_active_groups
+                            .extend(["roles".into(), "sessions".into()]);
+                        true
+                    });
+                });
+                remote_sidebar.update(cx, |sidebar, cx| {
+                    let settings = sidebar.remote_settings.as_mut().unwrap();
+                    settings.sidebar_collapsed_roles.insert("host-coder".into());
+                    settings
+                        .sidebar_collapsed_active_groups
+                        .extend(["roles".into(), "sessions".into()]);
+                    cx.notify();
+                });
+                let layout = root.front_page_layout().unwrap();
+                let pane = PaneKey::new(&layout.id, &layout.root.leaves()[0].id);
+                (
+                    local_sidebar,
+                    remote_sidebar,
+                    root.render_launcher(Some(pane), true, window, cx),
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |_, window, cx| {
+                view.update(cx, |launcher, cx| {
+                    launcher.start(
+                        Choice::Chat(EntryKey::Role("host-role".into())),
+                        false,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(action_trace(&fake, "startChat").len(), 1);
+        assert_eq!(action_trace(&fake, "layout").len(), 1);
+        local_sidebar.read_with(&cx, |sidebar, cx| {
+            let settings = sidebar.settings(cx);
+            assert!(
+                !settings.sidebar_collapsed_hosts.contains("host"),
+                "split launch in All Hosts must unfold the folded active remote host"
+            );
+            assert!(
+                settings
+                    .sidebar_collapsed_active_groups
+                    .contains("sessions"),
+                "split launch in All Hosts must not mutate unrelated Active Sessions collapse state"
+            );
+            assert!(settings.sidebar_collapsed_active_groups.contains("roles"));
+        });
+        remote_sidebar.read_with(&cx, |sidebar, cx| {
+            let settings = sidebar.settings(cx);
+            assert!(settings.sidebar_collapsed_roles.contains("host-coder"));
+            assert!(settings
+                .sidebar_collapsed_active_groups
+                .contains("sessions"));
+        });
+    }
+
+    // 2. Local split launch of a same-role chat in All Hosts (folded local host) and Active Roles-off.
+    for (all_hosts, roles_section, expect_host_unfolded, expect_roles_unfolded) in [
+        (true, true, true, false),
+        (false, false, false, false),
+        (false, true, false, true),
+    ] {
+        let mut harness = crate::surfaces::start_chat::tests::modal_harness(
+            1100.,
+            820.,
+            Vec::new(),
+            Vec::new(),
+            crate::surfaces::start_chat::ChatMode::Runtime,
+        );
+        let (core, store, sidebar) = harness.read_root(|root, cx| {
+            (
+                root.app_store.read(cx).test_core.clone(),
+                root.app_store.clone(),
+                root.sidebar.clone(),
+            )
+        });
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO roles(id, handle, display_name, runtime, command, created_at, updated_at)
+                 VALUES ('r-local', 'local-coder', 'Local Coder', 'codex', 'codex', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            for sid in ["s-local-1", "s-local-2"] {
+                conn.execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command, title, role_id)
+                     VALUES (?1, 'running', 'codex', 'codex', ?1, 'r-local')",
+                    [sid],
+                )
+                .unwrap();
+            }
+            let mut layout = runner_app::pane_layout::PaneLayout::single(
+                Some("s-local-1"),
+                &["s-local-1".into()],
+            );
+            let p2 = layout
+                .split("p1", runner_core::pane_layout::SplitOrientation::Row)
+                .unwrap();
+            layout.assign_session(&p2, "s-local-2").unwrap();
+            let row = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "Local split",
+                0,
+                &layout.serialize().unwrap(),
+            )
+            .unwrap();
+            layout.id = row.id.clone();
+            conn.execute(
+                "UPDATE nodes SET layout = ?2 WHERE id = ?1",
+                (&row.id, layout.serialize().unwrap()),
+            )
+            .unwrap();
+        }
+        harness.act(|root, _, cx| {
+            root.app_store.update(cx, |store, cx| {
+                store.refresh_roles_inner();
+                store.refresh(StoreRefreshKind::All, cx);
+            });
+        });
+        harness.wait(
+            |h| {
+                store.read_with(&h.visual, |s, _| {
+                    s.sessions.iter().any(|chat| chat.session_id == "s-local-2")
+                        && s.nodes.iter().any(|node| {
+                            runner_app::pane_layout::PaneLayout::from_node_row(node)
+                                .is_ok_and(|layout| layout.contains_session("s-local-2"))
+                        })
+                })
+            },
+            "local split loaded",
+        );
+        harness.act(|root, window, cx| {
+            root.reload_tabs(cx).unwrap();
+            root.all_hosts_mode = all_hosts;
+            root.sidebar.update(cx, |sidebar, cx| {
+                sidebar.update_app_settings(cx, false, |settings| {
+                    settings.sidebar.current = SidebarSelection::View(if all_hosts {
+                        PresetKind::AllHosts
+                    } else {
+                        PresetKind::Active
+                    });
+                    settings
+                        .sidebar
+                        .view_mut(PresetKind::Active)
+                        .unwrap()
+                        .roles_section = roles_section;
+                    settings
+                        .sidebar_collapsed_hosts
+                        .insert(LOCAL_HOST_COLLAPSE_KEY.into());
+                    settings.sidebar_collapsed_roles.insert("r-local".into());
+                    settings
+                        .sidebar_collapsed_active_groups
+                        .extend(["roles".into(), "sessions".into()]);
+                    true
+                });
+            });
+            root.finish_local_chat_launch(
+                None,
+                Ok(crate::surfaces::front_page::client::ChatLaunched {
+                    session: "s-local-2".into(),
+                    layout: None,
+                }),
+                window,
+                cx,
+            );
+        });
+        harness.visual.run_until_parked();
+        sidebar.read_with(&harness.visual, |sidebar, cx| {
+            let settings = sidebar.settings(cx);
+            assert_eq!(
+                !settings
+                    .sidebar_collapsed_hosts
+                    .contains(LOCAL_HOST_COLLAPSE_KEY),
+                expect_host_unfolded,
+                "All Hosts local split launch must unfold folded local host"
+            );
+            assert!(
+                settings
+                    .sidebar_collapsed_active_groups
+                    .contains("sessions"),
+                "local split launch must not unfold a folded Active Sessions section"
+            );
+            assert_eq!(
+                !settings.sidebar_collapsed_active_groups.contains("roles"),
+                expect_roles_unfolded
+            );
+            assert_eq!(
+                !settings.sidebar_collapsed_roles.contains("r-local"),
+                expect_roles_unfolded
             );
         });
     }

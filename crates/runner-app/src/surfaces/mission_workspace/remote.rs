@@ -741,47 +741,31 @@ impl MissionPresentation {
     /// Whether the host's tab holding `chat` is pinned; `None` when no tab
     /// holds it or the window is local.
     pub(super) fn chat_tab_pinned(&self, chat: &str) -> Option<bool> {
-        fn holds(pane: &runner_core::companion::Pane, chat: &str) -> bool {
-            match pane {
-                runner_core::companion::Pane::Split { a, b, .. } => {
-                    holds(a, chat) || holds(b, chat)
-                }
-                runner_core::companion::Pane::Leaf { session } => session.as_deref() == Some(chat),
-                runner_core::companion::Pane::Unknown(_) => false,
-            }
-        }
         self.remote()?
             .overview
             .as_ref()?
             .tabs
             .iter()
-            .find(|tab| holds(&tab.panes, chat))
+            .find(|tab| pane_holds_session(&tab.panes, chat))
             .map(|tab| tab.pinned)
     }
     pub(super) fn chat_tab_is_direct_role_chat(&self, chat: &str) -> bool {
         let Some(overview) = self.remote().and_then(|remote| remote.overview.as_ref()) else {
             return false;
         };
-        let is_single_pane_tab = overview.tabs.iter().any(|tab| {
-            matches!(
-                &tab.panes,
-                runner_core::companion::Pane::Leaf { session } if session.as_deref() == Some(chat)
-            ) && overview.sidebar.as_ref().is_none_or(|nodes| {
-                nodes.iter().any(|node| {
-                    node.id == tab.id
-                        && node.kind.effective() == runner_core::companion::SidebarNodeKind::Tab
+        overview.tabs.iter().any(|tab| {
+            pane_holds_session(&tab.panes, chat)
+                && overview.sidebar.as_ref().is_none_or(|nodes| {
+                    nodes.iter().any(|node| {
+                        node.id == tab.id
+                            && node.kind.effective() == runner_core::companion::SidebarNodeKind::Tab
+                    })
                 })
-            })
-        });
-        if !is_single_pane_tab {
-            return false;
-        }
-        overview.sessions.get(chat).is_some_and(|session| {
-            session
-                .role_handle
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|handle| !handle.is_empty())
+                && crate::surfaces::sidebar::unique_remote_pane_role_key(
+                    &tab.panes,
+                    &overview.sessions,
+                )
+                .is_some()
         })
     }
     pub(super) fn summary(
@@ -1407,5 +1391,15 @@ impl MissionPresentation {
             dialog_focus_reset: false,
             selected_handle: None,
         }))
+    }
+}
+
+fn pane_holds_session(pane: &runner_core::companion::Pane, chat: &str) -> bool {
+    match pane {
+        runner_core::companion::Pane::Split { a, b, .. } => {
+            pane_holds_session(a, chat) || pane_holds_session(b, chat)
+        }
+        runner_core::companion::Pane::Leaf { session } => session.as_deref() == Some(chat),
+        runner_core::companion::Pane::Unknown(_) => false,
     }
 }

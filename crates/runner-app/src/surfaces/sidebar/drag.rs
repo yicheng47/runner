@@ -623,7 +623,7 @@ impl Sidebar {
             && row.node().pinned_position.is_some()
             && groups.head(&row.node().id).is_none()
         {
-            if view.shows_roles_section() && self.role_identity_for_row(row, cx).is_some() {
+            if view.shows_roles_section() && self.role_key_for_row(row).is_some() {
                 return None;
             }
             let row_group = super::active::active_group_for_row(row);

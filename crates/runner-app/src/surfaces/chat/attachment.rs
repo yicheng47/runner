@@ -568,6 +568,7 @@ impl NativeRoot {
             self.remote_client.sync_focused_layout_to_sidebar(cx);
             let _ = self.panel_session_id(cx);
             self.remote_client.mark_remote_sessions_viewed(cx);
+            self.record_active_remote_tab_viewed(cx);
             cx.notify();
             return;
         }
@@ -681,6 +682,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         if self.remote_client.is_active() {
+            self.window_active = window.is_window_active();
             self.focus_pane(pane_id, cx);
             if !self
                 .remote_client

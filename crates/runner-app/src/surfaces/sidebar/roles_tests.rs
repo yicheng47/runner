@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 const REMOTE_OLDER_ID: &str = "01MA1VP1H6MCZ00WBBRKGZBPBM";
 const REMOTE_NEWER_ID: &str = "01MA1VP9H6MCZ00WBBRKGZBPBN";
+const REMOTE_SPLIT_ROLE_ID: &str = "01MA1VPHH6MCZ00WBBRKGZBPBP";
 
 fn leak_sel(selector: String) -> &'static str {
     Box::leak(selector.into_boxed_str())
@@ -763,12 +764,18 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
         assert_eq!(handles, vec!["alpha", "pinned-only", "zebra"]);
         assert_eq!(proj.roles[0].identity.label, "Zeta Name");
         assert_eq!(proj.roles[2].identity.label, "Aaron Name");
-        assert_eq!(proj.roles[0].visible_items.len(), 1);
+        assert_eq!(proj.roles[0].visible_items.len(), 2);
+        assert_eq!(proj.roles[0].chat_count, 2);
         assert_eq!(
             proj.roles[0].visible_items[0].head.source.node().id,
             f.tab_alpha_old
         );
+        assert_eq!(
+            proj.roles[0].visible_items[1].head.source.node().id,
+            f.tab_split
+        );
         assert_eq!(proj.roles[1].visible_items.len(), 1);
+        assert_eq!(proj.roles[1].chat_count, 1);
         assert_eq!(
             proj.roles[1].visible_items[0].head.source.node().id,
             f.tab_pinned_only
@@ -778,6 +785,7 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
             (f.tab_pinned_only.clone(), "s-pinned-only".into())
         );
         assert_eq!(proj.roles[2].visible_items.len(), 1);
+        assert_eq!(proj.roles[2].chat_count, 1);
         assert_eq!(proj.roles[2].visible_items[0].missions.len(), 1);
         assert_eq!(
             proj.roles[2].visible_items[0].missions[0].source.node().id,
@@ -791,11 +799,7 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
             .collect();
         assert_eq!(
             session_ids,
-            vec![
-                f.tab_plain.as_str(),
-                f.tab_split.as_str(),
-                f.tab_term.as_str()
-            ]
+            vec![f.tab_plain.as_str(), f.tab_term.as_str()]
         );
         let mission_ids: Vec<&str> = proj
             .missions
@@ -817,11 +821,11 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
             shortcuts,
             vec![
                 f.tab_alpha_old.as_str(),
+                f.tab_split.as_str(),
                 f.tab_pinned_only.as_str(),
                 f.tab_zebra.as_str(),
                 f.m_role_node.as_str(),
                 f.tab_plain.as_str(),
-                f.tab_split.as_str(),
                 f.tab_term.as_str(),
                 f.m_standalone_node.as_str(),
                 f.m_orphan_node.as_str(),
@@ -842,17 +846,17 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
         };
         assert!(pinned.is_empty());
         assert_eq!(roles.len(), 3);
-        assert_eq!(roles[0].visible_rows.len(), 1);
+        assert_eq!(roles[0].visible_rows.len(), 2);
+        assert_eq!(roles[0].chat_count, 2);
         assert_eq!(roles[1].visible_rows.len(), 1);
+        assert_eq!(roles[1].chat_count, 1);
         assert!(
             !roles[1].visible_rows[0].pinned,
             "Active preview suppresses individual pin indicator on grouped role chat"
         );
-        assert!(roles[0]
-            .visible_rows
-            .iter()
-            .all(|row| row.icon.asset_path() == "openai.svg"));
-        assert_eq!(sessions.len(), 3);
+        assert_eq!(roles[0].visible_rows[0].icon.asset_path(), "openai.svg");
+        assert_eq!(roles[0].visible_rows[1].icon.asset_path(), "columns-2.svg");
+        assert_eq!(sessions.len(), 2);
         assert_eq!(missions.len(), 2);
     });
 
@@ -909,7 +913,7 @@ fn active_projection_shares_role_grouping_counts_shortcuts_and_settings_preview(
     assert!(
         f.harness
             .visual
-            .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:r-alpha:1 chat")
+            .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:r-alpha:2 chats")
             .is_some()
             && f.harness
                 .visual
@@ -1415,8 +1419,9 @@ fn collapsed_role_skips_shortcuts_in_active_and_leaves_projects_unaffected() {
             .collect();
         assert!(
             !shortcuts.contains(&f.tab_alpha_old.as_str())
-                && !shortcuts.contains(&f.tab_alpha_new.as_str()),
-            "folding a multi-chat role removes its children from Active number shortcuts"
+                && !shortcuts.contains(&f.tab_alpha_new.as_str())
+                && !shortcuts.contains(&f.tab_split.as_str()),
+            "folding a multi-chat role removes its single and split children from Active number shortcuts"
         );
 
         sidebar.update_app_settings(cx, true, |settings| {
@@ -1435,16 +1440,19 @@ fn collapsed_role_skips_shortcuts_in_active_and_leaves_projects_unaffected() {
             .iter()
             .find(|g| g.identity.key == "r-alpha")
             .unwrap();
-        assert_eq!(alpha.visible_items.len(), 1);
+        assert_eq!(alpha.visible_items.len(), 2);
+        assert_eq!(alpha.chat_count, 2);
         assert!(
             alpha.is_collapsed(&sidebar.settings(cx).sidebar_collapsed_roles),
-            "the role stays folded when Active filters it to a single chat"
+            "the role stays folded when Active filters out stopped chats"
         );
         sidebar.refresh_shortcut_rows(&tabs, cx);
-        assert!(!sidebar
-            .numbered_shortcut_rows
-            .iter()
-            .any(|r| r.node_id == f.tab_alpha_old));
+        assert!(
+            !sidebar
+                .numbered_shortcut_rows
+                .iter()
+                .any(|r| r.node_id == f.tab_alpha_old || r.node_id == f.tab_split)
+        );
 
         // Projects has no Roles section, so collapsed Active roles do not hide chats in Projects.
         sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), cx);
@@ -1589,8 +1597,8 @@ fn role_chevron_click_focuses_for_space_and_enter_without_double_toggling_or_swi
     f.harness.visual.run_until_parked();
     assert_eq!(
         active_tab_id(&f).as_deref(),
-        Some(f.tab_alpha_new.as_str()),
-        "clicking the role avatar opens the role target chat"
+        Some(f.tab_split.as_str()),
+        "clicking the role avatar opens the newest eligible role target chat (tab_split)"
     );
     assert!(
         is_alpha_collapsed(&f),
@@ -1614,8 +1622,8 @@ fn role_chevron_click_focuses_for_space_and_enter_without_double_toggling_or_swi
     f.harness.visual.run_until_parked();
     assert_eq!(
         active_tab_id(&f).as_deref(),
-        Some(f.tab_alpha_new.as_str()),
-        "clicking the role name opens the role target chat"
+        Some(f.tab_split.as_str()),
+        "clicking the role name opens the newest eligible role target chat (tab_split)"
     );
     assert!(
         is_alpha_collapsed(&f),
@@ -2895,7 +2903,7 @@ impl RemoteRolesFixture {
                     "panes": {
                         "split": "column",
                         "sizes": [0.5, 0.5],
-                        "a": {"session": "s-split-role"},
+                        "a": {"session": REMOTE_SPLIT_ROLE_ID},
                         "b": {"session": "s-split-plain"}
                     },
                     "shells": []
@@ -2918,8 +2926,8 @@ impl RemoteRolesFixture {
             "sessions": {
                 "01MA1VP1H6MCZ00WBBRKGZBPBM": {"kind": "chat", "title": "Arch 1", "runtime": "codex", "roleHandle": "architect", "status": "working", "unread": false},
                 "01MA1VP9H6MCZ00WBBRKGZBPBN": {"kind": "chat", "title": "Arch 2", "runtime": "claude-code", "roleHandle": "architect", "status": "working", "unread": false},
+                "01MA1VPHH6MCZ00WBBRKGZBPBP": {"kind": "chat", "title": "Split role", "runtime": "codex", "roleHandle": "architect", "status": "working", "unread": false},
                 "s-legacy": {"kind": "chat", "title": "Legacy chat", "runtime": "codex", "status": "working", "unread": false},
-                "s-split-role": {"kind": "chat", "title": "Split role", "runtime": "codex", "roleHandle": "architect", "status": "working", "unread": false},
                 "s-split-plain": {"kind": "chat", "title": "Split plain", "runtime": "codex", "status": "working", "unread": false}
             }
         }))
@@ -3031,7 +3039,8 @@ fn remote_roles_group_by_handle_sort_by_ulid_show_runtimes_and_prune_per_host_hi
         assert_eq!(active_proj.roles[0].identity.key, "architect");
         assert_eq!(active_proj.roles[0].identity.label, "architect");
         assert_ne!(active_proj.roles[0].identity.label, "LOCAL WRONG NAME");
-        assert_eq!(active_proj.roles[0].visible_items.len(), 2);
+        assert_eq!(active_proj.roles[0].visible_items.len(), 3);
+        assert_eq!(active_proj.roles[0].chat_count, 3);
         let active_role_order: Vec<&str> = active_proj.roles[0]
             .visible_items
             .iter()
@@ -3039,8 +3048,8 @@ fn remote_roles_group_by_handle_sort_by_ulid_show_runtimes_and_prune_per_host_hi
             .collect();
         assert_eq!(
             active_role_order,
-            vec!["rtab-role-1", "rtab-role-2"],
-            "remote Active sorts role chats oldest-first by ULID even when newer tab comes first"
+            vec!["rtab-role-1", "rtab-role-2", "rtab-split"],
+            "remote Active sorts role chats (including single-role split) oldest-first by ULID even when newer tab comes first"
         );
         assert_eq!(active_proj.roles[0].visible_items[0].missions.len(), 1);
 
@@ -3053,7 +3062,8 @@ fn remote_roles_group_by_handle_sort_by_ulid_show_runtimes_and_prune_per_host_hi
         else {
             panic!("expected remote Active preview");
         };
-        assert_eq!(active_preview_roles[0].visible_rows.len(), 2);
+        assert_eq!(active_preview_roles[0].visible_rows.len(), 3);
+        assert_eq!(active_preview_roles[0].chat_count, 3);
         assert_eq!(
             active_preview_roles[0].visible_rows[0].icon.asset_path(),
             "openai.svg"
@@ -3061,6 +3071,10 @@ fn remote_roles_group_by_handle_sort_by_ulid_show_runtimes_and_prune_per_host_hi
         assert_eq!(
             active_preview_roles[0].visible_rows[1].icon.asset_path(),
             "claude.svg"
+        );
+        assert_eq!(
+            active_preview_roles[0].visible_rows[2].icon.asset_path(),
+            "columns-2.svg"
         );
 
         // Remote role chat tooltips include each chat's actual runtime, including overrides.
@@ -3122,14 +3136,18 @@ fn remote_roles_group_by_handle_sort_by_ulid_show_runtimes_and_prune_per_host_hi
         );
     });
 
-    // Older host lacking `overview.sidebar` still recognizes single-pane role chats.
+    // Older host lacking `overview.sidebar` still recognizes single-role chats and splits.
     f.sidebar.read_with(&f.visual, |sidebar, cx| {
         assert!(sidebar.is_role_chat_node("rtab-role-1", cx));
         assert!(!sidebar.is_role_chat_node("rtab-legacy", cx));
-        assert!(!sidebar.is_role_chat_node("rtab-split", cx));
+        assert!(sidebar.is_role_chat_node("rtab-split", cx));
         assert!(
             sidebar.pin_blocked_for_node("rtab-role-1", cx),
             "remote Active with Roles on blocks individual pinning on grouped role chat"
+        );
+        assert!(
+            sidebar.pin_blocked_for_node("rtab-split", cx),
+            "remote Active with Roles on blocks individual pinning on grouped single-role split"
         );
     });
 
@@ -7789,7 +7807,7 @@ fn remote_active_role_grid_pairs_reflows_on_resize_and_ignores_legacy_role_pins(
             && f.visual.debug_bounds("ACTIVE_SECTION pinned").is_none()
             && f.visual.debug_bounds("SIDEBAR_ROLE:ghost-role").is_none()
             && f.visual
-                .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:architect:2 chats")
+                .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:architect:3 chats")
                 .is_some()
             && f.visual
                 .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:builder:1 chat")
@@ -7874,8 +7892,8 @@ fn remote_active_role_grid_pairs_reflows_on_resize_and_ignores_legacy_role_pins(
 fn grouped_role_chat_blocks_every_pin_route_locally_while_allowing_unrelated_and_ungrouped() {
     let mut f = ProjectionFixture::new();
 
-    // Switch to Active (Roles on): tab_zebra (direct role chat) and m_role_node (its linked
-    // mission) are grouped; tab_plain, tab_split, tab_term, and m_standalone_node are unrelated.
+    // Switch to Active (Roles on): tab_zebra (direct role chat), tab_split (single-role split),
+    // and m_role_node (linked mission) are grouped; tab_plain, tab_term, and m_standalone_node are unrelated.
     f.sidebar.update(&mut f.harness.visual, |sidebar, cx| {
         sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
     });
@@ -7886,16 +7904,16 @@ fn grouped_role_chat_blocks_every_pin_route_locally_while_allowing_unrelated_and
     f.sidebar.read_with(&f.harness.visual, |sidebar, cx| {
         assert!(sidebar.pin_blocked_for_node(&f.tab_zebra, cx));
         assert!(sidebar.pin_blocked_for_node(&f.tab_pinned_only, cx));
+        assert!(sidebar.pin_blocked_for_node(&f.tab_split, cx));
         assert!(sidebar.pin_blocked_for_node(&f.m_role_node, cx));
         assert!(!sidebar.pin_blocked_for_node(&f.tab_plain, cx));
-        assert!(!sidebar.pin_blocked_for_node(&f.tab_split, cx));
         assert!(!sidebar.pin_blocked_for_node(&f.tab_term, cx));
         assert!(!sidebar.pin_blocked_for_node(&f.m_standalone_node, cx));
 
         assert_eq!(sidebar.tab_pinned(&f.tab_zebra, cx), None);
         assert_eq!(sidebar.tab_pinned(&f.tab_pinned_only, cx), None);
+        assert_eq!(sidebar.tab_pinned(&f.tab_split, cx), None);
         assert_eq!(sidebar.tab_pinned(&f.tab_plain, cx), Some(false));
-        assert_eq!(sidebar.tab_pinned(&f.tab_split, cx), Some(false));
         assert_eq!(sidebar.tab_pinned(&f.tab_term, cx), Some(false));
 
         assert!(!sidebar.menu_action_supported(
@@ -8234,12 +8252,14 @@ fn remote_grouped_role_chat_gates_pin_actions_and_preserves_hidden_pin_across_vi
             proj.pinned.is_empty(),
             "remote Active (Roles on) suppresses individual role-chat pin in PINNED"
         );
-        assert_eq!(proj.roles[0].visible_items.len(), 2);
+        assert_eq!(proj.roles[0].visible_items.len(), 3);
+        assert_eq!(proj.roles[0].chat_count, 3);
         assert!(sidebar.pin_blocked_for_node("rtab-role-1", cx));
         assert!(sidebar.pin_blocked_for_node("rm-1", cx));
         assert!(!sidebar.pin_blocked_for_node("rtab-legacy", cx));
-        assert!(!sidebar.pin_blocked_for_node("rtab-split", cx));
+        assert!(sidebar.pin_blocked_for_node("rtab-split", cx));
         assert_eq!(sidebar.tab_pinned("rtab-role-1", cx), None);
+        assert_eq!(sidebar.tab_pinned("rtab-split", cx), None);
         assert_eq!(sidebar.tab_pinned("rtab-legacy", cx), Some(false));
         assert!(!sidebar.menu_action_supported(
             &SidebarMenuAction::TogglePin {
@@ -8470,5 +8490,2203 @@ fn remote_two_window_mission_pin_gating_follows_each_windows_own_sidebar_view() 
 
     window_b
         .update(&mut f.visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+fn create_tab_with_layout(
+    db: &runner_daemon::db::DbPool,
+    parent_id: Option<&str>,
+    tab_name: &str,
+    mut layout: PaneLayout,
+    position: i64,
+    created_at: &str,
+) -> runner_core::protocol::node::NodeRow {
+    let conn = db.get().unwrap();
+    let row = runner_daemon::repo::node::create_tab(
+        &conn,
+        parent_id,
+        tab_name,
+        position,
+        &layout.serialize().unwrap(),
+    )
+    .unwrap();
+    layout.id = row.id.clone();
+    conn.execute(
+        "UPDATE nodes SET layout = ?2, created_at = ?3 WHERE id = ?1",
+        (&row.id, layout.serialize().unwrap(), created_at),
+    )
+    .unwrap();
+    runner_daemon::repo::node::get(&conn, &row.id)
+        .unwrap()
+        .unwrap()
+}
+
+fn update_tab_layout_in_db(db: &runner_daemon::db::DbPool, tab_id: &str, layout: &PaneLayout) {
+    let conn = db.get().unwrap();
+    conn.execute(
+        "UPDATE nodes SET layout = ?2 WHERE id = ?1",
+        (tab_id, layout.serialize().unwrap()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn splitting_role_chat_into_empty_launcher_keeps_it_under_roles() {
+    let mut f = ProjectionFixture::new();
+    f.sidebar.update(&mut f.harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    let tab_zebra = f.tab_zebra.clone();
+    f.harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_zebra, "s-zebra", window, cx);
+    });
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+
+    // Split right into an empty launcher pane.
+    f.harness.act(|root, window, cx| {
+        root.split_pane(
+            "p1",
+            runner_core::pane_layout::SplitOrientation::Row,
+            window,
+            cx,
+        );
+    });
+    let root = f
+        .sidebar
+        .read_with(&f.harness.visual, |s, _| s.shell.upgrade().unwrap());
+    wait_until(&mut f.harness.visual, "split right layout persisted", |v| {
+        root.read_with(v, |root, _| {
+            root.tabs
+                .active()
+                .is_some_and(|layout| layout.id == tab_zebra && layout.root.leaves().len() == 2)
+        }) && f.store.read_with(v, |s, _| {
+            s.nodes
+                .iter()
+                .find(|n| n.id == tab_zebra)
+                .and_then(|n| PaneLayout::from_node_row(n).ok())
+                .is_some_and(|layout| layout.root.leaves().len() == 2)
+        })
+    });
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+
+    f.sidebar.read_with(&f.harness.visual, |sidebar, cx| {
+        let active_view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&active_view, cx);
+        let zebra = proj
+            .roles
+            .iter()
+            .find(|g| g.identity.key == "r-zebra")
+            .expect("split role tab with empty launcher must stay under its role group");
+        assert_eq!(zebra.visible_items.len(), 1);
+        assert_eq!(zebra.chat_count, 1);
+        assert_eq!(zebra.visible_items[0].head.source.node().id, tab_zebra);
+        assert_eq!(zebra.visible_items[0].missions.len(), 1);
+        assert_eq!(
+            zebra.visible_items[0].missions[0].source.node().id,
+            f.m_role_node
+        );
+        assert!(
+            !proj
+                .sessions
+                .iter()
+                .any(|item| item.head.source.node().id == tab_zebra),
+            "split role tab must not be ejected to Sessions"
+        );
+        assert!(sidebar.tab_selected(&tab_zebra, cx));
+        assert!(
+            sidebar.pin_blocked_for_node(&tab_zebra, cx),
+            "grouped split role tab must stay pin-blocked"
+        );
+        assert!(
+            sidebar.pin_blocked_for_node(&f.m_role_node, cx),
+            "mission linked to grouped split role tab must stay pin-blocked"
+        );
+    });
+    assert!(
+        f.harness
+            .visual
+            .debug_bounds(leak_sel(format!(
+                "SIDEBAR_MARK_ICON active-{tab_zebra} asset:columns-2.svg"
+            )))
+            .is_some(),
+        "grouped split role tab uses the existing split icon"
+    );
+    assert!(
+        f.harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:r-zebra:1 chat")
+            .is_some(),
+        "empty launcher sibling does not inflate role chat count"
+    );
+
+    // Split down again from p1: 3 panes (1 role chat + 2 empty launchers) still stay under zebra with count 1.
+    f.harness.act(|root, window, cx| {
+        root.split_pane(
+            "p1",
+            runner_core::pane_layout::SplitOrientation::Column,
+            window,
+            cx,
+        );
+    });
+    wait_until(&mut f.harness.visual, "split down layout persisted", |v| {
+        root.read_with(v, |root, _| {
+            root.tabs
+                .active()
+                .is_some_and(|layout| layout.id == tab_zebra && layout.root.leaves().len() == 3)
+        }) && f.store.read_with(v, |s, _| {
+            s.nodes
+                .iter()
+                .find(|n| n.id == tab_zebra)
+                .and_then(|n| PaneLayout::from_node_row(n).ok())
+                .is_some_and(|layout| layout.root.leaves().len() == 3)
+        })
+    });
+    f.harness.visual.update(|window, _| window.refresh());
+    f.harness.visual.run_until_parked();
+
+    f.sidebar.read_with(&f.harness.visual, |sidebar, cx| {
+        let active_view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&active_view, cx);
+        let zebra = proj
+            .roles
+            .iter()
+            .find(|g| g.identity.key == "r-zebra")
+            .expect("split-down role tab stays under zebra");
+        assert_eq!(zebra.visible_items.len(), 1);
+        assert_eq!(zebra.chat_count, 1);
+        assert!(sidebar.pin_blocked_for_node(&tab_zebra, cx));
+    });
+}
+
+#[test]
+fn single_role_split_membership_table_counts_icons_and_unrelated_splits_locally() {
+    use runner_core::pane_layout::{FilesPaneNavigator, FilesPaneState, PaneApp, SplitOrientation};
+
+    let mut harness = open_shell_harness(1100., 960.);
+    let (core, store, sidebar) = harness.read_root(|root, cx| {
+        (
+            root.app_store.read(cx).test_core.clone(),
+            root.app_store.clone(),
+            root.sidebar.clone(),
+        )
+    });
+    let (proj, proj_dir, proj_node) = create_project(&core, "membership-repo", "Membership");
+    let dir_str = proj_dir.to_str().unwrap();
+
+    insert_role(&core.db, "r-rei", "rei", "Rei");
+    insert_role(&core.db, "r-rev", "reviewer", "Reviewer");
+
+    for (id, status, runtime, title, role) in [
+        (
+            "s-rei-single",
+            "running",
+            "codex",
+            "Rei single",
+            Some("r-rei"),
+        ),
+        (
+            "s-rei-empty",
+            "running",
+            "claude-code",
+            "Rei + empty",
+            Some("r-rei"),
+        ),
+        (
+            "s-rei-term",
+            "running",
+            "codex",
+            "Rei + term",
+            Some("r-rei"),
+        ),
+        ("s-shell-1", "running", "shell", "zsh", None),
+        (
+            "s-rei-files",
+            "running",
+            "codex",
+            "Rei + Files",
+            Some("r-rei"),
+        ),
+        (
+            "s-rei-plain-1",
+            "running",
+            "codex",
+            "Rei first",
+            Some("r-rei"),
+        ),
+        ("s-plain-1", "running", "claude-code", "Plain second", None),
+        ("s-plain-2", "running", "claude-code", "Plain first", None),
+        (
+            "s-rei-plain-2",
+            "running",
+            "codex",
+            "Rei second",
+            Some("r-rei"),
+        ),
+        ("s-rei-dup-a", "running", "codex", "Rei A", Some("r-rei")),
+        (
+            "s-rei-dup-b",
+            "running",
+            "claude-code",
+            "Rei B",
+            Some("r-rei"),
+        ),
+        (
+            "s-mix-rei-1",
+            "running",
+            "codex",
+            "Mix Rei 1",
+            Some("r-rei"),
+        ),
+        (
+            "s-mix-rev-1",
+            "running",
+            "codex",
+            "Mix Rev 1",
+            Some("r-rev"),
+        ),
+        (
+            "s-mix-rev-2",
+            "running",
+            "codex",
+            "Mix Rev 2",
+            Some("r-rev"),
+        ),
+        (
+            "s-mix-rei-2",
+            "running",
+            "codex",
+            "Mix Rei 2",
+            Some("r-rei"),
+        ),
+        (
+            "s-filter-rei",
+            "running",
+            "codex",
+            "Filter Rei",
+            Some("r-rei"),
+        ),
+        (
+            "s-filter-rev",
+            "stopped",
+            "codex",
+            "Filter Rev",
+            Some("r-rev"),
+        ),
+        ("s-plain-split-a", "running", "codex", "Plain split A", None),
+        (
+            "s-plain-split-b",
+            "running",
+            "claude-code",
+            "Plain split B",
+            None,
+        ),
+        ("s-plain-term-chat", "running", "codex", "Plain chat", None),
+        ("s-plain-term-sh", "running", "shell", "zsh", None),
+        (
+            "s-rei-arch-mix",
+            "running",
+            "codex",
+            "Rei + archived Rev",
+            Some("r-rei"),
+        ),
+        (
+            "s-rev-archived",
+            "stopped",
+            "codex",
+            "Archived Rev",
+            Some("r-rev"),
+        ),
+        (
+            "s-rei-arch-dup-live",
+            "running",
+            "codex",
+            "Rei live",
+            Some("r-rei"),
+        ),
+        (
+            "s-rei-arch-dup-gone",
+            "stopped",
+            "codex",
+            "Rei archived",
+            Some("r-rei"),
+        ),
+    ] {
+        insert_chat_session(
+            &core.db,
+            id,
+            status,
+            runtime,
+            title,
+            role,
+            Some(&proj.id),
+            Some(dir_str),
+        );
+    }
+
+    let tab_rei_single = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei single",
+        &["s-rei-single"],
+        0,
+        "2026-12-27T01:00:00Z",
+        None,
+    );
+    let mut layout_empty = PaneLayout::single(Some("s-rei-empty"), &["s-rei-empty".into()]);
+    layout_empty.split("p1", SplitOrientation::Row).unwrap();
+    let tab_rei_empty = create_tab_with_layout(
+        &core.db,
+        Some(&proj_node),
+        "Rei + empty",
+        layout_empty,
+        1,
+        "2026-12-27T01:01:00Z",
+    );
+    let tab_rei_term = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei + term",
+        &["s-rei-term", "s-shell-1"],
+        2,
+        "2026-12-27T01:02:00Z",
+        None,
+    );
+    let mut layout_files = PaneLayout::single(Some("s-rei-files"), &["s-rei-files".into()]);
+    let files_pane = layout_files.split("p1", SplitOrientation::Row).unwrap();
+    layout_files
+        .assign_app(
+            &files_pane,
+            PaneApp::Files(FilesPaneState {
+                root: proj_dir.clone(),
+                tree_filter: None,
+                navigator: FilesPaneNavigator::Files,
+            }),
+        )
+        .unwrap();
+    let tab_rei_files = create_tab_with_layout(
+        &core.db,
+        Some(&proj_node),
+        "Rei + Files",
+        layout_files,
+        3,
+        "2026-12-27T01:03:00Z",
+    );
+    let tab_rei_plain = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei + plain",
+        &["s-rei-plain-1", "s-plain-1"],
+        4,
+        "2026-12-27T01:04:00Z",
+        None,
+    );
+    let tab_plain_rei = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "plain + Rei",
+        &["s-plain-2", "s-rei-plain-2"],
+        5,
+        "2026-12-27T01:05:00Z",
+        None,
+    );
+    let tab_rei_dup = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Two Rei chats",
+        &["s-rei-dup-a", "s-rei-dup-b"],
+        6,
+        "2026-12-27T01:06:00Z",
+        None,
+    );
+    let tab_rei_arch_mix = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei + archived Rev",
+        &["s-rei-arch-mix", "s-rev-archived"],
+        7,
+        "2026-12-27T01:07:00Z",
+        None,
+    );
+    let tab_rei_arch_dup = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei + archived Rei",
+        &["s-rei-arch-dup-live", "s-rei-arch-dup-gone"],
+        8,
+        "2026-12-27T01:08:00Z",
+        None,
+    );
+    let tab_mix_rei_rev = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei + Reviewer",
+        &["s-mix-rei-1", "s-mix-rev-1"],
+        9,
+        "2026-12-27T01:09:00Z",
+        None,
+    );
+    let tab_mix_rev_rei_pinned = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Reviewer + Rei pinned",
+        &["s-mix-rev-2", "s-mix-rei-2"],
+        10,
+        "2026-12-27T01:10:00Z",
+        None,
+    );
+    set_pinned(&core.db, &tab_mix_rev_rei_pinned.id, true);
+    let tab_mix_filtered = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Working Rei + Stopped Rev",
+        &["s-filter-rei", "s-filter-rev"],
+        11,
+        "2026-12-27T01:11:00Z",
+        None,
+    );
+    let tab_plain_split = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Plain split",
+        &["s-plain-split-a", "s-plain-split-b"],
+        12,
+        "2026-12-27T01:12:00Z",
+        None,
+    );
+    let tab_plain_term = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Plain + terminal",
+        &["s-plain-term-chat", "s-plain-term-sh"],
+        13,
+        "2026-12-27T01:13:00Z",
+        None,
+    );
+    let m_rei_linked = insert_mission(
+        &core.db,
+        "m-rei-membership",
+        "Linked under split",
+        "2026-12-27T01:14:00Z",
+        Some(&proj.id),
+        Some("s-rei-term"),
+    );
+
+    refresh_and_wait_store(&mut harness, "membership tabs loaded", |s| {
+        s.roles.len() >= 2 && s.sessions.len() >= 25 && s.nodes.len() >= 16
+    });
+    store.update(&mut harness.visual, |store, cx| {
+        let working = running_status(Activity::Working);
+        let idle = running_status(Activity::Idle);
+        for session in &mut store.sessions {
+            if matches!(
+                session.session_id.as_str(),
+                "s-rev-archived" | "s-rei-arch-dup-gone"
+            ) {
+                session.archived_at = Some(chrono::Utc::now());
+            }
+            let status = if session.session_id == "s-filter-rei" {
+                working.clone()
+            } else if session.status == SessionStatus::Stopped {
+                AgentStatus::default()
+            } else {
+                idle.clone()
+            };
+            store
+                .session_statuses
+                .insert(session.session_id.clone(), status);
+        }
+        if let Some(m) = store
+            .missions
+            .iter_mut()
+            .find(|m| m.mission.id == "m-rei-membership")
+        {
+            m.any_session_live = true;
+            m.phase = Some(MissionPhase::Working);
+            m.mission.linked_chat = Some(LinkedChat {
+                session_id: "s-rei-term".into(),
+                title: "Rei + term".into(),
+                archived: false,
+                reports: true,
+            });
+            m.session_statuses = vec![("slot-1".into(), working)];
+        }
+        store.revisions.sessions += 1;
+        store.revisions.missions += 1;
+        cx.notify();
+    });
+
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    let tabs = store.read_with(&harness.visual, |s, _| TabSet::from_rows(&s.nodes));
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let mut active_view = sidebar.active_session_view(cx);
+        active_view.statuses.stopped = false;
+        let proj = sidebar.resolved_active_projection_for_tabs(&tabs, &active_view, cx);
+
+        assert_eq!(proj.roles.len(), 1, "only Rei should form a role group");
+        let rei = &proj.roles[0];
+        assert_eq!(rei.identity.key, "r-rei");
+        let rei_ids: Vec<&str> = rei
+            .visible_items
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            rei_ids,
+            vec![
+                tab_rei_single.id.as_str(),
+                tab_rei_empty.id.as_str(),
+                tab_rei_term.id.as_str(),
+                tab_rei_files.id.as_str(),
+                tab_rei_plain.id.as_str(),
+                tab_plain_rei.id.as_str(),
+                tab_rei_dup.id.as_str(),
+                tab_rei_arch_mix.id.as_str(),
+                tab_rei_arch_dup.id.as_str(),
+            ],
+            "all single-role rows stay under Rei in creation order regardless of pane order or archived sibling"
+        );
+        // 9 rows: 8 tabs contribute 1 Rei chat each + tab_rei_dup contributes 2 Rei chats = 10 chats.
+        // Launchers, Files, terminals, plain chats, archived Rei, and linked mission contribute 0.
+        assert_eq!(rei.visible_items.len(), 9);
+        assert_eq!(rei.chat_count, 10);
+
+        let term_item = rei
+            .visible_items
+            .iter()
+            .find(|i| i.head.source.node().id == tab_rei_term.id)
+            .unwrap();
+        assert_eq!(term_item.missions.len(), 1);
+        assert_eq!(term_item.missions[0].source.node().id, m_rei_linked.id);
+
+        // Pinned mixed-role tab goes to PINNED.
+        let pinned_ids: Vec<&str> = proj
+            .pinned
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(pinned_ids, vec![tab_mix_rev_rei_pinned.id.as_str()]);
+
+        // Unpinned mixed-role (including working+stopped under Working-only filter!) and unrelated splits go to Sessions.
+        let session_ids: Vec<&str> = proj
+            .sessions
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            session_ids,
+            vec![
+                tab_mix_rei_rev.id.as_str(),
+                tab_mix_filtered.id.as_str(),
+                tab_plain_split.id.as_str(),
+                tab_plain_term.id.as_str(),
+            ]
+        );
+
+        // Every visible tab appears in exactly one section.
+        let mut all_visible = Vec::new();
+        all_visible.extend(pinned_ids.iter().copied());
+        all_visible.extend(rei_ids.iter().copied());
+        all_visible.extend(session_ids.iter().copied());
+        let unique: HashSet<&str> = all_visible.iter().copied().collect();
+        assert_eq!(all_visible.len(), unique.len());
+        assert_eq!(all_visible.len(), 14);
+
+        // Icons and Settings preview counts agree with production projection.
+        let SidebarPreviewData::Active { roles, .. } = sidebar
+            .preview_for_tabs(&tabs, &active_view, |_| None, cx)
+            .unwrap()
+        else {
+            panic!("expected Active preview");
+        };
+        assert_eq!(roles[0].visible_rows.len(), 9);
+        assert_eq!(roles[0].chat_count, 10);
+        assert_eq!(roles[0].visible_rows[0].icon.asset_path(), "openai.svg");
+        for row in &roles[0].visible_rows[1..] {
+            assert_eq!(
+                row.icon.asset_path(),
+                "columns-2.svg",
+                "grouped split row {} keeps split icon",
+                row.title
+            );
+        }
+
+        // Pin blocking matches membership across single-role, mixed-role, and unrelated splits.
+        for grouped_id in &rei_ids {
+            assert!(
+                sidebar.pin_blocked_for_node(grouped_id, cx),
+                "{grouped_id} is grouped under Rei and must be pin-blocked"
+            );
+        }
+        assert!(sidebar.pin_blocked_for_node(&m_rei_linked.id, cx));
+        for ungrouped_id in [
+            tab_mix_rei_rev.id.as_str(),
+            tab_mix_rev_rei_pinned.id.as_str(),
+            tab_mix_filtered.id.as_str(),
+            tab_plain_split.id.as_str(),
+            tab_plain_term.id.as_str(),
+        ] {
+            assert!(
+                !sidebar.pin_blocked_for_node(ungrouped_id, cx),
+                "{ungrouped_id} is outside Roles and must allow ordinary pin rules"
+            );
+        }
+    });
+
+    assert!(
+        harness
+            .visual
+            .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:r-rei:10 chats")
+            .is_some(),
+        "rendered role header displays 10 chats across 9 rows"
+    );
+}
+
+#[test]
+fn split_role_transitions_preserve_tab_selection_layout_focus_order_pins_and_linked_missions() {
+    use runner_core::pane_layout::SplitOrientation;
+
+    let mut harness = open_shell_harness(1100., 960.);
+    let (core, store, sidebar) = harness.read_root(|root, cx| {
+        (
+            root.app_store.read(cx).test_core.clone(),
+            root.app_store.clone(),
+            root.sidebar.clone(),
+        )
+    });
+    let (proj, proj_dir, proj_node) = create_project(&core, "transition-repo", "Transition");
+    let dir_str = proj_dir.to_str().unwrap();
+
+    insert_role(&core.db, "r-rei", "rei", "Rei");
+    insert_role(&core.db, "r-rev", "reviewer", "Reviewer");
+
+    for (id, title, role) in [
+        ("s-rei-older", "Rei older", Some("r-rei")),
+        ("s-rei-main", "Rei main", Some("r-rei")),
+        ("s-rev-second", "Reviewer second", Some("r-rev")),
+        ("s-plain-other", "Plain other", None),
+        ("s-rei-unpinned", "Rei unpinned", Some("r-rei")),
+        ("s-rev-third", "Reviewer third", Some("r-rev")),
+    ] {
+        insert_chat_session(
+            &core.db,
+            id,
+            "running",
+            "codex",
+            title,
+            role,
+            Some(&proj.id),
+            Some(dir_str),
+        );
+    }
+
+    let tab_rei_older = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei older",
+        &["s-rei-older"],
+        0,
+        "2026-12-27T01:00:00Z",
+        None,
+    );
+    let tab_rei_main = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei main",
+        &["s-rei-main"],
+        1,
+        "2026-12-27T02:00:00Z",
+        None,
+    );
+    let tab_plain_other = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Plain other",
+        &["s-plain-other"],
+        2,
+        "2026-12-27T02:30:00Z",
+        None,
+    );
+    let tab_rei_unpinned = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Rei unpinned",
+        &["s-rei-unpinned"],
+        3,
+        "2026-12-27T03:00:00Z",
+        None,
+    );
+    // Pin tab_plain_other first, then tab_rei_main so stored pin order is [tab_plain_other, tab_rei_main].
+    set_pinned(&core.db, &tab_plain_other.id, true);
+    set_pinned(&core.db, &tab_rei_main.id, true);
+
+    let m_linked = insert_mission(
+        &core.db,
+        "m-transition-linked",
+        "Linked mission",
+        "2026-12-27T02:05:00Z",
+        Some(&proj.id),
+        Some("s-rei-main"),
+    );
+
+    refresh_and_wait_store(&mut harness, "transition fixture loaded", |s| {
+        s.roles.len() >= 2 && s.sessions.len() >= 6 && !s.missions.is_empty()
+    });
+    store.update(&mut harness.visual, |store, cx| {
+        let idle = running_status(Activity::Idle);
+        for s in &store.sessions {
+            store
+                .session_statuses
+                .insert(s.session_id.clone(), idle.clone());
+        }
+        if let Some(m) = store
+            .missions
+            .iter_mut()
+            .find(|m| m.mission.id == "m-transition-linked")
+        {
+            m.any_session_live = true;
+            m.phase = Some(MissionPhase::Working);
+            m.mission.linked_chat = Some(LinkedChat {
+                session_id: "s-rei-main".into(),
+                title: "Rei main".into(),
+                archived: false,
+                reports: true,
+            });
+            m.session_statuses = vec![("slot-t".into(), running_status(Activity::Working))];
+        }
+        store.revisions.sessions += 1;
+        store.revisions.missions += 1;
+        cx.notify();
+    });
+
+    // Switch to Active (Roles on) and select tab_rei_main.
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_rei_main.id, "s-rei-main", window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // Baseline: tab_rei_main is under Rei (2nd row after tab_rei_older), pin-blocked across every surface.
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&view, cx);
+        let pinned_ids: Vec<&str> = proj
+            .pinned
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(pinned_ids, vec![tab_plain_other.id.as_str()]);
+        let rei_ids: Vec<&str> = proj.roles[0]
+            .visible_items
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            rei_ids,
+            vec![
+                tab_rei_older.id.as_str(),
+                tab_rei_main.id.as_str(),
+                tab_rei_unpinned.id.as_str(),
+            ]
+        );
+        assert!(sidebar.pin_blocked_for_node(&tab_rei_main.id, cx));
+        assert!(sidebar.pin_blocked_for_node(&m_linked.id, cx));
+        assert!(sidebar.is_grouped_role_chat(&tab_rei_main.id, cx));
+        assert!(sidebar
+            .active_section_drop(&tab_rei_main.id, ActiveGroup::Sessions, cx)
+            .is_none());
+    });
+    harness.read_root(|root, cx| {
+        assert_eq!(root.active_pin_state(cx), None);
+    });
+
+    // Transition 1: Add Reviewer into pane 2 of tab_rei_main -> leaves Rei into PINNED in stored pin order!
+    let mut mixed_layout = PaneLayout::single(Some("s-rei-main"), &["s-rei-main".into()]);
+    mixed_layout.id = tab_rei_main.id.clone();
+    let p2 = mixed_layout.split("p1", SplitOrientation::Row).unwrap();
+    mixed_layout.assign_session(&p2, "s-rev-second").unwrap();
+    mixed_layout.focus_pane(&p2);
+    update_tab_layout_in_db(&core.db, &tab_rei_main.id, &mixed_layout);
+    refresh_and_wait_store(&mut harness, "mixed layout loaded", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_rei_main.id)
+            .and_then(|n| PaneLayout::from_node_row(n).ok())
+            .is_some_and(|l| l.contains_session("s-rev-second"))
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&view, cx);
+        let pinned_ids: Vec<&str> = proj
+            .pinned
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            pinned_ids,
+            vec![tab_plain_other.id.as_str(), tab_rei_main.id.as_str()],
+            "mixed-role split activates stored individual pin in exact saved pin order"
+        );
+        assert_eq!(
+            proj.pinned[1].missions[0].source.node().id,
+            m_linked.id,
+            "linked mission moves with the same tab into PINNED"
+        );
+        let rei_ids: Vec<&str> = proj.roles[0]
+            .visible_items
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            rei_ids,
+            vec![tab_rei_older.id.as_str(), tab_rei_unpinned.id.as_str()]
+        );
+        assert!(sidebar.tab_selected(&tab_rei_main.id, cx));
+        assert!(!sidebar.pin_blocked_for_node(&tab_rei_main.id, cx));
+        assert!(!sidebar.pin_blocked_for_node(&m_linked.id, cx));
+        assert_eq!(sidebar.tab_pinned(&tab_rei_main.id, cx), Some(true));
+        assert!(sidebar
+            .active_section_drop(&tab_rei_main.id, ActiveGroup::Sessions, cx)
+            .is_some());
+    });
+    harness.read_root(|root, cx| {
+        assert_eq!(
+            root.tabs.active().map(|l| l.id.as_str()),
+            Some(tab_rei_main.id.as_str())
+        );
+        assert_eq!(
+            root.tabs.active().and_then(|l| l.focused_session_id()),
+            Some("s-rei-main"),
+            "input focus stays on the previously focused pane across the mixed-role transition"
+        );
+        assert_eq!(
+            root.active_pin_state(cx),
+            Some(true),
+            "ordinary Unpin restored on mixed-role split in palette/shortcut"
+        );
+    });
+
+    // Transition 2: Remove Reviewer from tab_rei_main -> returns same tab to Rei in exact original row order,
+    // hiding its stored pin while preserving it in DB and restoring pin blocking!
+    let mut restored_layout = PaneLayout::single(Some("s-rei-main"), &["s-rei-main".into()]);
+    restored_layout.id = tab_rei_main.id.clone();
+    update_tab_layout_in_db(&core.db, &tab_rei_main.id, &restored_layout);
+    refresh_and_wait_store(&mut harness, "single-role layout restored", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_rei_main.id)
+            .and_then(|n| PaneLayout::from_node_row(n).ok())
+            .is_some_and(|l| !l.contains_session("s-rev-second"))
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&view, cx);
+        let pinned_ids: Vec<&str> = proj
+            .pinned
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(pinned_ids, vec![tab_plain_other.id.as_str()]);
+        let rei_ids: Vec<&str> = proj.roles[0]
+            .visible_items
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            rei_ids,
+            vec![
+                tab_rei_older.id.as_str(),
+                tab_rei_main.id.as_str(),
+                tab_rei_unpinned.id.as_str(),
+            ],
+            "tab returns to Rei in its exact original creation-order slot"
+        );
+        assert_eq!(
+            proj.roles[0].visible_items[1].missions[0].source.node().id,
+            m_linked.id
+        );
+        assert!(sidebar.tab_selected(&tab_rei_main.id, cx));
+        assert!(sidebar.pin_blocked_for_node(&tab_rei_main.id, cx));
+        assert!(sidebar.pin_blocked_for_node(&m_linked.id, cx));
+    });
+    store.read_with(&harness.visual, |s, _| {
+        assert!(
+            s.nodes
+                .iter()
+                .find(|n| n.id == tab_rei_main.id)
+                .unwrap()
+                .pinned_position
+                .is_some(),
+            "stored individual pin stays intact across round-trip"
+        );
+    });
+
+    // Transition 3: Unpinned Rei tab adds Reviewer -> moves to SESSIONS; user pins it there ->
+    // moves to PINNED; removing Reviewer returns it to Rei (pin hidden); replacing Rei with a plain
+    // chat leaves no role chat -> tab moves out to PINNED under ordinary tab rules!
+    let mut unpinned_mixed = PaneLayout::single(Some("s-rei-unpinned"), &["s-rei-unpinned".into()]);
+    unpinned_mixed.id = tab_rei_unpinned.id.clone();
+    let p_rev = unpinned_mixed.split("p1", SplitOrientation::Row).unwrap();
+    unpinned_mixed
+        .assign_session(&p_rev, "s-rev-third")
+        .unwrap();
+    update_tab_layout_in_db(&core.db, &tab_rei_unpinned.id, &unpinned_mixed);
+    refresh_and_wait_store(&mut harness, "unpinned mixed layout loaded", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_rei_unpinned.id)
+            .and_then(|n| PaneLayout::from_node_row(n).ok())
+            .is_some_and(|l| l.contains_session("s-rev-third"))
+    });
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&view, cx);
+        assert!(
+            proj.sessions
+                .iter()
+                .any(|i| i.head.source.node().id == tab_rei_unpinned.id),
+            "unpinned mixed-role split moves to Sessions"
+        );
+        assert!(!sidebar.pin_blocked_for_node(&tab_rei_unpinned.id, cx));
+    });
+
+    // Pin while ungrouped via sidebar action.
+    harness.visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.handle_sidebar_menu_action(
+                SidebarMenuAction::TogglePin {
+                    node_id: tab_rei_unpinned.id.clone(),
+                    pinned: false,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    wait_until(&mut harness.visual, "mixed tab pinned", |v| {
+        store.read_with(v, |s, _| {
+            s.nodes
+                .iter()
+                .find(|n| n.id == tab_rei_unpinned.id)
+                .is_some_and(|n| n.pinned_position.is_some())
+        })
+    });
+
+    // Remove Reviewer -> returns to Rei (stored pin hidden, pin-blocked again).
+    let mut returned_rei = PaneLayout::single(Some("s-rei-unpinned"), &["s-rei-unpinned".into()]);
+    returned_rei.id = tab_rei_unpinned.id.clone();
+    update_tab_layout_in_db(&core.db, &tab_rei_unpinned.id, &returned_rei);
+    refresh_and_wait_store(&mut harness, "unpinned tab returned to Rei", |s| {
+        s.nodes
+            .iter()
+            .find(|n| n.id == tab_rei_unpinned.id)
+            .and_then(|n| PaneLayout::from_node_row(n).ok())
+            .is_some_and(|l| !l.contains_session("s-rev-third"))
+    });
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&view, cx);
+        assert!(proj.roles[0]
+            .visible_items
+            .iter()
+            .any(|i| i.head.source.node().id == tab_rei_unpinned.id));
+        assert!(sidebar.pin_blocked_for_node(&tab_rei_unpinned.id, cx));
+    });
+
+    // Remove the remaining Rei chat (leaving only a plain chat) -> moves out to PINNED under ordinary rules.
+    insert_chat_session(
+        &core.db,
+        "s-plain-survivor",
+        "running",
+        "codex",
+        "Plain survivor",
+        None,
+        Some(&proj.id),
+        Some(dir_str),
+    );
+    let mut no_role_layout =
+        PaneLayout::single(Some("s-plain-survivor"), &["s-plain-survivor".into()]);
+    no_role_layout.id = tab_rei_unpinned.id.clone();
+    update_tab_layout_in_db(&core.db, &tab_rei_unpinned.id, &no_role_layout);
+    refresh_and_wait_store(&mut harness, "no remaining role chat layout loaded", |s| {
+        s.sessions
+            .iter()
+            .any(|sess| sess.session_id == "s-plain-survivor")
+            && s.nodes
+                .iter()
+                .find(|n| n.id == tab_rei_unpinned.id)
+                .and_then(|n| PaneLayout::from_node_row(n).ok())
+                .is_some_and(|l| l.contains_session("s-plain-survivor"))
+    });
+    store.update(&mut harness.visual, |store, cx| {
+        store
+            .session_statuses
+            .insert("s-plain-survivor".into(), running_status(Activity::Idle));
+        store.revisions.sessions += 1;
+        cx.notify();
+    });
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&view, cx);
+        assert!(
+            proj.pinned
+                .iter()
+                .any(|i| i.head.source.node().id == tab_rei_unpinned.id),
+            "losing the last role chat returns the tab to ordinary rules (PINNED via saved pin)"
+        );
+        assert!(!sidebar.pin_blocked_for_node(&tab_rei_unpinned.id, cx));
+    });
+
+    // Switch to Projects and Active Roles-off: both stored pins appear in PINNED in saved order.
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        let ws_view = sidebar.settings(cx).sidebar.view(PresetKind::Projects);
+        let ws_proj = sidebar.resolved_workspace_projection(&ws_view, cx);
+        let ws_pinned: Vec<&str> = ws_proj
+            .pinned
+            .iter()
+            .map(|i| i.head.node().id.as_str())
+            .collect();
+        assert_eq!(
+            ws_pinned,
+            vec![
+                tab_plain_other.id.as_str(),
+                tab_rei_main.id.as_str(),
+                tab_rei_unpinned.id.as_str(),
+            ],
+            "Projects preserves all stored individual pins in saved order"
+        );
+
+        let mut active_roles_off = sidebar.active_session_view(cx);
+        active_roles_off.roles_section = false;
+        let off_proj = sidebar.resolved_active_projection(&active_roles_off, cx);
+        assert!(off_proj.roles.is_empty());
+        let off_pinned: Vec<&str> = off_proj
+            .pinned
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            off_pinned,
+            vec![
+                tab_plain_other.id.as_str(),
+                tab_rei_main.id.as_str(),
+                tab_rei_unpinned.id.as_str(),
+            ],
+            "Active with Roles off restores all stored individual pins"
+        );
+    });
+}
+
+#[test]
+fn role_header_row_and_shortcut_input_destinations_on_single_role_splits() {
+    use runner_core::pane_layout::SplitOrientation;
+
+    const ULID_REI_OLD: &str = "01MA2001H6MCZ00WBBRKGZBPB1";
+    const ULID_REI_MID: &str = "01MA2005H6MCZ00WBBRKGZBPB2";
+    const ULID_REI_NEW: &str = "01MA2009H6MCZ00WBBRKGZBPB3";
+    const ULID_PLAIN_SIB: &str = "01MA200FH6MCZ00WBBRKGZBPB4";
+    const ULID_OTHER_PLAIN: &str = "01MA200GH6MCZ00WBBRKGZBPB5";
+    const ULID_STOPPED_REI: &str = "01MA200HH6MCZ00WBBRKGZBPB6";
+    const ULID_STOPPED_PEER: &str = "01MA200JH6MCZ00WBBRKGZBPB7";
+
+    let mut harness = open_shell_harness(1100., 960.);
+    let (core, store, sidebar) = harness.read_root(|root, cx| {
+        (
+            root.app_store.read(cx).test_core.clone(),
+            root.app_store.clone(),
+            root.sidebar.clone(),
+        )
+    });
+    let (proj, proj_dir, proj_node) = create_project(&core, "target-repo", "Target");
+    let dir_str = proj_dir.to_str().unwrap();
+
+    insert_role(&core.db, "r-rei", "rei", "Rei");
+    insert_role(&core.db, "r-stopped", "stopped-role", "Stopped Role");
+
+    for (id, status, title, role) in [
+        (ULID_REI_OLD, "running", "Rei old", Some("r-rei")),
+        (ULID_PLAIN_SIB, "running", "Plain sibling", None),
+        (ULID_REI_MID, "running", "Rei mid", Some("r-rei")),
+        (ULID_REI_NEW, "running", "Rei new", Some("r-rei")),
+        (ULID_OTHER_PLAIN, "running", "Other plain", None),
+        (
+            ULID_STOPPED_REI,
+            "stopped",
+            "Stopped Rei",
+            Some("r-stopped"),
+        ),
+        (ULID_STOPPED_PEER, "running", "Live peer", None),
+    ] {
+        insert_chat_session(
+            &core.db,
+            id,
+            status,
+            "codex",
+            title,
+            role,
+            Some(&proj.id),
+            Some(dir_str),
+        );
+    }
+
+    // Tab 1: [Plain_sibling (p1), Rei_old (p2)] so Plain_sibling is the default focused pane!
+    let mut layout_1 = PaneLayout::single(Some(ULID_PLAIN_SIB), &[ULID_PLAIN_SIB.into()]);
+    let p2 = layout_1.split("p1", SplitOrientation::Row).unwrap();
+    layout_1.assign_session(&p2, ULID_REI_OLD).unwrap();
+    layout_1.focus_pane("p1");
+    let tab_1 = create_tab_with_layout(
+        &core.db,
+        Some(&proj_node),
+        "Plain + Rei",
+        layout_1,
+        0,
+        "2026-12-27T01:00:00Z",
+    );
+
+    // Tab 2: [Rei_mid, Rei_new] (two Rei chats in one split!) with Rei_mid focused!
+    let mut layout_2 = PaneLayout::single(Some(ULID_REI_MID), &[ULID_REI_MID.into()]);
+    let p2_2 = layout_2.split("p1", SplitOrientation::Row).unwrap();
+    layout_2.assign_session(&p2_2, ULID_REI_NEW).unwrap();
+    layout_2.focus_pane("p1");
+    let tab_2 = create_tab_with_layout(
+        &core.db,
+        Some(&proj_node),
+        "Two Rei",
+        layout_2,
+        1,
+        "2026-12-27T02:00:00Z",
+    );
+
+    let tab_other = create_tab_at(
+        &core.db,
+        Some(&proj_node),
+        "Other plain",
+        &[ULID_OTHER_PLAIN],
+        2,
+        "2026-12-27T03:00:00Z",
+        None,
+    );
+
+    // Tab 3: [Stopped_role (stopped), Live_peer (running)] with Live_peer focused!
+    let mut layout_stopped = PaneLayout::single(Some(ULID_STOPPED_REI), &[ULID_STOPPED_REI.into()]);
+    let ps2 = layout_stopped.split("p1", SplitOrientation::Row).unwrap();
+    layout_stopped
+        .assign_session(&ps2, ULID_STOPPED_PEER)
+        .unwrap();
+    layout_stopped.focus_pane(&ps2);
+    let tab_stopped_split = create_tab_with_layout(
+        &core.db,
+        Some(&proj_node),
+        "Stopped role + live peer",
+        layout_stopped,
+        3,
+        "2026-12-27T04:00:00Z",
+    );
+
+    refresh_and_wait_store(&mut harness, "target fixture loaded", |s| {
+        s.roles.len() >= 2 && s.sessions.len() >= 7 && s.nodes.len() >= 5
+    });
+    store.update(&mut harness.visual, |store, cx| {
+        let idle = running_status(Activity::Idle);
+        for id in [
+            ULID_REI_OLD,
+            ULID_PLAIN_SIB,
+            ULID_REI_MID,
+            ULID_REI_NEW,
+            ULID_OTHER_PLAIN,
+            ULID_STOPPED_PEER,
+        ] {
+            store.session_statuses.insert(id.into(), idle.clone());
+        }
+        store
+            .session_statuses
+            .insert(ULID_STOPPED_REI.into(), AgentStatus::default());
+        // Put unrelated sibling ULID_PLAIN_SIB at rank 0 of chat_view_history!
+        store.settings.chat_view_history = vec![ULID_PLAIN_SIB.into()];
+        store.revisions.sessions += 1;
+        store.revisions.settings += 1;
+        cx.notify();
+    });
+
+    sidebar.update(&mut harness.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_other.id, ULID_OTHER_PLAIN, window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // 1. History only has unrelated plain sibling -> header ignores it and falls back to newest Rei (ULID_REI_NEW in tab_2)!
+    sidebar.read_with(&harness.visual, |sidebar, cx| {
+        let view = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection(&view, cx);
+        let rei = proj
+            .roles
+            .iter()
+            .find(|g| g.identity.key == "r-rei")
+            .unwrap();
+        assert_eq!(rei.visible_items.len(), 2);
+        assert_eq!(rei.chat_count, 3);
+        assert_eq!(
+            rei.target,
+            (tab_2.id.clone(), ULID_REI_NEW.into()),
+            "header ignores unrelated sibling in history and picks newest eligible Rei chat"
+        );
+    });
+
+    let rei_header = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:r-rei")
+        .unwrap();
+    harness
+        .visual
+        .simulate_click(rei_header.center(), gpui::Modifiers::default());
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    harness.read_root(|root, _| {
+        assert_eq!(
+            root.tabs.active().map(|l| l.id.as_str()),
+            Some(tab_2.id.as_str())
+        );
+        assert_eq!(
+            root.tabs.active().and_then(|l| l.focused_session_id()),
+            Some(ULID_REI_NEW),
+            "clicking role header focuses newest eligible Rei pane inside two-Rei split"
+        );
+    });
+
+    // 2. Now make ULID_REI_OLD the most recently viewed Rei chat while ULID_PLAIN_SIB remains focused in tab_1.
+    store.update(&mut harness.visual, |store, cx| {
+        store.settings.chat_view_history = vec![
+            ULID_PLAIN_SIB.into(),
+            ULID_REI_OLD.into(),
+            ULID_REI_NEW.into(),
+        ];
+        store.revisions.settings += 1;
+        cx.notify();
+    });
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_other.id, ULID_OTHER_PLAIN, window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // 2a. Clicking Rei header opens tab_1 and focuses ULID_REI_OLD (NOT plain sibling)!
+    let rei_header = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:r-rei")
+        .unwrap();
+    harness
+        .visual
+        .simulate_click(rei_header.center(), gpui::Modifiers::default());
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    harness.read_root(|root, _| {
+        assert_eq!(
+            root.tabs.active().map(|l| l.id.as_str()),
+            Some(tab_1.id.as_str())
+        );
+        assert_eq!(
+            root.tabs.active().and_then(|l| l.focused_session_id()),
+            Some(ULID_REI_OLD),
+            "role header focuses the matching Rei pane, ignoring unrelated sibling pane"
+        );
+    });
+
+    // Restore plain sibling focus on tab_1 (wait for store settle so replace_rows won't clobber)
+    // and switch away to tab_other.
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_1.id, ULID_PLAIN_SIB, window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_other.id, ULID_OTHER_PLAIN, window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    // 2b. Clicking tab_1's sidebar ROW keeps existing tab focus policy (focuses ULID_PLAIN_SIB)!
+    let tab_1_row = harness
+        .visual
+        .debug_bounds(leak_sel(format!("SIDEBAR_ROW active-{}", tab_1.id)))
+        .unwrap();
+    harness
+        .visual
+        .simulate_click(tab_1_row.center(), gpui::Modifiers::default());
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    harness.read_root(|root, _| {
+        assert_eq!(
+            root.tabs.active().map(|l| l.id.as_str()),
+            Some(tab_1.id.as_str())
+        );
+        assert_eq!(
+            root.tabs.active().and_then(|l| l.focused_session_id()),
+            Some(ULID_PLAIN_SIB),
+            "row click preserves the tab's focused pane"
+        );
+    });
+
+    // 2c. Numbered shortcut matches row click and each split consumes exactly one shortcut!
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_other.id, ULID_OTHER_PLAIN, window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    sidebar.read_with(&harness.visual, |sidebar, _| {
+        let idx_1 = sidebar.test_tab_index_by_node().get(&tab_1.id).copied();
+        let idx_2 = sidebar.test_tab_index_by_node().get(&tab_2.id).copied();
+        assert_eq!(idx_1, Some(1), "first grouped split consumes shortcut 1");
+        assert_eq!(
+            idx_2,
+            Some(2),
+            "second grouped split consumes shortcut 2 (one per split)"
+        );
+    });
+    harness.visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.select_shortcut_row(1, window, cx);
+        });
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    harness.read_root(|root, _| {
+        assert_eq!(
+            root.tabs.active().map(|l| l.id.as_str()),
+            Some(tab_1.id.as_str())
+        );
+        assert_eq!(
+            root.tabs.active().and_then(|l| l.focused_session_id()),
+            Some(ULID_PLAIN_SIB),
+            "numbered shortcut matches row click destination"
+        );
+    });
+
+    // 2d. When plain sibling has attention while Rei is focused, row & shortcut focus attention pane
+    //     while role header STILL focuses Rei!
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_1.id, ULID_REI_OLD, window, cx);
+        root.activate_sidebar_session(&tab_other.id, ULID_OTHER_PLAIN, window, cx);
+    });
+    store.update(&mut harness.visual, |store, cx| {
+        store
+            .session_statuses
+            .insert(ULID_PLAIN_SIB.into(), approval_status("ask-plain"));
+        store.revisions.sessions += 1;
+        cx.notify();
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    harness.visual.update(|window, cx| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.select_shortcut_row(1, window, cx);
+        });
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    harness.read_root(|root, _| {
+        assert_eq!(
+            root.tabs.active().and_then(|l| l.focused_session_id()),
+            Some(ULID_PLAIN_SIB),
+            "numbered shortcut focuses the attention pane on a grouped split"
+        );
+    });
+
+    // 3. Stopped role chat paired with live peer: clicking role header opens and focuses the stopped
+    //    role chat WITHOUT auto-resuming it!
+    harness.act(|root, window, cx| {
+        root.activate_sidebar_session(&tab_other.id, ULID_OTHER_PLAIN, window, cx);
+    });
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+
+    let stopped_header = harness
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:r-stopped")
+        .expect("stopped role split with live peer is visible under Roles");
+    harness
+        .visual
+        .simulate_click(stopped_header.center(), gpui::Modifiers::default());
+    harness.visual.update(|window, _| window.refresh());
+    harness.visual.run_until_parked();
+    harness.read_root(|root, cx| {
+        assert_eq!(
+            root.tabs.active().map(|l| l.id.as_str()),
+            Some(tab_stopped_split.id.as_str())
+        );
+        assert_eq!(
+            root.tabs.active().and_then(|l| l.focused_session_id()),
+            Some(ULID_STOPPED_REI),
+            "role header focuses the stopped role chat rather than the live plain peer"
+        );
+        let stopped_entry = root
+            .app_store
+            .read(cx)
+            .sessions
+            .iter()
+            .find(|s| s.session_id == ULID_STOPPED_REI)
+            .unwrap();
+        assert_eq!(
+            stopped_entry.status,
+            SessionStatus::Stopped,
+            "no-auto-resume rule preserved when header opens stopped role chat"
+        );
+    });
+}
+
+#[test]
+fn remote_single_role_split_grouping_counts_targeting_transitions_and_all_hosts_parity() {
+    const RS_ARCH_A: &str = "01MA3001H6MCZ00WBBRKGZBPB1";
+    const RS_ARCH_B: &str = "01MA3005H6MCZ00WBBRKGZBPB2";
+    const RS_ARCH_TERM: &str = "01MA3008H6MCZ00WBBRKGZBPB3";
+    const RS_ARCH_EMPTY: &str = "01MA300AH6MCZ00WBBRKGZBPB4";
+    const RS_REV_1: &str = "01MA300CH6MCZ00WBBRKGZBPB5";
+
+    let mut f = RemoteRolesFixture::new("remote-split-parity");
+
+    let build_overview = |include_second_role_on_pinned: bool| -> runner_core::companion::Overview {
+        let pinned_panes = if include_second_role_on_pinned {
+            serde_json::json!({
+                "split": "row",
+                "sizes": [0.5, 0.5],
+                "a": {"session": RS_REV_1},
+                "b": {"session": REMOTE_OLDER_ID}
+            })
+        } else {
+            serde_json::json!({
+                "split": "row",
+                "sizes": [0.5, 0.5],
+                "a": {"session": REMOTE_OLDER_ID},
+                "b": {"session": null}
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "projects": [
+                {"id": "rproj-1", "name": "Host Proj 1"},
+                {"id": "rproj-2", "name": "Host Proj 2"}
+            ],
+            "tabs": [
+                {
+                    "id": "rtab-pinned-transition",
+                    "project": "rproj-1",
+                    "name": "Pinned transition",
+                    "pinned": true,
+                    "panes": pinned_panes,
+                    "shells": []
+                },
+                {
+                    "id": "rtab-dup-arch",
+                    "project": "rproj-1",
+                    "name": "Two architects",
+                    "pinned": false,
+                    "panes": {
+                        "split": "row",
+                        "sizes": [0.5, 0.5],
+                        "a": {"session": RS_ARCH_A},
+                        "b": {"session": RS_ARCH_B}
+                    },
+                    "shells": []
+                },
+                {
+                    "id": "rtab-arch-term",
+                    "project": "rproj-2",
+                    "name": "Arch + shell",
+                    "pinned": false,
+                    "panes": {
+                        "split": "column",
+                        "sizes": [0.5, 0.5],
+                        "a": {"session": "rs-shell"},
+                        "b": {"session": RS_ARCH_TERM}
+                    },
+                    "shells": []
+                },
+                {
+                    "id": "rtab-arch-empty",
+                    "project": "rproj-2",
+                    "name": "Arch + empty",
+                    "pinned": false,
+                    "panes": {
+                        "split": "row",
+                        "sizes": [0.5, 0.5],
+                        "a": {"session": RS_ARCH_EMPTY},
+                        "b": {"session": null}
+                    },
+                    "shells": []
+                },
+                {
+                    "id": "rtab-mixed-filtered",
+                    "project": "rproj-2",
+                    "name": "Working Arch + Stopped Rev",
+                    "pinned": false,
+                    "panes": {
+                        "split": "row",
+                        "sizes": [0.5, 0.5],
+                        "a": {"session": REMOTE_NEWER_ID},
+                        "b": {"session": "rs-rev-stopped"}
+                    },
+                    "shells": []
+                },
+                {
+                    "id": "rtab-legacy-split",
+                    "project": "rproj-2",
+                    "name": "Legacy split",
+                    "pinned": false,
+                    "panes": {
+                        "split": "row",
+                        "sizes": [0.5, 0.5],
+                        "a": {"session": "s-legacy-1"},
+                        "b": {"session": "s-legacy-2"}
+                    },
+                    "shells": []
+                }
+            ],
+            "missions": [
+                {
+                    "id": "rm-split-linked",
+                    "project": "rproj-1",
+                    "title": "Remote split mission",
+                    "crew": "Crew",
+                    "state": "running",
+                    "pinned": false,
+                    "linkedChat": {"sessionId": REMOTE_OLDER_ID, "title": "Arch 1", "archived": false, "reports": true},
+                    "members": [],
+                    "asks": [],
+                    "shells": []
+                }
+            ],
+            "sessions": {
+                "01MA1VP1H6MCZ00WBBRKGZBPBM": {"kind": "chat", "title": "Arch 1", "runtime": "codex", "roleHandle": "architect", "status": "working", "unread": false},
+                "01MA1VP9H6MCZ00WBBRKGZBPBN": {"kind": "chat", "title": "Arch mix", "runtime": "codex", "roleHandle": "architect", "status": "working", "unread": false},
+                "01MA3001H6MCZ00WBBRKGZBPB1": {"kind": "chat", "title": "Arch A", "runtime": "codex", "roleHandle": "architect", "status": "working", "unread": false},
+                "01MA3005H6MCZ00WBBRKGZBPB2": {"kind": "chat", "title": "Arch B", "runtime": "claude-code", "roleHandle": "architect", "status": "working", "unread": false},
+                "01MA3008H6MCZ00WBBRKGZBPB3": {"kind": "chat", "title": "Arch Term", "runtime": "codex", "roleHandle": "architect", "status": "idle", "unread": false},
+                "01MA300AH6MCZ00WBBRKGZBPB4": {"kind": "chat", "title": "Arch Empty", "runtime": "codex", "roleHandle": "architect", "status": "working", "unread": false},
+                "01MA300CH6MCZ00WBBRKGZBPB5": {"kind": "chat", "title": "Rev 1", "runtime": "codex", "roleHandle": "reviewer", "status": "working", "unread": false},
+                "rs-rev-stopped": {"kind": "chat", "title": "Rev stopped", "runtime": "codex", "roleHandle": "reviewer", "status": "stopped", "unread": false},
+                "rs-shell": {"kind": "shell", "title": "zsh", "runtime": "shell", "status": "idle", "unread": false},
+                "s-legacy-1": {"kind": "chat", "title": "Legacy 1", "runtime": "codex", "status": "working", "unread": false},
+                "s-legacy-2": {"kind": "chat", "title": "Legacy 2", "runtime": "codex", "status": "working", "unread": false}
+            }
+        }))
+        .unwrap()
+    };
+
+    f.fake.set_overview(build_overview(false));
+    wait_until(&mut f.visual, "remote split overview loaded", |v| {
+        f.sidebar.read_with(v, |s, cx| {
+            s.source_nodes(cx)
+                .iter()
+                .any(|n| n.id == "rtab-pinned-transition")
+        })
+    });
+    f.store.update(&mut f.visual, |store, cx| {
+        // Put unrelated remote shell ahead of RS_ARCH_A in host view history.
+        store
+            .settings
+            .remote_chat_view_history
+            .insert("host".into(), vec!["rs-shell".into(), RS_ARCH_A.into()]);
+        store.revisions.settings += 1;
+        cx.notify();
+    });
+    f.sidebar.update(&mut f.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    // 1. Single-role remote splits group under architect with accurate chat count (5 chats across 4 rows),
+    //    ignoring unrelated shell in history and keeping mixed/legacy splits in Sessions.
+    f.sidebar.read_with(&f.visual, |sidebar, cx| {
+        let mut active = sidebar.active_session_view(cx);
+        active.statuses.stopped = false;
+        let proj = sidebar.resolved_active_projection_for_tabs(&TabSet::default(), &active, cx);
+        assert!(proj.pinned.is_empty(), "stored remote pin hidden while grouped");
+        assert_eq!(proj.roles.len(), 1);
+        let arch = &proj.roles[0];
+        assert_eq!(arch.identity.key, "architect");
+        assert_eq!(arch.visible_items.len(), 4);
+        assert_eq!(
+            arch.chat_count, 5,
+            "rtab-dup-arch contributes 2 chats; empty/shell/linked mission excluded"
+        );
+        assert_eq!(
+            arch.target,
+            ("rtab-dup-arch".into(), RS_ARCH_A.into()),
+            "remote role header ignores unrelated shell in host history and picks RS_ARCH_A"
+        );
+        let session_ids: Vec<&str> = proj
+            .sessions
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(
+            session_ids,
+            vec!["rtab-legacy-split", "rtab-mixed-filtered"],
+            "mixed working+stopped remote split leaves Roles before status filtering; legacy split stays in Sessions"
+        );
+        assert!(sidebar.pin_blocked_for_node("rtab-pinned-transition", cx));
+        assert!(sidebar.pin_blocked_for_node("rm-split-linked", cx));
+        assert!(sidebar.pin_blocked_for_node("rtab-dup-arch", cx));
+        assert!(sidebar.pin_blocked_for_node("rtab-arch-term", cx));
+        assert!(sidebar.pin_blocked_for_node("rtab-arch-empty", cx));
+        assert!(!sidebar.pin_blocked_for_node("rtab-mixed-filtered", cx));
+        assert!(!sidebar.pin_blocked_for_node("rtab-legacy-split", cx));
+
+        let SidebarPreviewData::Active { roles, .. } = sidebar
+            .preview_for_tabs(&TabSet::default(), &active, |_| None, cx)
+            .unwrap()
+        else {
+            panic!("expected remote Active preview");
+        };
+        assert_eq!(roles[0].visible_rows.len(), 4);
+        assert_eq!(roles[0].chat_count, 5);
+        assert!(roles[0]
+            .visible_rows
+            .iter()
+            .all(|r| r.icon.asset_path() == "columns-2.svg"));
+    });
+    assert!(
+        f.visual
+            .debug_bounds("SIDEBAR_ROLE_COUNT_TEXT:architect:5 chats")
+            .is_some(),
+        "remote rendered role header shows 5 chats across 4 rows"
+    );
+
+    // 1b. Compare remote role header destination vs row click vs numbered shortcut on [rs-shell, RS_ARCH_TERM].
+    f.store.update(&mut f.visual, |store, cx| {
+        store
+            .settings
+            .remote_chat_view_history
+            .insert("host".into(), vec!["rs-shell".into(), RS_ARCH_TERM.into()]);
+        store.revisions.settings += 1;
+        cx.notify();
+    });
+    f.window
+        .update(&mut f.visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Tab("rtab-legacy-split".into()), cx);
+        })
+        .unwrap();
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    let arch_header = f
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:architect")
+        .unwrap();
+    f.visual
+        .simulate_click(arch_header.center(), gpui::Modifiers::default());
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+    f.window
+        .read_with(&f.visual, |root, _| {
+            assert!(
+                root.remote_client.active_item() == Some(&RemoteItem::Tab("rtab-arch-term".into()))
+            );
+            assert_eq!(
+                root.front_page_layout()
+                    .and_then(PaneLayout::focused_session_id),
+                Some(RS_ARCH_TERM),
+                "remote role header focuses matching architect pane, ignoring sibling shell"
+            );
+        })
+        .unwrap();
+
+    // Focus the shell pane on rtab-arch-term, switch away, then compare row click vs numbered shortcut.
+    f.window
+        .update(&mut f.visual, |root, _, cx| {
+            if let Some(layout) = root.front_page_layout_mut() {
+                layout.focus_session("rs-shell");
+            }
+            root.remote_client.sync_focused_layout_to_sidebar(cx);
+            root.select_remote_item(RemoteItem::Tab("rtab-legacy-split".into()), cx);
+        })
+        .unwrap();
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    let term_row = f
+        .visual
+        .debug_bounds("SIDEBAR_ROW active-rtab-arch-term")
+        .unwrap();
+    f.visual
+        .simulate_click(term_row.center(), gpui::Modifiers::default());
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+    f.window
+        .read_with(&f.visual, |root, _| {
+            assert_eq!(
+                root.front_page_layout()
+                    .and_then(PaneLayout::focused_session_id),
+                Some("rs-shell"),
+                "remote split row click preserves focused sibling shell pane"
+            );
+        })
+        .unwrap();
+
+    let term_shortcut_idx = f.sidebar.read_with(&f.visual, |s, _| {
+        s.test_tab_index_by_node()
+            .get("rtab-arch-term")
+            .copied()
+            .expect("remote grouped split consumes one shortcut")
+    });
+    f.window
+        .update(&mut f.visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Tab("rtab-legacy-split".into()), cx);
+        })
+        .unwrap();
+    f.visual.update(|window, cx| {
+        f.sidebar.update(cx, |sidebar, cx| {
+            sidebar.select_shortcut_row(term_shortcut_idx, window, cx);
+        });
+    });
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+    f.window
+        .read_with(&f.visual, |root, _| {
+            assert!(
+                root.remote_client.active_item() == Some(&RemoteItem::Tab("rtab-arch-term".into()))
+            );
+            assert_eq!(
+                root.front_page_layout()
+                    .and_then(PaneLayout::focused_session_id),
+                Some("rs-shell"),
+                "remote numbered shortcut matches row click focus destination"
+            );
+        })
+        .unwrap();
+
+    // 2. Remote refresh adds Reviewer to rtab-pinned-transition -> moves out of architect into PINNED
+    //    and restores pin behavior for both the tab and its linked mission!
+    f.fake.set_overview(build_overview(true));
+    wait_until(&mut f.visual, "remote mixed transition loaded", |v| {
+        f.sidebar.read_with(v, |s, cx| {
+            !s.pin_blocked_for_node("rtab-pinned-transition", cx)
+        })
+    });
+    f.sidebar.read_with(&f.visual, |sidebar, cx| {
+        let active = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection_for_tabs(&TabSet::default(), &active, cx);
+        let pinned_ids: Vec<&str> = proj
+            .pinned
+            .iter()
+            .map(|i| i.head.source.node().id.as_str())
+            .collect();
+        assert_eq!(pinned_ids, vec!["rtab-pinned-transition"]);
+        assert_eq!(
+            proj.pinned[0].missions[0].source.node().id,
+            "rm-split-linked"
+        );
+        assert_eq!(proj.roles[0].visible_items.len(), 3);
+        assert_eq!(proj.roles[0].chat_count, 4);
+        assert!(!sidebar.pin_blocked_for_node("rtab-pinned-transition", cx));
+        assert!(!sidebar.pin_blocked_for_node("rm-split-linked", cx));
+        assert_eq!(sidebar.tab_pinned("rtab-pinned-transition", cx), Some(true));
+    });
+
+    // 3. Remote refresh removes Reviewer again -> returns to architect with hidden pin preserved!
+    f.fake.set_overview(build_overview(false));
+    wait_until(&mut f.visual, "remote single-role return loaded", |v| {
+        f.sidebar.read_with(v, |s, cx| {
+            s.pin_blocked_for_node("rtab-pinned-transition", cx)
+        })
+    });
+    f.sidebar.read_with(&f.visual, |sidebar, cx| {
+        let active = sidebar.active_session_view(cx);
+        let proj = sidebar.resolved_active_projection_for_tabs(&TabSet::default(), &active, cx);
+        assert!(proj.pinned.is_empty());
+        assert_eq!(proj.roles[0].visible_items.len(), 4);
+        assert_eq!(proj.roles[0].chat_count, 5);
+        assert!(sidebar.pin_blocked_for_node("rm-split-linked", cx));
+    });
+
+    // 4. All Hosts view stays unchanged (no Roles section; remote pinned single-role split stays pinned
+    //    when Pinned section is on, and All Hosts never applies Active Roles pin blocking).
+    let snapshot = f
+        .window
+        .read_with(&f.visual, |root, cx| root.all_hosts_window_snapshot(cx))
+        .unwrap();
+    let local_sidebar = f
+        .window
+        .read_with(&f.visual, |root, _| root.sidebar.clone())
+        .unwrap();
+    local_sidebar.update(&mut f.visual, |sidebar, cx| {
+        assert!(sidebar.has_paired_computers(cx));
+        let mut all_hosts_view = sidebar.settings(cx).sidebar.view(PresetKind::AllHosts);
+        all_hosts_view.pinned_section = true;
+        assert!(!all_hosts_view.shows_roles_section());
+        let proj = sidebar.build_all_hosts_projection_with_index(
+            &TabSet::default(),
+            &all_hosts_view,
+            snapshot.active_remote.as_ref(),
+            |_| None,
+            &sidebar.projection_index(cx),
+            cx,
+        );
+        assert!(
+            proj.pinned
+                .iter()
+                .any(|row| row.head.source.node().id == "rtab-pinned-transition"),
+            "All Hosts keeps existing pin rules unchanged for remote single-role split"
+        );
+        let remote_host = proj
+            .online_hosts
+            .iter()
+            .find(|h| matches!(&h.key, AllHostsKey::Remote(id) if id == "host"))
+            .expect("paired remote host shown in All Hosts");
+        assert!(
+            remote_host
+                .items
+                .iter()
+                .any(|row| row.head.source.node().id == "rtab-dup-arch"),
+            "All Hosts keeps unpinned remote single-role split under its host section"
+        );
+    });
+    f.sidebar.update(&mut f.visual, |sidebar, cx| {
+        sidebar.all_hosts_override = true;
+        assert!(!sidebar.pin_blocked_for_node("rtab-pinned-transition", cx));
+        assert!(!sidebar.pin_blocked_for_node("rm-split-linked", cx));
+        assert!(!sidebar.is_grouped_role_chat("rtab-pinned-transition", cx));
+        sidebar.all_hosts_override = false;
+    });
+}
+
+#[test]
+fn shared_tab_role_key_helpers_cover_local_and_remote_split_fallbacks() {
+    use runner_core::companion::{
+        Pane, Session, SessionKind, SessionStatus as CompanionStatus, SplitDirection, Status,
+    };
+    use runner_core::pane_layout::SplitOrientation;
+
+    let make_local_session =
+        |id: &str, runtime: &str, role_id: Option<&str>, handle: Option<&str>, archived: bool| {
+            DirectSessionEntry {
+                claude_account: None,
+                session_id: id.into(),
+                project_id: None,
+                role_id: role_id.map(str::to_owned),
+                handle: handle.map(str::to_owned),
+                agent_runtime: runtime.into(),
+                agent_command: runtime.into(),
+                agent_model: None,
+                agent_effort: None,
+                display_name: id.into(),
+                status: SessionStatus::Running,
+                title: Some(id.into()),
+                live_title: None,
+                cwd: None,
+                started_at: None,
+                stopped_at: None,
+                resumable: false,
+                native_fork: false,
+                forkable: false,
+                agent_session_key: None,
+                pinned: false,
+                archived_at: archived.then(chrono::Utc::now),
+                execution_target: Default::default(),
+            }
+        };
+
+    let sessions = vec![
+        make_local_session("s-rei-1", "codex", Some("r-rei"), Some("rei"), false),
+        make_local_session("s-rei-2", "claude-code", Some("r-rei"), Some("rei"), false),
+        make_local_session("s-rev", "codex", Some("r-rev"), Some("reviewer"), false),
+        make_local_session("s-rev-arch", "codex", Some("r-rev"), Some("reviewer"), true),
+        make_local_session("s-plain", "codex", None, None, false),
+        make_local_session("s-shell", "shell", Some("r-rev"), Some("reviewer"), false),
+    ];
+
+    let mut layout = PaneLayout::single(Some("s-rei-1"), &["s-rei-1".into()]);
+    let p2 = layout.split("p1", SplitOrientation::Row).unwrap();
+    assert_eq!(
+        unique_local_tab_role_key(&layout, &sessions).as_deref(),
+        Some("r-rei")
+    );
+
+    layout.assign_session(&p2, "s-plain").unwrap();
+    assert_eq!(
+        unique_local_tab_role_key(&layout, &sessions).as_deref(),
+        Some("r-rei")
+    );
+
+    layout.assign_session(&p2, "s-shell").unwrap();
+    assert_eq!(
+        unique_local_tab_role_key(&layout, &sessions).as_deref(),
+        Some("r-rei")
+    );
+
+    layout.assign_session(&p2, "s-rei-2").unwrap();
+    assert_eq!(
+        unique_local_tab_role_key(&layout, &sessions).as_deref(),
+        Some("r-rei")
+    );
+
+    layout.assign_session(&p2, "s-rev-arch").unwrap();
+    assert_eq!(
+        unique_local_tab_role_key(&layout, &sessions).as_deref(),
+        Some("r-rei")
+    );
+
+    layout.assign_session(&p2, "s-rev").unwrap();
+    assert_eq!(unique_local_tab_role_key(&layout, &sessions), None);
+
+    let make_remote_session = |kind: SessionKind, role_handle: Option<&str>| Session {
+        kind,
+        title: "chat".into(),
+        runtime: Some("codex".into()),
+        role_handle: role_handle.map(str::to_owned),
+        model: None,
+        effort: None,
+        cwd: None,
+        status: CompanionStatus {
+            startup_error: None,
+            status: Status::Working,
+            reason: None,
+            unread: false,
+            error_acknowledged: false,
+            interrupted_since: None,
+        },
+        checkout: None,
+        resumable: None,
+        title_pinned: None,
+        default_title: None,
+        execution_target: Default::default(),
+    };
+    let mut remote_sessions = std::collections::BTreeMap::new();
+    remote_sessions.insert(
+        "rs-1".into(),
+        make_remote_session(SessionKind::Chat, Some("rei")),
+    );
+    remote_sessions.insert(
+        "rs-2".into(),
+        make_remote_session(SessionKind::Chat, Some("rei")),
+    );
+    remote_sessions.insert(
+        "rs-rev".into(),
+        make_remote_session(SessionKind::Chat, Some("reviewer")),
+    );
+    remote_sessions.insert(
+        "rs-agent".into(),
+        make_remote_session(SessionKind::Agent, Some("reviewer")),
+    );
+    remote_sessions.insert(
+        "rs-shell".into(),
+        make_remote_session(SessionKind::Shell, Some("reviewer")),
+    );
+
+    let split_same = Pane::Split {
+        split: SplitDirection::Row,
+        sizes: [0.5, 0.5],
+        a: Box::new(Pane::Leaf {
+            session: Some("rs-1".into()),
+        }),
+        b: Box::new(Pane::Leaf {
+            session: Some("rs-2".into()),
+        }),
+    };
+    assert_eq!(
+        unique_remote_pane_role_key(&split_same, &remote_sessions).as_deref(),
+        Some("rei")
+    );
+
+    let split_with_agent_and_shell = Pane::Split {
+        split: SplitDirection::Column,
+        sizes: [0.5, 0.5],
+        a: Box::new(Pane::Leaf {
+            session: Some("rs-1".into()),
+        }),
+        b: Box::new(Pane::Split {
+            split: SplitDirection::Row,
+            sizes: [0.5, 0.5],
+            a: Box::new(Pane::Leaf {
+                session: Some("rs-agent".into()),
+            }),
+            b: Box::new(Pane::Leaf {
+                session: Some("rs-shell".into()),
+            }),
+        }),
+    };
+    assert_eq!(
+        unique_remote_pane_role_key(&split_with_agent_and_shell, &remote_sessions).as_deref(),
+        Some("rei")
+    );
+
+    let split_mixed = Pane::Split {
+        split: SplitDirection::Row,
+        sizes: [0.5, 0.5],
+        a: Box::new(Pane::Leaf {
+            session: Some("rs-rev".into()),
+        }),
+        b: Box::new(Pane::Leaf {
+            session: Some("rs-1".into()),
+        }),
+    };
+    assert_eq!(
+        unique_remote_pane_role_key(&split_mixed, &remote_sessions),
+        None
+    );
+}
+
+#[test]
+fn remote_split_same_role_pane_focus_updates_header_target_without_refresh() {
+    const RS_REI_A: &str = "01MA4001H6MCZ00WBBRKGZBPB1";
+    const RS_REI_B: &str = "01MA4009H6MCZ00WBBRKGZBPB2";
+
+    let mut f = RemoteRolesFixture::new("remote-pane-focus-history");
+    let overview: runner_core::companion::Overview = serde_json::from_value(serde_json::json!({
+        "projects": [{"id": "rproj-1", "name": "Host Proj 1"}],
+        "tabs": [
+            {
+                "id": "rtab-two-rei",
+                "project": "rproj-1",
+                "name": "Two Rei",
+                "pinned": false,
+                "panes": {
+                    "split": "row",
+                    "sizes": [0.5, 0.5],
+                    "a": {"session": RS_REI_A},
+                    "b": {"session": RS_REI_B}
+                },
+                "shells": []
+            },
+            {
+                "id": "rtab-other",
+                "project": "rproj-1",
+                "name": "Other plain",
+                "pinned": false,
+                "panes": {"session": "rs-other"},
+                "shells": []
+            }
+        ],
+        "missions": [],
+        "sessions": {
+            "01MA4001H6MCZ00WBBRKGZBPB1": {"kind": "chat", "title": "Rei A", "runtime": "codex", "roleHandle": "architect", "status": "idle", "unread": false},
+            "01MA4009H6MCZ00WBBRKGZBPB2": {"kind": "chat", "title": "Rei B", "runtime": "codex", "roleHandle": "architect", "status": "idle", "unread": false},
+            "rs-other": {"kind": "chat", "title": "Other", "runtime": "codex", "status": "idle", "unread": false}
+        }
+    }))
+    .unwrap();
+    f.fake.set_overview(overview);
+    wait_until(&mut f.visual, "remote two-Rei split overview loaded", |v| {
+        f.sidebar.read_with(v, |s, cx| {
+            s.source_nodes(cx).iter().any(|n| n.id == "rtab-two-rei")
+        })
+    });
+
+    // Clear host view history so no expected history is seeded.
+    f.store.update(&mut f.visual, |store, cx| {
+        store.settings.remote_chat_view_history.remove("host");
+        store.revisions.settings += 1;
+        cx.notify();
+    });
+    f.sidebar.update(&mut f.visual, |sidebar, cx| {
+        sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Active), cx);
+    });
+    let (pane_a, pane_b) = f
+        .window
+        .update(&mut f.visual, |root, window, cx| {
+            window.activate_window();
+            root.window_active = true;
+            root.select_remote_item(RemoteItem::Tab("rtab-two-rei".into()), cx);
+            let layout = root.front_page_layout().expect("rtab-two-rei layout");
+            let leaves = layout.root.leaves();
+            let pane_a = leaves
+                .iter()
+                .find(|l| l.session_id.as_deref() == Some(RS_REI_A))
+                .unwrap()
+                .id
+                .clone();
+            let pane_b = leaves
+                .iter()
+                .find(|l| l.session_id.as_deref() == Some(RS_REI_B))
+                .unwrap()
+                .id
+                .clone();
+            (pane_a, pane_b)
+        })
+        .unwrap();
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    // 1. Focus B via focus_terminal, immediately leave without any remote refresh, then click role header -> B.
+    f.window
+        .update(&mut f.visual, |root, window, cx| {
+            root.focus_terminal(&pane_b, RS_REI_B, window, cx);
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+        })
+        .unwrap();
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    let header = f
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:architect")
+        .expect("architect header visible");
+    f.visual
+        .simulate_click(header.center(), gpui::Modifiers::default());
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+    f.window
+        .read_with(&f.visual, |root, _| {
+            assert!(
+                root.remote_client.active_item() == Some(&RemoteItem::Tab("rtab-two-rei".into()))
+            );
+            assert_eq!(
+                root.front_page_layout()
+                    .and_then(PaneLayout::focused_session_id),
+                Some(RS_REI_B),
+                "role header returns to pane B focused before leaving without refresh"
+            );
+        })
+        .unwrap();
+
+    // 2. Focus older pane A via focus_pane, immediately leave without any remote refresh, then click role header -> A
+    //    (cannot pass by newest-ULID fallback because B is newer than A!).
+    f.window
+        .update(&mut f.visual, |root, _, cx| {
+            root.focus_pane(&pane_a, cx);
+            root.select_remote_item(RemoteItem::Tab("rtab-other".into()), cx);
+        })
+        .unwrap();
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+
+    let header = f
+        .visual
+        .debug_bounds("SIDEBAR_ROLE_NAME:architect")
+        .expect("architect header visible");
+    f.visual
+        .simulate_click(header.center(), gpui::Modifiers::default());
+    f.visual.update(|window, _| window.refresh());
+    f.visual.run_until_parked();
+    f.window
+        .read_with(&f.visual, |root, _| {
+            assert!(
+                root.remote_client.active_item() == Some(&RemoteItem::Tab("rtab-two-rei".into()))
+            );
+            assert_eq!(
+                root.front_page_layout()
+                    .and_then(PaneLayout::focused_session_id),
+                Some(RS_REI_A),
+                "role header returns to older pane A focused via focus_pane before leaving without refresh"
+            );
+        })
         .unwrap();
 }

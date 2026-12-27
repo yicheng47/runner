@@ -374,12 +374,14 @@ fn sample_preview_data(view: &SidebarView) -> SidebarPreviewData {
             let mut child_row = item.row.clone();
             child_row.pinned = false;
             if let Some(group) = role_groups.iter_mut().find(|group| group.handle == handle) {
+                group.chat_count += 1;
                 group.visible_rows.push(child_row);
             } else {
                 role_groups.push(SidebarPreviewRoleGroup {
                     key: handle.into(),
                     handle: handle.into(),
                     label: label.into(),
+                    chat_count: 1,
                     visible_rows: vec![child_row],
                 });
             }
@@ -2040,7 +2042,7 @@ fn render_preview_role_group(role: &SidebarPreviewRoleGroup, show_subtitle: bool
     let avatar_key = role.key.clone();
     let chevron_key = role.key.clone();
     let count_key = role.key.clone();
-    let count_label = crate::i18n::tn("count.chats", role.visible_rows.len());
+    let count_label = crate::i18n::tn("count.chats", role.chat_count);
     let count_el = {
         #[cfg(test)]
         {

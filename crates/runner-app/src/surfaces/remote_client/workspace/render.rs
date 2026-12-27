@@ -470,6 +470,8 @@ impl RemoteClient {
                                         }
                                     }
                                     root.remote_client.sync_focused_layout_to_sidebar(cx);
+                                    root.window_active = window.is_window_active();
+                                    root.record_active_remote_tab_viewed(cx);
                                     root.remote_client.focus_terminal_and_clear_dropped(
                                         &drop_session,
                                         window,

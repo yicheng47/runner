@@ -203,7 +203,7 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let allow_pin = !self.pin_blocked_for_node(&node.id, cx);
+        let allow_pin = !self.pin_blocked_for_tab(&node.id, &layout, cx);
         if layout.is_app_only() {
             let mut entries = Vec::new();
             if allow_pin {

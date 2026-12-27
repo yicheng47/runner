@@ -443,7 +443,7 @@ impl Sidebar {
             candidates
                 .iter()
                 .filter_map(|(_, row)| {
-                    self.role_identity_for_row_in(&row.source, index)
+                    self.role_key_for_row(&row.source)
                         .map(|_| row.source.node().id.clone())
                 })
                 .collect()
@@ -1504,10 +1504,15 @@ impl Sidebar {
         let collapsed_head = group.summary.is_some();
         let tooltip = if in_role_group {
             match &row.source {
-                SidebarRow::Tab { node, members, .. } => {
+                SidebarRow::Tab {
+                    layout,
+                    node,
+                    members,
+                    ..
+                } if layout.root.leaves().len() == 1 => {
                     self.role_chat_tooltip_in(node, members, &location, projection_index)
                 }
-                SidebarRow::Mission { .. } => (!collapsed_head)
+                SidebarRow::Tab { .. } | SidebarRow::Mission { .. } => (!collapsed_head)
                     .then(|| location.tooltip.clone())
                     .flatten(),
             }
@@ -2021,6 +2026,7 @@ impl Sidebar {
                                 key: group.identity.key.clone(),
                                 handle: group.identity.handle.clone(),
                                 label: group.identity.label.clone(),
+                                chat_count: group.chat_count,
                                 visible_rows: build_list(&group.visible_items, false, true),
                             })
                             .collect()
@@ -2065,6 +2071,7 @@ pub(crate) struct SidebarPreviewRoleGroup {
     pub(crate) key: String,
     pub(crate) handle: String,
     pub(crate) label: String,
+    pub(crate) chat_count: usize,
     pub(crate) visible_rows: Vec<SidebarPreviewRow>,
 }
 

@@ -173,33 +173,17 @@ impl MissionWorkspace {
                 .chat_tab_is_direct_role_chat(&chat.session_id);
         }
         let store = self.app_store.read(cx);
-        let is_single_pane_tab = store.nodes.iter().any(|node| {
+        store.nodes.iter().any(|node| {
             node.node_type == NodeType::Tab
                 && PaneLayout::from_node_row(node).is_ok_and(|layout| {
-                    layout.root.leaves().len() == 1
-                        && layout.session_ids().as_slice() == [chat.session_id.as_str()]
+                    layout.contains_session(&chat.session_id)
+                        && crate::surfaces::sidebar::unique_local_tab_role_key(
+                            &layout,
+                            &store.sessions,
+                        )
+                        .is_some()
                 })
-        });
-        if !is_single_pane_tab {
-            return false;
-        }
-        store
-            .sessions
-            .iter()
-            .find(|session| session.session_id == chat.session_id)
-            .is_some_and(|session| {
-                session.archived_at.is_none()
-                    && session
-                        .handle
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|handle| !handle.is_empty())
-                    && session
-                        .role_id
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|id| !id.is_empty())
-            })
+        })
     }
 
     #[cfg(test)]
