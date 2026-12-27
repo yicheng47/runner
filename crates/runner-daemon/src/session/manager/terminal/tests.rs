@@ -1611,7 +1611,7 @@ fn terminal_selection_matches_xterm_words_wraps_and_line_copy() {
 }
 
 #[test]
-fn user_input_vertical_resize_and_mouse_mode_clear_selection() {
+fn user_input_and_mouse_mode_clear_selection_while_vertical_resize_preserves_it() {
     let temp = tempfile::tempdir().unwrap();
     let core = test_core(temp.path());
     let terminal = TerminalSession::attach_with_input_mode(
@@ -1623,13 +1623,14 @@ fn user_input_vertical_resize_and_mouse_mode_clear_selection() {
         UserInputMode::Queued,
     )
     .unwrap();
+    terminal.test_set_row_text(Line(0), "selected");
     let select = || {
         terminal.start_selection(
             SelectionType::Lines,
             Point::new(Line(0), Column(0)),
             Side::Left,
         );
-        assert!(terminal.selection_text().is_some());
+        assert_eq!(terminal.selection_text().as_deref(), Some("selected\n"));
     };
 
     select();
@@ -1639,7 +1640,7 @@ fn user_input_vertical_resize_and_mouse_mode_clear_selection() {
     select();
     terminal.resize(8, 4, 0, 0);
     assert!(wait_until(Duration::from_secs(2), || terminal.size() == (8, 4)));
-    assert!(terminal.selection_text().is_none());
+    assert_eq!(terminal.selection_text().as_deref(), Some("selected\n"));
 
     select();
     terminal
