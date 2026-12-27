@@ -1127,6 +1127,15 @@ fn hard_wrap_row_prefix_end(text: &str) -> usize {
     base_end + suffix_len
 }
 
+/// Prevents a hard-broken output row starting with digits (such as `34` or
+/// `46 145` after `./alpha.txt:12`) from extending an already-complete colon
+/// location suffix while keeping explicitly delimited continuations (such as
+/// `:5` or `-25`) intact for the scanner.
+pub(super) fn can_join_hard_wrapped_fragment(joined: &str, next: &str, windows: bool) -> bool {
+    !next.chars().next().is_some_and(char::is_numeric)
+        || split_line_suffix(joined, windows).1.is_none()
+}
+
 fn build_hard_wrapped_candidates(view: &ScreenView<'_>, point: Point) -> Vec<HardWrappedCandidate> {
     let max_offset = (MAX_WRAP_JOIN_ROWS - 1) as i32;
     let topmost = view.topmost_line();
@@ -1211,7 +1220,9 @@ fn build_hard_wrapped_candidates(view: &ScreenView<'_>, point: Point) -> Vec<Har
             }
             if is_hard_wrapped_path_continuation(&next_row.text) {
                 let span_rows = (next_row.end_line.0 - first_physical.0 + 1) as usize;
-                if span_rows > MAX_WRAP_JOIN_ROWS {
+                if span_rows > MAX_WRAP_JOIN_ROWS
+                    || !can_join_hard_wrapped_fragment(&joined_text, &next_row.text, cfg!(windows))
+                {
                     break;
                 }
                 let offset = joined_text.len();
@@ -1239,6 +1250,7 @@ fn build_hard_wrapped_candidates(view: &ScreenView<'_>, point: Point) -> Vec<Har
                 if has_alnum(prefix_slice)
                     && !starts_with_url_scheme(prefix_slice)
                     && !starts_with_any_authority_scheme(prefix_slice)
+                    && can_join_hard_wrapped_fragment(&joined_text, prefix_slice, cfg!(windows))
                 {
                     let offset = joined_text.len();
                     joined_text.push_str(prefix_slice);
