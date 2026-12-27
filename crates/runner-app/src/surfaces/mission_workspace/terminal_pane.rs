@@ -475,9 +475,27 @@ impl MissionWorkspace {
                 crate::terminal::control::take_back_sized(&targets, cx);
             }
         } else if was_secondary {
-            // Purely local window-to-window handoff: refit every running member and
-            // drawer shell immediately to this window's slot and drawer grids.
+            // Purely local window-to-window handoff: hidden members and drawer shells
+            // refit immediately, while visible terminals defer to this frame's
+            // post-ControlBar prepaint so they never emit a transient ControlBar-shrunk resize.
+            let visible_ids: HashSet<&str> = if self.rail_effectively_maximized(cx) {
+                HashSet::new()
+            } else {
+                let mut ids = HashSet::new();
+                if let Some(member) = self.active_member_session_id() {
+                    ids.insert(member);
+                }
+                if self.drawer_visible() {
+                    if let Some(drawer) = self.layout.drawer.active_shell() {
+                        ids.insert(drawer);
+                    }
+                }
+                ids
+            };
             for (terminal, cols, rows, cw, ch) in &targets {
+                if visible_ids.contains(terminal.session_id()) {
+                    continue;
+                }
                 terminal.resize(*cols, *rows, *cw, *ch);
             }
         }

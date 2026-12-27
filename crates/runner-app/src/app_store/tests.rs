@@ -1938,6 +1938,380 @@ fn local_tab_with_drawer_preserves_whole_tab_ownership_across_focus_blur_and_han
 }
 
 #[test]
+fn matched_frame_local_take_control_emits_zero_transient_resize_and_mismatched_pushes_once() {
+    use gpui::{px, size, TestAppContext, VisualTestContext};
+    use runner_core::protocol::terminal::{GraphicsAck, TerminalAttachment, TerminalLifecycle};
+    use runner_core::protocol::{
+        ClientError, DaemonClient, EventSubscription, Request, Response, Transport,
+    };
+    use runner_daemon::{db, session, shell_path};
+    use std::sync::{Mutex, RwLock};
+
+    struct ResizeRecorder {
+        inner: runner_daemon::daemon::InProcessTransport,
+        resizes: Mutex<Vec<(String, u16, u16)>>,
+    }
+    impl Transport for ResizeRecorder {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            self.inner.call(request)
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            self.inner.subscribe()
+        }
+        fn attach(&self, session_id: &str) -> Result<TerminalAttachment, ClientError> {
+            self.inner.attach(session_id)
+        }
+        fn attach_with_graphics(
+            &self,
+            session_id: &str,
+            claim_graphics: bool,
+            replaces_subscriber: u64,
+        ) -> Result<TerminalAttachment, ClientError> {
+            self.inner
+                .attach_with_graphics(session_id, claim_graphics, replaces_subscriber)
+        }
+        fn input(&self, session_id: &str, bytes: &[u8]) -> Result<(), ClientError> {
+            self.inner.input(session_id, bytes)
+        }
+        fn resize(
+            &self,
+            session_id: &str,
+            subscriber_id: u64,
+            cols: u16,
+            rows: u16,
+            cell_width: u16,
+            cell_height: u16,
+        ) {
+            self.resizes
+                .lock()
+                .unwrap()
+                .push((session_id.to_owned(), cols, rows));
+            self.inner.resize(
+                session_id,
+                subscriber_id,
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+            );
+        }
+        fn graphics_ack(&self, session_id: &str, ack: GraphicsAck) {
+            self.inner.graphics_ack(session_id, ack);
+        }
+        fn observe_terminals(&self, observer: std::sync::Weak<dyn TerminalLifecycle>) {
+            self.inner.observe_terminals(observer);
+        }
+    }
+
+    let _hooks = HookGuard;
+    let temp = tempfile::tempdir().unwrap();
+    let env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
+    let discovery = Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
+    let core = crate::test_support::core(
+        Arc::new(db::open_fixture_pool(&temp.path().join("runner.db")).unwrap()),
+        temp.path().into(),
+        session::SessionManager::new(
+            env.clone(),
+            discovery.clone(),
+            Arc::new(session::pty_runtime::PtyRuntime::new()),
+        ),
+        env,
+        discovery,
+    );
+    let recorder = Arc::new(ResizeRecorder {
+        inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+        resizes: Mutex::new(Vec::new()),
+    });
+    let client = DaemonClient::new(recorder.clone());
+
+    let mut cx = TestAppContext::single();
+    cx.background_executor.allow_parking();
+    let prepared = AppStore::prepare_initial(client.clone(), &core.app_data_dir);
+    let store = cx.new(|cx| {
+        AppStore::from_prepared(
+            core.clone(),
+            client.clone(),
+            prepared,
+            None,
+            None,
+            temp.path().join("settings.json"),
+            AppSettings::default(),
+            None,
+            cx,
+        )
+    });
+    cx.update(|cx| {
+        cx.set_global(crate::app_store::GlobalAppStore(store.clone()));
+        cx.set_global(crate::WindowLayoutCheckpoint::default());
+        cx.set_global(runner_app::lifecycle::QuitState::default());
+        #[cfg(target_os = "macos")]
+        let updater = cx.new(|cx| crate::Updater::new(false, cx));
+        #[cfg(any(windows, target_os = "linux"))]
+        let updater = cx.new(|cx| crate::Updater::new(false, temp.path().join("updates"), cx));
+        cx.set_global(crate::GlobalUpdater(updater));
+    });
+
+    let tab_id = {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, status, agent_runtime, agent_command)
+                 VALUES ('chat-transient-resize', 'running', 'shell', 'zsh')",
+            [],
+        )
+        .unwrap();
+        let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("chat-transient-resize", (80, 24), &core.db, &events)
+            .unwrap();
+        let layout = crate::pane_layout::PaneLayout::single(Some("chat-transient-resize"), &[]);
+        runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Matched Tab",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap()
+        .id
+    };
+    store.update(&mut cx, |store, cx| {
+        store.bridge.attach("chat-transient-resize").unwrap();
+        store.nodes = runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap();
+        store.refresh_sessions(cx);
+        store.refresh(StoreRefreshKind::All, cx);
+    });
+    cx.run_until_parked();
+
+    let make_win = |cx: &mut TestAppContext, label: &str| {
+        let store = store.clone();
+        let logs = temp.path().join("logs");
+        let tab_id = tab_id.clone();
+        let label = label.to_owned();
+        cx.add_window(move |window, cx| {
+            let mut root = crate::NativeRoot::new(label, logs, None, None, store, window, cx);
+            root.apply_tab_rows(cx);
+            assert!(root.tabs.activate(&tab_id));
+            root.route = crate::AppRoute::Chat;
+            root.report_current_subjects(cx);
+            root.ensure_active_tab_attached(window, cx).unwrap();
+            root
+        })
+    };
+    let win_1 = make_win(&mut cx, "win-1");
+    let mut vis_1 = VisualTestContext::from_window(win_1.into(), &cx);
+    vis_1.simulate_resize(size(px(1100.), px(720.)));
+    vis_1.run_until_parked();
+
+    let win_2 = make_win(&mut cx, "win-2");
+    let mut vis_2 = VisualTestContext::from_window(win_2.into(), &cx);
+    vis_2.simulate_resize(size(px(1100.), px(720.)));
+    let snap = core.windows.snapshot();
+    store.update(&mut vis_2, |store, cx| {
+        store.set_window_entries(snap, cx);
+    });
+    vis_1.run_until_parked();
+    vis_2.run_until_parked();
+
+    let mirror = win_1
+        .read_with(&vis_1, |root, _| {
+            root.attached["chat-transient-resize"].terminal.clone()
+        })
+        .unwrap();
+    let w1_size = win_1
+        .read_with(&vis_1, |root, cx| {
+            root.attached["chat-transient-resize"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap()
+        })
+        .unwrap();
+    let w2_pre_size = win_2
+        .read_with(&vis_2, |root, cx| {
+            root.attached["chat-transient-resize"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap()
+        })
+        .unwrap();
+    assert!(
+        w2_pre_size.rows < w1_size.rows,
+        "secondary ControlBar must shrink pre-takeover measured rows ({} vs {})",
+        w2_pre_size.rows,
+        w1_size.rows
+    );
+
+    // Wait for the real TerminalMirror actor to apply W1's initial grid and cell_size
+    // (GPUI `run_until_parked` does not synchronize the mirror actor thread).
+    fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        pred()
+    }
+    let expected_initial_cell = (w1_size.cell_width, w1_size.cell_height);
+    assert!(
+        wait_until(|| {
+            vis_1.run_until_parked();
+            vis_2.run_until_parked();
+            let cell = mirror.cell_size();
+            mirror.size() == (w1_size.cols, w1_size.rows)
+                && (cell.width, cell.height) == expected_initial_cell
+        }),
+        "mirror did not settle to initial W1 grid ({}x{} {:?}), got ({:?} {:?})",
+        w1_size.cols,
+        w1_size.rows,
+        expected_initial_cell,
+        mirror.size(),
+        mirror.cell_size()
+    );
+
+    let subject =
+        runner_core::protocol::window::Subject::DirectChat("chat-transient-resize".into());
+    // 1. Matched-frame Take control: W2 has the same frame as W1, so once ControlBar disappears
+    //    W2's post-ControlBar prepaint matches W1's settled grid & cell_size -> ZERO resizes!
+    recorder.resizes.lock().unwrap().clear();
+    win_2
+        .update(&mut vis_2, |root, window, cx| {
+            root.take_control_active_tab(window, cx);
+        })
+        .unwrap();
+    let snap = core.windows.snapshot();
+    store.update(&mut vis_2, |store, cx| {
+        store.set_window_entries(snap, cx);
+    });
+    assert!(
+        wait_until(|| {
+            vis_2.refresh().unwrap();
+            vis_2.run_until_parked();
+            vis_1.run_until_parked();
+            let w2_size = win_2
+                .read_with(&vis_2, |root, cx| {
+                    root.attached["chat-transient-resize"]
+                        .terminal_interaction
+                        .read(cx)
+                        .pane_size
+                })
+                .unwrap();
+            let (w2_owner, w1_secondary) = store.read_with(&vis_2, |store, _| {
+                (
+                    !runner_core::protocol::window::is_secondary_for(
+                        &store.window_entries,
+                        "win-2",
+                        &subject,
+                    )
+                    .secondary,
+                    runner_core::protocol::window::is_secondary_for(
+                        &store.window_entries,
+                        "win-1",
+                        &subject,
+                    )
+                    .secondary,
+                )
+            });
+            w2_owner && w1_secondary && w2_size == Some(w1_size)
+        }),
+        "W2 did not claim ownership and settle to matched post-ControlBar grid"
+    );
+    assert_eq!(mirror.size(), (w1_size.cols, w1_size.rows));
+    assert_eq!(
+        (mirror.cell_size().width, mirror.cell_size().height),
+        expected_initial_cell
+    );
+    assert!(
+        recorder.resizes.lock().unwrap().is_empty(),
+        "matched-frame Take control must emit zero transient ControlBar-shrunk resizes, got {:?}",
+        recorder.resizes.lock().unwrap()
+    );
+
+    // 2. Mismatched-frame Take control: shrink W1 vertically while passive, then Take control on W1.
+    //    Must emit exactly ONE direct resize to W1's post-ControlBar size (no transient dip).
+    vis_1.simulate_resize(size(px(1100.), px(560.)));
+    vis_1.run_until_parked();
+    let w1_shrunk_with_bar = win_1
+        .read_with(&vis_1, |root, cx| {
+            root.attached["chat-transient-resize"]
+                .terminal_interaction
+                .read(cx)
+                .pane_size
+                .unwrap()
+        })
+        .unwrap();
+    recorder.resizes.lock().unwrap().clear();
+    win_1
+        .update(&mut vis_1, |root, window, cx| {
+            root.take_control_active_tab(window, cx);
+        })
+        .unwrap();
+    let snap = core.windows.snapshot();
+    store.update(&mut vis_1, |store, cx| {
+        store.set_window_entries(snap, cx);
+    });
+    let mut w1_post_take = w1_shrunk_with_bar;
+    assert!(
+        wait_until(|| {
+            vis_1.refresh().unwrap();
+            vis_1.run_until_parked();
+            vis_2.run_until_parked();
+            let (w1_owner, w2_secondary) = store.read_with(&vis_1, |store, _| {
+                (
+                    !runner_core::protocol::window::is_secondary_for(
+                        &store.window_entries,
+                        "win-1",
+                        &subject,
+                    )
+                    .secondary,
+                    runner_core::protocol::window::is_secondary_for(
+                        &store.window_entries,
+                        "win-2",
+                        &subject,
+                    )
+                    .secondary,
+                )
+            });
+            if let Some(measured) = win_1
+                .read_with(&vis_1, |root, cx| {
+                    root.attached["chat-transient-resize"]
+                        .terminal_interaction
+                        .read(cx)
+                        .pane_size
+                })
+                .unwrap()
+            {
+                w1_post_take = measured;
+                let cell = mirror.cell_size();
+                w1_owner
+                    && w2_secondary
+                    && measured.rows > w1_shrunk_with_bar.rows
+                    && mirror.size() == (measured.cols, measured.rows)
+                    && (cell.width, cell.height) == (measured.cell_width, measured.cell_height)
+            } else {
+                false
+            }
+        }),
+        "W1 did not claim ownership and apply final post-ControlBar grid (mirror={:?}, measured={:?})",
+        mirror.size(),
+        w1_post_take
+    );
+    assert!(w1_post_take.rows > w1_shrunk_with_bar.rows);
+    assert_eq!(
+        recorder.resizes.lock().unwrap().as_slice(),
+        &[(
+            "chat-transient-resize".to_owned(),
+            w1_post_take.cols,
+            w1_post_take.rows,
+        )],
+        "mismatched-frame Take control must emit exactly one direct post-ControlBar resize"
+    );
+}
+
+#[test]
 fn closing_window_mid_inflight_rpc_keeps_closed_label_absent_and_transfers_ownership_1377() {
     use gpui::TestAppContext;
     use runner_core::protocol::Request;
