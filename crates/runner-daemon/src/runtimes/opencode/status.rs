@@ -53,6 +53,88 @@ pub(super) fn model_config(
     }));
     Ok(())
 }
+
+/// Seed a per-session `XDG_STATE_HOME` directory whose `opencode/model.json`
+/// records the requested variant for `model` without mutating the user's native
+/// `model.json`. First creation seeds from the user's native `model.json`;
+/// subsequent launches/resumes read the valid session-local document and update
+/// only `variant[model]` so session-local favorites, recents, and other-model
+/// preferences survive resume. OpenCode v2's TUI prioritizes `model.json`'s
+/// per-model variant over `OPENCODE_CONFIG_CONTENT.model.variant` on initial
+/// boot and `/new`, while resumed sessions still honor their persisted
+/// `session_v2.model` first.
+pub(super) fn seed_session_state(
+    app_data: &Path,
+    session_id: &str,
+    env: &BTreeMap<String, String>,
+    fold_case: bool,
+    model: &str,
+    variant: &str,
+) -> crate::error::Result<PathBuf> {
+    if model.split_once('/').is_none() {
+        return Err(crate::error::Error::msg(
+            "OpenCode model must use provider/model format",
+        ));
+    }
+    let safe_id: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe_id = if safe_id.is_empty() {
+        "session"
+    } else {
+        safe_id.as_str()
+    };
+    let state_home = app_data.join("opencode-state").join(safe_id);
+    let target_dir = state_home.join("opencode");
+    std::fs::create_dir_all(&target_dir)?;
+    let state_home = state_home.canonicalize()?;
+    #[cfg(windows)]
+    let state_home = ordinary_windows_path(&state_home);
+    let target_dir = state_home.join("opencode");
+    let target_model_path = target_dir.join("model.json");
+
+    let source_dir = config::state_dir(env, fold_case)
+        .filter(|src| src.canonicalize().ok().as_deref() != Some(target_dir.as_path()));
+    let existing_session_doc = std::fs::read_to_string(&target_model_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object);
+    let mut document = existing_session_doc
+        .or_else(|| {
+            source_dir
+                .as_ref()
+                .and_then(|src| std::fs::read_to_string(src.join("model.json")).ok())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .filter(Value::is_object)
+        })
+        .unwrap_or_else(|| json!({"favorite": [], "recent": [], "variant": {}}));
+    let root_obj = document
+        .as_object_mut()
+        .expect("OpenCode model.json document is a JSON object");
+    if !root_obj.get("variant").is_some_and(Value::is_object) {
+        root_obj.insert("variant".into(), json!({}));
+    }
+    root_obj
+        .get_mut("variant")
+        .and_then(Value::as_object_mut)
+        .expect("OpenCode model.json variant field is a JSON object")
+        .insert(model.to_owned(), json!(variant));
+    let serialized = serde_json::to_vec(&document)?;
+    write_config_atomically(&target_model_path, &serialized)?;
+
+    #[cfg(unix)]
+    if let Some(src_dir) = source_dir.as_ref() {
+        for shared in ["prompt-history.jsonl", "session.json"] {
+            let src = src_dir.join(shared);
+            let dst = target_dir.join(shared);
+            if src.exists() && std::fs::symlink_metadata(&dst).is_err() {
+                let _ = std::os::unix::fs::symlink(&src, &dst);
+            }
+        }
+    }
+    Ok(state_home)
+}
 pub(super) fn launch_config(
     app_data: &Path,
     env: &BTreeMap<String, String>,

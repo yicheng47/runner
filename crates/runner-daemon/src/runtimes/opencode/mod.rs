@@ -226,16 +226,41 @@ impl OpenCode {
                     return env;
                 }
                 object.insert("update".into(), json!("disable"));
-                if !ctx.resuming {
-                    if let Some(model) = trim_some(ctx.model) {
-                        object.insert("model".into(), json!(model));
-                        if let Some(variant) = trim_some(ctx.effort) {
-                            if let Err(error) =
-                                status::model_config(object, ctx.app_data_dir, model, variant)
-                            {
-                                log::warn!("configure OpenCode model variant: {error}");
+                if let Some(model) = trim_some(ctx.model) {
+                    if let Some(variant) = trim_some(ctx.effort) {
+                        if let Some((provider, id)) = model.split_once('/') {
+                            object.insert(
+                                "model".into(),
+                                json!({"providerID": provider, "model": id, "variant": variant}),
+                            );
+                        } else {
+                            object.insert("model".into(), json!(model));
+                        }
+                        if let Err(error) =
+                            status::model_config(object, ctx.app_data_dir, model, variant)
+                        {
+                            log::warn!("configure OpenCode model variant: {error}");
+                        }
+                        match status::seed_session_state(
+                            ctx.app_data_dir,
+                            ctx.session_id,
+                            &inherited,
+                            fold_case,
+                            model,
+                            variant,
+                        ) {
+                            Ok(state_home) => {
+                                env.insert(
+                                    "XDG_STATE_HOME".into(),
+                                    state_home.to_string_lossy().into_owned(),
+                                );
+                            }
+                            Err(error) => {
+                                log::warn!("seed OpenCode session state: {error}");
                             }
                         }
+                    } else {
+                        object.insert("model".into(), json!(model));
                     }
                 }
                 if let Some(path) = ctx.system_prompt.filter(|prompt| !prompt.trim().is_empty()) {

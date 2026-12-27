@@ -2385,7 +2385,7 @@
         "COLORTERM": "truecolor",
         "COPILOT_HOME": "<TMP>/.copilot",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
@@ -2395,7 +2395,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2445,7 +2446,7 @@
         "COLORTERM": "truecolor",
         "COPILOT_HOME": "<TMP>/.copilot",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"instructions\":[\"<TMP>/session-prompts/<ID2>-<ID3>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID2>-<ID3>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
@@ -2455,7 +2456,8 @@
         "RUNNER_SESSION_ID": "<ID2>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID2>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2475,7 +2477,7 @@
         "COLORTERM": "truecolor",
         "COPILOT_HOME": "<TMP>/.copilot",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
@@ -2485,7 +2487,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2506,7 +2509,7 @@
         "COLORTERM": "truecolor",
         "COPILOT_HOME": "<TMP>/.copilot",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
@@ -2516,7 +2519,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2537,7 +2541,7 @@
         "COLORTERM": "truecolor",
         "COPILOT_HOME": "<TMP>/.copilot",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
@@ -2547,7 +2551,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2568,7 +2573,7 @@
         "COLORTERM": "truecolor",
         "COPILOT_HOME": "<TMP>/.copilot",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
@@ -2578,7 +2583,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2599,7 +2605,7 @@
         "COLORTERM": "truecolor",
         "COPILOT_HOME": "<TMP>/.copilot",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_HANDLE": "tester",
         "RUNNER_HOOK_EXECUTABLE": "<TMP>/bin/runner",
@@ -2609,7 +2615,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2631,7 +2638,7 @@
         "COPILOT_HOME": "<TMP>/.copilot",
         "MISSION_CWD": "<TMP>",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_CREW_ID": "c",
         "RUNNER_EVENT_LOG": "<TMP>/events.ndjson",
@@ -2644,7 +2651,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",
@@ -2666,7 +2674,7 @@
         "COPILOT_HOME": "<TMP>/.copilot",
         "MISSION_CWD": "<TMP>",
         "OPENCODE_CLI_CONFIG_CONTENT": "{\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\"}]}",
-        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":\"fixture/model\",\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
+        "OPENCODE_CONFIG_CONTENT": "{\"update\":\"disable\",\"model\":{\"providerID\":\"fixture\",\"model\":\"model\",\"variant\":\"High\"},\"plugins\":[{\"package\":\"<TMP>/opencode-hooks\",\"options\":{\"model\":{\"providerID\":\"fixture\",\"id\":\"model\",\"variant\":\"High\"}}}],\"instructions\":[\"<TMP>/session-prompts/<ID1>-<ID2>.md\"]}",
         "PI_CODING_AGENT_DIR": "<TMP>/.pi/agent",
         "RUNNER_CREW_ID": "c",
         "RUNNER_EVENT_LOG": "<TMP>/events.ndjson",
@@ -2679,7 +2687,8 @@
         "RUNNER_SESSION_ID": "<ID1>",
         "TERM": "xterm-256color",
         "XDG_CONFIG_HOME": "<TMP>/.config",
-        "XDG_DATA_HOME": "<TMP>/.local/share"
+        "XDG_DATA_HOME": "<TMP>/.local/share",
+        "XDG_STATE_HOME": "<TMP>/opencode-state/<ID1>"
       },
       "codex_pending_turn": null,
       "watcher": "opencode",

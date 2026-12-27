@@ -46,9 +46,23 @@ fn opencode_direct_role_and_concurrent_runtime_chats_persist_exact_keys() {
     assert!(!spec.args.iter().any(|arg| arg == "--prompt"));
     let config: serde_json::Value =
         serde_json::from_str(&spec.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
-    assert_eq!(config["model"], "p/model");
+    assert_eq!(
+        config["model"],
+        serde_json::json!({"providerID": "p", "model": "model", "variant": "high"})
+    );
     assert_eq!(config["permissions"][0]["effect"], "deny");
-    assert_eq!(config["plugins"][0]["options"]["model"]["variant"], "high");
+    assert_eq!(
+        config["plugins"][0]["options"]["model"],
+        serde_json::json!({"providerID": "p", "id": "model", "variant": "high"})
+    );
+    let seeded_state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::PathBuf::from(&spec.env["XDG_STATE_HOME"]).join("opencode/model.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seeded_state["variant"]["p/model"], "high");
     let instruction_path = std::path::PathBuf::from(
         config["instructions"]
             .as_array()
@@ -224,7 +238,22 @@ fn opencode_mission_exact_resume_keeps_bus_permissions_and_omits_first_turn() {
     assert_eq!(spec.env["RUNNER_MISSION_ID"], mission.id);
     let config: serde_json::Value =
         serde_json::from_str(&spec.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
-    assert_eq!(config["plugins"][0]["options"]["model"]["variant"], "high");
+    assert_eq!(
+        config["model"],
+        serde_json::json!({"providerID": "p", "model": "model", "variant": "high"})
+    );
+    assert_eq!(
+        config["plugins"][0]["options"]["model"],
+        serde_json::json!({"providerID": "p", "id": "model", "variant": "high"})
+    );
+    let seeded_state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::PathBuf::from(&spec.env["XDG_STATE_HOME"]).join("opencode/model.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seeded_state["variant"]["p/model"], "high");
     assert!(has_arg_pair(
         &spec.args,
         "--prompt",
@@ -266,6 +295,21 @@ fn opencode_mission_exact_resume_keeps_bus_permissions_and_omits_first_turn() {
     assert_eq!(spec.env["RUNNER_MISSION_ID"], mission.id);
     let config: serde_json::Value =
         serde_json::from_str(&spec.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
-    assert!(config.get("plugins").is_none());
+    assert_eq!(
+        config["model"],
+        serde_json::json!({"providerID": "p", "model": "model", "variant": "high"})
+    );
+    assert_eq!(
+        config["plugins"][0]["options"]["model"],
+        serde_json::json!({"providerID": "p", "id": "model", "variant": "high"})
+    );
+    let seeded_state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::PathBuf::from(&spec.env["XDG_STATE_HOME"]).join("opencode/model.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seeded_state["variant"]["p/model"], "high");
     manager.kill(&resumed.id).unwrap();
 }

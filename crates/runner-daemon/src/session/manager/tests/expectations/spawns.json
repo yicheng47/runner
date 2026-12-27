@@ -2944,7 +2944,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3002,7 +3003,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3030,7 +3032,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3059,7 +3062,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3088,7 +3092,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3117,7 +3122,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3146,7 +3152,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3182,7 +3189,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
@@ -3218,7 +3226,8 @@
         "RUNNER_SESSION_ID",
         "TERM",
         "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME"
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME"
       ]
     }
   },
