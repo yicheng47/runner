@@ -26,6 +26,8 @@ pub enum McpServerDefinition {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerClientEntry {
     pub registered: bool,
+    #[serde(default)]
+    pub disabled: bool,
     pub native_text: String,
     pub definition: Option<McpServerDefinition>,
     pub conflicting: bool,

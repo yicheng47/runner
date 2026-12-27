@@ -358,6 +358,7 @@ record!(McpClientStatus {
 });
 record!(McpServerClientEntry {
     registered,
+    disabled,
     native_text,
     definition,
     conflicting,

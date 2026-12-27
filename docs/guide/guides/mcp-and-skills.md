@@ -13,7 +13,7 @@ For Claude Code with multiple accounts, the Skills and MCP tabs open on the main
 3. Toggle its registration for the selected runtime, or open its entry to edit the native JSON or TOML.
 4. Launch a new session to pick up the change.
 
-Runner writes only the named server entry. Enabling a server for an agent can copy an existing supported definition from another agent; disabling unregisters it from the selected config. If a transport cannot be copied, add it with that agent's tooling. Use the agent's own tooling to create a new server or rename one. A same-named server may have different definitions in different agents, so inspect the selected agent's entry before editing.
+Runner writes only the named server entry. Toggling a server on registers it in the selected agent's config (copying an existing supported definition from another agent when available); toggling it off unregisters that entry. A server registered in config with a native disabled flag (such as `enabled = false` in Codex or `"disabled": true` in OpenCode and Antigravity) stays registered and editable in Runner and is labeled **Disabled in config** until you re-enable it in the entry or with the agent's own tooling. If a transport cannot be copied, add it with that agent's tooling. Use the agent's own tooling to create a new server or rename one. A same-named server may have different definitions in different agents, so inspect the selected agent's entry before editing.
 
 | Runtime | Default user MCP configuration |
 | --- | --- |
