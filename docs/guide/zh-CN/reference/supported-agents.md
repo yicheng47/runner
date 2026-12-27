@@ -2,7 +2,7 @@
 
 Runner 启动独立安装的智能体 CLI，并保留其原生终端界面。在 **设置 → 智能体（Settings → Agents）** 中启用智能体、检查检测到的可执行文件，或指定可执行文件覆盖。
 
-Runner 将智能体分为三级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI 2.0：它们拥有独立适配器并按尽力支持原则维护，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。**基础支持（Baseline）**的智能体（首批为 oh-my-pi）通过 Runner 的通用无钩子适配器运行聊天和任务，不提供用量指示器、多账户管理、MCP 配置编辑、原生分叉、应用内更新和动态模型发现；若实际使用量超出通用适配器边界，再升级为社区支持。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
+Runner 将智能体分为三级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI 2.0：它们拥有独立适配器并按尽力支持原则维护，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。**基础支持（Baseline）**的智能体（首批为 oh-my-pi）通过 Runner 的通用无钩子适配器运行聊天和任务，不提供用量指示器、多账户管理、MCP 配置编辑、原生分叉和应用内更新（仅在已接入的运行时上可选提供 CLI 模型发现）；若实际使用量超出通用适配器边界，再升级为社区支持。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
 
 ## 智能体设置
 
