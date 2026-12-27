@@ -32,13 +32,14 @@ pub(super) fn effective_env_with_case(
     for key in [
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
         "OPENCODE_CONFIG_CONTENT",
         "OPENCODE_CLI_CONFIG_CONTENT",
         "OPENCODE_DB",
     ] {
-        // Only OPENCODE_CONFIG_CONTENT is read case-insensitively on Windows;
-        // other readers fetch canonical uppercase keys from the merged map.
-        let present = if key == "OPENCODE_CONFIG_CONTENT" {
+        // Read case-insensitively on Windows for keys that launch_context_env
+        // inspects with fold_case; other readers fetch canonical uppercase keys.
+        let present = if matches!(key, "OPENCODE_CONFIG_CONTENT" | "XDG_STATE_HOME") {
             env_value(&env, key, fold_case).is_some()
         } else {
             env.contains_key(key)
@@ -50,6 +51,39 @@ pub(super) fn effective_env_with_case(
         }
     }
     env
+}
+
+pub(super) fn state_dir(env: &BTreeMap<String, String>, fold_case: bool) -> Option<PathBuf> {
+    let env = effective_env_with_case(env, fold_case);
+    #[cfg(test)]
+    let home = test_home();
+    #[cfg(not(test))]
+    let home = runner_core::app_paths::home_dir();
+    let home = env_value(
+        &env,
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+        fold_case,
+    )
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from)
+    .or(home);
+    let base = env_value(&env, "XDG_STATE_HOME", fold_case)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                env_value(&env, "LOCALAPPDATA", fold_case)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| home.map(|h| h.join(".local/state")))
+            }
+            #[cfg(not(windows))]
+            {
+                home.map(|h| h.join(".local/state"))
+            }
+        })?;
+    Some(base.join("opencode"))
 }
 
 pub(crate) fn config_content_conflict(env: &BTreeMap<String, String>) -> Option<String> {

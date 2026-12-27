@@ -117,7 +117,7 @@ fn dynamic_models_keep_full_ids_and_model_specific_variants() {
 }
 
 #[test]
-fn model_variant_is_configured_only_for_fresh_explicit_selection() {
+fn model_variant_is_configured_for_fresh_and_resumed_explicit_selection() {
     let root = tempfile::tempdir().unwrap();
     let env = BTreeMap::from([("OPENCODE_CONFIG_CONTENT".into(), r#"{"permissions":[{"action":"edit","effect":"deny","resource":"*"}],"plugins":["foreign"]}"#.into())]);
     let mut ctx = LaunchContext {
@@ -139,30 +139,144 @@ fn model_variant_is_configured_only_for_fresh_explicit_selection() {
         windows_batch_shim: false,
         target: None,
     };
-    let document =
-        config::parse(&OpenCode.launch_context_env(&ctx)["OPENCODE_CONFIG_CONTENT"]).unwrap();
-    assert_eq!(document["model"], "p/custom/nested");
+    let expected_model = json!({"providerID": "p", "model": "custom/nested", "variant": "deep"});
+    let expected_plugin_model =
+        json!({"providerID": "p", "id": "custom/nested", "variant": "deep"});
+    let source_state = root.path().join("native-state");
+    let source_opencode = source_state.join("opencode");
+    std::fs::create_dir_all(&source_opencode).unwrap();
+    let native_model_json = source_opencode.join("model.json");
+    let native_seed = json!({
+        "favorite": [{"providerID": "p", "modelID": "other"}],
+        "recent": [{"providerID": "p", "modelID": "custom/nested"}],
+        "variant": {"p/custom/nested": "high", "p/other": "max"}
+    });
+    let native_seed_raw = serde_json::to_string_pretty(&native_seed).unwrap();
+    std::fs::write(&native_model_json, &native_seed_raw).unwrap();
+    #[cfg(unix)]
+    let native_history = {
+        let path = source_opencode.join("prompt-history.jsonl");
+        std::fs::write(&path, "{\"input\":\"prior\"}\n").unwrap();
+        path
+    };
+    let mut env_with_state = env.clone();
+    env_with_state.insert(
+        "XDG_STATE_HOME".into(),
+        source_state.to_string_lossy().into_owned(),
+    );
+    ctx.env = &env_with_state;
+
+    let launched = OpenCode.launch_context_env(&ctx);
+    let document = config::parse(&launched["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(document["model"], expected_model);
     assert_eq!(document["permissions"][0]["effect"], "deny");
     assert_eq!(document["plugins"][0], "foreign");
     assert_eq!(
         document["plugins"][1]["options"]["model"],
-        json!({"providerID":"p","id":"custom/nested","variant":"deep"})
+        expected_plugin_model
     );
+    let session_state = PathBuf::from(&launched["XDG_STATE_HOME"]);
+    assert_ne!(
+        session_state.canonicalize().unwrap(),
+        source_state.canonicalize().unwrap()
+    );
+    let seeded_model_path = session_state.join("opencode/model.json");
+    let seeded: Value =
+        serde_json::from_str(&std::fs::read_to_string(&seeded_model_path).unwrap()).unwrap();
+    assert_eq!(seeded["variant"]["p/custom/nested"], "deep");
+    assert_eq!(seeded["variant"]["p/other"], "max");
+    assert_eq!(seeded["favorite"], native_seed["favorite"]);
+    assert_eq!(seeded["recent"], native_seed["recent"]);
+    assert_eq!(
+        std::fs::read_to_string(&native_model_json).unwrap(),
+        native_seed_raw,
+        "native model.json must never be mutated"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::read_link(session_state.join("opencode/prompt-history.jsonl")).unwrap(),
+        native_history
+    );
+
+    // Simulate in-session edits to the isolated session model.json (Ctrl+T changing
+    // the requested model to "max", plus updated favorite, recent, a second model's
+    // variant, and an unrelated key), then resume: Runner updates ONLY the requested
+    // model's default variant back to "deep" so a post-resume `/new` inherits "deep"
+    // while the resumed session retains its persisted `session_v2.model` ("max"),
+    // all other session-local preferences survive resume, and native model.json stays
+    // byte-identical.
+    let session_edited = json!({
+        "favorite": [{"providerID": "p", "modelID": "session-fav"}],
+        "recent": [{"providerID": "p", "modelID": "session-recent"}],
+        "variant": {"p/custom/nested": "max", "p/other": "low"},
+        "custom_pref": {"keep": true}
+    });
+    std::fs::write(
+        &seeded_model_path,
+        serde_json::to_string(&session_edited).unwrap(),
+    )
+    .unwrap();
     ctx.resuming = true;
-    let document =
-        config::parse(&OpenCode.launch_context_env(&ctx)["OPENCODE_CONFIG_CONTENT"]).unwrap();
-    assert!(document.get("model").is_none());
-    assert_eq!(document["plugins"], json!(["foreign"]));
+    let resumed_env = OpenCode.launch_context_env(&ctx);
+    let document = config::parse(&resumed_env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(document["model"], expected_model);
+    assert_eq!(document["plugins"][0], "foreign");
+    assert_eq!(
+        document["plugins"][1]["options"]["model"],
+        expected_plugin_model
+    );
+    let reseeded: Value =
+        serde_json::from_str(&std::fs::read_to_string(&seeded_model_path).unwrap()).unwrap();
+    assert_eq!(reseeded["variant"]["p/custom/nested"], "deep");
+    assert_eq!(reseeded["variant"]["p/other"], "low");
+    assert_eq!(reseeded["favorite"], session_edited["favorite"]);
+    assert_eq!(reseeded["recent"], session_edited["recent"]);
+    assert_eq!(reseeded["custom_pref"], session_edited["custom_pref"]);
+    assert_eq!(
+        std::fs::read_to_string(&native_model_json).unwrap(),
+        native_seed_raw
+    );
+
+    // Windows case-folding reads lowercase xdg_state_home from inherited env on a fresh session ID.
+    let lower_env = BTreeMap::from([(
+        "xdg_state_home".into(),
+        source_state.to_string_lossy().into_owned(),
+    )]);
+    ctx.env = &lower_env;
+    ctx.session_id = "runner-session-lower-xdg";
+    ctx.resuming = false;
+    let folded = OpenCode.launch_context_env_with_case(&ctx, true);
+    let folded_state = PathBuf::from(&folded["XDG_STATE_HOME"]);
+    assert_ne!(folded_state, session_state);
+    let folded_seeded: Value = serde_json::from_str(
+        &std::fs::read_to_string(folded_state.join("opencode/model.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(folded_seeded["variant"]["p/custom/nested"], "deep");
+    assert_eq!(folded_seeded["variant"]["p/other"], "max");
+    assert_eq!(folded_seeded["favorite"], native_seed["favorite"]);
+    assert_eq!(folded_seeded["recent"], native_seed["recent"]);
+    assert_eq!(
+        std::fs::read_to_string(&native_model_json).unwrap(),
+        native_seed_raw
+    );
+
+    ctx.session_id = "runner-session";
+    ctx.env = &env_with_state;
     ctx.resuming = false;
     ctx.effort = None;
-    let document =
-        config::parse(&OpenCode.launch_context_env(&ctx)["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    let no_effort = OpenCode.launch_context_env(&ctx);
+    let document = config::parse(&no_effort["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert_eq!(document["model"], "p/custom/nested");
     assert_eq!(document["plugins"], json!(["foreign"]));
+    assert!(!no_effort.contains_key("XDG_STATE_HOME"));
     ctx.effort = Some("high");
     ctx.model = None;
-    let document =
-        config::parse(&OpenCode.launch_context_env(&ctx)["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    let no_model = OpenCode.launch_context_env(&ctx);
+    let document = config::parse(&no_model["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    assert!(document.get("model").is_none());
     assert_eq!(document["plugins"], json!(["foreign"]));
+    assert!(!no_model.contains_key("XDG_STATE_HOME"));
 }
 
 #[test]
@@ -533,7 +647,7 @@ fn mcp_symlink_keeps_target_and_unrelated_content() {
 }
 
 #[test]
-fn variant_plugin_preserves_history_children_and_later_native_choices() {
+fn variant_plugin_preserves_history_children_and_explicit_native_choices_across_new_roots() {
     use std::process::Command;
     if Command::new("node").arg("--version").output().is_err() {
         eprintln!("skipping OpenCode variant stub: node is not on PATH");
@@ -554,8 +668,10 @@ const sessions = new Map([
   ['old', {time:{created:0}}],
   ['child', {parentID:'root',time:{created:now}}],
   ['history', {time:{created:now}}],
+  ['native_choice', {time:{created:now},model:{providerID:'p',id:'model',variant:'high'}}],
   ['root', {time:{created:now}}],
-  ['next', {time:{created:now}}],
+  ['new_root', {time:{created:now}}],
+  ['new_root_native', {time:{created:now},model:{providerID:'p',id:'model',variant:'max'}}],
 ]);
 let hook;
 let disposed = false;
@@ -568,16 +684,21 @@ const context = {options:{model},session:{
   switchModel:async (input) => { if(fail) throw new Error('native resolution failed');changes.push(input); },
 }};
 const cleanup = await setup(context);
-for (const sessionID of ['old','child','history']) await hook({sessionID});
+for (const sessionID of ['old','child','history','native_choice']) await hook({sessionID});
 assert.deepEqual(changes,[]);
 await assert.rejects(hook({sessionID:'root'}), /native resolution failed/);
 fail = false;
 await Promise.all([hook({sessionID:'root'}),hook({sessionID:'root'})]);
 assert.deepEqual(changes,[{sessionID:'root',model}]);
-// Later prompts and another session in this TUI preserve native choices.
+// Later prompts on the same root never force launch effort again.
 await hook({sessionID:'root'});
-await hook({sessionID:'next'});
 assert.equal(changes.length,1);
+// A brand-new `/new` root with no explicit model inherits the requested variant once,
+// while a `/new` root with an intentional native choice is preserved untouched.
+await hook({sessionID:'new_root'});
+await hook({sessionID:'new_root'});
+await hook({sessionID:'new_root_native'});
+assert.deepEqual(changes,[{sessionID:'root',model},{sessionID:'new_root',model}]);
 await cleanup();assert.equal(disposed,true);
 hook = undefined;
 await setup({...context,options:{}});
@@ -708,12 +829,16 @@ fn opencode_instructions_merge_preserves_config_deduplicates_and_handles_windows
     let doc = config::parse(&fresh_win["OPENCODE_CONFIG_CONTENT"]).unwrap();
     assert_eq!(doc["update"], "disable");
     assert_eq!(doc["theme"], "catppuccin");
-    assert_eq!(doc["model"], "deepseek/deepseek-flash");
+    assert_eq!(
+        doc["model"],
+        json!({"providerID": "deepseek", "model": "deepseek-flash", "variant": "high"})
+    );
     assert_eq!(doc["permissions"][0]["effect"], "deny");
     assert_eq!(doc["plugins"][0]["options"]["model"]["variant"], "high");
     assert_eq!(doc["instructions"], json!(["/existing.md", prompt_a]));
 
-    // A new generation path appends after existing instructions on both fresh and resume.
+    // A new generation path appends after existing instructions on both fresh and resume,
+    // while keeping the requested model/variant config so `/new` after resume inherits it.
     let prompt_b = "/tmp/session-prompts/s1-g2.md";
     ctx.system_prompt = Some(prompt_b);
     ctx.resuming = true;
@@ -721,7 +846,11 @@ fn opencode_instructions_merge_preserves_config_deduplicates_and_handles_windows
     let doc = config::parse(&resume_win["OPENCODE_CONFIG_CONTENT"]).unwrap();
     assert_eq!(doc["update"], "disable");
     assert_eq!(doc["theme"], "catppuccin");
-    assert!(doc.get("model").is_none());
+    assert_eq!(
+        doc["model"],
+        json!({"providerID": "deepseek", "model": "deepseek-flash", "variant": "high"})
+    );
+    assert_eq!(doc["plugins"][0]["options"]["model"]["variant"], "high");
     assert_eq!(
         doc["instructions"],
         json!(["/existing.md", prompt_a, prompt_b])
