@@ -8,6 +8,7 @@ pub(crate) mod custom_flags;
 pub(crate) mod generic;
 pub(crate) mod grok;
 mod helpers;
+mod omp_models;
 pub(crate) mod opencode;
 pub(crate) mod pi;
 mod status;

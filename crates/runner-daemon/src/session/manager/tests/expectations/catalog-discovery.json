@@ -6,7 +6,8 @@
     "antigravity",
     "cursor",
     "grok",
-    "opencode"
+    "opencode",
+    "omp"
   ],
   "runtimes": [
     {
@@ -205,13 +206,29 @@
     {
       "runtime": "omp",
       "override_home": false,
-      "supported": false,
+      "supported": true,
       "source": {
         "command": "/golden/agent",
         "executable": null,
-        "config_home": null
+        "config_home": "<HOME>/.omp/agent"
       },
-      "commands": []
+      "commands": [
+        {
+          "command": "/golden/agent",
+          "args": [
+            "models",
+            "--json",
+            "--no-extensions"
+          ],
+          "env": {
+            "GOLDEN_ENV": "value",
+            "PATH": "/golden/bin:<DIRECT_CHAT_PATH>"
+          },
+          "cwd": "<HOME>",
+          "stdin": null,
+          "timeout_ms": 15000
+        }
+      ]
     },
     {
       "runtime": "shell",
@@ -420,13 +437,29 @@
     {
       "runtime": "omp",
       "override_home": true,
-      "supported": false,
+      "supported": true,
       "source": {
         "command": "/golden/agent",
         "executable": null,
-        "config_home": null
+        "config_home": "<HOME>/.omp/agent"
       },
-      "commands": []
+      "commands": [
+        {
+          "command": "/golden/agent",
+          "args": [
+            "models",
+            "--json",
+            "--no-extensions"
+          ],
+          "env": {
+            "GOLDEN_ENV": "value",
+            "PATH": "/golden/bin:<DIRECT_CHAT_PATH>"
+          },
+          "cwd": "<HOME>",
+          "stdin": null,
+          "timeout_ms": 15000
+        }
+      ]
     },
     {
       "runtime": "shell",

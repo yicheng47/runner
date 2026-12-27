@@ -92,7 +92,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 | 智能体钩子报告工作中/空闲 | OSC 7501（0.164.0+） | OSC 7501（2.1.295+） | OSC 7501（1.5.8+） | OSC 7501（1.1.0+） | 是 | 终端活动 | OSC 7501（1.0.89+） | OSC 7501（19.4.11+） |
 | OSC 7501 程序状态 | 0.164.0+ | 2.1.295+ | 1.5.8+ | 1.1.0+ | 未声称支持 | 未声称支持 | 1.0.89+ | 19.4.11+ |
 | 需要输入报告 | 通过 OSC 7501 报告审批、问题与认证（0.164.0+） | 通过 OSC 7501 报告审批、问题与认证（2.1.295+） | 通过 OSC 7501 报告审批、问题与认证（1.5.8+） | 通过 OSC 7501 报告审批、问题与认证（1.1.0+），另含自定义对话框等待叠加 | 审批与问题 | 否 | 通过 OSC 7501 报告审批、问题与认证（1.0.89+） | 通过 OSC 7501 报告审批与问题（19.4.11+） |
-| 从 CLI 发现模型 | 是 | 是 | 是 | 是 | 否 | 是 | 是 | 否 |
+| 从 CLI 发现模型 | 是 | 是 | 是 | 是 | 否 | 是 | 是 | 是 |
 | 通过设置 → 智能体更新 | 是 | 是 | 是 | 是 | 是 | 否 | 低于最低版本时 | 否 |
 | 用量指示器 | 是 | 是 | 1.5.8+（macOS 已检查） | 否 | 否 | 否 | 否 | 否 |
 | 技能 | 目录与开关 | 目录与开关 | 目录 | 目录 | 目录与开关 | 目录 | 目录 | 目录 |
@@ -113,7 +113,7 @@ Codex、Claude Code、Grok Build（macOS 和 Linux）、pi 与 OpenCode v2 的�
 
 **TRAE CLI 2.0** 仍需主动启用（默认关闭），因为字节跳动当前仅面向企业旗舰版账号开放公开版 TRAE CLI 2.0。Runner 要求 **0.217.0 或更新版本**，通过公开发布清单检查新版本并支持 `traecli update`，并以无钩子 OSC 7501 程序状态（`app=traecli`）报告工作中、审批/提问/认证等待、`done` 完成未读徽标以及 `error` 回复失败（在 `traecli` 随后发送的 `idle` 后仍保留失败结果）；按 `Esc` 取消会回到普通空闲而非已中断。Runner 同时支持 `TRAE_HOME`（默认 `~/.trae`，存放 `traecli.toml` 与 `skills/`）和 `TRAECLI_HOME`（默认 `$TRAE_HOME/cli`，存放 `sessions/` 与 `archived_sessions/`）、文件夹信任预写入、终端聊天标题、任务 `--add-dir` 与 bypass 权限、基于 `RolloutScan` 的初始会话捕获与恢复探测（不支持会话中途 `/new` 换键）、原生无界面聊天分叉（`traecli exec fork`）、技能目录与 MCP 配置。OSC 7501 状态、rollout 文件、标题与 `exec fork` 已在 macOS 上基于公开版 `traecli 0.217.0` 配合本地模拟 OpenAI Responses SSE 服务探测验证；真实企业旗舰版账号鉴权会话、动态模型发现与 Windows 原生 ConPTY 运行尚未验证。
 
-**oh-my-pi**（`omp`）是 Runner 首个**基础支持（Baseline）**运行时，由通用无钩子适配器驱动，检测到后默认启用。它支持直接聊天、任务（`--yolo` 与 `--add-dir`）、附加角色系统提示词（`--append-system-prompt`）、`--model` 与 `--thinking` 覆盖、由调用方指定 `--session-id` 的对话恢复、原生 OSC 7501 状态（`app=omp`，并在禁用时自动回退到终端活动）、只读/可编辑技能目录（`.omp/agent/skills` 与 `.agents/skills`）以及 Runner 技能。作为基础支持运行时，它不提供注入钩子、用量指示器、多账户管理、MCP 配置编辑、原生聊天分叉、应用内更新、动态模型发现（需手动输入提供商/模型 ID）以及会话中途原生切换对话时的恢复标识更新。oh-my-pi 不弹出文件夹信任提示，但在 `--yolo` 下仍会针对用户或工具配置的 `deny`/`prompt` 策略、`tools.restrictedFolders` 以及其电脑操控提示请求确认。Windows 尚未验证。
+**oh-my-pi**（`omp`）是 Runner 首个**基础支持（Baseline）**运行时，由通用无钩子适配器驱动，检测到后默认启用。它支持直接聊天、任务（`--yolo` 与 `--add-dir`）、附加角色系统提示词（`--append-system-prompt`）、`--model` 与 `--thinking` 覆盖、由调用方指定 `--session-id` 的对话恢复、原生 OSC 7501 状态（`app=omp`，并在禁用时自动回退到终端活动）、只读/可编辑技能目录（`.omp/agent/skills` 与 `.agents/skills`）以及 Runner 技能。Runner 通过 `omp models --json --no-extensions` 获取聊天模型列表。你仍可手动输入提供商/模型 ID，包括由扩展提供的模型。作为基础支持运行时，它不提供注入钩子、用量指示器、多账户管理、MCP 配置编辑、原生聊天分叉、应用内更新以及会话中途原生切换对话时的恢复标识更新。oh-my-pi 不弹出文件夹信任提示，但在 `--yolo` 下仍会针对用户或工具配置的 `deny`/`prompt` 策略、`tools.restrictedFolders` 以及其电脑操控提示请求确认。Windows 尚未验证。
 
 ## 平台与恢复说明
 
