@@ -405,6 +405,7 @@ pub(crate) struct AppStore {
     pub(crate) resolved_locale: runner_app::i18n::Locale,
     settings_path: PathBuf,
     pub(crate) home_dir: Option<PathBuf>,
+    manage_home_integrations: bool,
     pub(crate) usage: runner_core::protocol::UsageSnapshot,
     pub(crate) claude_accounts: runner_core::protocol::ClaudeAccounts,
     pub(crate) claude_account_usage: BTreeMap<String, runner_core::protocol::RuntimeUsage>,
@@ -648,6 +649,7 @@ impl AppStore {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_prepared(
         #[cfg(not(test))] host: runner_app::bootstrap::ClientHost,
@@ -656,6 +658,38 @@ impl AppStore {
         prepared: PreparedAppStore,
         home_dir: Option<PathBuf>,
         command_install_support: Option<CommandInstallSupport>,
+        settings_path: PathBuf,
+        settings: AppSettings,
+        settings_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::from_prepared_with_home_integrations(
+            #[cfg(not(test))]
+            host,
+            #[cfg(test)]
+            core,
+            #[cfg(test)]
+            client,
+            prepared,
+            home_dir,
+            command_install_support,
+            true,
+            settings_path,
+            settings,
+            settings_error,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prepared_with_home_integrations(
+        #[cfg(not(test))] host: runner_app::bootstrap::ClientHost,
+        #[cfg(test)] core: runner_daemon::AppCore,
+        #[cfg(test)] client: DaemonClient,
+        prepared: PreparedAppStore,
+        home_dir: Option<PathBuf>,
+        command_install_support: Option<CommandInstallSupport>,
+        manage_home_integrations: bool,
         settings_path: PathBuf,
         settings: AppSettings,
         settings_error: Option<String>,
@@ -1117,6 +1151,7 @@ impl AppStore {
             theme_preview: None,
             settings_path,
             home_dir,
+            manage_home_integrations,
             usage: Default::default(),
             claude_accounts: Default::default(),
             claude_account_usage: Default::default(),
@@ -1268,11 +1303,18 @@ impl AppStore {
     }
 
     fn runtime_refresh_inputs(&self) -> RuntimeRefreshInputs {
+        let integration_home_dir = self
+            .manage_home_integrations
+            .then(|| self.home_dir.clone())
+            .flatten();
         RuntimeRefreshInputs {
             settings: self.settings.clone(),
-            home_dir: self.home_dir.clone(),
+            home_dir: integration_home_dir,
             app_data_dir: self.app_data_dir.clone(),
-            command_install_support: self.command_install_support.clone(),
+            command_install_support: self
+                .manage_home_integrations
+                .then(|| self.command_install_support.clone())
+                .flatten(),
             mcp_removal_completed: Arc::clone(&self.mcp_removal_completed),
             mcp_removal_lock: Arc::clone(&self.mcp_removal_lock),
             desired_skill_enabled: Arc::clone(&self.desired_skill_enabled),

@@ -5,8 +5,8 @@ pub(super) fn status_response(
     context: &BusContext,
 ) -> Result<ToolResponse, CliError> {
     let debug = cfg!(debug_assertions);
-    let app_data = runner_core::app_paths::app_data_dir(debug)
-        .ok_or_else(|| CliError::usage("Runner app data directory could not be resolved"))?;
+    let app_data = runner_core::app_paths::resolve_app_data_dir(debug)
+        .map_err(|error| CliError::from(ClientError::Protocol(error.to_string())))?;
     let sidecar = app_data
         .join("bin")
         .join(format!("runner{}", std::env::consts::EXE_SUFFIX));

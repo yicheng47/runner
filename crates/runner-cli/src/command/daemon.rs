@@ -10,8 +10,11 @@ pub(super) fn daemon_command(command: &DaemonCommand) -> Result<ToolResponse, Cl
     };
     let paths = daemon_process::NativePaths::resolve()
         .map_err(|error| CliError::from(ClientError::Protocol(error.to_string())))?;
-    let endpoint =
-        runner_core::app_paths::daemon_endpoint(&paths.app_data_dir, cfg!(debug_assertions));
+    let endpoint = runner_core::app_paths::resolve_daemon_endpoint(
+        &paths.app_data_dir,
+        cfg!(debug_assertions),
+    )
+    .map_err(|error| CliError::from(ClientError::Protocol(error.to_string())))?;
     let client = SocketTransport::connect(
         &endpoint,
         Hello {

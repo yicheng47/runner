@@ -51,8 +51,16 @@ impl NativePaths {
         }
     }
     pub fn resolve() -> io::Result<Self> {
+        let private_dev_dir = app_paths::dev_data_dir_override()?;
         let home =
             app_paths::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
+        if let Some(app_data_dir) = private_dev_dir {
+            return Ok(Self {
+                home_dir: Some(home),
+                log_dir: app_data_dir.join("logs"),
+                app_data_dir,
+            });
+        }
         Ok(Self::for_home(&home, cfg!(debug_assertions)))
     }
 }
@@ -475,14 +483,27 @@ pub fn executable_hash(path: &Path) -> io::Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-fn preserve_runner_env(key: &std::ffi::OsStr) -> bool {
+fn preserve_runner_env_for(key: &std::ffi::OsStr, windows: bool, debug_or_test: bool) -> bool {
     key == "RUNNER_RECORD_INPUT_FIXTURE"
         || key == "RUNNER_TELEMETRY"
-        || (cfg!(any(test, debug_assertions)) && key == "RUNNER_HEARTBEAT_TEST_URL")
+        || (debug_or_test && key == "RUNNER_HEARTBEAT_TEST_URL")
+        || (windows
+            && debug_or_test
+            && key
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(app_paths::DEV_DATA_DIR_ENV)))
 }
-fn clean_command(command: &mut Command, data: &Path) {
+
+fn should_remove_runner_env_for(key: &std::ffi::OsStr, windows: bool, debug_or_test: bool) -> bool {
+    let text = key.to_string_lossy();
+    let is_runner = text.starts_with("RUNNER_")
+        || (windows && text.eq_ignore_ascii_case(app_paths::DEV_DATA_DIR_ENV));
+    is_runner && !preserve_runner_env_for(key, windows, debug_or_test)
+}
+
+fn clean_command_with(command: &mut Command, data: &Path, windows: bool, debug_or_test: bool) {
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("RUNNER_") && !preserve_runner_env(&key) {
+        if should_remove_runner_env_for(&key, windows, debug_or_test) {
             command.env_remove(key);
         }
     }
@@ -491,6 +512,15 @@ fn clean_command(command: &mut Command, data: &Path) {
             command.env("PATH", path);
         }
     }
+}
+
+fn clean_command(command: &mut Command, data: &Path) {
+    clean_command_with(
+        command,
+        data,
+        cfg!(windows),
+        cfg!(any(test, debug_assertions)),
+    );
 }
 pub fn cleaned_path(
     path: &std::ffi::OsStr,
@@ -504,7 +534,7 @@ pub fn cleaned_path(
 /// Call before starting any threads that could read or write the process environment.
 pub unsafe fn clean_environment(data: &Path) {
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("RUNNER_") && !preserve_runner_env(&key) {
+        if should_remove_runner_env_for(&key, cfg!(windows), cfg!(any(test, debug_assertions))) {
             unsafe { std::env::remove_var(key) };
         }
     }
@@ -896,5 +926,122 @@ mod tests {
             .unwrap()
             .unwrap();
         wait.join().unwrap();
+    }
+
+    #[test]
+    fn preserve_runner_env_preserves_dev_data_dir_only_on_windows_debug_or_test() {
+        let upper = std::ffi::OsStr::new(app_paths::DEV_DATA_DIR_ENV);
+        let mixed = std::ffi::OsStr::new("Runner_Dev_Data_Dir");
+        let lower = std::ffi::OsStr::new("runner_dev_data_dir");
+
+        // Windows debug/test preserves every casing.
+        for key in [upper, mixed, lower] {
+            assert!(preserve_runner_env_for(key, true, true));
+            assert!(!should_remove_runner_env_for(key, true, true));
+        }
+        // Windows release strips every casing so release daemons/children never inherit it.
+        for key in [upper, mixed, lower] {
+            assert!(!preserve_runner_env_for(key, true, false));
+            assert!(should_remove_runner_env_for(key, true, false));
+        }
+        // Non-Windows strips uppercase RUNNER_DEV_DATA_DIR in both debug and release.
+        assert!(!preserve_runner_env_for(upper, false, true));
+        assert!(should_remove_runner_env_for(upper, false, true));
+        assert!(should_remove_runner_env_for(upper, false, false));
+        assert!(should_remove_runner_env_for(
+            std::ffi::OsStr::new("RUNNER_MISSION_ID"),
+            true,
+            true
+        ));
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn windows_native_paths_and_clean_command_honor_dev_data_dir() {
+        const MODE: &str = "RUNNER_TEST_NATIVE_PATHS_MODE";
+        if let Some(mode) = std::env::var_os(MODE) {
+            match mode.to_str().unwrap() {
+                "valid" | "mixed-case" => {
+                    let resolved = NativePaths::resolve().unwrap();
+                    let expected = PathBuf::from(r"C:\Temp\Runner-Profile-Env");
+                    assert_eq!(resolved.app_data_dir, expected);
+                    assert_eq!(resolved.log_dir, expected.join("logs"));
+                    assert_eq!(resolved.home_dir, app_paths::home_dir());
+
+                    let mut debug_command = Command::new("runnerd");
+                    clean_command(&mut debug_command, &resolved.app_data_dir);
+                    let debug_removals = debug_command
+                        .get_envs()
+                        .filter_map(|(key, value)| value.is_none().then_some(key))
+                        .collect::<Vec<_>>();
+                    assert!(debug_removals.contains(&std::ffi::OsStr::new("RUNNER_MISSION_ID")));
+                    assert!(
+                        !debug_removals.iter().any(|key| key
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(app_paths::DEV_DATA_DIR_ENV)),
+                        "debug clean_command must preserve RUNNER_DEV_DATA_DIR regardless of casing: {debug_removals:?}"
+                    );
+
+                    // Release cleanup must strip RUNNER_DEV_DATA_DIR even under mixed/lowercase casing.
+                    let mut release_command = Command::new("runnerd");
+                    clean_command_with(&mut release_command, &resolved.app_data_dir, true, false);
+                    let release_removals = release_command
+                        .get_envs()
+                        .filter_map(|(key, value)| value.is_none().then_some(key))
+                        .collect::<Vec<_>>();
+                    assert!(release_removals.contains(&std::ffi::OsStr::new("RUNNER_MISSION_ID")));
+                    assert!(
+                        release_removals.iter().any(|key| key
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(app_paths::DEV_DATA_DIR_ENV)),
+                        "release clean_command must strip RUNNER_DEV_DATA_DIR regardless of casing: {release_removals:?}"
+                    );
+                }
+                "invalid" => {
+                    let err = NativePaths::resolve().unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                    assert!(
+                        err.to_string().contains(app_paths::DEV_DATA_DIR_ENV),
+                        "{err}"
+                    );
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        for (mode, key, value) in [
+            (
+                "valid",
+                app_paths::DEV_DATA_DIR_ENV,
+                "c:/Temp/Runner-Profile-Env/",
+            ),
+            (
+                "mixed-case",
+                "Runner_Dev_Data_Dir",
+                "c:/Temp/Runner-Profile-Env/",
+            ),
+            ("invalid", app_paths::DEV_DATA_DIR_ENV, ""),
+            ("invalid", app_paths::DEV_DATA_DIR_ENV, r"relative\profile"),
+        ] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon_process::tests::windows_native_paths_and_clean_command_honor_dev_data_dir",
+                    "--nocapture",
+                ])
+                .env_remove(app_paths::DEV_DATA_DIR_ENV)
+                .env(MODE, mode)
+                .env(key, value)
+                .env("RUNNER_MISSION_ID", "parent-mission")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode={mode} key={key} value={value:?}\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

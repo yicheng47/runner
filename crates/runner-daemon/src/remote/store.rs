@@ -1,6 +1,4 @@
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub type StoreResult<T> = Result<T, &'static str>;
 pub trait SecretStore: Send + Sync {
@@ -12,7 +10,6 @@ pub trait SecretStore: Send + Sync {
 pub struct OsStore {
     #[cfg(any(target_os = "macos", windows, test))]
     namespace: String,
-    #[cfg(unix)]
     file: Option<FileStore>,
 }
 impl OsStore {
@@ -21,7 +18,7 @@ impl OsStore {
             root,
             &format!("{}.remote", runner_core::app_paths::app_identifier(debug)),
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let store = Self {
             file: debug.then(|| FileStore { root: root.into() }),
             ..store
@@ -32,8 +29,7 @@ impl OsStore {
         Self {
             #[cfg(any(target_os = "macos", windows, test))]
             namespace: _namespace.into(),
-            #[cfg(unix)]
-            file: if cfg!(target_os = "macos") {
+            file: if cfg!(any(target_os = "macos", windows)) {
                 None
             } else {
                 Some(FileStore { root: _root.into() })
@@ -95,6 +91,9 @@ impl OsStore {
 #[cfg(windows)]
 impl SecretStore for OsStore {
     fn get(&self, origin: &str) -> StoreResult<Option<Vec<u8>>> {
+        if let Some(file) = &self.file {
+            return file.get(origin);
+        }
         use windows_sys::Win32::{
             Foundation::{GetLastError, ERROR_NOT_FOUND},
             Security::Credentials::*,
@@ -123,6 +122,9 @@ impl SecretStore for OsStore {
         }
     }
     fn put(&self, origin: &str, value: &[u8]) -> StoreResult<()> {
+        if let Some(file) = &self.file {
+            return file.put(origin, value);
+        }
         use windows_sys::Win32::Security::Credentials::*;
         let mut target = self.target(origin);
         let item = CREDENTIALW {
@@ -140,6 +142,9 @@ impl SecretStore for OsStore {
         }
     }
     fn delete(&self, origin: &str) -> StoreResult<()> {
+        if let Some(file) = &self.file {
+            return file.delete(origin);
+        }
         use windows_sys::Win32::{
             Foundation::{GetLastError, ERROR_NOT_FOUND},
             Security::Credentials::*,
@@ -154,9 +159,22 @@ impl SecretStore for OsStore {
     }
 }
 
-#[cfg(unix)]
 struct FileStore {
     root: PathBuf,
+}
+impl FileStore {
+    fn path(&self, name: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let filename = match name {
+            IDENTITY_NAME => "remote-identity.json".into(),
+            CLIENT_KEYS_NAME => "remote-client-keys.json".into(),
+            _ => format!(
+                "remote-credential-{:x}.json",
+                Sha256::digest(name.as_bytes())
+            ),
+        };
+        self.root.join(filename)
+    }
 }
 #[cfg(unix)]
 impl FileStore {
@@ -185,18 +203,167 @@ impl FileStore {
         }
         Ok(true)
     }
-
-    fn path(&self, name: &str) -> PathBuf {
-        use sha2::{Digest, Sha256};
-        let filename = match name {
-            IDENTITY_NAME => "remote-identity.json".into(),
-            CLIENT_KEYS_NAME => "remote-client-keys.json".into(),
-            _ => format!(
-                "remote-credential-{:x}.json",
-                Sha256::digest(name.as_bytes())
-            ),
+}
+#[cfg(windows)]
+fn strip_windows_trailing_separators(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return path.to_path_buf();
+    }
+    let drive_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    if drive_prefix.len() == 2
+        && drive_prefix.as_bytes()[0].is_ascii_alphabetic()
+        && drive_prefix.as_bytes()[1] == b':'
+    {
+        return PathBuf::from(format!(r"{trimmed}\"));
+    }
+    PathBuf::from(trimmed)
+}
+#[cfg(windows)]
+impl FileStore {
+    fn validate_root(&self) -> StoreResult<bool> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        self.root.join(filename)
+
+        // Strip trailing separators so Win32 opens the leaf reparse point itself
+        // instead of traversing through a junction/symlink before checking attributes.
+        let root = strip_windows_trailing_separators(&self.root);
+        let directory = match std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&root)
+        {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err("Secret directory metadata failed"),
+        };
+        let meta = directory
+            .metadata()
+            .map_err(|_| "Secret directory metadata failed")?;
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Secret directory must not be a symlink or reparse point");
+        }
+        if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err("Secret directory must be a directory");
+        }
+        Ok(true)
+    }
+
+    fn validate_existing_file(path: &Path) -> StoreResult<()> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let entry = match std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("Secret file metadata failed"),
+        };
+        let meta = entry
+            .metadata()
+            .map_err(|_| "Secret file metadata failed")?;
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Secret file must not be a symlink or reparse point");
+        }
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err("Secret file must be a regular file");
+        }
+        Ok(())
+    }
+}
+#[cfg(windows)]
+impl SecretStore for FileStore {
+    fn get(&self, origin: &str) -> StoreResult<Option<Vec<u8>>> {
+        use std::io::Read;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileType, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK,
+        };
+
+        if !self.validate_root()? {
+            return Ok(None);
+        }
+        let path = self.path(origin);
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                Self::validate_existing_file(&path)?;
+                return Err("Secret file read failed");
+            }
+        };
+        let meta = file.metadata().map_err(|_| "Secret file metadata failed")?;
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Secret file must not be a symlink or reparse point");
+        }
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+            || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+        {
+            return Err("Secret file must be a regular file");
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|_| "Secret file read failed")?;
+        Ok(Some(bytes))
+    }
+
+    fn put(&self, origin: &str, value: &[u8]) -> StoreResult<()> {
+        use std::io::Write;
+        if !self.validate_root()? {
+            std::fs::create_dir_all(&self.root).map_err(|_| "Secret directory creation failed")?;
+            if !self.validate_root()? {
+                return Err("Secret directory metadata failed");
+            }
+        }
+        let path = self.path(origin);
+        Self::validate_existing_file(&path)?;
+        let mut file = tempfile::Builder::new()
+            .tempfile_in(&self.root)
+            .map_err(|_| "Secret file creation failed")?;
+        file.write_all(value)
+            .map_err(|_| "Secret file write failed")?;
+        file.as_file()
+            .sync_all()
+            .map_err(|_| "Secret file sync failed")?;
+        file.persist(&path)
+            .map_err(|_| "Secret file replacement failed")?;
+        Ok(())
+    }
+
+    fn delete(&self, origin: &str) -> StoreResult<()> {
+        if !self.validate_root()? {
+            return Ok(());
+        }
+        let path = self.path(origin);
+        Self::validate_existing_file(&path)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Secret file deletion failed"),
+        }
     }
 }
 #[cfg(unix)]
@@ -1017,5 +1184,261 @@ mod file_tests {
             assert!(debug.file.is_some());
             assert!(release.file.is_some());
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_file_tests {
+    use super::*;
+
+    #[test]
+    fn windows_debug_uses_per_root_files_and_release_stays_on_credential_manager() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let debug_a = OsStore::new(root_a.path(), true);
+        let debug_b = OsStore::new(root_b.path(), true);
+        let release = OsStore::new(root_a.path(), false);
+
+        assert!(debug_a.file.is_some());
+        assert!(debug_b.file.is_some());
+        assert!(release.file.is_none());
+
+        let origin = format!("https://win-debug-iso-{}.invalid", uuid::Uuid::new_v4());
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        id_a.save(&debug_a).unwrap();
+        id_b.save(&debug_b).unwrap();
+
+        let cred_a = format!("rhc_{}", "a".repeat(43));
+        let cred_b = format!("rhc_{}", "b".repeat(43));
+        debug_a
+            .put(
+                &origin,
+                &serde_json::to_vec(&Secrets {
+                    v: 2,
+                    key: None,
+                    credential: runner_core::remote::Secret(cred_a.clone()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        debug_b
+            .put(
+                &origin,
+                &serde_json::to_vec(&Secrets {
+                    v: 2,
+                    key: None,
+                    credential: runner_core::remote::Secret(cred_b.clone()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let key_a = runner_core::remote::HostKey::generate().unwrap();
+        let mut keys_a = ClientKeys::default();
+        keys_a.0.insert(
+            runner_core::remote::fingerprint(&key_a.public),
+            ClientKey {
+                private: runner_core::remote::Secret(runner_core::remote::encode_key(
+                    &key_a.private,
+                )),
+                public: key_a.public.to_vec(),
+                name: "Host A".into(),
+                paired_at: chrono::Utc::now(),
+            },
+        );
+        keys_a.save(&debug_a).unwrap();
+
+        let key_b = runner_core::remote::HostKey::generate().unwrap();
+        let mut keys_b = ClientKeys::default();
+        keys_b.0.insert(
+            runner_core::remote::fingerprint(&key_b.public),
+            ClientKey {
+                private: runner_core::remote::Secret(runner_core::remote::encode_key(
+                    &key_b.private,
+                )),
+                public: key_b.public.to_vec(),
+                name: "Host B".into(),
+                paired_at: chrono::Utc::now(),
+            },
+        );
+        keys_b.save(&debug_b).unwrap();
+
+        assert!(root_a.path().join("remote-identity.json").is_file());
+        assert!(root_a.path().join("remote-client-keys.json").is_file());
+        assert!(root_b.path().join("remote-identity.json").is_file());
+        assert!(root_b.path().join("remote-client-keys.json").is_file());
+
+        let (restored_a, secrets_a) = restore(&debug_a, Some(&origin)).unwrap();
+        let (restored_b, secrets_b) = restore(&debug_b, Some(&origin)).unwrap();
+        assert_eq!(restored_a.unwrap().key.0, id_a.key.0);
+        assert_eq!(restored_b.unwrap().key.0, id_b.key.0);
+        assert_ne!(id_a.key.0, id_b.key.0);
+        assert_eq!(secrets_a.unwrap().credential.0, cred_a);
+        assert_eq!(secrets_b.unwrap().credential.0, cred_b);
+        assert_eq!(
+            ClientKeys::load(&debug_a)
+                .unwrap()
+                .0
+                .values()
+                .next()
+                .unwrap()
+                .name,
+            "Host A"
+        );
+        assert_eq!(
+            ClientKeys::load(&debug_b)
+                .unwrap()
+                .0
+                .values()
+                .next()
+                .unwrap()
+                .name,
+            "Host B"
+        );
+
+        // Overwrite atomically and delete in root A without touching root B.
+        debug_a.put(&origin, b"replaced").unwrap();
+        assert_eq!(
+            debug_a.get(&origin).unwrap().as_deref(),
+            Some(b"replaced".as_slice())
+        );
+        debug_a.delete(&origin).unwrap();
+        assert!(debug_a.get(&origin).unwrap().is_none());
+        let (_, still_b) = restore(&debug_b, Some(&origin)).unwrap();
+        assert_eq!(still_b.unwrap().credential.0, cred_b);
+
+        // Windows debug FileStore must never touch Windows Credential Manager.
+        let cred_manager = OsStore::named(root_a.path(), &debug_a.namespace);
+        assert!(cred_manager.file.is_none());
+        assert!(cred_manager.get(&origin).unwrap().is_none());
+    }
+
+    #[test]
+    fn windows_file_store_rejects_reparse_points_on_root_and_secret_files() {
+        let base = tempfile::tempdir().unwrap();
+        let real_root = base.path().join("real-root");
+        let store = FileStore {
+            root: real_root.clone(),
+        };
+        assert!(store.get(IDENTITY_NAME).unwrap().is_none());
+        store.put(IDENTITY_NAME, b"fixture").unwrap();
+        assert_eq!(
+            store.get(IDENTITY_NAME).unwrap().as_deref(),
+            Some(b"fixture".as_slice())
+        );
+
+        // Directory junction as root (with and without trailing separator).
+        let linked_root = base.path().join("linked-root");
+        junction::create(&real_root, &linked_root).unwrap();
+        for variant in [
+            linked_root.clone(),
+            PathBuf::from(format!("{}\\", linked_root.display())),
+        ] {
+            let linked_store = FileStore { root: variant };
+            assert_eq!(
+                linked_store.get(IDENTITY_NAME).unwrap_err(),
+                "Secret directory must not be a symlink or reparse point"
+            );
+            assert_eq!(
+                linked_store.put(IDENTITY_NAME, b"overwrite").unwrap_err(),
+                "Secret directory must not be a symlink or reparse point"
+            );
+            assert_eq!(
+                linked_store.delete(IDENTITY_NAME).unwrap_err(),
+                "Secret directory must not be a symlink or reparse point"
+            );
+        }
+        assert_eq!(
+            store.get(IDENTITY_NAME).unwrap().as_deref(),
+            Some(b"fixture".as_slice())
+        );
+
+        // Dangling directory junction as root must be rejected before `create_dir_all`.
+        let dangling_target = base.path().join("dangling-target");
+        let dangling_root = base.path().join("dangling-root");
+        std::fs::create_dir(&dangling_target).unwrap();
+        junction::create(&dangling_target, &dangling_root).unwrap();
+        std::fs::remove_dir(&dangling_target).unwrap();
+        let dangling_store = FileStore {
+            root: dangling_root.clone(),
+        };
+        assert_eq!(
+            dangling_store.get(IDENTITY_NAME).unwrap_err(),
+            "Secret directory must not be a symlink or reparse point"
+        );
+        assert_eq!(
+            dangling_store.put(IDENTITY_NAME, b"escape").unwrap_err(),
+            "Secret directory must not be a symlink or reparse point"
+        );
+        assert_eq!(
+            dangling_store.delete(IDENTITY_NAME).unwrap_err(),
+            "Secret directory must not be a symlink or reparse point"
+        );
+        assert!(!dangling_target.exists());
+
+        // Directory junction placed at a secret file path.
+        let decoy_dir = base.path().join("decoy");
+        std::fs::create_dir(&decoy_dir).unwrap();
+        let junction_secret = store.path(CLIENT_KEYS_NAME);
+        junction::create(&decoy_dir, &junction_secret).unwrap();
+        assert_eq!(
+            store.get(CLIENT_KEYS_NAME).unwrap_err(),
+            "Secret file must not be a symlink or reparse point"
+        );
+        assert_eq!(
+            store.put(CLIENT_KEYS_NAME, b"overwrite").unwrap_err(),
+            "Secret file must not be a symlink or reparse point"
+        );
+        assert_eq!(
+            store.delete(CLIENT_KEYS_NAME).unwrap_err(),
+            "Secret file must not be a symlink or reparse point"
+        );
+
+        // Plain subdirectory placed at a secret file path.
+        let dir_origin = "https://dir-secret.invalid";
+        std::fs::create_dir(store.path(dir_origin)).unwrap();
+        assert_eq!(
+            store.get(dir_origin).unwrap_err(),
+            "Secret file must be a regular file"
+        );
+        assert_eq!(
+            store.put(dir_origin, b"data").unwrap_err(),
+            "Secret file must be a regular file"
+        );
+        assert_eq!(
+            store.delete(dir_origin).unwrap_err(),
+            "Secret file must be a regular file"
+        );
+
+        // Also cover NTFS file symlinks whenever the host permits creating them.
+        let symlink_origin = "https://file-symlink.invalid";
+        let symlink_path = store.path(symlink_origin);
+        if std::os::windows::fs::symlink_file(store.path(IDENTITY_NAME), &symlink_path).is_ok() {
+            assert_eq!(
+                store.get(symlink_origin).unwrap_err(),
+                "Secret file must not be a symlink or reparse point"
+            );
+            assert_eq!(
+                store.put(symlink_origin, b"overwrite").unwrap_err(),
+                "Secret file must not be a symlink or reparse point"
+            );
+            assert_eq!(
+                store.delete(symlink_origin).unwrap_err(),
+                "Secret file must not be a symlink or reparse point"
+            );
+            assert_eq!(
+                store.get(IDENTITY_NAME).unwrap().as_deref(),
+                Some(b"fixture".as_slice())
+            );
+        }
+
+        // Remove junctions before `TempDir` drop so recursive removal never trips on them.
+        let _ = junction::delete(&linked_root);
+        let _ = std::fs::remove_dir(&linked_root);
+        let _ = junction::delete(&dangling_root);
+        let _ = std::fs::remove_dir(&dangling_root);
+        let _ = junction::delete(&junction_secret);
+        let _ = std::fs::remove_dir(&junction_secret);
     }
 }

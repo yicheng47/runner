@@ -1,8 +1,16 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 const APP_IDENTIFIER: &str = "com.wycstudios.runner";
+
+/// Windows debug-only environment variable that isolates a development profile's
+/// data directory, named pipes, and single-instance lock without changing
+/// `%APPDATA%` or `%USERPROFILE%`.
+pub const DEV_DATA_DIR_ENV: &str = "RUNNER_DEV_DATA_DIR";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpcEndpoint(pub PathBuf);
@@ -25,8 +33,177 @@ pub fn app_identifier(debug: bool) -> String {
     }
 }
 
+/// Returns the validated private development data directory configured via
+/// `RUNNER_DEV_DATA_DIR` on Windows debug builds, `Ok(None)` when unset (or on
+/// release, macOS, and Linux builds), and `Err` if set to an empty or invalid
+/// path.
+pub fn dev_data_dir_override() -> io::Result<Option<PathBuf>> {
+    #[cfg(all(windows, debug_assertions))]
+    {
+        let Some(raw) = std::env::var_os(DEV_DATA_DIR_ENV) else {
+            return Ok(None);
+        };
+        parse_windows_dev_data_dir(&raw).map(Some)
+    }
+    #[cfg(not(all(windows, debug_assertions)))]
+    {
+        Ok(None)
+    }
+}
+
+/// Returns the verbatim `RUNNER_DEV_DATA_DIR` environment string when a valid
+/// private development profile is active on Windows debug builds, `Ok(None)`
+/// when unset (or on release, macOS, and Linux builds), and `Err` if invalid.
+pub fn dev_data_dir_env_value() -> io::Result<Option<String>> {
+    #[cfg(all(windows, debug_assertions))]
+    {
+        let Some(raw) = std::env::var_os(DEV_DATA_DIR_ENV) else {
+            return Ok(None);
+        };
+        let _ = parse_windows_dev_data_dir(&raw)?;
+        Ok(Some(raw.to_string_lossy().into_owned()))
+    }
+    #[cfg(not(all(windows, debug_assertions)))]
+    {
+        Ok(None)
+    }
+}
+
+/// Returns `true` when a valid private Windows debug `RUNNER_DEV_DATA_DIR`
+/// profile is active. Always `false` on release, macOS, and Linux builds.
+pub fn is_private_dev_profile() -> bool {
+    dev_data_dir_override().ok().flatten().is_some()
+}
+
+#[cfg_attr(not(any(all(windows, debug_assertions), test)), allow(dead_code))]
+pub(crate) fn parse_windows_dev_data_dir(raw: &OsStr) -> io::Result<PathBuf> {
+    let Some(raw_str) = raw.to_str() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{DEV_DATA_DIR_ENV} must be valid UTF-8"),
+        ));
+    };
+    if raw_str.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{DEV_DATA_DIR_ENV} must be a non-empty absolute local path"),
+        ));
+    }
+    if raw_str != raw_str.trim() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{DEV_DATA_DIR_ENV} must not have leading or trailing whitespace: {raw_str:?}"),
+        ));
+    }
+    if raw_str.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{DEV_DATA_DIR_ENV} must not contain NUL bytes"),
+        ));
+    }
+    let (rest, verbatim) = match raw_str.strip_prefix(r"\\?\") {
+        Some(after) => (after, true),
+        None => (raw_str, false),
+    };
+    let bytes = rest.as_bytes();
+    let valid_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || (!verbatim && bytes[2] == b'/'));
+    if !valid_root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{DEV_DATA_DIR_ENV} must be an absolute local Windows drive path (for example `C:\\Temp\\runner-dev`), got `{raw_str}`"
+            ),
+        ));
+    }
+    Ok(PathBuf::from(normalize_windows_lexical(raw_str)))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_dev_profile_suffix(path: &Path) -> String {
+    let normalized = normalize_windows_lexical(&path.to_string_lossy()).to_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
+}
+
+#[cfg(windows)]
+fn active_windows_dev_data_dir(debug: bool) -> Option<PathBuf> {
+    if !debug {
+        return None;
+    }
+    dev_data_dir_override().ok().flatten()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_mcp_endpoint_for(
+    debug: bool,
+    private_dev_dir: Option<&Path>,
+    test_override: Option<OsString>,
+) -> IpcEndpoint {
+    if let Some(endpoint) = test_override {
+        return IpcEndpoint(endpoint.into());
+    }
+    IpcEndpoint(PathBuf::from(match (debug, private_dev_dir) {
+        (true, Some(dir)) => format!(
+            r"\\.\pipe\{}-{}",
+            app_identifier(true),
+            windows_dev_profile_suffix(dir)
+        ),
+        _ => format!(r"\\.\pipe\{}", app_identifier(debug)),
+    }))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_daemon_endpoint_for(
+    debug: bool,
+    private_dev_dir: Option<&Path>,
+    test_override: Option<OsString>,
+) -> IpcEndpoint {
+    if let Some(endpoint) = test_override {
+        return IpcEndpoint(endpoint.into());
+    }
+    IpcEndpoint(PathBuf::from(match (debug, private_dev_dir) {
+        (true, Some(dir)) => format!(
+            r"\\.\pipe\com.wycstudios.runnerd-dev-{}",
+            windows_dev_profile_suffix(dir)
+        ),
+        (true, None) => r"\\.\pipe\com.wycstudios.runnerd-dev".to_owned(),
+        (false, _) => r"\\.\pipe\com.wycstudios.runnerd".to_owned(),
+    }))
+}
+
+/// Returns the Windows single-instance identifier passed to `single_instance::claim`.
+/// Scopes to `com.wycstudios.runner-dev-<hash>` only when a private development
+/// data directory is active on Windows debug builds.
+pub fn windows_instance_identifier(debug: bool, private_dev_dir: Option<&Path>) -> String {
+    #[cfg(any(test, all(windows, debug_assertions)))]
+    if debug && let Some(dir) = private_dev_dir {
+        return format!(
+            "{}-{}",
+            app_identifier(true),
+            windows_dev_profile_suffix(dir)
+        );
+    }
+    #[cfg(not(any(test, all(windows, debug_assertions))))]
+    let _ = private_dev_dir;
+    app_identifier(debug)
+}
+
+pub fn resolve_app_data_dir(debug: bool) -> io::Result<PathBuf> {
+    if debug && let Some(dir) = dev_data_dir_override()? {
+        return Ok(dir);
+    }
+    let home = home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
+    Ok(app_data_dir_for_home(&home, debug))
+}
+
 pub fn app_data_dir(debug: bool) -> Option<PathBuf> {
-    Some(app_data_dir_for_home(&home_dir()?, debug))
+    resolve_app_data_dir(debug).ok()
 }
 
 /// On Windows and Linux, `home` is the fallback when APPDATA or XDG_DATA_HOME is unset.
@@ -44,8 +221,16 @@ pub fn app_data_dir_for_home(home: &Path, debug: bool) -> PathBuf {
     base.join(app_identifier(debug))
 }
 
+pub fn resolve_log_dir(debug: bool) -> io::Result<PathBuf> {
+    if debug && let Some(dir) = dev_data_dir_override()? {
+        return Ok(dir.join("logs"));
+    }
+    let home = home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
+    Ok(log_dir_for_home(&home, debug))
+}
+
 pub fn log_dir(debug: bool) -> Option<PathBuf> {
-    Some(log_dir_for_home(&home_dir()?, debug))
+    resolve_log_dir(debug).ok()
 }
 
 pub fn log_dir_for_home(home: &Path, debug: bool) -> PathBuf {
@@ -61,6 +246,13 @@ pub fn log_dir_for_home(home: &Path, debug: bool) -> PathBuf {
     }
 }
 
+pub fn resolve_mcp_endpoint(app_data_dir: &Path, debug: bool) -> io::Result<IpcEndpoint> {
+    if debug {
+        let _ = dev_data_dir_override()?;
+    }
+    Ok(mcp_endpoint(app_data_dir, debug))
+}
+
 pub fn mcp_endpoint(app_data_dir: &Path, debug: bool) -> IpcEndpoint {
     #[cfg(unix)]
     {
@@ -71,14 +263,19 @@ pub fn mcp_endpoint(app_data_dir: &Path, debug: bool) -> IpcEndpoint {
     {
         let _ = app_data_dir;
         #[cfg(debug_assertions)]
-        if let Some(endpoint) = std::env::var_os("RUNNER_TEST_MCP_ENDPOINT") {
-            return IpcEndpoint(endpoint.into());
-        }
-        IpcEndpoint(PathBuf::from(format!(
-            r"\\.\pipe\{}",
-            app_identifier(debug)
-        )))
+        let test_override = std::env::var_os("RUNNER_TEST_MCP_ENDPOINT");
+        #[cfg(not(debug_assertions))]
+        let test_override = None;
+        let private_dir = active_windows_dev_data_dir(debug);
+        windows_mcp_endpoint_for(debug, private_dir.as_deref(), test_override)
     }
+}
+
+pub fn resolve_daemon_endpoint(app_data_dir: &Path, debug: bool) -> io::Result<IpcEndpoint> {
+    if debug {
+        let _ = dev_data_dir_override()?;
+    }
+    Ok(daemon_endpoint(app_data_dir, debug))
 }
 
 pub fn daemon_endpoint(app_data_dir: &Path, debug: bool) -> IpcEndpoint {
@@ -91,14 +288,11 @@ pub fn daemon_endpoint(app_data_dir: &Path, debug: bool) -> IpcEndpoint {
     {
         let _ = app_data_dir;
         #[cfg(debug_assertions)]
-        if let Some(endpoint) = std::env::var_os("RUNNER_TEST_DAEMON_ENDPOINT") {
-            return IpcEndpoint(endpoint.into());
-        }
-        IpcEndpoint(PathBuf::from(if debug {
-            r"\\.\pipe\com.wycstudios.runnerd-dev"
-        } else {
-            r"\\.\pipe\com.wycstudios.runnerd"
-        }))
+        let test_override = std::env::var_os("RUNNER_TEST_DAEMON_ENDPOINT");
+        #[cfg(not(debug_assertions))]
+        let test_override = None;
+        let private_dir = active_windows_dev_data_dir(debug);
+        windows_daemon_endpoint_for(debug, private_dir.as_deref(), test_override)
     }
 }
 
@@ -843,13 +1037,19 @@ mod tests {
     #[test]
     fn mcp_endpoint_separates_development_and_production() {
         let home = Path::new("/home/tester");
-        let release = mcp_endpoint(&app_data_dir_for_home(home, false), false);
-        let debug = mcp_endpoint(&app_data_dir_for_home(home, true), true);
-        assert_ne!(release, debug);
         #[cfg(unix)]
-        assert!(release.0.ends_with("com.wycstudios.runner/mcp.sock"));
+        {
+            let release = mcp_endpoint(&app_data_dir_for_home(home, false), false);
+            let debug = mcp_endpoint(&app_data_dir_for_home(home, true), true);
+            assert_ne!(release, debug);
+            assert!(release.0.ends_with("com.wycstudios.runner/mcp.sock"));
+        }
         #[cfg(windows)]
         {
+            let _ = home;
+            let release = windows_mcp_endpoint_for(false, None, None);
+            let debug = windows_mcp_endpoint_for(true, None, None);
+            assert_ne!(release, debug);
             assert_eq!(release.to_string(), r"\\.\pipe\com.wycstudios.runner");
             assert_eq!(debug.to_string(), r"\\.\pipe\com.wycstudios.runner-dev");
         }
@@ -1229,5 +1429,311 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout)
             );
         }
+    }
+
+    #[test]
+    fn windows_dev_data_dir_validation_accepts_absolute_local_paths_and_rejects_invalid() {
+        assert_eq!(
+            parse_windows_dev_data_dir(OsStr::new(r"C:\Temp\host-a")).unwrap(),
+            PathBuf::from(r"C:\Temp\host-a")
+        );
+        assert_eq!(
+            parse_windows_dev_data_dir(OsStr::new("c:/temp/host-a/")).unwrap(),
+            PathBuf::from(r"C:\temp\host-a")
+        );
+        assert_eq!(
+            parse_windows_dev_data_dir(OsStr::new(r"\\?\c:\Temp\.\sub\..\Host-A\")).unwrap(),
+            PathBuf::from(r"C:\Temp\Host-A")
+        );
+        assert_eq!(
+            parse_windows_dev_data_dir(OsStr::new(r"D:\my profile\主机A\")).unwrap(),
+            PathBuf::from(r"D:\my profile\主机A")
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "\t\n",
+            r" C:\Temp\host-a",
+            r"C:\Temp\host-a ",
+            "relative",
+            r".\relative",
+            "./relative",
+            "C:",
+            r"C:relative\dir",
+            r"\Temp\host-a",
+            "/tmp/host-a",
+            r"\\server\share\host-a",
+            "//server/share/host-a",
+            r"\\?\UNC\server\share\host-a",
+            r"\\.\pipe\com.wycstudios.runnerd-dev",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\host-a",
+            r"\\?\C:",
+            r"\\?\C:relative",
+            r"\\?\C:/host-a",
+            "C:\\Temp\\host\0a",
+        ] {
+            let err = parse_windows_dev_data_dir(OsStr::new(invalid))
+                .expect_err(&format!("expected invalid path to fail: {invalid:?}"));
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "{invalid:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_dev_profile_suffix_and_endpoints_are_case_and_separator_invariant() {
+        let variants = [
+            PathBuf::from(r"C:\Temp\Runner-Host-A"),
+            PathBuf::from("c:/temp/runner-host-a/"),
+            PathBuf::from(r"\\?\C:\Temp\.\nested\..\RUNNER-HOST-A\\"),
+        ];
+        let suffix = windows_dev_profile_suffix(&variants[0]);
+        assert_eq!(suffix.len(), 12);
+        assert!(suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        for variant in &variants[1..] {
+            assert_eq!(windows_dev_profile_suffix(variant), suffix);
+            assert_eq!(
+                windows_daemon_endpoint_for(true, Some(variant), None),
+                windows_daemon_endpoint_for(true, Some(&variants[0]), None)
+            );
+            assert_eq!(
+                windows_mcp_endpoint_for(true, Some(variant), None),
+                windows_mcp_endpoint_for(true, Some(&variants[0]), None)
+            );
+            assert_eq!(
+                windows_instance_identifier(true, Some(variant)),
+                windows_instance_identifier(true, Some(&variants[0]))
+            );
+        }
+
+        let other = PathBuf::from(r"C:\Temp\Runner-Host-B");
+        assert_ne!(windows_dev_profile_suffix(&other), suffix);
+        assert_eq!(
+            windows_daemon_endpoint_for(true, Some(&variants[0]), None).to_string(),
+            format!(r"\\.\pipe\com.wycstudios.runnerd-dev-{suffix}")
+        );
+        assert_eq!(
+            windows_mcp_endpoint_for(true, Some(&variants[0]), None).to_string(),
+            format!(r"\\.\pipe\com.wycstudios.runner-dev-{suffix}")
+        );
+        assert_eq!(
+            windows_instance_identifier(true, Some(&variants[0])),
+            format!("com.wycstudios.runner-dev-{suffix}")
+        );
+
+        // Unset keeps exact default names.
+        assert_eq!(
+            windows_daemon_endpoint_for(true, None, None).to_string(),
+            r"\\.\pipe\com.wycstudios.runnerd-dev"
+        );
+        assert_eq!(
+            windows_mcp_endpoint_for(true, None, None).to_string(),
+            r"\\.\pipe\com.wycstudios.runner-dev"
+        );
+        assert_eq!(
+            windows_instance_identifier(true, None),
+            "com.wycstudios.runner-dev"
+        );
+
+        // Release (`debug == false`) never scopes even if a path is supplied.
+        assert_eq!(
+            windows_daemon_endpoint_for(false, Some(&variants[0]), None).to_string(),
+            r"\\.\pipe\com.wycstudios.runnerd"
+        );
+        assert_eq!(
+            windows_mcp_endpoint_for(false, Some(&variants[0]), None).to_string(),
+            r"\\.\pipe\com.wycstudios.runner"
+        );
+        assert_eq!(
+            windows_instance_identifier(false, Some(&variants[0])),
+            "com.wycstudios.runner"
+        );
+
+        // Explicit `RUNNER_TEST_*_ENDPOINT` overrides take precedence over derived pipes.
+        assert_eq!(
+            windows_daemon_endpoint_for(
+                true,
+                Some(&variants[0]),
+                Some(OsString::from(r"\\.\pipe\custom-test-daemon"))
+            )
+            .to_string(),
+            r"\\.\pipe\custom-test-daemon"
+        );
+        assert_eq!(
+            windows_mcp_endpoint_for(
+                true,
+                Some(&variants[0]),
+                Some(OsString::from(r"\\.\pipe\custom-test-mcp"))
+            )
+            .to_string(),
+            r"\\.\pipe\custom-test-mcp"
+        );
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn windows_dev_data_dir_env_controls_paths_endpoints_and_rejects_invalid() {
+        const MODE: &str = "RUNNER_TEST_DEV_DATA_DIR_MODE";
+        if let Some(mode) = std::env::var_os(MODE) {
+            match mode.to_str().unwrap() {
+                "unset" => {
+                    assert_eq!(dev_data_dir_override().unwrap(), None);
+                    assert_eq!(dev_data_dir_env_value().unwrap(), None);
+                    assert!(!is_private_dev_profile());
+                    let expected_appdata = PathBuf::from(std::env::var_os("APPDATA").unwrap())
+                        .join("com.wycstudios.runner-dev");
+                    assert_eq!(resolve_app_data_dir(true).unwrap(), expected_appdata);
+                    assert_eq!(
+                        resolve_log_dir(true).unwrap(),
+                        expected_appdata.join("logs")
+                    );
+                    assert_eq!(
+                        daemon_endpoint(&expected_appdata, true).to_string(),
+                        r"\\.\pipe\com.wycstudios.runnerd-dev"
+                    );
+                    assert_eq!(
+                        mcp_endpoint(&expected_appdata, true).to_string(),
+                        r"\\.\pipe\com.wycstudios.runner-dev"
+                    );
+                }
+                "private" => {
+                    let expected = PathBuf::from(r"C:\Temp\Runner-Private-A");
+                    let suffix = windows_dev_profile_suffix(&expected);
+                    assert_eq!(dev_data_dir_override().unwrap(), Some(expected.clone()));
+                    assert_eq!(
+                        dev_data_dir_env_value().unwrap().as_deref(),
+                        Some("c:/Temp/Runner-Private-A/")
+                    );
+                    assert!(is_private_dev_profile());
+                    assert_eq!(resolve_app_data_dir(true).unwrap(), expected);
+                    assert_eq!(resolve_log_dir(true).unwrap(), expected.join("logs"));
+                    // Release path still points at `%APPDATA%\com.wycstudios.runner`.
+                    let release_expected = PathBuf::from(std::env::var_os("APPDATA").unwrap())
+                        .join("com.wycstudios.runner");
+                    assert_eq!(resolve_app_data_dir(false).unwrap(), release_expected);
+                    assert_eq!(
+                        resolve_daemon_endpoint(&expected, true)
+                            .unwrap()
+                            .to_string(),
+                        format!(r"\\.\pipe\com.wycstudios.runnerd-dev-{suffix}")
+                    );
+                    assert_eq!(
+                        resolve_mcp_endpoint(&expected, true).unwrap().to_string(),
+                        format!(r"\\.\pipe\com.wycstudios.runner-dev-{suffix}")
+                    );
+                    assert_eq!(
+                        daemon_endpoint(&release_expected, false).to_string(),
+                        r"\\.\pipe\com.wycstudios.runnerd"
+                    );
+                }
+                "test-precedence" => {
+                    let dir = resolve_app_data_dir(true).unwrap();
+                    assert_eq!(
+                        resolve_daemon_endpoint(&dir, true).unwrap().to_string(),
+                        r"\\.\pipe\runner-test-daemon-precedence"
+                    );
+                    assert_eq!(
+                        resolve_mcp_endpoint(&dir, true).unwrap().to_string(),
+                        r"\\.\pipe\runner-test-mcp-precedence"
+                    );
+                }
+                "invalid" => {
+                    assert_eq!(
+                        dev_data_dir_override().unwrap_err().kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    assert_eq!(
+                        dev_data_dir_env_value().unwrap_err().kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    assert!(!is_private_dev_profile());
+                    assert_eq!(
+                        resolve_app_data_dir(true).unwrap_err().kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    assert_eq!(
+                        resolve_log_dir(true).unwrap_err().kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    assert_eq!(
+                        resolve_daemon_endpoint(Path::new(r"C:\Temp"), true)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    assert_eq!(
+                        resolve_mcp_endpoint(Path::new(r"C:\Temp"), true)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    assert!(app_data_dir(true).is_none());
+                    assert!(log_dir(true).is_none());
+                    // Release lookup stays unaffected even when invalid dev var is present.
+                    assert!(resolve_app_data_dir(false).is_ok());
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        let run_case = |mode: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "app_paths::tests::windows_dev_data_dir_env_controls_paths_endpoints_and_rejects_invalid",
+                "--nocapture",
+            ])
+            .env_remove(DEV_DATA_DIR_ENV)
+            .env_remove("RUNNER_TEST_DAEMON_ENDPOINT")
+            .env_remove("RUNNER_TEST_MCP_ENDPOINT")
+            .env(MODE, mode);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "mode={mode} envs={envs:?}\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        run_case("unset", &[]);
+        run_case(
+            "private",
+            &[(DEV_DATA_DIR_ENV, "c:/Temp/Runner-Private-A/")],
+        );
+        run_case(
+            "test-precedence",
+            &[
+                (DEV_DATA_DIR_ENV, r"C:\Temp\Runner-Private-A"),
+                (
+                    "RUNNER_TEST_DAEMON_ENDPOINT",
+                    r"\\.\pipe\runner-test-daemon-precedence",
+                ),
+                (
+                    "RUNNER_TEST_MCP_ENDPOINT",
+                    r"\\.\pipe\runner-test-mcp-precedence",
+                ),
+            ],
+        );
+        for bad in ["", "   ", r"relative\profile", r"\\server\share\profile"] {
+            run_case("invalid", &[(DEV_DATA_DIR_ENV, bad)]);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_dev_data_dir_override_is_always_none() {
+        assert_eq!(dev_data_dir_override().unwrap(), None);
+        assert_eq!(dev_data_dir_env_value().unwrap(), None);
+        assert!(!is_private_dev_profile());
     }
 }

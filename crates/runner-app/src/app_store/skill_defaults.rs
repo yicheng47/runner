@@ -23,6 +23,10 @@ pub(super) struct SkillReconcileOutcome {
 
 impl AppStore {
     pub(crate) fn refresh_runner_skill_status(&mut self) {
+        if !self.manage_home_integrations {
+            self.runner_skill_status = RunnerSkillStatus::default();
+            return;
+        }
         let Some(home) = &self.home_dir else {
             self.runner_skill_status = RunnerSkillStatus::default();
             return;
@@ -54,7 +58,10 @@ impl AppStore {
         self.desired_skill_enabled
             .store(self.settings.runner_skill_enabled, Ordering::Release);
         let client = self.client.clone();
-        let home = self.home_dir.clone();
+        let home = self
+            .manage_home_integrations
+            .then(|| self.home_dir.clone())
+            .flatten();
         let app_data_dir = self.app_data_dir.clone();
         let desired = Arc::clone(&self.desired_skill_enabled);
         let seq = Arc::clone(&self.skill_status_seq);
@@ -423,5 +430,79 @@ mod tests {
             store.read_with(&cx, |store, _| store.runner_skill_status().foreign.clone()),
             Some(foreign)
         );
+    }
+
+    #[test]
+    fn private_profile_preserves_managed_home_skills_on_startup_refresh_and_toggle() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("real-home");
+        let private_app_data = temp.path().join("private-profile");
+        let executable = temp
+            .path()
+            .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&executable, "test").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let skill_dir = home.join(".agents/skills/runner-dev");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join(agent_skill::SKILL_MARKER), "managed").unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "real-dev-sentinel").unwrap();
+
+        let core = test_core(temp.path(), private_app_data.clone());
+        db::set_runtime_override(&core.db, Runtime::Codex.key(), executable.to_str()).unwrap();
+        let client = crate::test_support::client(&core);
+        let prepared = AppStore::prepare_initial(client.clone(), &private_app_data);
+        let mut cx = TestAppContext::single();
+        let store = cx.new(|cx| {
+            AppStore::from_prepared_with_home_integrations(
+                core,
+                client,
+                prepared,
+                Some(home.clone()),
+                None,
+                false,
+                temp.path().join("settings.json"),
+                crate::app_settings::AppSettings::default(),
+                None,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        // Real home is still retained on the store for display/discovery, while managed skills stay untouched.
+        assert_eq!(
+            store.read_with(&cx, |store, _| store.home_dir.clone()),
+            Some(home.clone())
+        );
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+            "real-dev-sentinel"
+        );
+
+        // Explicit reconcile/refresh leaves the real managed skill untouched.
+        store.update(&mut cx, |store, cx| {
+            store.refresh_runner_skill_status();
+            store.schedule_skill_defaults_reconcile(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+            "real-dev-sentinel"
+        );
+
+        // Disabling the toggle in a private profile must not delete the user's real managed skills.
+        store.update(&mut cx, |store, cx| {
+            store.settings.runner_skill_enabled = false;
+            store.schedule_skill_defaults_reconcile(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+            "real-dev-sentinel"
+        );
+        assert!(skill_dir.join(agent_skill::SKILL_MARKER).is_file());
     }
 }

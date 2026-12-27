@@ -52,6 +52,8 @@ pub const WSL_FORWARDED_ENV_KEYS: &[&str] = &[
     RUNNER_WSL_PWD_ENV,
     RUNNER_WSL_AUTOMOUNT_ROOT_ENV,
     RUNNER_WSL_HOME_ENV,
+    #[cfg(all(windows, debug_assertions))]
+    crate::app_paths::DEV_DATA_DIR_ENV,
 ];
 
 pub fn wsl_forwarded_env_keys() -> &'static [&'static str] {
@@ -669,8 +671,15 @@ mod tests {
         assert!(keys.contains(&RUNNER_WSL_AUTOMOUNT_ROOT_ENV));
         assert!(keys.contains(&RUNNER_WSL_HOME_ENV));
         assert!(!keys.contains(&mission::SESSION_CLI_ENV));
+        #[cfg(all(windows, debug_assertions))]
+        assert!(keys.contains(&crate::app_paths::DEV_DATA_DIR_ENV));
+        #[cfg(not(all(windows, debug_assertions)))]
+        assert!(!keys.contains(&crate::app_paths::DEV_DATA_DIR_ENV));
 
-        let merged = build_wslenv(Some("FOO/u:RUNNER_HANDLE/u"), keys);
+        let merged = build_wslenv(
+            Some("FOO/u:RUNNER_HANDLE/u:RUNNER_DEV_DATA_DIR/p:RUNNER_DEV_DATA_DIR/u"),
+            keys,
+        );
         assert!(merged.starts_with("FOO/u:"));
         // Upgrades /u-only Runner entries to bidirectional string forwarding, no duplicates, no /p.
         assert_eq!(
@@ -681,6 +690,14 @@ mod tests {
             vec!["RUNNER_HANDLE"]
         );
         assert!(!merged.contains("RUNNER_HOOK_ENDPOINT/p"));
+        #[cfg(all(windows, debug_assertions))]
+        assert_eq!(
+            merged
+                .split(':')
+                .filter(|part| part.split('/').next() == Some(crate::app_paths::DEV_DATA_DIR_ENV))
+                .collect::<Vec<_>>(),
+            vec![crate::app_paths::DEV_DATA_DIR_ENV]
+        );
     }
 
     #[test]

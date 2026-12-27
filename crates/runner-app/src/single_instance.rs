@@ -514,4 +514,48 @@ mod tests {
         }
         assert!(later.join().unwrap());
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn private_dev_profiles_claim_independent_primaries_and_variants_activate_matching_instance() {
+        let pid = std::process::id();
+        let host_dir = std::path::PathBuf::from(format!(r"C:\Temp\Runner-Single-{pid}\Host-A"));
+        let host_variant = std::path::PathBuf::from(format!("c:/temp/runner-single-{pid}/host-a/"));
+        let client_dir = std::path::PathBuf::from(format!(r"C:\Temp\Runner-Single-{pid}\Client-B"));
+
+        let host_id = runner_core::app_paths::windows_instance_identifier(true, Some(&host_dir));
+        let host_variant_id =
+            runner_core::app_paths::windows_instance_identifier(true, Some(&host_variant));
+        let client_id =
+            runner_core::app_paths::windows_instance_identifier(true, Some(&client_dir));
+        assert_eq!(host_id, host_variant_id);
+        assert_ne!(host_id, client_id);
+
+        let Instance::Primary(host_relaunches) = claim(&host_id) else {
+            panic!("first private profile must start as Primary");
+        };
+        let Instance::Primary(client_relaunches) = claim(&client_id) else {
+            panic!("second distinct private profile must start as Primary");
+        };
+
+        let (done, launched) = oneshot::channel();
+        let same_profile = std::thread::spawn(move || {
+            let secondary = matches!(claim(&host_variant_id), Instance::Secondary);
+            let _ = done.send(());
+            secondary
+        });
+        match futures::executor::block_on(select(Box::pin(host_relaunches.next()), launched)) {
+            Either::Left((Some(handoff), _)) => handoff.accept(),
+            _ => panic!("relaunch with case/separator variant did not activate matching Host"),
+        }
+        assert!(same_profile.join().unwrap());
+
+        // Shut down listener threads cleanly.
+        let (_, host_pipe) = names(&host_id);
+        let (_, client_pipe) = names(&client_id);
+        host_relaunches.close();
+        client_relaunches.close();
+        let _ = signal(&host_pipe, Instant::now() + Duration::from_secs(1));
+        let _ = signal(&client_pipe, Instant::now() + Duration::from_secs(1));
+    }
 }
