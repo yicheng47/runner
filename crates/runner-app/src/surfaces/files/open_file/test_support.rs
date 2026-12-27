@@ -354,4 +354,24 @@ impl UnifiedViewer {
     pub(crate) fn watch_registration(&self) -> &crate::surfaces::files::watch::WatchRegistration {
         &self.watch
     }
+
+    pub(crate) fn set_hold_fresh_status(&mut self, hold: bool) {
+        self.hold_fresh_status = hold;
+    }
+
+    pub(crate) fn held_fresh_status_ready_len(&self) -> usize {
+        self.held_fresh_status
+            .iter()
+            .filter(|(_, ready)| ready.load(std::sync::atomic::Ordering::Acquire))
+            .count()
+    }
+
+    pub(crate) fn release_held_fresh_status(&mut self) -> usize {
+        let mut count = 0;
+        for (tx, _) in self.held_fresh_status.drain(..) {
+            let _ = tx.send(());
+            count += 1;
+        }
+        count
+    }
 }

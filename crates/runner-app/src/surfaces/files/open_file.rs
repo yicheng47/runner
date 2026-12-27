@@ -44,6 +44,10 @@ use runner_core::protocol::{ClientError, DaemonClient};
 
 use super::code::CodeView;
 use super::document::{self, Document, FileQuery, Found, MATCH_LIMIT};
+use super::identity::{
+    join_opaque_relative, FilesTarget, LogicalRootKey, ResolvedRootIdentity, WatchEventCursor,
+    WatchTargetRoot,
+};
 use super::image::{self, DecodeOutcome, DecodedImage, ImageCanvas};
 use super::panel_view::{absolute, letter_color};
 use super::tabs::{FileTab, FileTabs, OpenPreviewOutcome, TabKey};
@@ -751,11 +755,12 @@ pub(crate) fn format_size(bytes: u64) -> String {
 pub(crate) struct UnifiedViewer {
     context: PanelContext,
     client: DaemonClient,
+    target: FilesTarget,
     pub(crate) root_focus: FocusHandle,
     pub(crate) viewer_focus: FocusHandle,
     _focus_lost: Option<Subscription>,
     root: Option<FilesRoot>,
-    root_normalized: Option<PathBuf>,
+    root_identity: Option<ResolvedRootIdentity>,
     generation: u64,
     shown: bool,
     rail_watches: bool,
@@ -764,6 +769,7 @@ pub(crate) struct UnifiedViewer {
     watch: super::watch::WatchRegistration,
     watch_status_seq: u64,
     watch_status_in_flight: Option<u64>,
+    event_cursor: WatchEventCursor,
     last_uncommitted_flush_token: Option<(u64, u64)>,
     ignored_refresh: Option<Task<()>>,
     status: Option<Arc<PreparedStatus>>,
@@ -823,6 +829,15 @@ pub(crate) struct UnifiedViewer {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     )>,
     #[cfg(test)]
+    pub(super) delivered_fresh_status: Option<Arc<PreparedStatus>>,
+    #[cfg(test)]
+    pub(super) hold_fresh_status: bool,
+    #[cfg(test)]
+    pub(super) held_fresh_status: Vec<(
+        futures::channel::oneshot::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    #[cfg(test)]
     pub(super) hold_uncommitted_lists: bool,
     #[cfg(test)]
     pub(super) held_uncommitted_lists: Vec<futures::channel::oneshot::Sender<()>>,
@@ -873,7 +888,6 @@ impl UnifiedViewer {
         };
         let watch = super::watch::WatchRegistration::new(
             super::watch::WatchConnection::new(client.clone(), connection_pin),
-            super::watch::PathMatch::SameNormalized,
             cx.background_executor().clone(),
         );
         let hub = super::hub(&client, cx);
@@ -885,11 +899,12 @@ impl UnifiedViewer {
         let mut viewer = Self {
             context,
             client,
+            target: FilesTarget::Local,
             root_focus: cx.focus_handle(),
             viewer_focus: cx.focus_handle(),
             _focus_lost: None,
             root: None,
-            root_normalized: None,
+            root_identity: None,
             generation: 0,
             shown: false,
             rail_watches: false,
@@ -898,6 +913,7 @@ impl UnifiedViewer {
             watch,
             watch_status_seq: 0,
             watch_status_in_flight: None,
+            event_cursor: WatchEventCursor::default(),
             last_uncommitted_flush_token: None,
             ignored_refresh: None,
             status: None,
@@ -954,6 +970,12 @@ impl UnifiedViewer {
             #[cfg(test)]
             held_watched_status: Vec::new(),
             #[cfg(test)]
+            delivered_fresh_status: None,
+            #[cfg(test)]
+            hold_fresh_status: false,
+            #[cfg(test)]
+            held_fresh_status: Vec::new(),
+            #[cfg(test)]
             hold_uncommitted_lists: false,
             #[cfg(test)]
             held_uncommitted_lists: Vec::new(),
@@ -988,7 +1010,10 @@ impl UnifiedViewer {
     }
 
     pub(crate) fn normalized_root_for(&self, raw_root: &Path) -> Option<PathBuf> {
-        let norm = self.root_normalized.as_ref()?;
+        let norm = self
+            .root_identity
+            .as_ref()
+            .and_then(|id| id.watch_normalized.as_ref())?;
         let root_path = self.root_path()?;
         let alias = runner_core::app_paths::checkout_alias_lookup_key(raw_root);
         let matches_root = runner_core::app_paths::checkout_alias_lookup_key(root_path) == alias;

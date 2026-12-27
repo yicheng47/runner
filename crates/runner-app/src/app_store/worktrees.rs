@@ -16,6 +16,7 @@ use runner_core::protocol::worktree::WorktreeCheckout;
 use runner_core::protocol::DaemonClient;
 
 use super::AppStore;
+use crate::surfaces::files::LogicalRootKey;
 use crate::PaneLayout;
 
 /// Keep concurrent worktree/base/watch RPCs strictly below the daemon's
@@ -83,14 +84,14 @@ enum WorktreeJob {
         requested_path: PathBuf,
     },
     Watch {
-        key: PathBuf,
+        key: LogicalRootKey,
         root: PathBuf,
         op_id: u64,
         conn_gen: u64,
         client: DaemonClient,
     },
     Unwatch {
-        key: PathBuf,
+        key: LogicalRootKey,
         watched: WatchedWorktreeRoot,
         op_id: u64,
     },
@@ -682,9 +683,20 @@ impl AppStore {
         self.fetch_worktree_auto_bases(bases, true, cx);
     }
 
-    /// Refreshes cached checkout states whose repo or worktree root matches `root`
-    /// when a `#634` watcher notification arrives.
-    pub(crate) fn refresh_worktrees_for_root(&mut self, root: &Path, cx: &mut Context<Self>) {
+    /// Refreshes cached local checkout states whose repo or worktree root
+    /// matches `root_key` when a target-qualified `#634` watcher notification
+    /// arrives. Non-local target keys are ignored without touching local state.
+    pub(crate) fn refresh_worktrees_for_target_root(
+        &mut self,
+        root_key: &LogicalRootKey,
+        cx: &mut Context<Self>,
+    ) {
+        if !root_key.is_local() {
+            return;
+        }
+        let Some(root) = root_key.local_path() else {
+            return;
+        };
         let resolved_root = self.resolve_cached_checkout_path(root);
         let keys = self
             .desired_worktree_keys
@@ -715,6 +727,12 @@ impl AppStore {
             .cloned()
             .collect::<Vec<_>>();
         self.fetch_worktree_auto_bases(bases, true, cx);
+    }
+
+    /// Refreshes cached local checkout states for `root` on `FilesTarget::Local`.
+    #[cfg(test)]
+    pub(crate) fn refresh_worktrees_for_root(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.refresh_worktrees_for_target_root(&LogicalRootKey::local_lexical(root), cx);
     }
 
     fn recompute_desired_worktree_keys(&self) -> BTreeSet<WorktreeQueryKey> {
@@ -1185,6 +1203,9 @@ impl AppStore {
                     let watch_root = root.clone();
                     let watch_client = client.clone();
                     let read_conn_gen = self.watch_connection_gen_reader();
+                    let drop_conn_gen = Arc::clone(&read_conn_gen);
+                    let drop_root = root.clone();
+                    let drop_client = client.clone();
                     #[cfg(test)]
                     let pre_watch_gate = Arc::clone(&self.worktree_pre_watch_gate);
                     let rx = spawn_isolated_blocking("worktree-watch", move || {
@@ -1208,7 +1229,8 @@ impl AppStore {
                     });
                     cx.spawn(async move |weak, cx| {
                         let outcome = rx.await;
-                        let _ = weak.update(cx, |this, cx| {
+                        let registered = matches!(outcome, Ok(Ok(WatchOpOutcome::Registered)));
+                        let updated = weak.update(cx, |this, cx| {
                             this.worktree_scheduler.finish_domain(&domain);
                             if this
                                 .watch_in_flight
@@ -1218,7 +1240,6 @@ impl AppStore {
                                 this.watch_in_flight.remove(&key);
                             }
                             let current_conn_gen = this.current_watch_connection_generation();
-                            let registered = matches!(outcome, Ok(Ok(WatchOpOutcome::Registered)));
                             if conn_gen == current_conn_gen {
                                 if registered {
                                     this.watched_worktree_roots.insert(
@@ -1242,6 +1263,12 @@ impl AppStore {
                             }
                             this.pump_worktree_scheduler(cx);
                         });
+                        if updated.is_err() && registered && drop_conn_gen() == conn_gen {
+                            let _ = spawn_isolated_blocking("worktree-unwatch-drop", move || {
+                                let _ = drop_client.files_unwatch(&drop_root);
+                            })
+                            .await;
+                        }
                     })
                     .detach();
                 }
@@ -1346,7 +1373,7 @@ impl AppStore {
 
     pub(crate) fn sync_worktree_watches(&mut self, cx: &mut Context<Self>) {
         self.worktree_watches_sync_scheduled = false;
-        let mut desired: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        let mut desired: BTreeMap<LogicalRootKey, PathBuf> = BTreeMap::new();
         if self.worktree_watch_consumers > 0 {
             for state in self.worktree_checkouts.values() {
                 if let WorktreeCheckout::Git {
@@ -1359,7 +1386,7 @@ impl AppStore {
                 {
                     let raw = if *missing { main_checkout } else { top };
                     let resolved = self.resolve_cached_checkout_path(raw);
-                    let key = checkout_alias_lookup_key(&resolved);
+                    let key = LogicalRootKey::local_lexical(&resolved);
                     desired.entry(key).or_insert(resolved);
                 }
             }
@@ -2479,7 +2506,7 @@ mod tests {
             |s| {
                 core.files.watched_roots().contains(&norm_local_wt)
                     && s.watched_worktree_roots
-                        .contains_key(&checkout_alias_lookup_key(&norm_local_wt))
+                        .contains_key(&LogicalRootKey::local_normalized(&norm_local_wt))
             },
         );
 
@@ -3352,7 +3379,7 @@ mod tests {
             |s| {
                 core_replacement_1.files.watched_roots().contains(&norm_wt)
                     && s.watched_worktree_roots
-                        .get(&checkout_alias_lookup_key(&norm_wt))
+                        .get(&LogicalRootKey::local_normalized(&norm_wt))
                         .is_some_and(|w| w.conn_gen == 1)
                     && s.watch_in_flight.is_empty()
             },
@@ -3402,7 +3429,7 @@ mod tests {
             |s| {
                 core_replacement_2.files.watched_roots().contains(&norm_wt)
                     && s.watched_worktree_roots
-                        .get(&checkout_alias_lookup_key(&norm_wt))
+                        .get(&LogicalRootKey::local_normalized(&norm_wt))
                         .is_some_and(|w| w.conn_gen == 2)
                     && s.watch_in_flight.is_empty()
             },
@@ -3467,7 +3494,7 @@ mod tests {
             |s| {
                 core_replacement_3.files.watched_roots().contains(&norm_wt)
                     && s.watched_worktree_roots
-                        .get(&checkout_alias_lookup_key(&norm_wt))
+                        .get(&LogicalRootKey::local_normalized(&norm_wt))
                         .is_some_and(|w| w.conn_gen == 3)
                     && s.watch_in_flight.is_empty()
             },
@@ -3501,5 +3528,172 @@ mod tests {
             core_replacement_3.files.watched_roots().is_empty(),
             "replacement daemon 3 must drop root watch once independent Files consumer unwatches"
         );
+    }
+
+    #[test]
+    fn phase5_non_local_target_key_and_dropped_store_in_flight_watch_isolation() {
+        use crate::surfaces::files::{FilesTarget, LogicalRootKey};
+        use runner_core::app_paths::normalize_checkout_path;
+        use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct GatedTransport {
+            core: runner_daemon::AppCore,
+            checkout_calls: AtomicUsize,
+            unwatch_calls: AtomicUsize,
+            after_watch_gate:
+                Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        }
+
+        impl Transport for GatedTransport {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                match &request {
+                    Request::worktree_checkout { .. } => {
+                        self.checkout_calls.fetch_add(1, Ordering::AcqRel);
+                        runner_daemon::daemon::InProcessTransport(self.core.clone()).call(request)
+                    }
+                    Request::files_watch { .. } => {
+                        let res = runner_daemon::daemon::InProcessTransport(self.core.clone())
+                            .call(request);
+                        if matches!(res, Ok(Response::files_watch(Ok(()))))
+                            && let Some((entered, release)) =
+                                self.after_watch_gate.lock().unwrap().take()
+                        {
+                            let _ = entered.send(());
+                            let _ = release.recv();
+                        }
+                        res
+                    }
+                    Request::files_unwatch { .. } => {
+                        self.unwatch_calls.fetch_add(1, Ordering::AcqRel);
+                        runner_daemon::daemon::InProcessTransport(self.core.clone()).call(request)
+                    }
+                    _ => runner_daemon::daemon::InProcessTransport(self.core.clone()).call(request),
+                }
+            }
+
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                runner_daemon::daemon::InProcessTransport(self.core.clone()).subscribe()
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let mut cx = gpui::TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let core = store.read_with(&cx, |s, _| s.test_core.clone());
+        let wt = core
+            .files
+            .worktree_create(&repo, "feat/phase5-wt", None)
+            .unwrap();
+        let norm_wt = normalize_checkout_path(&wt.path);
+        let wt_str = norm_wt.to_string_lossy().into_owned();
+        let transport = Arc::new(GatedTransport {
+            core: core.clone(),
+            checkout_calls: AtomicUsize::new(0),
+            unwatch_calls: AtomicUsize::new(0),
+            after_watch_gate: Mutex::new(None),
+        });
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id, status, agent_runtime, agent_command, cwd)
+                 VALUES ('s-1', 'stopped', 'codex', 'codex', ?1)",
+                [wt_str.as_str()],
+            )
+            .unwrap();
+        }
+        store.update(&mut cx, |store, cx| {
+            store.set_watch_connection_for_test(
+                DaemonClient::new(Arc::clone(&transport) as Arc<dyn Transport>),
+                None,
+            );
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        wait_store_until(&mut cx, &store, "initial checkout resolved", |s| {
+            s.worktree_checkout_for(&wt_str, None).is_some()
+        });
+
+        // 1. Non-local key with the IDENTICAL path string must not refresh local worktrees.
+        let calls_before = transport.checkout_calls.load(Ordering::Acquire);
+        let remote_key = LogicalRootKey::opaque(FilesTarget::remote("peer-b"), wt_str.clone());
+        store.update(&mut cx, |store, cx| {
+            store.refresh_worktrees_for_target_root(&remote_key, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            transport.checkout_calls.load(Ordering::Acquire),
+            calls_before,
+            "non-local target root key must never refresh local worktrees"
+        );
+
+        // Local key DOES trigger a local worktree refresh.
+        let local_key = LogicalRootKey::local_normalized(&norm_wt);
+        store.update(&mut cx, |store, cx| {
+            store.refresh_worktrees_for_target_root(&local_key, cx);
+        });
+        wait_store_until(&mut cx, &store, "local key refreshed worktrees", |_| {
+            transport.checkout_calls.load(Ordering::Acquire) > calls_before
+        });
+
+        // 2. Dropping AppStore while WorktreeJob::Watch is held after daemon subscribe must
+        //    release the confirmed watch cleanly on the still-current connection.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *transport.after_watch_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        store.update(&mut cx, |store, cx| {
+            store.add_worktree_watch_consumer(cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if entered_rx.try_recv().is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for after_watch_gate"
+            );
+            std::thread::yield_now();
+        }
+        assert!(core.files.watched_roots().contains(&norm_wt));
+
+        cx.update(|cx| {
+            let _ = cx.remove_global::<crate::app_store::GlobalAppStore>();
+        });
+        drop(store);
+        cx.update(|_| {});
+        let _ = release_tx.send(());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if core.files.watched_roots().is_empty()
+                && transport.unwatch_calls.load(Ordering::Acquire) == 1
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropped AppStore must release in-flight confirmed worktree watch"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

@@ -10606,6 +10606,7 @@ fn warm_sessions_rail_collapsed_tracks_root_changes_between_git_and_non_git() {
         let origin = store.entity_id();
         files::hub(&client, cx).update(cx, |_, cx| {
             cx.emit(FilesEvent::RootChanged {
+                target: files::FilesTarget::Local,
                 subject: subject.clone(),
                 origin,
             });
@@ -10653,6 +10654,7 @@ fn warm_sessions_rail_collapsed_tracks_root_changes_between_git_and_non_git() {
         let origin = store.entity_id();
         files::hub(&client, cx).update(cx, |_, cx| {
             cx.emit(FilesEvent::RootChanged {
+                target: files::FilesTarget::Local,
                 subject: subject.clone(),
                 origin,
             });

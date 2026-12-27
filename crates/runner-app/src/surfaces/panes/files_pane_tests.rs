@@ -2999,7 +2999,7 @@ fn peer_files_lifecycle_watch_release_and_narrow_split_diff_maximize() {
     visual1.update(|_, cx| {
         let client = store.read(cx).client.clone();
         crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
-            cx.emit(crate::surfaces::files::FilesEvent::Resync { rewatch: true });
+            cx.emit(crate::surfaces::files::FilesEvent::local_resync(true));
         });
     });
     wait_until(

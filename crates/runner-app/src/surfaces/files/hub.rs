@@ -29,24 +29,26 @@ pub(crate) fn hub(client: &DaemonClient, cx: &mut App) -> Entity<FilesHub> {
                 Ok(event) => match event.name.as_str() {
                     FILES_CHANGED_EVENT => serde_json::from_value(event.payload)
                         .ok()
-                        .map(FilesEvent::Changed),
+                        .map(FilesEvent::local_changed),
                     FILES_STATUS_EVENT => serde_json::from_value(event.payload).ok().map(
-                        |update: FilesStatusChanged| FilesEvent::Status {
-                            root: update.root,
-                            status: PreparedStatus::new(update.status),
-                            watch_id: update.watch_id,
-                            flush_seq: update.flush_seq,
-                            initial: update.initial,
+                        |update: FilesStatusChanged| {
+                            FilesEvent::local_status(
+                                update.root,
+                                PreparedStatus::new(update.status),
+                                update.watch_id,
+                                update.flush_seq,
+                                update.initial,
+                            )
                         },
                     ),
                     CHANGES_VIEWED_EVENT => serde_json::from_value(event.payload)
                         .ok()
-                        .map(FilesEvent::Viewed),
-                    "daemon/reconnected" => Some(FilesEvent::Resync { rewatch: true }),
+                        .map(FilesEvent::local_viewed),
+                    "daemon/reconnected" => Some(FilesEvent::local_resync(true)),
                     _ => None,
                 },
                 Err(runner_core::protocol::EventError::Lagged(_)) => {
-                    Some(FilesEvent::Resync { rewatch: false })
+                    Some(FilesEvent::local_resync(false))
                 }
                 Err(runner_core::protocol::EventError::Closed) => break,
             };

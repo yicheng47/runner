@@ -15,10 +15,15 @@ use gpui::{
     App, AppContext as _, BackgroundExecutor, Context, Entity, EntityId, Global, Subscription,
     WindowId,
 };
+use runner_core::app_paths::{
+    checkout_alias_lookup_key, normalize_checkout_path, same_normalized_checkout_path,
+};
 use runner_core::protocol::files::FilesRootOutcome;
 use runner_core::protocol::DaemonClient;
 
-use super::watch::{PathMatch, WatchConnection, WatchOutcome, WatchRegistration, WatchSync};
+use super::identity::{FilesTarget, LogicalRootKey, WatchEventCursor, WatchTargetRoot};
+use super::tree::PreparedStatus;
+use super::watch::{WatchConnection, WatchOutcome, WatchRegistration, WatchSync};
 use super::{hub, FilesEvent, FilesHub};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -42,26 +47,108 @@ impl BadgeConsumerKey {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum BadgeRawKey {
+    Local(PathBuf),
+    /// Exact opaque string for non-local targets so distinct strings like
+    /// `/a/./b` and `/a/b` never collapse under `PathBuf` component equality.
+    Opaque(FilesTarget, String),
+}
+
+impl BadgeRawKey {
+    fn new(target: &FilesTarget, raw_path: &Path) -> Self {
+        if target.is_local() {
+            Self::Local(raw_path.to_path_buf())
+        } else {
+            Self::Opaque(target.clone(), raw_path.to_string_lossy().into_owned())
+        }
+    }
+
+    fn target_matches(&self, target: &FilesTarget) -> bool {
+        match self {
+            Self::Local(_) => target.is_local(),
+            Self::Opaque(t, _) => t == target,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum PathResolution {
-    Git(PathBuf),
+pub(crate) enum PathResolution {
+    Git {
+        target_root: WatchTargetRoot,
+        /// `true` when the consumer's `raw_path` itself resolves to the checkout
+        /// top (not a subfolder beneath it), so it can safely seed local event
+        /// alias lookup without ever aliasing a subfolder to its parent checkout.
+        raw_is_checkout_top: bool,
+    },
     WslStopped,
     NonGit,
 }
 
+/// Off-thread translation of `files_root_path` into a badge `PathResolution`.
+/// Keeps requested subfolders separate from `&git.top` and never probes local
+/// filesystems for non-local targets or WSL UNC paths.
+pub(crate) fn resolve_root_outcome_off_thread(
+    target: &FilesTarget,
+    raw_path: &Path,
+    outcome: FilesRootOutcome,
+) -> PathResolution {
+    match outcome {
+        FilesRootOutcome::Root(root) => {
+            let Some(git) = root.git else {
+                return PathResolution::NonGit;
+            };
+            if target.is_local() {
+                // Watch the Git checkout top (never the requested subfolder);
+                // normalize_checkout_path stays lexical for WSL UNC paths.
+                let norm_top = normalize_checkout_path(&git.top);
+                let raw_norm = normalize_checkout_path(raw_path);
+                let raw_is_checkout_top = same_normalized_checkout_path(&raw_norm, &norm_top);
+                let target_root = WatchTargetRoot::local(&norm_top, Some(&norm_top));
+                PathResolution::Git {
+                    target_root,
+                    raw_is_checkout_top,
+                }
+            } else {
+                let top_str = git.top.to_string_lossy().into_owned();
+                let target_root = WatchTargetRoot {
+                    key: LogicalRootKey::opaque(target.clone(), top_str.clone()),
+                    path: PathBuf::from(top_str),
+                };
+                PathResolution::Git {
+                    target_root,
+                    raw_is_checkout_top: false,
+                }
+            }
+        }
+        FilesRootOutcome::WslStopped { .. } => PathResolution::WslStopped,
+        FilesRootOutcome::Missing { .. } | FilesRootOutcome::ChooseFolder => PathResolution::NonGit,
+    }
+}
+
 struct ConsumerEntry {
     owner: EntityId,
+    target: FilesTarget,
+    /// Exact target-qualified raw key (uses exact string spelling for non-local
+    /// targets so `/a/./b` and `/a/b` never collapse).
+    raw_key: BadgeRawKey,
+    /// Requested folder/subfolder supplied by the pane or launcher, kept
+    /// distinct from the watched Git checkout top (`checkout_top`).
     raw_path: PathBuf,
-    checkout_top: Option<PathBuf>,
-    generation: u64,
+    checkout_top: Option<WatchTargetRoot>,
+    /// Globally unique token allocated per resolution attempt across consumer
+    /// lifetimes so a remove + re-add can never match an obsolete completion.
+    resolve_token: u64,
     resolving: bool,
 }
 
 struct CheckoutWatchEntry {
+    target_root: WatchTargetRoot,
     consumers: HashSet<BadgeConsumerKey>,
     review_count: Option<usize>,
     has_status: bool,
     watch_status_seq: u64,
+    event_cursor: WatchEventCursor,
 }
 
 struct GlobalCheckoutBadges(Entity<CheckoutBadgeService>);
@@ -88,16 +175,30 @@ pub(crate) struct CheckoutBadgeService {
     connection_pin: Option<Arc<dyn runner_app::bootstrap::ConnectionPin>>,
     executor: BackgroundExecutor,
     consumers: HashMap<BadgeConsumerKey, ConsumerEntry>,
-    resolved_paths: HashMap<PathBuf, PathResolution>,
-    watches: HashMap<PathBuf, CheckoutWatchEntry>,
-    registrations: HashMap<PathBuf, WatchRegistration>,
-    /// Monotonically increasing status sequence across all watches and
-    /// remove/re-add cycles so stale watched-status replies can never match a
-    /// newly recreated watch entry.
-    next_watch_status_seq: u64,
+    resolved_paths: HashMap<BadgeRawKey, PathResolution>,
+    /// Pure-memory map from pre-resolved lexical local checkout alias ->
+    /// normalized checkout `LogicalRootKey` (populated off-thread only; never
+    /// maps subfolders to a parent checkout top). Eliminates foreground
+    /// `normalize_checkout_path` and avoids probing unknown paths.
+    known_local_aliases: HashMap<PathBuf, LogicalRootKey>,
+    watches: HashMap<LogicalRootKey, CheckoutWatchEntry>,
+    registrations: HashMap<LogicalRootKey, WatchRegistration>,
+    /// Monotonically increasing sequence shared across watch status fetches and
+    /// consumer resolve attempts so stale replies or obsolete resolves can
+    /// never match across remove/re-add lifetimes.
+    next_seq: u64,
     _hub: Subscription,
     #[cfg(test)]
+    target_connections: HashMap<FilesTarget, (DaemonClient, WatchConnection)>,
+    #[cfg(test)]
     fail_next_resolve: bool,
+    #[cfg(test)]
+    completed_resolves: usize,
+    #[cfg(test)]
+    hold_next_resolve: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        futures::channel::oneshot::Receiver<()>,
+    )>,
     #[cfg(test)]
     hold_watched_status: bool,
     #[cfg(test)]
@@ -131,12 +232,19 @@ impl CheckoutBadgeService {
             executor: cx.background_executor().clone(),
             consumers: HashMap::new(),
             resolved_paths: HashMap::new(),
+            known_local_aliases: HashMap::new(),
             watches: HashMap::new(),
             registrations: HashMap::new(),
-            next_watch_status_seq: 0,
+            next_seq: 0,
             _hub,
             #[cfg(test)]
+            target_connections: HashMap::new(),
+            #[cfg(test)]
             fail_next_resolve: false,
+            #[cfg(test)]
+            completed_resolves: 0,
+            #[cfg(test)]
+            hold_next_resolve: None,
             #[cfg(test)]
             hold_watched_status: false,
             #[cfg(test)]
@@ -146,22 +254,40 @@ impl CheckoutBadgeService {
         }
     }
 
-    fn registration_for(&mut self, checkout_top: &Path) -> &WatchRegistration {
-        if !self.registrations.contains_key(checkout_top) {
-            let connection = WatchConnection::new(self.client.clone(), self.connection_pin.clone());
+    fn client_for_target(&self, target: &FilesTarget) -> DaemonClient {
+        #[cfg(test)]
+        if let Some((client, _)) = self.target_connections.get(target) {
+            return client.clone();
+        }
+        let _ = target;
+        self.client.clone()
+    }
+
+    fn connection_for_target(&self, target: &FilesTarget) -> WatchConnection {
+        #[cfg(test)]
+        if let Some((_, connection)) = self.target_connections.get(target) {
+            return connection.clone();
+        }
+        let _ = target;
+        WatchConnection::new(self.client.clone(), self.connection_pin.clone())
+    }
+
+    fn registration_for(&mut self, checkout_key: &LogicalRootKey) -> &WatchRegistration {
+        if !self.registrations.contains_key(checkout_key) {
+            let connection = self.connection_for_target(checkout_key.target());
             self.registrations.insert(
-                checkout_top.to_path_buf(),
-                WatchRegistration::new(connection, PathMatch::Exact, self.executor.clone()),
+                checkout_key.clone(),
+                WatchRegistration::new(connection, self.executor.clone()),
             );
         }
         self.registrations
-            .get(checkout_top)
+            .get(checkout_key)
             .expect("registration inserted")
     }
 
-    fn allocate_status_seq(&mut self) -> u64 {
-        self.next_watch_status_seq = self.next_watch_status_seq.wrapping_add(1).max(1);
-        self.next_watch_status_seq
+    fn allocate_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.next_seq
     }
 
     fn notify_owners(owners: HashSet<EntityId>, cx: &mut Context<Self>) {
@@ -170,8 +296,8 @@ impl CheckoutBadgeService {
         }
     }
 
-    fn owners_for_checkout(&self, checkout_top: &Path) -> HashSet<EntityId> {
-        let Some(entry) = self.watches.get(checkout_top) else {
+    fn owners_for_checkout(&self, checkout_key: &LogicalRootKey) -> HashSet<EntityId> {
+        let Some(entry) = self.watches.get(checkout_key) else {
             return HashSet::new();
         };
         entry
@@ -218,48 +344,69 @@ impl CheckoutBadgeService {
         raw_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        self.set_consumer_for_target(key, owner, FilesTarget::Local, raw_path, cx);
+    }
+
+    pub(crate) fn set_consumer_for_target(
+        &mut self,
+        key: BadgeConsumerKey,
+        owner: EntityId,
+        target: FilesTarget,
+        raw_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_key = BadgeRawKey::new(&target, &raw_path);
         if let Some(existing) = self.consumers.get_mut(&key) {
-            if existing.raw_path == raw_path {
+            if existing.raw_key == raw_key {
                 existing.owner = owner;
                 let needs_retry = existing.checkout_top.is_none()
                     && !existing.resolving
-                    && !self.resolved_paths.contains_key(&raw_path);
+                    && !self.resolved_paths.contains_key(&raw_key);
                 if needs_retry {
-                    existing.generation += 1;
-                    let generation = existing.generation;
-                    self.resolve_or_bind(key, raw_path, generation, cx);
+                    let resolve_token = self.allocate_seq();
+                    if let Some(existing) = self.consumers.get_mut(&key) {
+                        existing.resolve_token = resolve_token;
+                    }
+                    self.resolve_or_bind(key, target, raw_key, raw_path, resolve_token, cx);
                 }
                 return;
             }
             let old_checkout = existing.checkout_top.take();
             existing.owner = owner;
+            existing.target = target.clone();
+            existing.raw_key = raw_key.clone();
             existing.raw_path = raw_path.clone();
-            existing.generation += 1;
             existing.resolving = false;
-            let generation = existing.generation;
-            if let Some(old_top) = old_checkout {
-                self.detach_consumer_from_checkout(&key, &old_top, cx);
+            let resolve_token = self.allocate_seq();
+            if let Some(existing) = self.consumers.get_mut(&key) {
+                existing.resolve_token = resolve_token;
             }
-            self.resolve_or_bind(key, raw_path, generation, cx);
+            if let Some(old_top) = old_checkout {
+                self.detach_consumer_from_checkout(&key, &old_top.key, cx);
+            }
+            self.resolve_or_bind(key, target, raw_key, raw_path, resolve_token, cx);
             return;
         }
+        let resolve_token = self.allocate_seq();
         self.consumers.insert(
             key.clone(),
             ConsumerEntry {
                 owner,
+                target: target.clone(),
+                raw_key: raw_key.clone(),
                 raw_path: raw_path.clone(),
                 checkout_top: None,
-                generation: 1,
+                resolve_token,
                 resolving: false,
             },
         );
-        self.resolve_or_bind(key, raw_path, 1, cx);
+        self.resolve_or_bind(key, target, raw_key, raw_path, resolve_token, cx);
     }
 
     pub(crate) fn remove_consumer(&mut self, key: &BadgeConsumerKey, cx: &mut Context<Self>) {
         if let Some(removed) = self.consumers.remove(key) {
             if let Some(top) = removed.checkout_top {
-                self.detach_consumer_from_checkout(key, &top, cx);
+                self.detach_consumer_from_checkout(key, &top.key, cx);
             }
         }
     }
@@ -282,19 +429,45 @@ impl CheckoutBadgeService {
         }
     }
 
+    fn record_local_alias_for_resolution(&mut self, raw_path: &Path, resolution: &PathResolution) {
+        let PathResolution::Git {
+            target_root,
+            raw_is_checkout_top,
+        } = resolution
+        else {
+            return;
+        };
+        if !target_root.key.is_local() {
+            return;
+        }
+        self.known_local_aliases.insert(
+            checkout_alias_lookup_key(&target_root.path),
+            target_root.key.clone(),
+        );
+        if *raw_is_checkout_top {
+            self.known_local_aliases
+                .insert(checkout_alias_lookup_key(raw_path), target_root.key.clone());
+        }
+    }
+
     fn resolve_or_bind(
         &mut self,
         key: BadgeConsumerKey,
+        target: FilesTarget,
+        raw_key: BadgeRawKey,
         raw_path: PathBuf,
-        generation: u64,
+        resolve_token: u64,
         cx: &mut Context<Self>,
     ) {
-        if let Some(cached) = self.resolved_paths.get(&raw_path).cloned() {
+        if let Some(cached) = self.resolved_paths.get(&raw_key).cloned() {
             if let Some(consumer) = self.consumers.get_mut(&key) {
                 consumer.resolving = false;
             }
+            self.record_local_alias_for_resolution(&raw_path, &cached);
             match cached {
-                PathResolution::Git(top) => self.bind_consumer_to_checkout(&key, top, cx),
+                PathResolution::Git { target_root, .. } => {
+                    self.bind_consumer_to_checkout(&key, target_root, cx);
+                }
                 PathResolution::WslStopped | PathResolution::NonGit => {}
             }
             return;
@@ -304,33 +477,39 @@ impl CheckoutBadgeService {
         }
         #[cfg(test)]
         let force_fail = std::mem::take(&mut self.fail_next_resolve);
-        let client = self.client.clone();
+        #[cfg(test)]
+        let hold_resolve = self.hold_next_resolve.take();
+        let client = self.client_for_target(&target);
         let path_for_task = raw_path.clone();
+        let target_for_task = target.clone();
         let task = cx.background_spawn(async move {
             #[cfg(test)]
             if force_fail {
                 return None;
             }
-            match client.files_root_path(&path_for_task, false) {
-                Ok(FilesRootOutcome::Root(root)) if root.git.is_some() => {
-                    Some(PathResolution::Git(
-                        runner_core::app_paths::normalize_checkout_path(&root.path),
-                    ))
-                }
-                Ok(FilesRootOutcome::WslStopped { .. }) => Some(PathResolution::WslStopped),
-                Ok(FilesRootOutcome::Root(_))
-                | Ok(FilesRootOutcome::Missing { .. })
-                | Ok(FilesRootOutcome::ChooseFolder) => Some(PathResolution::NonGit),
-                Err(_) => None,
-            }
+            client
+                .files_root_path(&path_for_task, false)
+                .ok()
+                .map(|outcome| {
+                    resolve_root_outcome_off_thread(&target_for_task, &path_for_task, outcome)
+                })
         });
         cx.spawn(async move |this, cx| {
             let resolution = task.await;
+            #[cfg(test)]
+            if let Some((ready, gate)) = hold_resolve {
+                ready.store(true, std::sync::atomic::Ordering::Release);
+                let _ = gate.await;
+            }
             let _ = this.update(cx, |this, cx| {
+                #[cfg(test)]
+                {
+                    this.completed_resolves += 1;
+                }
                 let Some(consumer) = this.consumers.get_mut(&key) else {
                     return;
                 };
-                if consumer.generation != generation || consumer.raw_path != raw_path {
+                if consumer.resolve_token != resolve_token || consumer.raw_key != raw_key {
                     return;
                 }
                 consumer.resolving = false;
@@ -339,9 +518,12 @@ impl CheckoutBadgeService {
                     return;
                 };
                 // Cached until Resync or RootChanged recovery clears it.
-                this.resolved_paths.insert(raw_path, resolution.clone());
+                this.record_local_alias_for_resolution(&raw_path, &resolution);
+                this.resolved_paths.insert(raw_key, resolution.clone());
                 match resolution {
-                    PathResolution::Git(top) => this.bind_consumer_to_checkout(&key, top, cx),
+                    PathResolution::Git { target_root, .. } => {
+                        this.bind_consumer_to_checkout(&key, target_root, cx);
+                    }
                     PathResolution::WslStopped | PathResolution::NonGit => {
                         cx.defer(move |cx| cx.notify(owner));
                     }
@@ -351,36 +533,59 @@ impl CheckoutBadgeService {
         .detach();
     }
 
-    fn reresolve_unbound_consumers(&mut self, cx: &mut Context<Self>) {
-        let unbound: Vec<(BadgeConsumerKey, PathBuf, u64)> = self
+    fn reresolve_unbound_consumers(&mut self, target: &FilesTarget, cx: &mut Context<Self>) {
+        let unbound_keys: Vec<BadgeConsumerKey> = self
             .consumers
-            .iter_mut()
+            .iter()
             .filter(|(_, consumer)| {
-                consumer.checkout_top.is_none()
-                    && !self.resolved_paths.contains_key(&consumer.raw_path)
+                &consumer.target == target
+                    && consumer.checkout_top.is_none()
+                    && !self.resolved_paths.contains_key(&consumer.raw_key)
             })
-            .map(|(key, consumer)| {
-                consumer.generation += 1;
-                (key.clone(), consumer.raw_path.clone(), consumer.generation)
-            })
+            .map(|(key, _)| key.clone())
             .collect();
-        for (key, raw_path, generation) in unbound {
-            self.resolve_or_bind(key, raw_path, generation, cx);
+        for key in unbound_keys {
+            let resolve_token = self.allocate_seq();
+            let Some((target, raw_key, raw_path)) = self.consumers.get_mut(&key).map(|consumer| {
+                consumer.resolve_token = resolve_token;
+                (
+                    consumer.target.clone(),
+                    consumer.raw_key.clone(),
+                    consumer.raw_path.clone(),
+                )
+            }) else {
+                continue;
+            };
+            self.resolve_or_bind(key, target, raw_key, raw_path, resolve_token, cx);
         }
     }
 
     fn bind_consumer_to_checkout(
         &mut self,
         key: &BadgeConsumerKey,
-        checkout_top: PathBuf,
+        checkout_top: WatchTargetRoot,
         cx: &mut Context<Self>,
     ) {
         let Some(consumer) = self.consumers.get_mut(key) else {
             return;
         };
-        consumer.checkout_top = Some(checkout_top.clone());
+        if let Some(prev) = consumer.checkout_top.as_ref()
+            && prev.key == checkout_top.key
+        {
+            if let Some(watch) = self.watches.get_mut(&checkout_top.key) {
+                watch.consumers.insert(key.clone());
+            }
+            return;
+        }
+        let prev_key = consumer
+            .checkout_top
+            .replace(checkout_top.clone())
+            .map(|prev| prev.key);
         let owner = consumer.owner;
-        if let Some(watch) = self.watches.get_mut(&checkout_top) {
+        if let Some(prev_key) = prev_key {
+            self.detach_consumer_from_checkout(key, &prev_key, cx);
+        }
+        if let Some(watch) = self.watches.get_mut(&checkout_top.key) {
             watch.consumers.insert(key.clone());
             if watch.review_count.is_some() {
                 cx.defer(move |cx| cx.notify(owner));
@@ -389,14 +594,17 @@ impl CheckoutBadgeService {
         }
         let mut consumers = HashSet::new();
         consumers.insert(key.clone());
-        let watch_status_seq = self.allocate_status_seq();
+        let watch_status_seq = self.allocate_seq();
+        let watch_key = checkout_top.key.clone();
         self.watches.insert(
-            checkout_top.clone(),
+            watch_key,
             CheckoutWatchEntry {
+                target_root: checkout_top.clone(),
                 consumers,
                 review_count: None,
                 has_status: false,
                 watch_status_seq,
+                event_cursor: WatchEventCursor::default(),
             },
         );
         self.subscribe_and_fetch_watched_status(checkout_top, watch_status_seq, false, cx);
@@ -405,18 +613,20 @@ impl CheckoutBadgeService {
     fn detach_consumer_from_checkout(
         &mut self,
         key: &BadgeConsumerKey,
-        checkout_top: &Path,
+        checkout_key: &LogicalRootKey,
         _cx: &mut Context<Self>,
     ) {
-        let should_unwatch = if let Some(watch) = self.watches.get_mut(checkout_top) {
+        let should_unwatch = if let Some(watch) = self.watches.get_mut(checkout_key) {
             watch.consumers.remove(key);
             watch.consumers.is_empty()
         } else {
             false
         };
         if should_unwatch {
-            self.watches.remove(checkout_top);
-            if let Some(registration) = self.registrations.get(checkout_top) {
+            self.watches.remove(checkout_key);
+            self.known_local_aliases
+                .retain(|_, mapped| mapped != checkout_key);
+            if let Some(registration) = self.registrations.get(checkout_key) {
                 registration.set_desired(None);
             }
             self.registrations
@@ -426,7 +636,7 @@ impl CheckoutBadgeService {
 
     fn subscribe_and_fetch_watched_status(
         &mut self,
-        checkout_top: PathBuf,
+        checkout_top: WatchTargetRoot,
         status_seq: u64,
         reconnect: bool,
         cx: &mut Context<Self>,
@@ -445,12 +655,13 @@ impl CheckoutBadgeService {
         } else {
             None
         };
+        let watch_key = checkout_top.key.clone();
         let sync = {
-            let registration = self.registration_for(&checkout_top);
+            let registration = self.registration_for(&watch_key);
             if reconnect {
-                registration.on_reconnect_with_desired(Some(checkout_top.clone()))
+                registration.on_reconnect_with_desired(Some(checkout_top))
             } else {
-                registration.set_desired(Some(checkout_top.clone()))
+                registration.set_desired(Some(checkout_top))
             }
         };
 
@@ -461,11 +672,15 @@ impl CheckoutBadgeService {
                 Ignore,
             }
             let outcome = match sync {
-                WatchSync::Confirmed { root, client } => SyncOutcome::FetchStatus(root, client),
+                WatchSync::Confirmed {
+                    target_root,
+                    client,
+                } => SyncOutcome::FetchStatus(target_root.path, client),
                 WatchSync::Pending(ready) => match ready.await {
-                    Ok(WatchOutcome::Acquired { root, client }) => {
-                        SyncOutcome::FetchStatus(root, client)
-                    }
+                    Ok(WatchOutcome::Acquired {
+                        target_root,
+                        client,
+                    }) => SyncOutcome::FetchStatus(target_root.path, client),
                     Ok(WatchOutcome::Failed { .. }) => SyncOutcome::Error,
                     Ok(WatchOutcome::Cancelled | WatchOutcome::Superseded) | Err(_) => {
                         SyncOutcome::Ignore
@@ -501,7 +716,7 @@ impl CheckoutBadgeService {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                let Some(entry) = this.watches.get_mut(&checkout_top) else {
+                let Some(entry) = this.watches.get_mut(&watch_key) else {
                     return;
                 };
                 if entry.watch_status_seq != status_seq {
@@ -513,7 +728,7 @@ impl CheckoutBadgeService {
                 let next_count = status.and_then(|s| s.review_count);
                 if entry.review_count != next_count {
                     entry.review_count = next_count;
-                    let owners = this.owners_for_checkout(&checkout_top);
+                    let owners = this.owners_for_checkout(&watch_key);
                     Self::notify_owners(owners, cx);
                 }
             });
@@ -527,18 +742,19 @@ impl CheckoutBadgeService {
 
     fn refresh_status_without_rewatch(
         &mut self,
-        checkout_top: PathBuf,
+        checkout_top: WatchTargetRoot,
         status_seq: u64,
         cx: &mut Context<Self>,
     ) {
-        let client = self.client.clone();
-        let root_for_status = checkout_top.clone();
+        let client = self.client_for_target(checkout_top.key.target());
+        let watch_key = checkout_top.key;
+        let root_for_status = checkout_top.path;
         let status_task =
             cx.background_spawn(async move { client.files_status(&root_for_status).ok() });
         cx.spawn(async move |this, cx| {
             let status = status_task.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(entry) = this.watches.get_mut(&checkout_top) else {
+                let Some(entry) = this.watches.get_mut(&watch_key) else {
                     return;
                 };
                 if entry.watch_status_seq != status_seq {
@@ -548,7 +764,7 @@ impl CheckoutBadgeService {
                 let next_count = status.and_then(|s| s.review_count);
                 if entry.review_count != next_count {
                     entry.review_count = next_count;
-                    let owners = this.owners_for_checkout(&checkout_top);
+                    let owners = this.owners_for_checkout(&watch_key);
                     Self::notify_owners(owners, cx);
                 }
             });
@@ -556,80 +772,134 @@ impl CheckoutBadgeService {
         .detach();
     }
 
+    fn lookup_watch_key_no_fs(
+        &self,
+        target: &FilesTarget,
+        root_key: &LogicalRootKey,
+        raw_root: &Path,
+    ) -> Option<LogicalRootKey> {
+        if self.watches.contains_key(root_key) {
+            return Some(root_key.clone());
+        }
+        if target.is_local() {
+            let alias = checkout_alias_lookup_key(raw_root);
+            if let Some(mapped) = self.known_local_aliases.get(&alias)
+                && self.watches.contains_key(mapped)
+            {
+                return Some(mapped.clone());
+            }
+        }
+        None
+    }
+
+    fn apply_status_for_key(
+        &mut self,
+        watch_key: &LogicalRootKey,
+        status: &Arc<PreparedStatus>,
+        watch_id: u64,
+        flush_seq: Option<u64>,
+        initial: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.watches.get_mut(watch_key) else {
+            return;
+        };
+        if !entry
+            .event_cursor
+            .accept_status(watch_id, flush_seq, initial, entry.has_status)
+        {
+            return;
+        }
+        // Only non-initial live status events advance `watch_status_seq`:
+        // a delayed `initial: true` event from a previously unwatched
+        // watcher must never supersede a newly subscribed watch's
+        // in-flight `files_watched_status` read.
+        let next_seq = (!initial).then(|| self.allocate_seq());
+        if let Some(entry) = self.watches.get_mut(watch_key) {
+            if let Some(seq) = next_seq {
+                entry.watch_status_seq = seq;
+                entry.has_status = true;
+            }
+            let next_count = status.status.review_count;
+            if entry.review_count != next_count {
+                entry.review_count = next_count;
+                let owners = self.owners_for_checkout(watch_key);
+                Self::notify_owners(owners, cx);
+            }
+        }
+    }
+
     fn on_files_event(&mut self, event: &FilesEvent, cx: &mut Context<Self>) {
         match event {
             FilesEvent::Status {
+                target,
+                root_key,
                 root,
                 status,
+                watch_id,
+                flush_seq,
                 initial,
-                ..
             } => {
-                let norm = runner_core::app_paths::normalize_checkout_path(root);
-                if self.watches.contains_key(&norm) {
-                    let already_has_status = self
-                        .watches
-                        .get(&norm)
-                        .is_some_and(|entry| entry.has_status);
-                    if *initial && already_has_status {
-                        return;
-                    }
-                    // Only non-initial live status events advance `watch_status_seq`:
-                    // a delayed `initial: true` event from a previously unwatched
-                    // watcher must never supersede a newly subscribed watch's
-                    // in-flight `files_watched_status` read.
-                    let next_seq = (!*initial).then(|| self.allocate_status_seq());
-                    if let Some(entry) = self.watches.get_mut(&norm) {
-                        if let Some(seq) = next_seq {
-                            entry.watch_status_seq = seq;
-                            entry.has_status = true;
-                        }
-                        let next_count = status.status.review_count;
-                        if entry.review_count != next_count {
-                            entry.review_count = next_count;
-                            let owners = self.owners_for_checkout(&norm);
-                            Self::notify_owners(owners, cx);
-                        }
-                    }
+                if let Some(matched_key) = self.lookup_watch_key_no_fs(target, root_key, root) {
+                    self.apply_status_for_key(
+                        &matched_key,
+                        status,
+                        *watch_id,
+                        *flush_seq,
+                        *initial,
+                        cx,
+                    );
                 }
             }
-            FilesEvent::Resync { rewatch } => {
-                self.resolved_paths.clear();
-                let roots: Vec<PathBuf> = self.watches.keys().cloned().collect();
-                let mut active = Vec::with_capacity(roots.len());
-                for root in roots {
-                    let seq = self.allocate_status_seq();
-                    if let Some(entry) = self.watches.get_mut(&root) {
+            FilesEvent::Resync { target, rewatch } => {
+                self.resolved_paths.retain(|k, _| !k.target_matches(target));
+                if target.is_local() && *rewatch {
+                    self.known_local_aliases
+                        .retain(|_, watch_key| self.watches.contains_key(watch_key));
+                }
+                let keys: Vec<LogicalRootKey> = self
+                    .watches
+                    .keys()
+                    .filter(|key| key.target() == target)
+                    .cloned()
+                    .collect();
+                let mut active = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let seq = self.allocate_seq();
+                    if let Some(entry) = self.watches.get_mut(&key) {
                         entry.watch_status_seq = seq;
                         if *rewatch {
                             entry.has_status = false;
+                            entry.event_cursor.reset();
                         }
-                        active.push((root, seq));
+                        active.push((entry.target_root.clone(), seq));
                     }
                 }
                 if *rewatch {
-                    for (root, reg) in &self.registrations {
-                        if !self.watches.contains_key(root) {
+                    for (root_key, reg) in &self.registrations {
+                        if root_key.target() == target && !self.watches.contains_key(root_key) {
                             reg.note_reconnect_without_rewatch();
                         }
                     }
                     self.registrations
                         .retain(|root, reg| self.watches.contains_key(root) || !reg.is_idle());
                 }
-                for (root, seq) in active {
+                for (target_root, seq) in active {
                     if *rewatch {
-                        self.subscribe_and_fetch_watched_status(root, seq, true, cx);
+                        self.subscribe_and_fetch_watched_status(target_root, seq, true, cx);
                     } else {
-                        self.refresh_status_without_rewatch(root, seq, cx);
+                        self.refresh_status_without_rewatch(target_root, seq, cx);
                     }
                 }
-                self.reresolve_unbound_consumers(cx);
+                self.reresolve_unbound_consumers(target, cx);
             }
-            FilesEvent::RootChanged { .. } => {
-                self.resolved_paths
-                    .retain(|_, res| !matches!(res, PathResolution::WslStopped));
-                self.reresolve_unbound_consumers(cx);
+            FilesEvent::RootChanged { target, .. } => {
+                self.resolved_paths.retain(|k, res| {
+                    !k.target_matches(target) || !matches!(res, PathResolution::WslStopped)
+                });
+                self.reresolve_unbound_consumers(target, cx);
             }
-            FilesEvent::Changed(_) | FilesEvent::Viewed(_) => {}
+            FilesEvent::Changed { .. } | FilesEvent::Viewed { .. } => {}
         }
     }
 
@@ -637,24 +907,37 @@ impl CheckoutBadgeService {
     /// (`Some(0)` when clean, `Some(n)` when dirty, `None` when unknown,
     /// non-Git, dormant WSL, or not tracked).
     pub(crate) fn review_count(&self, key: &BadgeConsumerKey) -> Option<usize> {
-        let top = self.consumers.get(key)?.checkout_top.as_deref()?;
-        self.watches.get(top)?.review_count
+        let top = self.consumers.get(key)?.checkout_top.as_ref()?;
+        self.watches.get(&top.key)?.review_count
     }
 
     /// Pure memory lookup for paint: returns the normalized Git checkout top
     /// for `key`, if resolved as a Git checkout.
     pub(crate) fn checkout_top(&self, key: &BadgeConsumerKey) -> Option<&Path> {
-        self.consumers.get(key)?.checkout_top.as_deref()
+        self.consumers
+            .get(key)?
+            .checkout_top
+            .as_ref()
+            .map(|top| top.path.as_path())
     }
 
-    /// Pure memory lookup by checkout top with zero filesystem syscalls during paint.
+    /// Pure memory lookup by local checkout top with zero filesystem syscalls during paint.
     pub(crate) fn review_count_for_checkout(&self, checkout_top: &Path) -> Option<usize> {
-        let lexical = runner_core::app_paths::normalize_checkout_path_lexical(checkout_top);
-        if let Some(entry) = self.watches.get(&lexical) {
+        let lexical_key = LogicalRootKey::local_lexical(checkout_top);
+        if let Some(entry) = self.watches.get(&lexical_key) {
             return entry.review_count;
         }
-        if let Some(PathResolution::Git(top)) = self.resolved_paths.get(checkout_top) {
-            return self.watches.get(top)?.review_count;
+        let alias = checkout_alias_lookup_key(checkout_top);
+        if let Some(mapped) = self.known_local_aliases.get(&alias)
+            && let Some(entry) = self.watches.get(mapped)
+        {
+            return entry.review_count;
+        }
+        if let Some(PathResolution::Git { target_root, .. }) = self
+            .resolved_paths
+            .get(&BadgeRawKey::Local(checkout_top.to_path_buf()))
+        {
+            return self.watches.get(&target_root.key)?.review_count;
         }
         None
     }
@@ -667,19 +950,43 @@ impl CheckoutBadgeService {
         if consumer.checkout_top.is_some() {
             return Some(true);
         }
-        match self.resolved_paths.get(&consumer.raw_path)? {
-            PathResolution::Git(_) | PathResolution::WslStopped => Some(true),
+        match self.resolved_paths.get(&consumer.raw_key)? {
+            PathResolution::Git { .. } | PathResolution::WslStopped => Some(true),
             PathResolution::NonGit => Some(false),
         }
     }
 
     #[cfg(test)]
+    pub(crate) fn register_target_connection(
+        &mut self,
+        target: FilesTarget,
+        client: DaemonClient,
+        pin: Option<Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+    ) {
+        let connection = WatchConnection::new(client.clone(), pin);
+        self.target_connections.insert(target, (client, connection));
+    }
+
+    #[cfg(test)]
     pub(crate) fn watched_roots(&self) -> Vec<PathBuf> {
         self.watches
-            .keys()
-            .filter(|root| {
+            .iter()
+            .filter(|(key, _)| {
                 self.registrations
-                    .get(*root)
+                    .get(*key)
+                    .is_some_and(|reg| reg.is_confirmed())
+            })
+            .map(|(_, entry)| entry.target_root.path.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched_keys(&self) -> Vec<LogicalRootKey> {
+        self.watches
+            .keys()
+            .filter(|key| {
+                self.registrations
+                    .get(*key)
                     .is_some_and(|reg| reg.is_confirmed())
             })
             .cloned()
@@ -688,7 +995,16 @@ impl CheckoutBadgeService {
 
     #[cfg(test)]
     pub(crate) fn watch_registration(&self, checkout_top: &Path) -> Option<&WatchRegistration> {
-        self.registrations.get(checkout_top)
+        let key = LogicalRootKey::local_lexical(checkout_top);
+        self.registrations.get(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_registration_for_key(
+        &self,
+        key: &LogicalRootKey,
+    ) -> Option<&WatchRegistration> {
+        self.registrations.get(key)
     }
 
     #[cfg(test)]
@@ -704,6 +1020,24 @@ impl CheckoutBadgeService {
     #[cfg(test)]
     pub(crate) fn fail_next_resolve(&mut self) {
         self.fail_next_resolve = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completed_resolves(&self) -> usize {
+        self.completed_resolves
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_hold_next_resolve(
+        &mut self,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        futures::channel::oneshot::Sender<()>,
+    ) {
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.hold_next_resolve = Some((std::sync::Arc::clone(&ready), rx));
+        (ready, tx)
     }
 
     #[cfg(test)]

@@ -7,7 +7,8 @@ impl ChangesView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let viewing_other = !self.context.is_peer_pane() && is_viewing_other_checkout(&state.root);
+        let viewing_other =
+            !self.context.is_peer_pane() && self.is_viewing_other_checkout_state(&state.root);
         let worktrees_slice = state
             .commits
             .as_ref()

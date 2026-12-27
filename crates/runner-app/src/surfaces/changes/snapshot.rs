@@ -2,10 +2,15 @@ use super::*;
 
 struct SnapshotPayload {
     commits: ChangesCommits,
+    checkout_top_key: LogicalRootKey,
     wanted_base: Option<String>,
     uncommitted: ChangesFiles,
     branch: ChangesFiles,
     commit_files: Option<(String, ChangesFiles)>,
+}
+
+fn check_local_root_missing_off_thread(target: &FilesTarget, root_path: &Path) -> bool {
+    super::root::probe_local_dir_missing_off_thread(target, root_path)
 }
 
 impl ChangesView {
@@ -109,74 +114,87 @@ impl ChangesView {
             })
         };
         let client = self.client.clone();
+        let target = self.target.clone();
         let generation = self.generation;
         let task = cx.background_spawn(async move {
-            let initial_base = known_top_and_branch.and_then(|(top, branch)| {
-                settings_snapshot
-                    .as_ref()?
-                    .changes_base(&top, branch.as_deref())
-                    .map(str::to_owned)
-            });
-            let first = client.changes_snapshot(
-                &root_path,
-                initial_base.as_deref(),
-                true,
-                true,
-                &commit_ids,
-            )?;
-            let wanted_base = settings_snapshot
-                .as_ref()
-                .and_then(|s| {
-                    s.changes_base(&first.commits.checkout_top, first.commits.branch.as_deref())
-                })
-                .map(str::to_owned);
-            let (commits, uncommitted, branch, commit_files) = if wanted_base != initial_base {
-                let refreshed = client.changes_snapshot(
+            let load = || -> Result<SnapshotPayload, ClientError> {
+                let initial_base = known_top_and_branch.and_then(|(top, branch)| {
+                    settings_snapshot
+                        .as_ref()?
+                        .changes_base(&top, branch.as_deref())
+                        .map(str::to_owned)
+                });
+                let first = client.changes_snapshot(
                     &root_path,
-                    wanted_base.as_deref(),
-                    false,
+                    initial_base.as_deref(),
+                    true,
                     true,
                     &commit_ids,
                 )?;
-                let uncommitted = first.uncommitted.unwrap_or_else(|| ChangesFiles {
-                    checkout_top: refreshed.commits.checkout_top.clone(),
-                    files: Vec::new(),
-                    totals: ChangesTotals::default(),
-                });
-                let branch = refreshed.branch.unwrap_or_else(|| ChangesFiles {
-                    checkout_top: refreshed.commits.checkout_top.clone(),
-                    files: Vec::new(),
-                    totals: ChangesTotals::default(),
-                });
-                let commit_files = refreshed
-                    .commit_files
-                    .into_iter()
-                    .find(|(id, _)| refreshed.commits.commits.iter().any(|c| &c.id == id));
-                (refreshed.commits, uncommitted, branch, commit_files)
-            } else {
-                let uncommitted = first.uncommitted.unwrap_or_else(|| ChangesFiles {
-                    checkout_top: first.commits.checkout_top.clone(),
-                    files: Vec::new(),
-                    totals: ChangesTotals::default(),
-                });
-                let branch = first.branch.unwrap_or_else(|| ChangesFiles {
-                    checkout_top: first.commits.checkout_top.clone(),
-                    files: Vec::new(),
-                    totals: ChangesTotals::default(),
-                });
-                let commit_files = first
-                    .commit_files
-                    .into_iter()
-                    .find(|(id, _)| first.commits.commits.iter().any(|c| &c.id == id));
-                (first.commits, uncommitted, branch, commit_files)
+                let wanted_base = settings_snapshot
+                    .as_ref()
+                    .and_then(|s| {
+                        s.changes_base(&first.commits.checkout_top, first.commits.branch.as_deref())
+                    })
+                    .map(str::to_owned);
+                let (commits, uncommitted, branch, commit_files) = if wanted_base != initial_base {
+                    let refreshed = client.changes_snapshot(
+                        &root_path,
+                        wanted_base.as_deref(),
+                        false,
+                        true,
+                        &commit_ids,
+                    )?;
+                    let uncommitted = first.uncommitted.unwrap_or_else(|| ChangesFiles {
+                        checkout_top: refreshed.commits.checkout_top.clone(),
+                        files: Vec::new(),
+                        totals: ChangesTotals::default(),
+                    });
+                    let branch = refreshed.branch.unwrap_or_else(|| ChangesFiles {
+                        checkout_top: refreshed.commits.checkout_top.clone(),
+                        files: Vec::new(),
+                        totals: ChangesTotals::default(),
+                    });
+                    let commit_files = refreshed
+                        .commit_files
+                        .into_iter()
+                        .find(|(id, _)| refreshed.commits.commits.iter().any(|c| &c.id == id));
+                    (refreshed.commits, uncommitted, branch, commit_files)
+                } else {
+                    let uncommitted = first.uncommitted.unwrap_or_else(|| ChangesFiles {
+                        checkout_top: first.commits.checkout_top.clone(),
+                        files: Vec::new(),
+                        totals: ChangesTotals::default(),
+                    });
+                    let branch = first.branch.unwrap_or_else(|| ChangesFiles {
+                        checkout_top: first.commits.checkout_top.clone(),
+                        files: Vec::new(),
+                        totals: ChangesTotals::default(),
+                    });
+                    let commit_files = first
+                        .commit_files
+                        .into_iter()
+                        .find(|(id, _)| first.commits.commits.iter().any(|c| &c.id == id));
+                    (first.commits, uncommitted, branch, commit_files)
+                };
+                let (checkout_top_key, _) =
+                    LogicalRootKey::for_target_off_thread(target.clone(), &commits.checkout_top);
+                Ok(SnapshotPayload {
+                    commits,
+                    checkout_top_key,
+                    wanted_base,
+                    uncommitted,
+                    branch,
+                    commit_files,
+                })
             };
-            Ok(SnapshotPayload {
-                commits,
-                wanted_base,
-                uncommitted,
-                branch,
-                commit_files,
-            })
+            match load() {
+                Ok(payload) => Ok(payload),
+                Err(error) => {
+                    let dir_missing = check_local_root_missing_off_thread(&target, &root_path);
+                    Err((error, dir_missing))
+                }
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -232,7 +250,7 @@ impl ChangesView {
         clear_error: bool,
         allow_preview_replace: bool,
         flush_token: Option<(u64, u64)>,
-        result: Result<SnapshotPayload, ClientError>,
+        result: Result<SnapshotPayload, (ClientError, bool)>,
         cx: &mut Context<Self>,
     ) {
         let is_current = match &mut self.body {
@@ -250,9 +268,9 @@ impl ChangesView {
         }
         let payload = match result {
             Ok(payload) => payload,
-            Err(error) => {
+            Err((error, dir_missing)) => {
                 let msg = error.to_string();
-                if self.recover_from_root_error(&msg, cx) {
+                if self.recover_from_root_error(&msg, dir_missing, cx) {
                     return;
                 }
                 self.error = Some(msg.into());
@@ -261,33 +279,49 @@ impl ChangesView {
                 return;
             }
         };
+        let target = self.target.clone();
+        let fallback_top_key = self
+            .root_identity
+            .as_ref()
+            .and_then(|id| id.checkout_top_key.clone());
         let Body::Root(state) = &mut self.body else {
             return;
         };
         if clear_error {
             self.error = None;
         }
-        let prev_top_and_branch = state
-            .commits
-            .as_ref()
-            .map(|c| (c.checkout_top.clone(), c.branch.clone()))
+        let prev_top_key = state
+            .commits_checkout_top_key
+            .clone()
+            .or(fallback_top_key)
+            .or_else(|| {
+                state
+                    .commits
+                    .as_ref()
+                    .map(|c| LogicalRootKey::for_target_lexical(target.clone(), &c.checkout_top))
+            })
             .or_else(|| {
                 state
                     .root
                     .git
                     .as_ref()
-                    .map(|g| (g.top.clone(), g.branch.clone()))
+                    .map(|g| LogicalRootKey::for_target_lexical(target.clone(), &g.top))
             });
+        let prev_branch = state
+            .commits
+            .as_ref()
+            .map(|c| c.branch.clone())
+            .or_else(|| state.root.git.as_ref().map(|g| g.branch.clone()));
         let new_top_and_branch = (
             payload.commits.checkout_top.clone(),
             payload.commits.branch.clone(),
         );
-        let branch_changed = prev_top_and_branch
+        let branch_changed = prev_top_key
             .as_ref()
-            .is_some_and(|(prev_top, prev_branch)| {
-                !picker::same_checkout_path(prev_top, &new_top_and_branch.0)
-                    || prev_branch != &new_top_and_branch.1
-            });
+            .is_some_and(|prev_key| prev_key != &payload.checkout_top_key)
+            || prev_branch
+                .as_ref()
+                .is_some_and(|prev| prev != &new_top_and_branch.1);
         let mut forget_missing_base: Option<(PathBuf, Option<String>)> = None;
         if payload.commits.base_missing {
             if let Some(missing_ref) = payload.wanted_base.clone() {
@@ -348,6 +382,7 @@ impl ChangesView {
         };
 
         state.commits = Some(payload.commits);
+        state.commits_checkout_top_key = Some(payload.checkout_top_key);
         state.uncommitted_count = uncommitted_count;
         state.branch_count = branch_count;
         state.selected_target = next_target.clone();
@@ -478,9 +513,17 @@ impl ChangesView {
             .then(|| state.chosen_base.clone())
             .flatten();
         let proto = target.to_protocol();
+        let files_target = self.target.clone();
         self.request(
             cx,
-            move |client| client.changes_files(&root_path, &proto, chosen_base.as_deref()),
+            move |client| match client.changes_files(&root_path, &proto, chosen_base.as_deref()) {
+                Ok(files) => Ok(Ok(files)),
+                Err(error) => {
+                    let dir_missing =
+                        check_local_root_missing_off_thread(&files_target, &root_path);
+                    Ok(Err((error, dir_missing)))
+                }
+            },
             move |this, result, cx| {
                 let is_current = match &this.body {
                     Body::Root(state) => this.shown && files_seq >= state.files_seq,
@@ -489,7 +532,10 @@ impl ChangesView {
                 if !is_current {
                     return;
                 }
-                match result {
+                let Ok(outcome) = result else {
+                    return;
+                };
+                match outcome {
                     Ok(files) => {
                         if let Body::Root(state) = &mut this.body {
                             match state.selected_target {
@@ -504,9 +550,9 @@ impl ChangesView {
                         }
                         this.apply_files_list(files, false, false, None, cx);
                     }
-                    Err(error) => {
+                    Err((error, dir_missing)) => {
                         let msg = error.to_string();
-                        if this.recover_from_root_error(&msg, cx) {
+                        if this.recover_from_root_error(&msg, dir_missing, cx) {
                             return;
                         }
                         this.error = Some(msg.into());

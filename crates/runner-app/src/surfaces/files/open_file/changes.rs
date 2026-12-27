@@ -106,10 +106,7 @@ impl UnifiedViewer {
         cx: &mut Context<Self>,
     ) {
         // Ensure our root matches the Changes rail before opening.
-        let same_root = self
-            .root
-            .as_ref()
-            .is_some_and(|r| runner_core::app_paths::same_checkout_path(&r.path, &req.root.path));
+        let same_root = self.matches_root_path(&req.root.path);
         if !same_root {
             self.apply_root_outcome(FilesRootOutcome::Root(req.root.clone()), cx);
         } else {
@@ -223,10 +220,7 @@ impl UnifiedViewer {
         reload_now: bool,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .root_path()
-            .is_none_or(|r| !runner_core::app_paths::same_checkout_path(r, root))
-        {
+        if !self.matches_root_path(root) {
             return;
         }
         // Supersede any in-flight status-triggered branch refresh that captured an older base.
@@ -327,10 +321,7 @@ impl UnifiedViewer {
         flush_token: Option<(u64, u64)>,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .root_path()
-            .is_none_or(|r| !runner_core::app_paths::same_checkout_path(r, root))
-        {
+        if !self.matches_root_path(root) {
             return;
         }
         let expected_base = matches!(target, SelectedTarget::Branch)
@@ -597,10 +588,7 @@ impl UnifiedViewer {
         changed_since: bool,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .root_path()
-            .is_none_or(|r| !runner_core::app_paths::same_checkout_path(r, root))
-        {
+        if !self.matches_root_path(root) {
             return;
         }
         self.viewed_revision += 1;

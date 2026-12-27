@@ -232,7 +232,7 @@ impl ChangesView {
         let Body::Root(state) = &self.body else {
             return false;
         };
-        let viewing_other = is_viewing_other_checkout(&state.root);
+        let viewing_other = self.is_viewing_other_checkout_state(&state.root);
         let worktrees_slice = state
             .commits
             .as_ref()
@@ -244,7 +244,7 @@ impl ChangesView {
     }
 
     fn is_viewing_other(&self) -> bool {
-        matches!(&self.body, Body::Root(state) if is_viewing_other_checkout(&state.root))
+        matches!(&self.body, Body::Root(state) if self.is_viewing_other_checkout_state(&state.root))
     }
 
     fn cycle_list_focus(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
