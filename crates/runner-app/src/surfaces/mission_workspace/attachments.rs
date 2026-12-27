@@ -361,8 +361,10 @@ impl MissionWorkspace {
     }
 
     pub(super) fn restore_draft_input(&self, cx: &mut Context<Self>) {
+        let caret = self.composer.caret;
         self.composer_input.update(cx, |input, cx| {
             input.reset(self.composer.draft.clone(), cx);
+            input.set_caret(caret, cx);
             input.set_disabled(self.composer.posting, cx);
         });
     }

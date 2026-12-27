@@ -14,6 +14,7 @@ mod launch_tests;
 mod rail;
 pub(crate) use rail::RemoteMissionFocusHandles;
 mod remote;
+pub(crate) use remote::RemoteMissionSnapshot;
 #[cfg(test)]
 mod remote_tests;
 mod routing;
@@ -475,6 +476,8 @@ pub(crate) struct MissionWorkspace {
     roster: Vec<SlotWithRole>,
     composer: ComposerState,
     composer_input: Entity<TextField>,
+    composer_was_focused: bool,
+    _composer_focus_subscriptions: Vec<gpui::Subscription>,
     drafts: HashMap<String, ComposerState>,
     remove_attachment_focus: [FocusHandle; runner_core::attachments::MAX_ATTACHMENTS],
     attachment_tray_scroll: gpui::ScrollHandle,
@@ -647,6 +650,57 @@ fn mission_tab_in_direction(
 impl MissionWorkspace {
     pub(crate) fn test_composer_focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer_input.read(cx).focus_handle().clone()
+    }
+
+    pub(crate) fn test_composer_text(&self, cx: &App) -> String {
+        self.composer_input.read(cx).text().to_owned()
+    }
+
+    pub(crate) fn test_composer_caret(&self, cx: &App) -> usize {
+        self.composer_input.read(cx).caret_offset()
+    }
+
+    pub(crate) fn test_set_composer_caret(&self, offset: usize, cx: &mut Context<Self>) {
+        self.composer_input
+            .update(cx, |input, cx| input.set_caret(offset, cx));
+    }
+
+    pub(crate) fn test_select_mission_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_mission_feed(window, cx);
+    }
+
+    pub(crate) fn test_open_rename_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_mission_rename(window, cx);
+    }
+
+    pub(crate) fn test_close_rename_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_mission_rename(window, cx);
+    }
+
+    pub(crate) fn test_rename_modal_focused(&self, window: &Window, cx: &App) -> bool {
+        self.rename_modal
+            .as_ref()
+            .is_some_and(|modal| modal.input.read(cx).focus_handle().is_focused(window))
+    }
+
+    pub(crate) fn test_composer_focus_state(&self) -> (bool, bool, bool) {
+        (
+            self.composer_was_focused,
+            self.drawer_was_focused,
+            self.feed_composer_focusable(),
+        )
+    }
+
+    pub(crate) fn test_composer_posting(&self) -> bool {
+        self.composer.posting
+    }
+
+    pub(crate) fn test_post_current_mission_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.post_current_mission_composer(window, cx);
     }
 }
 

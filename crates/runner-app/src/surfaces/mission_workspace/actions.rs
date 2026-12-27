@@ -1398,7 +1398,7 @@ impl MissionWorkspace {
         .detach();
     }
 
-    fn open_mission_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_mission_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.remote_supports(&["rename"]) {
             return;
         }

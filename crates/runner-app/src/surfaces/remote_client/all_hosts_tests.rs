@@ -9449,3 +9449,480 @@ fn all_hosts_remote_and_local_mission_activation_preserves_window_shortcut_focus
         })
         .unwrap();
 }
+
+#[test]
+fn all_hosts_remote_mission_feed_restores_focused_composer_across_same_host_and_cross_host_returns()
+{
+    use runner_core::companion::{SidebarNode, SidebarNodeKind};
+
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        )
+    });
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    fake.set_features(&["catalog", "feed", "post", "layout"]);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let host_a = make_computer(
+        "win-pc",
+        "Win PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.45:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, host_a]);
+
+    let (loc_run, _, _, _, _) = seed_local_workspace(&store, &mut cx);
+
+    let mut ov = empty_overview();
+    ov.sessions.insert(
+        "chat-b-sess".into(),
+        make_remote_session("Chat B", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "rm-slot".into(),
+        make_remote_session("Remote Slot", SessionKind::Chat, Status::Working, None),
+    );
+    ov.tabs = vec![make_remote_tab(
+        "chat-b",
+        "Chat B",
+        "chat-b-sess",
+        None,
+        false,
+    )];
+    ov.missions = vec![make_remote_mission(
+        "rm-feed",
+        "Remote Mission",
+        "rm-slot",
+        None,
+        None,
+        false,
+    )];
+    ov.sidebar = Some(vec![
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "chat-b".into(),
+            parent: None,
+            position: 0,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Mission,
+            id: "rm-feed".into(),
+            parent: None,
+            position: 1,
+            pinned_position: None,
+        },
+    ]);
+    fake.set_per_computer_overview("win-pc", ov.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), ov);
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-feed-return");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "win-pc"]);
+
+    // Order with local expanded: #1 loc_run, #2 loc-m-linked, #3 loc-stopped-err, #4 chat-b, #5 rm-feed.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // First entry to remote mission Feed (#5) is neutral and exits via #4.
+    visual.dispatch_action(crate::SelectTab5);
+    wait_until(
+        &mut visual,
+        "win-pc front-page features discovered",
+        |visual| {
+            window
+                .update(visual, |root, _, cx| {
+                    root.front_page_client(cx).supports(&["post"])
+                })
+                .unwrap()
+        },
+    );
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(ws
+                .read(cx)
+                .has_neutral_remote_focus(window.focused(cx).as_ref()));
+        })
+        .unwrap();
+
+    // Focus composer, type "xy", place caret at 1.
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.read(cx).test_composer_focus_handle(cx).focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.simulate_keystrokes("xy");
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, _, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| ws.test_set_composer_caret(1, cx));
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // Same-host return: #4 (remote chat-b) -> #5 (remote rm-feed).
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(
+                ws.read(cx)
+                    .test_composer_focus_handle(cx)
+                    .is_focused(window),
+                "precondition: composer focused before leaving"
+            );
+            assert!(
+                ws.read(cx).test_composer_focus_state().0,
+                "precondition: composer_was_focused must be set before leaving; state={:?}",
+                ws.read(cx).test_composer_focus_state()
+            );
+            assert_eq!(ws.read(cx).test_composer_text(cx), "xy");
+            assert_eq!(ws.read(cx).test_composer_caret(cx), 1);
+        })
+        .unwrap();
+    fake.input.lock().unwrap().clear();
+    visual.dispatch_action(crate::SelectTab4);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                matches!(
+                    root.remote_client.active_item(),
+                    Some(RemoteItem::Tab(id)) if id == "chat-b"
+                ),
+                "SelectTab4 must actually leave the mission for chat-b before returning via #5"
+            );
+            assert!(root.remote_client.remote_mission_workspace().is_none());
+        })
+        .unwrap();
+    visual.dispatch_action(crate::SelectTab5);
+    refresh_and_render(&mut visual);
+    visual.simulate_keystrokes("m");
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(
+                ws.read(cx)
+                    .test_composer_focus_handle(cx)
+                    .is_focused(window),
+                "expected composer focus after #4 -> #5; focused={:?}, composer_handle={:?}, state={:?}, text={:?}",
+                window.focused(cx),
+                ws.read(cx).test_composer_focus_handle(cx),
+                ws.read(cx).test_composer_focus_state(),
+                ws.read(cx).test_composer_text(cx)
+            );
+            assert_eq!(ws.read(cx).test_composer_text(cx), "xmy");
+            assert_eq!(ws.read(cx).test_composer_caret(cx), 2);
+        })
+        .unwrap();
+    assert!(fake.input.lock().unwrap().is_empty());
+
+    // Cross-host return: #1 (local chat) -> #5 (remote rm-feed).
+    visual.dispatch_action(crate::SelectTab1);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.tabs.active_tab_id(), Some(loc_run.as_str()));
+        })
+        .unwrap();
+
+    visual.dispatch_action(crate::SelectTab5);
+    refresh_and_render(&mut visual);
+    visual.simulate_keystrokes("n");
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(ws
+                .read(cx)
+                .test_composer_focus_handle(cx)
+                .is_focused(window));
+            assert_eq!(ws.read(cx).test_composer_text(cx), "xmny");
+            assert_eq!(ws.read(cx).test_composer_caret(cx), 3);
+        })
+        .unwrap();
+    assert!(fake.input.lock().unwrap().is_empty());
+
+    // Shortcut exit directly from the restored composer back to local #1.
+    visual.dispatch_action(crate::SelectTab1);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.tabs.active_tab_id(), Some(loc_run.as_str()));
+        })
+        .unwrap();
+}
+
+#[test]
+fn all_hosts_remote_mission_snapshot_drops_in_flight_submissions_while_preserving_unsent_drafts() {
+    use runner_core::companion::{SidebarNode, SidebarNodeKind};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        )
+    });
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    fake.set_features(&["catalog", "feed", "post", "layout"]);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let host_a = make_computer(
+        "win-pc",
+        "Win PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.45:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, host_a]);
+    let _ = seed_local_workspace(&store, &mut cx);
+
+    let mut ov = empty_overview();
+    ov.sessions.insert(
+        "chat-b-sess".into(),
+        make_remote_session("Chat B", SessionKind::Chat, Status::Idle, None),
+    );
+    ov.sessions.insert(
+        "rm-slot".into(),
+        make_remote_session("Remote Slot", SessionKind::Chat, Status::Working, None),
+    );
+    ov.tabs = vec![make_remote_tab(
+        "chat-b",
+        "Chat B",
+        "chat-b-sess",
+        None,
+        false,
+    )];
+    ov.missions = vec![make_remote_mission(
+        "rm-feed",
+        "Remote Mission",
+        "rm-slot",
+        None,
+        None,
+        false,
+    )];
+    ov.sidebar = Some(vec![
+        SidebarNode {
+            kind: SidebarNodeKind::Tab,
+            id: "chat-b".into(),
+            parent: None,
+            position: 0,
+            pinned_position: None,
+        },
+        SidebarNode {
+            kind: SidebarNodeKind::Mission,
+            id: "rm-feed".into(),
+            parent: None,
+            position: 1,
+            pinned_position: None,
+        },
+    ]);
+    fake.set_per_computer_overview("win-pc", ov.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), ov);
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-inflight-post");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "win-pc"]);
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // Visit remote mission Feed (#5) and wait for feature discovery.
+    visual.dispatch_action(crate::SelectTab5);
+    wait_until(&mut visual, "win-pc post feature discovered", |visual| {
+        window
+            .update(visual, |root, _, cx| {
+                root.front_page_client(cx).supports(&["post"])
+            })
+            .unwrap()
+    });
+    refresh_and_render(&mut visual);
+
+    // 1. Active in-flight submission: send from Feed, switch directly to local #1 while in-flight,
+    // let the post succeed, then return to #5. Composer must be empty and writable (no duplicate draft).
+    let (release_active, started_active) = fake.gate_action("post");
+    fake.queue_result("post", Ok(serde_json::json!({})));
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.read(cx).test_composer_focus_handle(cx).focus(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.simulate_input("send-active");
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.test_post_current_mission_composer(window, cx)
+            });
+            assert!(ws.read(cx).test_composer_posting());
+            // Switch directly to local #1 while the post request is still in flight (snapshotting active state).
+            root.return_to_this_computer_inner(true, window, cx);
+            assert!(root.remote_client.is_local());
+        })
+        .unwrap();
+    let active_releaser = std::thread::spawn(move || {
+        let _ = started_active.recv();
+        let _ = release_active.send(());
+    });
+    wait_until(&mut visual, "active post request completed", |_| {
+        fake.request_count("post") == 1
+    });
+    active_releaser.join().unwrap();
+
+    visual.dispatch_action(crate::SelectTab5);
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(!ws.read(cx).test_composer_posting());
+            assert_eq!(ws.read(cx).test_composer_text(cx), "");
+            assert!(ws
+                .read(cx)
+                .test_composer_focus_handle(cx)
+                .is_focused(window));
+        })
+        .unwrap();
+
+    // 2. Parked in-flight submission: send from Feed, switch to same-host chat #4 (parking the
+    // in-flight submission in self.drafts), then switch to local #1, let the post succeed, and
+    // return to #5. Composer must not be stranded with posting == true.
+    let (release_parked, started_parked) = fake.gate_action("post");
+    fake.queue_result("post", Ok(serde_json::json!({})));
+    visual.simulate_input("send-parked");
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.test_post_current_mission_composer(window, cx)
+            });
+            assert!(ws.read(cx).test_composer_posting());
+            // Park in self.drafts via same-host #4, then snapshot via cross-host #1 while still in flight.
+            root.open_remote_tab_from_all_hosts(
+                "win-pc",
+                "chat-b".into(),
+                "chat-b-sess".into(),
+                window,
+                cx,
+            );
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "chat-b"
+            ));
+            root.return_to_this_computer_inner(true, window, cx);
+            assert!(root.remote_client.is_local());
+        })
+        .unwrap();
+    let parked_releaser = std::thread::spawn(move || {
+        let _ = started_parked.recv();
+        let _ = release_parked.send(());
+    });
+    wait_until(&mut visual, "parked post request completed", |_| {
+        fake.request_count("post") == 2
+    });
+    parked_releaser.join().unwrap();
+
+    visual.dispatch_action(crate::SelectTab5);
+    refresh_and_render(&mut visual);
+    visual.simulate_keystrokes("draft");
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(!ws.read(cx).test_composer_posting());
+            assert_eq!(ws.read(cx).test_composer_text(cx), "draft");
+            assert!(ws
+                .read(cx)
+                .test_composer_focus_handle(cx)
+                .is_focused(window));
+            ws.update(cx, |ws, cx| ws.test_set_composer_caret(2, cx));
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // 3. Ordinary unsent draft survives same-host parking (#4) -> cross-host (#1) -> return (#5).
+    visual.dispatch_action(crate::SelectTab4);
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab1);
+    refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab5);
+    refresh_and_render(&mut visual);
+    visual.simulate_keystrokes("!");
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(!ws.read(cx).test_composer_posting());
+            assert_eq!(ws.read(cx).test_composer_text(cx), "dr!aft");
+            assert_eq!(ws.read(cx).test_composer_caret(cx), 3);
+            assert!(ws
+                .read(cx)
+                .test_composer_focus_handle(cx)
+                .is_focused(window));
+        })
+        .unwrap();
+}

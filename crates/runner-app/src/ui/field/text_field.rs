@@ -202,6 +202,18 @@ impl TextField {
         cx.notify();
     }
 
+    pub fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let mut clamped = offset.min(self.buffer.text.len());
+        while clamped > 0 && !self.buffer.text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        self.buffer.move_to(clamped, false);
+        self.vertical_goal = None;
+        self.caret_row_end = None;
+        self.reveal_caret();
+        cx.notify();
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.buffer.set_text(&text.into());
         self.vertical_goal = None;

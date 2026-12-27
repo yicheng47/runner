@@ -32,7 +32,7 @@ In macOS terminal panes, **Settings → Terminal → Option as Meta key** defaul
 
 In a remote window, press **⌘T** / **Ctrl+Shift+T**, choose **New terminal** in the command palette, or select **Terminal** in the launcher. When the prompt appears, you can type without clicking the new terminal. If you move to another tab, pane, or text field while it connects, keyboard focus stays there.
 
-Press **⌘1–9** / **Ctrl+1–9** to focus a remote tab or mission. You can keep switching while a terminal connects and start typing as soon as it’s ready, without clicking the pane. While the command palette is open, these shortcuts leave the selection and keyboard focus unchanged.
+Press **⌘1–9** / **Ctrl+1–9** to focus a remote tab or mission. You can keep switching while a terminal connects and start typing as soon as it’s ready, without clicking the pane. Returning to a mission whose Feed composer was focused restores the composer and caret when it is writable, while first entry keeps neutral focus so shortcuts leave immediately. While the command palette is open, these shortcuts leave the selection and keyboard focus unchanged.
 
 Inside the command palette, **Backspace** on an empty query (or clicking **×** on the active pill) pops back to root commands. **Esc** dismisses the palette immediately when opened directly into **Search** via **⌘K** / **Ctrl+Shift+K** or the left sidebar button, or into **Switch computer** via **⇧⌘H** / **Ctrl+Shift+H**; from a pill opened out of root commands, **Esc** reverts any live theme preview and returns to root commands, and a second **Esc** closes the palette.
 

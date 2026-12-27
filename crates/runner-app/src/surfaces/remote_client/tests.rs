@@ -6661,6 +6661,502 @@ fn remote_tab_shortcuts_keep_keyboard_focus_across_first_attach_and_repeat_visit
 }
 
 #[test]
+fn remote_mission_feed_restores_focused_composer_after_numbered_return_while_preserving_neutral_first_entry(
+) {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(
+            cx,
+            &crate::keymap::KeymapOverrides::new(),
+            crate::keymap::TerminalCtrlKeys::RunnerFirst,
+            false,
+        )
+    });
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    fake.set_features(&[
+        "catalog",
+        "feed",
+        "post",
+        "rename",
+        "layout",
+        "resumeMission",
+        "archive",
+    ]);
+    let mut data = two_tab_overview();
+    data.sessions.insert(
+        "member".into(),
+        serde_json::from_value(serde_json::json!({
+            "kind": "chat",
+            "title": "Member",
+            "runtime": "codex",
+            "status": "working",
+            "unread": false
+        }))
+        .unwrap(),
+    );
+    data.missions[0].members = vec![serde_json::from_value(serde_json::json!({
+        "session": "member",
+        "handle": "coder",
+        "role": "Coder",
+        "runtime": "codex",
+        "lead": true,
+        "resumability": "saved"
+    }))
+    .unwrap()];
+    fake.set_overview(data.clone());
+    let window = add_window(&mut cx, &store, temp.path(), "remote-feed-return-focus");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    wait_for_remote_focus(&mut visual, window, "s");
+
+    // Switch remote single-host sidebar to Active view to match the reported REMOTE-TERM-15 flow.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.select_sidebar_view(
+                crate::app_settings::SidebarSelection::View(
+                    crate::app_settings::PresetKind::Active,
+                ),
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    // 1. First entry to Mission Feed stays neutral; typing does not leak to old chat or member.
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(
+        &mut visual,
+        "neutral first entry on remote mission feed",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|ws| {
+                            ws.read(cx)
+                                .has_neutral_remote_focus(window.focused(cx).as_ref())
+                        })
+                })
+                .unwrap()
+        },
+    );
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("n");
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert_eq!(ws.read(cx).test_composer_text(cx), "");
+        })
+        .unwrap();
+    assert!(fake.input.lock().unwrap().is_empty());
+
+    // Leaving and returning from neutral entry keeps neutral focus.
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(&mut visual, "neutral return stays neutral", |visual| {
+        window
+            .update(visual, |root, window, cx| {
+                root.remote_client
+                    .remote_mission_workspace()
+                    .is_some_and(|ws| {
+                        ws.read(cx)
+                            .has_neutral_remote_focus(window.focused(cx).as_ref())
+                    })
+            })
+            .unwrap()
+    });
+
+    // 2. Focus the Feed composer, type a draft, move caret mid-draft, and reselect the active mission.
+    let composer_focus = window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            let focus = ws.read(cx).test_composer_focus_handle(cx);
+            focus.focus(window, cx);
+            focus
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes("ab");
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert_eq!(ws.read(cx).test_composer_text(cx), "ab");
+            ws.update(cx, |ws, cx| ws.test_set_composer_caret(1, cx));
+            assert_eq!(ws.read(cx).test_composer_caret(cx), 1);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    visual.run_until_parked();
+    visual.simulate_keystrokes("!");
+    wait_until(
+        &mut visual,
+        "reselect preserves composer focus and caret",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    let ws = root.remote_client.remote_mission_workspace().unwrap();
+                    composer_focus.is_focused(window)
+                        && ws.read(cx).test_composer_text(cx) == "a!b"
+                        && ws.read(cx).test_composer_caret(cx) == 2
+                })
+                .unwrap()
+        },
+    );
+
+    // 3. Switch away via Cmd+1, confirm chat receives typing, then return via Cmd+3 without clicking.
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+    visual.simulate_keystrokes("z");
+    wait_until(&mut visual, "chat s receives z", |_| {
+        fake.input.lock().unwrap().as_slice() == [("remote:host:s".into(), b"z".to_vec())]
+    });
+    fake.input.lock().unwrap().clear();
+
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(
+        &mut visual,
+        "composer focus restored on Cmd+3 return",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|ws| {
+                            composer_focus.is_focused(window)
+                                && ws.read(cx).test_composer_text(cx) == "a!b"
+                                && ws.read(cx).test_composer_caret(cx) == 2
+                        })
+                })
+                .unwrap()
+        },
+    );
+    visual.simulate_keystrokes("f");
+    wait_until(&mut visual, "marker inserted at restored caret", |visual| {
+        window
+            .update(visual, |root, _, cx| {
+                let ws = root.remote_client.remote_mission_workspace().unwrap();
+                ws.read(cx).test_composer_text(cx) == "a!fb"
+                    && ws.read(cx).test_composer_caret(cx) == 3
+            })
+            .unwrap()
+    });
+    assert!(
+        fake.input.lock().unwrap().is_empty(),
+        "old chat and mission member must receive nothing when typing in restored Feed composer"
+    );
+
+    // 4. Command palette opened over focused Feed composer suppresses number shortcuts and Esc returns to composer.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.show_command_palette_search(window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "palette opens over Feed composer", |visual| {
+        window
+            .update(visual, |root, window, cx| {
+                let palette = root.command_palette.read(cx);
+                palette.is_open() && palette.input_focused_for_test(window, cx)
+            })
+            .unwrap()
+    });
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-2"));
+    wait_until(
+        &mut visual,
+        "palette suppresses Cmd+2 over Feed composer",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    let palette = root.command_palette.read(cx);
+                    palette.is_open()
+                        && palette.input_focused_for_test(window, cx)
+                        && matches!(
+                            root.remote_client.active_item(),
+                            Some(RemoteItem::Mission(id)) if id == "remote-mission"
+                        )
+                })
+                .unwrap()
+        },
+    );
+    visual.simulate_keystrokes("escape");
+    wait_until(
+        &mut visual,
+        "Esc returns focus to Feed composer",
+        |visual| visual.update(|window, _| composer_focus.is_focused(window)),
+    );
+    visual.simulate_keystrokes("g");
+    wait_until(
+        &mut visual,
+        "typing resumes at caret after palette Esc",
+        |visual| {
+            window
+                .update(visual, |root, _, cx| {
+                    let ws = root.remote_client.remote_mission_workspace().unwrap();
+                    ws.read(cx).test_composer_text(cx) == "a!fgb"
+                })
+                .unwrap()
+        },
+    );
+
+    // 5. Modal focus stays protected while open, and closing the modal returns to the composer.
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| ws.test_open_rename_modal(window, cx));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(ws.read(cx).test_rename_modal_focused(window, cx));
+            ws.update(cx, |ws, cx| ws.focus_active_mission_terminal(window, cx));
+            assert!(ws.read(cx).test_rename_modal_focused(window, cx));
+            ws.update(cx, |ws, cx| ws.test_close_rename_modal(window, cx));
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "closing modal returns to Feed composer",
+        |visual| visual.update(|window, _| composer_focus.is_focused(window)),
+    );
+
+    // 6a. Running mission whose members are all stopped shows the Mission paused overlay when
+    // resumeMission + archive are supported: return must stay neutral, not type under the overlay,
+    // keep the saved draft intact, and exit immediately with a numbered shortcut.
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+    let mut paused_data = data.clone();
+    paused_data
+        .sessions
+        .get_mut("member")
+        .unwrap()
+        .status
+        .status = runner_core::companion::Status::Stopped;
+    fake.set_overview(paused_data);
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_mission("remote-mission".into(), window, cx);
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "paused-overlay running mission falls back to neutral focus",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|ws| {
+                            !composer_focus.is_focused(window)
+                                && ws
+                                    .read(cx)
+                                    .has_neutral_remote_focus(window.focused(cx).as_ref())
+                        })
+                })
+                .unwrap()
+        },
+    );
+    visual.simulate_keystrokes("z");
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(!composer_focus.is_focused(window));
+            assert_eq!(ws.read(cx).test_composer_text(cx), "a!fgb");
+        })
+        .unwrap();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+
+    // 6b. Archiving overlay also keeps focus restoration neutral and protects the draft underneath.
+    fake.set_overview(data.clone());
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(
+        &mut visual,
+        "running mission returns neutral after paused overlay visit",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|ws| {
+                            ws.read(cx)
+                                .has_neutral_remote_focus(window.focused(cx).as_ref())
+                        })
+                })
+                .unwrap()
+        },
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            composer_focus.focus(window, cx);
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.set_archiving("remote-mission", true, cx);
+                ws.focus_active_mission_terminal(window, cx);
+            });
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes("q");
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert!(!composer_focus.is_focused(window));
+            assert!(ws
+                .read(cx)
+                .has_neutral_remote_focus(window.focused(cx).as_ref()));
+            assert_eq!(ws.read(cx).test_composer_text(cx), "a!fgb");
+            ws.update(cx, |ws, cx| ws.set_archiving("remote-mission", false, cx));
+        })
+        .unwrap();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+
+    // 6c. Read-only stopped mission on return falls back to neutral workspace focus and exits.
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(
+        &mut visual,
+        "returning to writable mission before stopped check",
+        |visual| {
+            window
+                .update(visual, |root, _, _| {
+                    root.remote_client.remote_mission_workspace().is_some()
+                })
+                .unwrap()
+        },
+    );
+    window
+        .update(&mut visual, |_, window, cx| {
+            composer_focus.focus(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+    let mut readonly_data = data.clone();
+    readonly_data.missions[0].state = runner_core::companion::MissionState::Stopped;
+    fake.set_overview(readonly_data);
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(
+        &mut visual,
+        "read-only mission falls back to neutral focus",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|ws| {
+                            !composer_focus.is_focused(window)
+                                && ws
+                                    .read(cx)
+                                    .has_neutral_remote_focus(window.focused(cx).as_ref())
+                        })
+                })
+                .unwrap()
+        },
+    );
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+
+    // 7. Restore running state: leaving a read-only visit starts neutral, member tab routes to member,
+    // and explicitly returning to Feed tab returns neutral.
+    fake.set_overview(data);
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(
+        &mut visual,
+        "returning after read-only visit starts neutral",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|ws| {
+                            ws.read(cx)
+                                .has_neutral_remote_focus(window.focused(cx).as_ref())
+                        })
+                })
+                .unwrap()
+        },
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| ws.select_mission_session("member", window, cx));
+        })
+        .unwrap();
+    wait_for_remote_window(
+        &mut visual,
+        window,
+        "remote mission member focused",
+        |root, window, _| {
+            root.remote_client
+                .remote_terminal_focus("member")
+                .is_some_and(|focus| focus.is_focused(window))
+        },
+    );
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_for_remote_window(
+        &mut visual,
+        window,
+        "remote mission member refocused on Cmd+3",
+        |root, window, _| {
+            root.remote_client
+                .remote_terminal_focus("member")
+                .is_some_and(|focus| focus.is_focused(window))
+        },
+    );
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("m");
+    wait_until(&mut visual, "member tab receives typing", |_| {
+        fake.input.lock().unwrap().as_slice() == [("remote:host:member".into(), b"m".to_vec())]
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| ws.test_select_mission_feed(window, cx));
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-1"));
+    wait_for_remote_focus(&mut visual, window, "s");
+    visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-3"));
+    wait_until(
+        &mut visual,
+        "explicit Feed tab visit returns neutral",
+        |visual| {
+            window
+                .update(visual, |root, window, cx| {
+                    root.remote_client
+                        .remote_mission_workspace()
+                        .is_some_and(|ws| {
+                            ws.read(cx)
+                                .has_neutral_remote_focus(window.focused(cx).as_ref())
+                        })
+                })
+                .unwrap()
+        },
+    );
+}
+
+#[test]
 fn switching_remote_tabs_keeps_hidden_chats_attached_until_they_close_stop_or_disconnect() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
