@@ -121,6 +121,9 @@ impl MissionWorkspace {
                 if !this.drawer_focused(window, cx) {
                     this.drawer_was_focused = false;
                 }
+                if !this.loading && !this.composer_focused(window, cx) && this.dialogs_clear() {
+                    this.composer_was_focused = false;
+                }
             }),
         ];
         let workspace = cx.entity();
@@ -205,6 +208,21 @@ impl MissionWorkspace {
             input.set_bare(true, input_cx);
             input.set_right_padding(0., input_cx);
         });
+        let composer_focus = composer_input.read(cx).focus_handle();
+        let composer_focus_subscriptions = vec![
+            cx.on_focus_in(&composer_focus, window, |this, _, _| {
+                this.composer_was_focused = true;
+            }),
+            cx.on_focus_out(&composer_focus, window, |this, _, window, cx| {
+                if !this.loading
+                    && this.root_focus.contains_focused(window, cx)
+                    && !this.composer_focused(window, cx)
+                    && this.dialogs_clear()
+                {
+                    this.composer_was_focused = false;
+                }
+            }),
+        ];
         let composer_subscription = cx.observe(&composer_input, |this, input, cx| {
             let input = input.read(cx);
             let draft = input.text().to_owned();
@@ -347,6 +365,8 @@ impl MissionWorkspace {
             roster: Vec::new(),
             composer: ComposerState::default(),
             composer_input,
+            composer_was_focused: false,
+            _composer_focus_subscriptions: composer_focus_subscriptions,
             drafts: HashMap::new(),
             remove_attachment_focus: std::array::from_fn(|_| cx.focus_handle()),
             attachment_tray_scroll: gpui::ScrollHandle::new(),
@@ -477,6 +497,7 @@ impl MissionWorkspace {
             self.rail_open = None;
             self.rail_maximized = false;
         }
+        self.composer_was_focused = false;
         self.rail_return_focus = None;
         self.rail_pending_show_changes = self.rail_pending_show_changes.wrapping_add(1);
         self.switch_draft(Some(&mission_id));
@@ -550,6 +571,7 @@ impl MissionWorkspace {
         self.active = false;
         self.last_grid_hint = None;
         self.drawer_was_focused = false;
+        self.composer_was_focused = false;
         self.drawer_close_focus_token = self.drawer_close_focus_token.wrapping_add(1);
         self.drawer_close_focus_subscription = None;
         self.mark_viewed_in_flight = false;

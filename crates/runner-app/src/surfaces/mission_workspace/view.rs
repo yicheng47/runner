@@ -1339,23 +1339,7 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mission_running = self
-            .mission_view()
-            .as_ref()
-            .is_some_and(|mission| mission.status == MissionStatus::Running);
-        let can_compose = mission_running
-            && !self.archived()
-            && !self.secondary
-            && self.remote_supports(&["post"]);
-        let has_members = !self.mission_composer_roster().is_empty();
-        let paused = self.remote_supports(&["resumeMission", "archive"])
-            && mission_running
-            && has_members
-            && !self.any_session_live()
-            && self.slot_actions.is_empty()
-            && !self.resuming
-            && !self.archiving
-            && !self.secondary;
+        let (can_compose, has_members, paused) = self.feed_composer_state();
         let can_drop = can_compose && !paused && !self.composer.posting && has_members;
         div()
             .debug_selector(|| "MISSION_FEED".into())

@@ -129,6 +129,9 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.composer_focused(window, cx) {
+            self.composer_was_focused = true;
+        }
         let roster = self.mission_composer_roster();
         let placeholder = self.presentation.composer_placeholder(&self.roster);
         let disabled = self.mission_composer_roster().is_empty() || self.composer.posting;
@@ -370,7 +373,11 @@ impl MissionWorkspace {
         cx.notify();
     }
 
-    fn post_current_mission_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn post_current_mission_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = self.composer.draft.trim().to_owned();
         if text.is_empty() && self.composer.items.is_empty() {
             return;

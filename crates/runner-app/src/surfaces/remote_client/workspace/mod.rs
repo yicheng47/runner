@@ -556,7 +556,7 @@ impl RemoteClient {
                 .send(Command::Retry(computer.id));
             return false;
         }
-        self.remember_remote_selection();
+        self.remember_remote_selection(cx);
         if let Some(remote) = &self.workspace {
             remote
                 .mission_workspace
@@ -613,7 +613,10 @@ impl RemoteClient {
             .ui
             .selections
             .remove(&computer.id)
-            .filter(|_| clients.read(cx).overviews.contains_key(&computer.id))
+            .filter(|selection| {
+                selection.fingerprint == computer.fingerprint
+                    && clients.read(cx).overviews.contains_key(&computer.id)
+            })
             .unwrap_or_default();
         let initial_activate_tab = match &initial_item {
             Some(Item::Tab(id)) => Some(id.clone()),
@@ -632,8 +635,9 @@ impl RemoteClient {
         });
         self.restore_pending_archive_marks(&computer.id, &sidebar, cx);
         let shell = cx.weak_entity();
+        let mission_state = selection.mission_state;
         let mission_workspace = cx.new(|workspace_cx| {
-            MissionWorkspace::new_remote(
+            let mut workspace = MissionWorkspace::new_remote(
                 window_label.to_owned(),
                 shell,
                 self.app_store.clone(),
@@ -641,7 +645,11 @@ impl RemoteClient {
                 window,
                 workspace_cx,
             )
-            .with_sidebar(sidebar.downgrade())
+            .with_sidebar(sidebar.downgrade());
+            if let Some(mission_state) = mission_state {
+                workspace.restore_remote_state(mission_state);
+            }
+            workspace
         });
         self.workspace = Some(RemoteWindow {
             mission_workspace,
@@ -745,7 +753,7 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
-        self.remember_remote_selection();
+        self.remember_remote_selection(cx);
         if let Some(remote) = &self.workspace {
             remote
                 .mission_workspace
@@ -759,13 +767,15 @@ impl RemoteClient {
         cx.notify();
     }
 
-    pub(crate) fn remember_remote_selection(&mut self) {
+    pub(crate) fn remember_remote_selection(&mut self, cx: &App) {
         if let Some(remote) = &self.workspace {
             self.ui.selections.insert(
                 remote.computer.id.clone(),
                 RemoteSelection {
+                    fingerprint: remote.computer.fingerprint.clone(),
                     active: remote.active.clone(),
                     layouts: remote.layouts.clone(),
+                    mission_state: remote.mission_workspace.read(cx).snapshot_remote_state(),
                 },
             );
         }

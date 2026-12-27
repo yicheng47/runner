@@ -738,12 +738,55 @@ impl MissionWorkspace {
         }
     }
 
-    pub(super) fn remote_dialogs_clear(&self) -> bool {
-        self.active
-            && self.rename_modal.is_none()
+    pub(super) fn dialogs_clear(&self) -> bool {
+        self.rename_modal.is_none()
             && !self.stop_all_confirm
             && self.restart_confirm.is_none()
             && self.remove_confirm.is_none()
+    }
+
+    pub(super) fn remote_dialogs_clear(&self) -> bool {
+        self.active && self.dialogs_clear()
+    }
+
+    pub(super) fn composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer_input
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+    }
+
+    pub(super) fn feed_composer_state(&self) -> (bool, bool, bool) {
+        let mission_running = self
+            .mission_view()
+            .as_ref()
+            .is_some_and(|mission| mission.status == MissionStatus::Running);
+        let can_compose = mission_running
+            && !self.archived()
+            && !self.secondary
+            && self.remote_supports(&["post"]);
+        let has_members = !self.mission_composer_roster().is_empty();
+        let paused = self.remote_supports(&["resumeMission", "archive"])
+            && mission_running
+            && has_members
+            && !self.any_session_live()
+            && self.slot_actions.is_empty()
+            && !self.resuming
+            && !self.archiving
+            && !self.secondary;
+        (can_compose, has_members, paused)
+    }
+
+    pub(super) fn feed_composer_focusable(&self) -> bool {
+        let (can_compose, has_members, paused) = self.feed_composer_state();
+        can_compose && has_members && !paused && !self.archiving && !self.composer.posting
+    }
+
+    fn should_restore_feed_composer_focus(&self) -> bool {
+        self.presentation.is_remote()
+            && self.composer_was_focused
+            && !self.drawer_was_focused
+            && self.feed_composer_focusable()
     }
 
     pub(crate) fn allows_remote_center_auto_focus(&self, window: &Window, cx: &App) -> bool {
@@ -794,17 +837,21 @@ impl MissionWorkspace {
     }
 
     pub(crate) fn focus_active_mission_terminal(&self, window: &mut Window, cx: &mut App) {
-        if self.rename_modal.is_some()
-            || self.stop_all_confirm
-            || self.restart_confirm.is_some()
-            || self.remove_confirm.is_some()
-        {
+        if !self.dialogs_clear() {
             return;
         }
         if self.presentation.is_remote() {
             if !self.rail_effectively_maximized(cx) {
                 if let MissionTab::Session(id) = &self.active_tab {
                     self.defer_remote_terminal_focus(id.clone(), false, window, cx);
+                    return;
+                }
+                if self.active_tab == MissionTab::Feed && self.should_restore_feed_composer_focus()
+                {
+                    self.composer_input
+                        .read(cx)
+                        .focus_handle()
+                        .focus(window, cx);
                     return;
                 }
             }

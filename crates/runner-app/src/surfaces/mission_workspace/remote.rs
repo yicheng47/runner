@@ -15,6 +15,13 @@ struct SavedPresentation {
     selected_handle: Option<String>,
     rail: crate::surfaces::side_panel::PanelSelection,
     rail_open: Option<bool>,
+    composer_was_focused: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RemoteMissionSnapshot {
+    presentations: HashMap<String, SavedPresentation>,
+    drafts: HashMap<String, ComposerState>,
 }
 
 fn reconcile_handles(
@@ -89,6 +96,66 @@ impl MissionWorkspace {
         workspace
     }
 
+    pub(crate) fn snapshot_remote_state(&self) -> Option<RemoteMissionSnapshot> {
+        let remote = self.presentation.remote()?;
+        let mut presentations = remote.presentations.clone();
+        // Exclude in-flight submissions: their completion updates only the
+        // originating workspace, so snapshotting them would either re-enable a
+        // sent message as editable or strand a parked copy in `posting = true`.
+        let mut drafts: HashMap<String, ComposerState> = self
+            .drafts
+            .iter()
+            .filter(|(_, draft)| !draft.posting)
+            .map(|(id, draft)| (id.clone(), draft.clone()))
+            .collect();
+        if let Some(id) = &self.mission_id {
+            let previous = self.members();
+            let open_handles = self
+                .open_tabs
+                .iter()
+                .filter_map(|session_id| {
+                    previous
+                        .iter()
+                        .find(|member| &member.session.id == session_id)
+                        .map(|member| member.handle.clone())
+                })
+                .collect();
+            let known_handles = previous
+                .iter()
+                .map(|member| member.handle.clone())
+                .collect();
+            presentations.insert(
+                id.clone(),
+                SavedPresentation {
+                    layout: self.layout.clone(),
+                    active: self.active_tab.clone(),
+                    open_handles,
+                    known_handles,
+                    selected_handle: remote.selected_handle.clone(),
+                    rail: self.rail_surfaces.selection,
+                    rail_open: self.rail_open,
+                    composer_was_focused: self.composer_was_focused,
+                },
+            );
+            if self.composer != ComposerState::default() && !self.composer.posting {
+                drafts.insert(id.clone(), self.composer.clone());
+            } else {
+                drafts.remove(id);
+            }
+        }
+        Some(RemoteMissionSnapshot {
+            presentations,
+            drafts,
+        })
+    }
+
+    pub(crate) fn restore_remote_state(&mut self, snapshot: RemoteMissionSnapshot) {
+        if let Some(remote) = self.presentation.remote_mut() {
+            remote.presentations = snapshot.presentations;
+            self.drafts = snapshot.drafts;
+        }
+    }
+
     pub(crate) fn set_remote_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
         self.presentation.set_sidebar_width(width, cx);
         cx.notify();
@@ -155,6 +222,7 @@ impl MissionWorkspace {
             self.presentation.clear_presentations();
             self.drafts.clear();
             self.composer = Default::default();
+            self.composer_was_focused = false;
         }
         let mut restored = false;
         if changed {
@@ -169,6 +237,7 @@ impl MissionWorkspace {
                     selected_handle: None,
                     rail: self.rail_surfaces.selection,
                     rail_open: self.rail_open,
+                    composer_was_focused: self.composer_was_focused,
                 },
             );
             if let Some(id) = mission_id.clone() {
@@ -179,6 +248,7 @@ impl MissionWorkspace {
                     self.active_tab = saved.active;
                     self.rail_surfaces.selection = saved.rail;
                     self.rail_open = saved.rail_open;
+                    self.composer_was_focused = saved.composer_was_focused;
                     self.presentation.set_selected_handle(saved.selected_handle);
                     open_handles = saved.open_handles;
                     known_handles = saved.known_handles;
@@ -187,6 +257,7 @@ impl MissionWorkspace {
             } else {
                 self.generation += 1;
                 self.active = false;
+                self.composer_was_focused = false;
                 self.switch_draft(None);
                 self.mission_id = None;
                 self.remote_feed_history_loaded = false;

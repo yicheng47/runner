@@ -128,6 +128,7 @@ impl MissionWorkspace {
 
     pub(super) fn select_mission_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drawer_was_focused = false;
+        self.composer_was_focused = false;
         self.rail_maximized = false;
         self.cache_active_terminal_size(window, cx);
         self.schedule_mission_grid_hint(window, cx);
@@ -174,6 +175,7 @@ impl MissionWorkspace {
             return;
         }
         self.drawer_was_focused = false;
+        self.composer_was_focused = false;
         self.rail_maximized = false;
         self.cache_active_terminal_size(window, cx);
         self.schedule_mission_grid_hint(window, cx);
@@ -255,6 +257,7 @@ impl MissionWorkspace {
         }
         if self.active_tab == MissionTab::Session(session_id.to_owned()) {
             self.clear_feed_selection();
+            self.composer_was_focused = false;
             self.active_tab = MissionTab::Feed;
             self.remote_navigation_changed(cx);
             if !self.presentation.is_remote() {

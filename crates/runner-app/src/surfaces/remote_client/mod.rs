@@ -332,8 +332,10 @@ impl RemoteClient {
 
 #[derive(Default)]
 pub(crate) struct RemoteSelection {
+    fingerprint: String,
     active: Option<RemoteItem>,
     layouts: HashMap<String, PaneLayout>,
+    mission_state: Option<crate::surfaces::mission_workspace::RemoteMissionSnapshot>,
 }
 
 pub(crate) struct ClientUi {
