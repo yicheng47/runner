@@ -7207,3 +7207,231 @@ fn local_started_chat_retry_keeps_entry_key_only_reuse_policy() {
         );
     });
 }
+
+#[test]
+fn cmd_n_from_focused_empty_split_opens_new_launcher_preserves_split_search_and_fills_only_selected_pane_once(
+) {
+    let tmp = tempfile::Builder::new()
+        .prefix("cmd-n-empty-split-")
+        .tempdir()
+        .unwrap();
+    let project_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_str = project_dir.to_string_lossy().into_owned();
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut project_id = String::new();
+    let mut split_tab_id = String::new();
+    let mut peer_pane_id = String::new();
+    let mut peer_session_id = String::new();
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        project_id = root
+            .core(cx)
+            .project_create_checked("SplitRepo".into(), Some(project_str.clone()))
+            .unwrap()
+            .id;
+        root.new_terminal_tab_in(
+            ProjectScope::Project(project_id.clone()),
+            Some(project_str.clone()),
+            window,
+            cx,
+        );
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, _| {
+                let Some(layout) = root.tabs.active() else {
+                    return false;
+                };
+                let Some(session_id) = layout.focused_session_id() else {
+                    return false;
+                };
+                split_tab_id = layout.id.clone();
+                peer_pane_id = layout.focused_pane_id.clone();
+                peer_session_id = session_id.to_owned();
+                true
+            })
+        },
+        "initial occupied peer terminal ready",
+    );
+
+    // Split Right, leaving the new right pane empty and focused, and type into its search field.
+    let mut empty_pane_id = String::new();
+    harness.act(|root, window, cx| {
+        let mut draft = root.tabs.active().unwrap().clone();
+        empty_pane_id = draft.split(&peer_pane_id, SplitOrientation::Row).unwrap();
+        *root.tabs.active_mut().unwrap() = draft.clone();
+        root.front_page_client(cx)
+            .save_local_layout(&draft)
+            .unwrap();
+        root.reload_tabs(cx).unwrap();
+        let pane = PaneKey::new(&split_tab_id, &empty_pane_id);
+        let launcher = root.render_launcher(Some(pane), false, window, cx);
+        launcher.update(cx, |view, cx| {
+            view.focus(window, cx);
+            view.query
+                .update(cx, |query, cx| query.set_text("terminal", cx));
+        });
+    });
+    harness.visual.run_until_parked();
+    let empty_pane = PaneKey::new(&split_tab_id, &empty_pane_id);
+
+    // ⌘N opens a separate full-page New Tab launcher instead of reusing the empty split pane.
+    harness.act(|root, window, cx| {
+        root.open_new_tab_modal(&NewTab, window, cx);
+        assert!(root.launcher_page_visible());
+        let target = root.front_page_client(cx).target;
+        let page = root.render_launcher(None, true, window, cx);
+        assert_eq!(page.read(cx).query.read(cx).text(), "");
+        assert_eq!(
+            root.launchers
+                .pane_query_text(&target, &empty_pane, cx)
+                .as_deref(),
+            Some("terminal")
+        );
+        assert_eq!(root.tabs.tabs().len(), 1);
+        assert_eq!(root.core(cx).session_list_recent_direct().unwrap().len(), 1);
+    });
+
+    // Closing the standalone launcher returns to the split with the empty pane, its search, and
+    // its focus restored automatically via leave_launcher_page -> focus_active_terminal.
+    harness.act(close_tab);
+    harness.visual.run_until_parked();
+    harness.act(|root, window, cx| {
+        assert!(!root.launcher_page_visible());
+        let layout = root.tabs.active().expect("split tab remains active");
+        assert_eq!(layout.id, split_tab_id);
+        assert_eq!(layout.focused_pane_id, empty_pane_id);
+        assert!(layout.focused_session_id().is_none());
+        let leaves = layout.root.leaves();
+        assert_eq!(leaves.len(), 2);
+        let peer = leaves
+            .into_iter()
+            .find(|leaf| leaf.id == peer_pane_id)
+            .unwrap();
+        assert_eq!(peer.session_id.as_deref(), Some(peer_session_id.as_str()));
+        let target = root.front_page_client(cx).target;
+        assert_eq!(
+            root.launchers
+                .pane_query_text(&target, &empty_pane, cx)
+                .as_deref(),
+            Some("terminal")
+        );
+        let shown = root
+            .launchers
+            .get(&target, Some(&empty_pane))
+            .expect("shown split pane launcher should remain cached");
+        assert!(
+            shown
+                .read(cx)
+                .query
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "closing the standalone launcher must return focus to the empty split pane launcher"
+        );
+        assert_eq!(root.core(cx).session_list_recent_direct().unwrap().len(), 1);
+    });
+
+    // Pressing Enter without refocusing fills only that selected pane once and keeps the peer.
+    harness.visual.simulate_keystrokes("enter");
+    let mut filled_session_id = String::new();
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let Some(layout) = root.tabs.active() else {
+                    return false;
+                };
+                if layout.id != split_tab_id || root.tabs.tabs().len() != 1 {
+                    return false;
+                }
+                let leaves = layout.root.leaves();
+                if leaves.len() != 2 {
+                    return false;
+                }
+                let peer_ok = leaves.iter().any(|leaf| {
+                    leaf.id == peer_pane_id
+                        && leaf.session_id.as_deref() == Some(peer_session_id.as_str())
+                });
+                let filled = leaves
+                    .iter()
+                    .find(|leaf| leaf.id == empty_pane_id)
+                    .and_then(|leaf| leaf.session_id.as_deref());
+                let Some(session_id) = filled else {
+                    return false;
+                };
+                filled_session_id = session_id.to_owned();
+                let direct_sessions = root.core(cx).session_list_recent_direct().unwrap();
+                peer_ok && session_id != peer_session_id && direct_sessions.len() == 2
+            })
+        },
+        "Enter fills only the focused empty split pane once",
+    );
+    harness.visual.run_until_parked();
+    harness.read_root(|root, cx| {
+        let direct_sessions = root.core(cx).session_list_recent_direct().unwrap();
+        assert_eq!(direct_sessions.len(), 2);
+        assert!(direct_sessions
+            .iter()
+            .any(|s| s.session_id == peer_session_id));
+        assert!(direct_sessions
+            .iter()
+            .any(|s| s.session_id == filled_session_id));
+        let layout = root.tabs.active().unwrap();
+        assert_eq!(layout.root.leaves().len(), 2);
+    });
+
+    // Contrast with ⌘T (NewTerminal): from a focused empty split pane it fills that pane in place.
+    let mut third_pane_id = String::new();
+    harness.act(|root, window, cx| {
+        let mut draft = root.tabs.active().unwrap().clone();
+        third_pane_id = draft
+            .split(&empty_pane_id, SplitOrientation::Column)
+            .unwrap();
+        *root.tabs.active_mut().unwrap() = draft.clone();
+        root.front_page_client(cx)
+            .save_local_layout(&draft)
+            .unwrap();
+        root.reload_tabs(cx).unwrap();
+        let pane = PaneKey::new(&split_tab_id, &third_pane_id);
+        let _ = root.render_launcher(Some(pane), false, window, cx);
+        root.new_terminal_action(&NewTerminal, window, cx);
+    });
+    let mut cmd_t_session_id = String::new();
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let Some(layout) = root.tabs.active() else {
+                    return false;
+                };
+                if layout.id != split_tab_id || root.tabs.tabs().len() != 1 {
+                    return false;
+                }
+                let leaves = layout.root.leaves();
+                if leaves.len() != 3 {
+                    return false;
+                }
+                let Some(session_id) = leaves
+                    .into_iter()
+                    .find(|leaf| leaf.id == third_pane_id)
+                    .and_then(|leaf| leaf.session_id.as_deref())
+                else {
+                    return false;
+                };
+                cmd_t_session_id = session_id.to_owned();
+                !root.launcher_page_visible()
+                    && root.core(cx).session_list_recent_direct().unwrap().len() == 3
+            })
+        },
+        "Cmd+T fills focused empty split pane in place without opening New tab",
+    );
+
+    harness.act(|root, _, cx| {
+        for id in [&peer_session_id, &filled_session_id, &cmd_t_session_id] {
+            if !id.is_empty() {
+                let _ = root.core(cx).session_close(id);
+            }
+        }
+    });
+}
