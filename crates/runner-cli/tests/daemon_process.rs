@@ -2079,3 +2079,243 @@ fn typed_input_echo_and_draft_hold_over_socket_and_managed_transport() {
     socket.shutdown(true).unwrap();
     daemon.stopped();
 }
+
+#[cfg(all(windows, debug_assertions))]
+fn clean_windows_cli_command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(exe);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("RUNNER_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env_remove("MISSION_CWD");
+    cmd
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[test]
+fn windows_cli_rejects_invalid_dev_data_dir_loudly_without_touching_default_profile() {
+    let cli = env!("CARGO_BIN_EXE_runner-agent-cli");
+    let isolated_appdata = tempfile::tempdir().unwrap();
+    let nonce = ulid::Ulid::new();
+    let guard_daemon_pipe = format!(r"\\.\pipe\runner-test-invalid-guard-{nonce}");
+    let guard_mcp_pipe = format!(r"\\.\pipe\runner-test-invalid-mcp-{nonce}");
+    for bad in ["", "   ", r"relative\profile", r"\\server\share\profile"] {
+        for args in [
+            &["status"][..],
+            &["daemon", "status"][..],
+            &["daemon", "stop"][..],
+        ] {
+            let output = clean_windows_cli_command(cli)
+                .args(args)
+                .env("APPDATA", isolated_appdata.path())
+                .env("RUNNER_TEST_DAEMON_ENDPOINT", &guard_daemon_pipe)
+                .env("RUNNER_TEST_MCP_ENDPOINT", &guard_mcp_pipe)
+                .env(runner_core::app_paths::DEV_DATA_DIR_ENV, bad)
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "args={args:?} bad={bad:?} unexpectedly succeeded: stdout={}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(runner_core::app_paths::DEV_DATA_DIR_ENV),
+                "args={args:?} bad={bad:?} missing var name in stderr: {stderr}"
+            );
+        }
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
+#[test]
+fn windows_cli_private_dev_data_dir_scopes_status_and_daemon_lifecycle() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile_dir = temp.path().join("Private-Profile-A");
+    let source = PathBuf::from(env!("CARGO_BIN_EXE_runner-agent-cli"));
+    runner_core::cli_install::install_from_source(&profile_dir, &source).unwrap();
+    let installed_cli = profile_dir
+        .join("bin")
+        .join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+    let installed_daemon = profile_dir
+        .join("bin")
+        .join(runner_core::cli_install::DAEMON_DEST_BIN_NAME);
+
+    // Start an isolated `runnerd.exe` on the exact scoped pipes derived for
+    // `RUNNER_DEV_DATA_DIR` so background usage/telemetry/Tailscale probes stay
+    // disabled while the CLI and scrubbed mission shim resolve the pipes solely
+    // from `RUNNER_DEV_DATA_DIR`.
+    let isolated_home = temp.path().join("home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
+    let instance_id = runner_core::app_paths::windows_instance_identifier(true, Some(&profile_dir));
+    let suffix = instance_id
+        .strip_prefix("com.wycstudios.runner-dev-")
+        .unwrap();
+    let expected_daemon_pipe = format!(r"\\.\pipe\com.wycstudios.runnerd-dev-{suffix}");
+    let expected_mcp_pipe = format!(r"\\.\pipe\com.wycstudios.runner-dev-{suffix}");
+    let child = clean_windows_cli_command(&installed_daemon)
+        .arg("--app-data-dir")
+        .arg(&profile_dir)
+        .arg("--log-dir")
+        .arg(profile_dir.join("logs"))
+        .arg("--home-dir")
+        .arg(&isolated_home)
+        .arg("--endpoint")
+        .arg(&expected_daemon_pipe)
+        .arg("--mcp-endpoint")
+        .arg(&expected_mcp_pipe)
+        .arg("--isolated")
+        .env(runner_core::app_paths::DEV_DATA_DIR_ENV, &profile_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Only terminate our own spawned child on panic/failure; never run an
+    // unconditional `daemon stop` in Drop that could touch another endpoint.
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut guard = ChildGuard(Some(child));
+
+    // Wait for the private daemon to answer `daemon status --json` via a
+    // case/separator variant of `RUNNER_DEV_DATA_DIR`.
+    let variant = format!(
+        "{}/",
+        profile_dir
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase()
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let daemon_status: serde_json::Value = loop {
+        let out = clean_windows_cli_command(&installed_cli)
+            .args(["daemon", "status", "--json"])
+            .env(runner_core::app_paths::DEV_DATA_DIR_ENV, &variant)
+            .output()
+            .unwrap();
+        if out.status.success() {
+            break serde_json::from_slice(&out.stdout).unwrap();
+        }
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "private runnerd exited unexpectedly; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            Instant::now() < deadline,
+            "private runnerd did not answer daemon status; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(daemon_status["running"], serde_json::Value::Bool(true));
+    assert_eq!(
+        daemon_status["pid"].as_u64(),
+        Some(u64::from(guard.0.as_ref().unwrap().id()))
+    );
+
+    let status_out = clean_windows_cli_command(&installed_cli)
+        .args(["status", "--json"])
+        .env(runner_core::app_paths::DEV_DATA_DIR_ENV, &profile_dir)
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "status failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&status_out.stdout),
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let socket = status["socket"].as_str().unwrap();
+    assert!(
+        socket.starts_with(r"\\.\pipe\com.wycstudios.runnerd-dev-"),
+        "expected scoped dev pipe, got {socket}"
+    );
+    assert_eq!(
+        PathBuf::from(status["sidecar"].as_str().unwrap()),
+        installed_cli
+    );
+    assert_eq!(status["sidecar_present"], serde_json::Value::Bool(true));
+
+    // A mission slot exe shim carrying baked `RUNNER_DEV_DATA_DIR` must still reach
+    // this exact private daemon when invoked from a scrubbed child environment.
+    let shim_dir = profile_dir.join("missions/m1/shims/coder/bin");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let event_log = profile_dir.join("missions/m1/events.ndjson");
+    runner_daemon::cli_install::install_exe_shim(
+        &shim_dir,
+        &runner_core::cli_install::SessionShimConfig {
+            runner: installed_cli.clone(),
+            env: std::collections::BTreeMap::from([
+                ("RUNNER_MISSION_ID".to_owned(), Some("m1".to_owned())),
+                ("RUNNER_HANDLE".to_owned(), Some("coder".to_owned())),
+                (
+                    "RUNNER_EVENT_LOG".to_owned(),
+                    Some(event_log.to_string_lossy().into_owned()),
+                ),
+                (
+                    runner_core::app_paths::DEV_DATA_DIR_ENV.to_owned(),
+                    Some(variant.clone()),
+                ),
+                (runner_core::protocol::SESSION_CLI_ENV.to_owned(), None),
+            ]),
+        },
+    )
+    .unwrap();
+    let shim_exe = shim_dir.join(runner_core::cli_install::AGENT_DEST_BIN_NAME);
+    let scrubbed_out = clean_windows_cli_command(&shim_exe)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        scrubbed_out.status.success(),
+        "scrubbed mission shim status failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&scrubbed_out.stdout),
+        String::from_utf8_lossy(&scrubbed_out.stderr)
+    );
+    let scrubbed_status: serde_json::Value = serde_json::from_slice(&scrubbed_out.stdout).unwrap();
+    assert_eq!(scrubbed_status["socket"].as_str(), Some(socket));
+    assert!(runner_core::app_paths::same_lexical_checkout_path(
+        std::path::Path::new(scrubbed_status["sidecar"].as_str().unwrap()),
+        &installed_cli
+    ));
+    assert_eq!(
+        scrubbed_status["sidecar_present"],
+        serde_json::Value::Bool(true)
+    );
+
+    let stop_out = clean_windows_cli_command(&installed_cli)
+        .args(["daemon", "stop", "--json"])
+        .env(runner_core::app_paths::DEV_DATA_DIR_ENV, &profile_dir)
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "daemon stop failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&stop_out.stdout),
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    // Keep the handle inside `guard` until exit is confirmed so a timeout panic still kills it.
+    let exit_deadline = Instant::now() + Duration::from_secs(10);
+    while guard.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < exit_deadline,
+            "private runnerd did not exit after daemon stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = guard.0.take();
+    assert!(profile_dir.join("runner.db").is_file());
+    assert!(profile_dir.join("logs").join("runnerd.log").is_file());
+}

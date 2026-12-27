@@ -490,7 +490,17 @@ pub fn parse_proc_stat_pgid(stat: &str) -> Option<u32> {
 
 /// Returns the Runner cache directory suffix (`runner-dev` vs `runner`) matching
 /// `app_data_dir`, so debug and installed Runner builds never collide inside WSL.
-pub fn wsl_cache_app_dir_name(app_data_dir: &Path) -> &'static str {
+/// Active Windows debug private profiles always use `runner-dev` regardless of
+/// their folder basename (for example `host` or `client`).
+fn wsl_cache_app_dir_name_with_private_dev_dir(
+    app_data_dir: &Path,
+    private_dev_dir: Option<&Path>,
+) -> &'static str {
+    if let Some(private_dir) = private_dev_dir
+        && runner_core::app_paths::same_lexical_checkout_path(app_data_dir, private_dir)
+    {
+        return "runner-dev";
+    }
     let name = app_data_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -500,6 +510,17 @@ pub fn wsl_cache_app_dir_name(app_data_dir: &Path) -> &'static str {
     } else {
         "runner"
     }
+}
+
+pub fn wsl_cache_app_dir_name(app_data_dir: &Path) -> &'static str {
+    let private_dev_dir = runner_core::app_paths::dev_data_dir_override()
+        .ok()
+        .flatten();
+    wsl_cache_app_dir_name_with_private_dev_dir(app_data_dir, private_dev_dir.as_deref())
+}
+
+fn should_reconcile_agent_skill_in_wsl(debug: bool, private_dev_profile: bool) -> bool {
+    !(debug && private_dev_profile)
 }
 
 pub fn session_dir_linux(linux_home: &str, app_data_dir: &Path, session_id: &str) -> String {
@@ -2341,6 +2362,12 @@ impl WslService {
         app_data_dir: &Path,
         debug: bool,
     ) {
+        if !should_reconcile_agent_skill_in_wsl(
+            debug,
+            runner_core::app_paths::is_private_dev_profile(),
+        ) {
+            return;
+        }
         let Some(host_home) = runner_core::app_paths::home_dir() else {
             return;
         };
@@ -3331,6 +3358,105 @@ trailing\n";
         assert!(shim.contains("_runner_key=\"${_runner_tok%%/*}\""));
         assert!(shim.contains("unset RUNNER_SESSION_CLI"));
         assert!(shim.contains("exec '/mnt/c/Users/alice/AppData/Roaming/com.wycstudios.runner-dev/bin/runner.exe' \"$@\""));
+        #[cfg(all(windows, debug_assertions))]
+        assert!(shim.contains("RUNNER_DEV_DATA_DIR"));
+        #[cfg(not(all(windows, debug_assertions)))]
+        assert!(!shim.contains("RUNNER_DEV_DATA_DIR"));
+    }
+
+    #[test]
+    fn runner_shim_bakes_private_dev_data_dir_verbatim_when_provided() {
+        let shim = render_runner_shim(
+            "/mnt/c/Temp/host-a/bin/runner.exe",
+            "Ubuntu",
+            "/mnt",
+            "/home/alice",
+            "/home/alice/.cache/runner-dev/sessions/s1/g1",
+            wsl_forwarded_env_keys(),
+            &BTreeMap::from([(
+                runner_core::app_paths::DEV_DATA_DIR_ENV.into(),
+                r"C:\Temp\host-a".into(),
+            )]),
+        );
+        assert!(shim.contains(r"export RUNNER_DEV_DATA_DIR='C:\Temp\host-a'"));
+        assert!(!shim.contains("RUNNER_DEV_DATA_DIR/p"));
+    }
+
+    #[test]
+    fn wsl_cache_app_dir_name_uses_dev_namespace_for_private_dev_profiles() {
+        let host = Path::new(r"C:\Temp\qa\host");
+        #[cfg(windows)]
+        let host_variant = Path::new("c:/temp/qa/host/");
+        let client = Path::new(r"C:\Temp\qa\client");
+        let release = Path::new(r"C:\Users\alice\AppData\Roaming\com.wycstudios.runner");
+        let default_dev = Path::new(r"C:\Users\alice\AppData\Roaming\com.wycstudios.runner-dev");
+
+        assert_eq!(
+            wsl_cache_app_dir_name_with_private_dev_dir(host, Some(host)),
+            "runner-dev"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            wsl_cache_app_dir_name_with_private_dev_dir(host_variant, Some(host)),
+            "runner-dev"
+        );
+        assert_eq!(
+            wsl_cache_app_dir_name_with_private_dev_dir(client, Some(client)),
+            "runner-dev"
+        );
+        assert_eq!(
+            wsl_cache_app_dir_name_with_private_dev_dir(release, Some(host)),
+            "runner"
+        );
+        assert_eq!(
+            wsl_cache_app_dir_name_with_private_dev_dir(release, None),
+            "runner"
+        );
+        assert_eq!(
+            wsl_cache_app_dir_name_with_private_dev_dir(default_dev, None),
+            "runner-dev"
+        );
+        assert!(should_reconcile_agent_skill_in_wsl(true, false));
+        assert!(!should_reconcile_agent_skill_in_wsl(true, true));
+        assert!(should_reconcile_agent_skill_in_wsl(false, false));
+        assert!(should_reconcile_agent_skill_in_wsl(false, true));
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn wsl_cache_app_dir_name_reads_active_private_dev_data_dir_env() {
+        const CHILD: &str = "RUNNER_TEST_WSL_CACHE_DEV_DIR";
+        let host = r"C:\Temp\qa\host";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(wsl_cache_app_dir_name(Path::new(host)), "runner-dev");
+            assert_eq!(
+                wsl_cache_app_dir_name(Path::new("c:/temp/qa/host/")),
+                "runner-dev"
+            );
+            assert_eq!(
+                wsl_cache_app_dir_name(Path::new(
+                    r"C:\Users\alice\AppData\Roaming\com.wycstudios.runner"
+                )),
+                "runner"
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wsl::tests::wsl_cache_app_dir_name_reads_active_private_dev_data_dir_env",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(runner_core::app_paths::DEV_DATA_DIR_ENV, host)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

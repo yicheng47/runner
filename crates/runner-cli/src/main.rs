@@ -26,7 +26,9 @@ struct DaemonArgs {
     isolated: bool,
 }
 
-fn daemon(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
+fn resolve_daemon_config(
+    args: DaemonArgs,
+) -> Result<runner_daemon::daemon::server::Config, Box<dyn std::error::Error>> {
     use runner_core::{app_paths, daemon_process::NativePaths};
     if args.isolated
         && (args.app_data_dir.is_none()
@@ -46,8 +48,26 @@ fn daemon(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         (None, None, None) => NativePaths::resolve()?,
         _ => return Err("runnerd requires app-data-dir and log-dir together".into()),
     };
-    if args.isolated {
-        let home = paths.home_dir.as_ref().unwrap();
+    let endpoint = match args.endpoint {
+        Some(endpoint) => app_paths::IpcEndpoint(endpoint),
+        None => app_paths::resolve_daemon_endpoint(&paths.app_data_dir, cfg!(debug_assertions))?,
+    };
+    let mcp_endpoint = match args.mcp_endpoint {
+        Some(endpoint) => app_paths::IpcEndpoint(endpoint),
+        None => app_paths::resolve_mcp_endpoint(&paths.app_data_dir, cfg!(debug_assertions))?,
+    };
+    Ok(runner_daemon::daemon::server::Config {
+        endpoint,
+        mcp_endpoint,
+        paths,
+        isolated: args.isolated,
+    })
+}
+
+fn daemon(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let config = resolve_daemon_config(args)?;
+    if config.isolated {
+        let home = config.paths.home_dir.as_ref().unwrap();
         // main dispatches runnerd before logging, boot workers or Tokio can start threads.
         unsafe {
             std::env::set_var("HOME", home);
@@ -56,22 +76,6 @@ fn daemon(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
             std::env::set_var("CODEX_HOME", home.join(".codex"));
         }
     }
-    let config = runner_daemon::daemon::server::Config {
-        endpoint: args
-            .endpoint
-            .map(app_paths::IpcEndpoint)
-            .unwrap_or_else(|| {
-                app_paths::daemon_endpoint(&paths.app_data_dir, cfg!(debug_assertions))
-            }),
-        mcp_endpoint: args
-            .mcp_endpoint
-            .map(app_paths::IpcEndpoint)
-            .unwrap_or_else(|| {
-                app_paths::mcp_endpoint(&paths.app_data_dir, cfg!(debug_assertions))
-            }),
-        paths,
-        isolated: args.isolated,
-    };
     // The same single-threaded startup continues through environment cleanup in run.
     unsafe { runner_daemon::daemon::server::run(config) }?;
     Ok(())
@@ -308,5 +312,94 @@ mod tests {
             session_cli(&args, Some(&dev_sidecar), Some(OsString::new())),
             None
         );
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn daemon_config_resolves_private_dev_data_dir_and_rejects_invalid() {
+        const MODE: &str = "RUNNER_TEST_DAEMON_CONFIG_MODE";
+        if let Some(mode) = std::env::var_os(MODE) {
+            let empty_args = || super::DaemonArgs {
+                app_data_dir: None,
+                log_dir: None,
+                home_dir: None,
+                endpoint: None,
+                mcp_endpoint: None,
+                isolated: false,
+            };
+            match mode.to_str().unwrap() {
+                "valid" => {
+                    let cfg = super::resolve_daemon_config(empty_args()).unwrap();
+                    let expected_dir = std::path::PathBuf::from(r"C:\Temp\Runner-Daemon-Config");
+                    let id = runner_core::app_paths::windows_instance_identifier(
+                        true,
+                        Some(&expected_dir),
+                    );
+                    let suffix = id.strip_prefix("com.wycstudios.runner-dev-").unwrap();
+                    assert_eq!(cfg.paths.app_data_dir, expected_dir);
+                    assert_eq!(cfg.paths.log_dir, expected_dir.join("logs"));
+                    assert_eq!(
+                        cfg.endpoint.to_string(),
+                        format!(r"\\.\pipe\com.wycstudios.runnerd-dev-{suffix}")
+                    );
+                    assert_eq!(
+                        cfg.mcp_endpoint.to_string(),
+                        format!(r"\\.\pipe\com.wycstudios.runner-dev-{suffix}")
+                    );
+                }
+                "invalid" => {
+                    let err = super::resolve_daemon_config(empty_args())
+                        .err()
+                        .expect("expected invalid RUNNER_DEV_DATA_DIR to fail");
+                    assert!(
+                        err.to_string()
+                            .contains(runner_core::app_paths::DEV_DATA_DIR_ENV),
+                        "{err}"
+                    );
+                    // Explicit --app-data-dir without --endpoint must still reject invalid RUNNER_DEV_DATA_DIR.
+                    let err_partial = super::resolve_daemon_config(super::DaemonArgs {
+                        app_data_dir: Some(std::path::PathBuf::from(r"C:\Temp\Explicit")),
+                        log_dir: Some(std::path::PathBuf::from(r"C:\Temp\Explicit\logs")),
+                        home_dir: None,
+                        endpoint: None,
+                        mcp_endpoint: None,
+                        isolated: false,
+                    })
+                    .err()
+                    .expect("expected invalid RUNNER_DEV_DATA_DIR to fail with omitted endpoints");
+                    assert!(
+                        err_partial
+                            .to_string()
+                            .contains(runner_core::app_paths::DEV_DATA_DIR_ENV),
+                        "{err_partial}"
+                    );
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+        for (mode, val) in [
+            ("valid", "c:/Temp/Runner-Daemon-Config/"),
+            ("invalid", r"relative\bad"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::daemon_config_resolves_private_dev_data_dir_and_rejects_invalid",
+                    "--nocapture",
+                ])
+                .env_remove("RUNNER_TEST_DAEMON_ENDPOINT")
+                .env_remove("RUNNER_TEST_MCP_ENDPOINT")
+                .env(MODE, mode)
+                .env(runner_core::app_paths::DEV_DATA_DIR_ENV, val)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode={mode} val={val:?}\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

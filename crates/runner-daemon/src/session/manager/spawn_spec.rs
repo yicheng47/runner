@@ -336,6 +336,23 @@ pub(super) struct ApplyRuntimeArgsResult {
     pub(super) windows_batch_fallback: bool,
 }
 
+fn append_private_dev_data_dir(
+    wsl_forwarded_values: &mut BTreeMap<String, String>,
+    private_dev_data_dir: Option<String>,
+) {
+    #[cfg(all(windows, debug_assertions))]
+    if !wsl_forwarded_values.contains_key(runner_core::app_paths::DEV_DATA_DIR_ENV)
+        && let Some(dev_data_dir) = private_dev_data_dir
+    {
+        wsl_forwarded_values.insert(
+            runner_core::app_paths::DEV_DATA_DIR_ENV.to_owned(),
+            dev_data_dir,
+        );
+    }
+    #[cfg(not(all(windows, debug_assertions)))]
+    let _ = (wsl_forwarded_values, private_dev_data_dir);
+}
+
 impl SessionManager {
     pub(super) fn spawn_runtime(
         &self,
@@ -626,6 +643,8 @@ impl SessionManager {
                 wsl_forwarded_values.insert((*key).to_owned(), value);
             }
         }
+        let private_dev_data_dir = runner_core::app_paths::dev_data_dir_env_value()?;
+        append_private_dev_data_dir(&mut wsl_forwarded_values, private_dev_data_dir);
         let shim_content = crate::wsl::render_runner_shim(
             &sidecar_linux,
             distro,
@@ -3251,6 +3270,75 @@ mod launch_preview_tests {
             }),
             "{:?}",
             mission.lines
+        );
+    }
+
+    #[test]
+    fn append_private_dev_data_dir_preserves_verbatim_value_only_on_windows_debug() {
+        let verbatim = "c:/Temp/Verbatim-Host/";
+        let mut values = BTreeMap::new();
+        append_private_dev_data_dir(&mut values, Some(verbatim.to_owned()));
+        #[cfg(all(windows, debug_assertions))]
+        assert_eq!(
+            values
+                .get(runner_core::app_paths::DEV_DATA_DIR_ENV)
+                .map(String::as_str),
+            Some(verbatim)
+        );
+        #[cfg(not(all(windows, debug_assertions)))]
+        assert!(!values.contains_key(runner_core::app_paths::DEV_DATA_DIR_ENV));
+
+        let mut empty = BTreeMap::new();
+        append_private_dev_data_dir(&mut empty, None);
+        assert!(!empty.contains_key(runner_core::app_paths::DEV_DATA_DIR_ENV));
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn wsl_spawn_forwarding_bakes_verbatim_env_value_into_runner_shim() {
+        const CHILD: &str = "RUNNER_TEST_WSL_VERBATIM_DEV_DIR";
+        let verbatim = "c:/Temp/Runner-Verbatim-Host/";
+        if std::env::var_os(CHILD).is_some() {
+            let mut forwarded = BTreeMap::new();
+            let raw = runner_core::app_paths::dev_data_dir_env_value().unwrap();
+            append_private_dev_data_dir(&mut forwarded, raw);
+            assert_eq!(
+                forwarded
+                    .get(runner_core::app_paths::DEV_DATA_DIR_ENV)
+                    .map(String::as_str),
+                Some(verbatim)
+            );
+            let shim = crate::wsl::render_runner_shim(
+                "/mnt/c/Temp/Runner-Verbatim-Host/bin/runner.exe",
+                "Ubuntu",
+                "/mnt",
+                "/home/alice",
+                "/home/alice/.cache/runner-dev/sessions/s1/g1",
+                runner_core::wsl_paths::wsl_forwarded_env_keys(),
+                &forwarded,
+            );
+            assert!(
+                shim.contains("export RUNNER_DEV_DATA_DIR='c:/Temp/Runner-Verbatim-Host/'"),
+                "{shim}"
+            );
+            assert!(!shim.contains("RUNNER_DEV_DATA_DIR/p"));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::manager::spawn_spec::launch_preview_tests::wsl_spawn_forwarding_bakes_verbatim_env_value_into_runner_shim",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(runner_core::app_paths::DEV_DATA_DIR_ENV, verbatim)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

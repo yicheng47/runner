@@ -49,6 +49,27 @@ pub fn install_session_runner_shim(
     event_log: &Path,
     mission_cwd: Option<&str>,
 ) -> Result<PathBuf> {
+    let private_dev_data_dir = runner_core::app_paths::dev_data_dir_env_value()?;
+    install_session_runner_shim_with_dev_data_dir(
+        app_data_dir,
+        crew_id,
+        mission_id,
+        handle,
+        event_log,
+        mission_cwd,
+        private_dev_data_dir.as_deref(),
+    )
+}
+
+fn install_session_runner_shim_with_dev_data_dir(
+    app_data_dir: &Path,
+    crew_id: Option<&str>,
+    mission_id: &str,
+    handle: &str,
+    event_log: &Path,
+    mission_cwd: Option<&str>,
+    private_dev_data_dir: Option<&str>,
+) -> Result<PathBuf> {
     let shim_dir = app_data_dir
         .join("missions")
         .join(mission_id)
@@ -83,6 +104,16 @@ pub fn install_session_runner_shim(
     if let Some(cwd) = mission_cwd {
         script.push_str(&format!("export MISSION_CWD='{}'\n", sh_escape(cwd)));
     }
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(dev_data_dir) = private_dev_data_dir {
+        script.push_str(&format!(
+            "export {}='{}'\n",
+            runner_core::app_paths::DEV_DATA_DIR_ENV,
+            sh_escape(dev_data_dir)
+        ));
+    }
+    #[cfg(not(all(windows, debug_assertions)))]
+    let _ = private_dev_data_dir;
     // The invocation has reached its slot's CLI; it must not hand off again (#1149).
     script.push_str(&format!("unset {SESSION_CLI_ENV}\n"));
     script.push_str(&format!(
@@ -114,6 +145,13 @@ pub fn install_session_runner_shim(
         ]);
         if let Some(cwd) = mission_cwd {
             env.insert("MISSION_CWD".to_owned(), Some(cwd.to_owned()));
+        }
+        #[cfg(debug_assertions)]
+        if let Some(dev_data_dir) = private_dev_data_dir {
+            env.insert(
+                runner_core::app_paths::DEV_DATA_DIR_ENV.to_owned(),
+                Some(dev_data_dir.to_owned()),
+            );
         }
         install_exe_shim(
             &shim_dir,
@@ -1187,13 +1225,14 @@ mod tests {
     fn session_shim_has_exact_shell_contents() {
         let app_data = tempfile::tempdir().unwrap();
         let event_log = app_data.path().join("events.ndjson");
-        let shim_dir = install_session_runner_shim(
+        let shim_dir = install_session_runner_shim_with_dev_data_dir(
             app_data.path(),
             Some("crew-1"),
             "mission-1",
             "coder",
             &event_log,
             Some("a'b"),
+            None,
         )
         .unwrap();
         let runner_path = app_data.path().join("bin").join(AGENT_DEST_BIN_NAME);
@@ -1229,13 +1268,14 @@ mod tests {
         let event_log = app_data.path().join("events.ndjson");
         let runner = app_data.path().join("bin").join(AGENT_DEST_BIN_NAME);
         for (crew, cwd) in [(Some("crew-1"), Some(r"C:\Agent Tools\repo")), (None, None)] {
-            let shim_dir = install_session_runner_shim(
+            let shim_dir = install_session_runner_shim_with_dev_data_dir(
                 app_data.path(),
                 crew,
                 "mission-1",
                 "coder",
                 &event_log,
                 cwd,
+                None,
             )
             .unwrap();
             let mut env = std::collections::BTreeMap::from([
@@ -1306,5 +1346,149 @@ mod tests {
         )
         .unwrap();
         assert!(!batch.exists());
+    }
+
+    #[test]
+    fn session_runner_shim_bakes_private_dev_data_dir_verbatim_only_on_windows_debug() {
+        let app_data = tempfile::tempdir().unwrap();
+        let event_log = app_data.path().join("missions/m1/events.ndjson");
+        let verbatim = r"c:/Temp/Bob's Private Profile/";
+
+        let unset_dir = install_session_runner_shim_with_dev_data_dir(
+            app_data.path(),
+            Some("crew-1"),
+            "mission-unset",
+            "coder",
+            &event_log,
+            None,
+            None,
+        )
+        .unwrap();
+        let unset_shell = fs::read_to_string(unset_dir.join("runner")).unwrap();
+        assert!(!unset_shell.contains(runner_core::app_paths::DEV_DATA_DIR_ENV));
+        #[cfg(windows)]
+        {
+            let unset_cfg: SessionShimConfig = serde_json::from_slice(
+                &fs::read(unset_dir.join(SESSION_SHIM_CONFIG_NAME)).unwrap(),
+            )
+            .unwrap();
+            assert!(!unset_cfg
+                .env
+                .contains_key(runner_core::app_paths::DEV_DATA_DIR_ENV));
+        }
+
+        let private_dir = install_session_runner_shim_with_dev_data_dir(
+            app_data.path(),
+            Some("crew-1"),
+            "mission-private",
+            "coder",
+            &event_log,
+            None,
+            Some(verbatim),
+        )
+        .unwrap();
+        let private_shell = fs::read_to_string(private_dir.join("runner")).unwrap();
+        #[cfg(all(windows, debug_assertions))]
+        {
+            assert!(
+                private_shell.contains(&format!(
+                    "export {}='{}'\n",
+                    runner_core::app_paths::DEV_DATA_DIR_ENV,
+                    sh_escape(verbatim)
+                )),
+                "{private_shell}"
+            );
+            let private_cfg: SessionShimConfig = serde_json::from_slice(
+                &fs::read(private_dir.join(SESSION_SHIM_CONFIG_NAME)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                private_cfg
+                    .env
+                    .get(runner_core::app_paths::DEV_DATA_DIR_ENV)
+                    .and_then(|value| value.as_deref()),
+                Some(verbatim)
+            );
+        }
+        #[cfg(not(all(windows, debug_assertions)))]
+        {
+            assert!(!private_shell.contains(runner_core::app_paths::DEV_DATA_DIR_ENV));
+            #[cfg(windows)]
+            {
+                let private_cfg: SessionShimConfig = serde_json::from_slice(
+                    &fs::read(private_dir.join(SESSION_SHIM_CONFIG_NAME)).unwrap(),
+                )
+                .unwrap();
+                assert!(!private_cfg
+                    .env
+                    .contains_key(runner_core::app_paths::DEV_DATA_DIR_ENV));
+            }
+        }
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn windows_install_session_runner_shim_reads_live_dev_data_dir_env() {
+        const MODE: &str = "RUNNER_TEST_SHIM_DEV_DIR_MODE";
+        let verbatim = "c:/Temp/Live-Shim-Host/";
+        if let Some(mode) = std::env::var_os(MODE) {
+            let app_data = tempfile::tempdir().unwrap();
+            let event_log = app_data.path().join("missions/m1/events.ndjson");
+            let shim_dir = install_session_runner_shim(
+                app_data.path(),
+                Some("crew-1"),
+                "mission-live",
+                "coder",
+                &event_log,
+                None,
+            )
+            .unwrap();
+            let shell = fs::read_to_string(shim_dir.join("runner")).unwrap();
+            let cfg: SessionShimConfig =
+                serde_json::from_slice(&fs::read(shim_dir.join(SESSION_SHIM_CONFIG_NAME)).unwrap())
+                    .unwrap();
+            match mode.to_str().unwrap() {
+                "set" => {
+                    assert!(
+                        shell.contains("export RUNNER_DEV_DATA_DIR='c:/Temp/Live-Shim-Host/'\n"),
+                        "{shell}"
+                    );
+                    assert_eq!(
+                        cfg.env
+                            .get(runner_core::app_paths::DEV_DATA_DIR_ENV)
+                            .and_then(|v| v.as_deref()),
+                        Some(verbatim)
+                    );
+                }
+                "unset" => {
+                    assert!(!shell.contains(runner_core::app_paths::DEV_DATA_DIR_ENV));
+                    assert!(!cfg
+                        .env
+                        .contains_key(runner_core::app_paths::DEV_DATA_DIR_ENV));
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+        for (mode, val) in [("set", Some(verbatim)), ("unset", None)] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "cli_install::tests::windows_install_session_runner_shim_reads_live_dev_data_dir_env",
+                "--nocapture",
+            ])
+            .env_remove(runner_core::app_paths::DEV_DATA_DIR_ENV)
+            .env(MODE, mode);
+            if let Some(val) = val {
+                cmd.env(runner_core::app_paths::DEV_DATA_DIR_ENV, val);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "mode={mode}\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

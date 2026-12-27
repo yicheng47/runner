@@ -42,10 +42,16 @@ pub struct ToolResponse {
     pub value: Value,
     pub raw_json: String,
 }
-pub fn endpoint() -> Option<IpcEndpoint> {
+pub fn resolve_endpoint() -> Result<IpcEndpoint, ClientError> {
     let debug = cfg!(debug_assertions);
-    let data = runner_core::app_paths::app_data_dir(debug)?;
-    Some(runner_core::app_paths::daemon_endpoint(&data, debug))
+    let data = runner_core::app_paths::resolve_app_data_dir(debug)
+        .map_err(|error| ClientError::Protocol(error.to_string()))?;
+    runner_core::app_paths::resolve_daemon_endpoint(&data, debug)
+        .map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+pub fn endpoint() -> Option<IpcEndpoint> {
+    resolve_endpoint().ok()
 }
 fn connect_failure(kind: std::io::ErrorKind, endpoint_exists: bool) -> ClientError {
     if kind == std::io::ErrorKind::PermissionDenied && endpoint_exists {
@@ -130,12 +136,7 @@ pub struct SocketClient {
 }
 impl SocketClient {
     pub async fn connect() -> Result<Self, ClientError> {
-        let endpoint = endpoint().ok_or_else(|| {
-            ClientError::Protocol(
-                "Runner app data directory could not be resolved from the home directory."
-                    .to_owned(),
-            )
-        })?;
+        let endpoint = resolve_endpoint()?;
         match Self::connect_endpoint(endpoint.clone()).await {
             Err(ClientError::NotRunning) if std::env::var_os("SSH_CONNECTION").is_none() => {
                 let paths = runner_core::daemon_process::NativePaths::resolve()

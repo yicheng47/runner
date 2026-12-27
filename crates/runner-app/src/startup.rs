@@ -223,9 +223,21 @@ pub(crate) fn install_post_store_globals(
     cx.set_menus(app_menus());
 }
 
+#[cfg(windows)]
+fn should_register_windows_toast_icon(private_dev_data_dir: Option<&std::path::Path>) -> bool {
+    private_dev_data_dir.is_none()
+}
+
+#[cfg(windows)]
+fn should_manage_home_integrations(private_dev_data_dir: Option<&std::path::Path>) -> bool {
+    private_dev_data_dir.is_none()
+}
+
 #[cfg(not(test))]
 pub(crate) fn run() -> Result<()> {
     let paths = runner_app::bootstrap::native_paths()?;
+    #[cfg(windows)]
+    let private_dev_data_dir = runner_core::app_paths::dev_data_dir_override()?;
     if let Err(error) = runner_app::logging::install(&paths.log_dir) {
         eprintln!("Runner file logging unavailable: {error:#}");
     }
@@ -234,12 +246,14 @@ pub(crate) fn run() -> Result<()> {
         &paths.app_data_dir,
     );
     #[cfg(windows)]
-    let relaunches = match single_instance::claim(&runner_core::app_paths::app_identifier(cfg!(
-        debug_assertions
-    ))) {
-        single_instance::Instance::Primary(relaunches) => relaunches,
-        single_instance::Instance::Secondary => return Ok(()),
-    };
+    let relaunches =
+        match single_instance::claim(&runner_core::app_paths::windows_instance_identifier(
+            cfg!(debug_assertions),
+            private_dev_data_dir.as_deref(),
+        )) {
+            single_instance::Instance::Primary(relaunches) => relaunches,
+            single_instance::Instance::Secondary => return Ok(()),
+        };
     let (core, connection) = runner_app::bootstrap::connect(&paths)?;
     print_startup_paths(&paths);
     let ui_settings_path = settings_path(&paths.app_data_dir);
@@ -277,10 +291,12 @@ pub(crate) fn run() -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         refresh_cached_app_icon();
         #[cfg(windows)]
-        platform_ui::ensure_windows_toast_icon(
-            &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
-            &paths.app_data_dir,
-        );
+        if should_register_windows_toast_icon(private_dev_data_dir.as_deref()) {
+            platform_ui::ensure_windows_toast_icon(
+                &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
+                &paths.app_data_dir,
+            );
+        }
 
         // Installed here, rather than in `boot_core`, so AppKit
         // registration happens on GPUI's process main thread.
@@ -490,6 +506,11 @@ pub(crate) fn run() -> Result<()> {
         });
 
         let home_dir = paths.home_dir.clone();
+        #[cfg(windows)]
+        let manage_home_integrations =
+            should_manage_home_integrations(private_dev_data_dir.as_deref());
+        #[cfg(not(windows))]
+        let manage_home_integrations = true;
         #[cfg(target_os = "macos")]
         let command_install_support = Some(CommandInstallSupport::system(PathBuf::from(
             "/usr/local/bin",
@@ -498,7 +519,8 @@ pub(crate) fn run() -> Result<()> {
         let command_install_support =
             Some(CommandInstallSupport::system(PathBuf::from("/usr/bin")));
         #[cfg(windows)]
-        let command_install_support = Some(CommandInstallSupport::system(PathBuf::new()));
+        let command_install_support =
+            manage_home_integrations.then(|| CommandInstallSupport::system(PathBuf::new()));
         let app_data_dir = paths.app_data_dir.clone();
         let bootstrap_quitting = Arc::clone(&quitting);
         let bootstrap_windows_restored = Arc::clone(&windows_restored);
@@ -511,11 +533,12 @@ pub(crate) fn run() -> Result<()> {
                 }
                 i18n::set_active_locale(settings.language.resolve(system_locale.as_deref()));
                 let app_store = cx.new(|cx| {
-                    AppStore::from_prepared(
+                    AppStore::from_prepared_with_home_integrations(
                         core.clone(),
                         prepared,
                         home_dir,
                         command_install_support,
+                        manage_home_integrations,
                         ui_settings_path.clone(),
                         settings,
                         settings_error,
@@ -852,5 +875,21 @@ mod tests {
             None,
             Some("Runner"),
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::Path;
+
+    use super::{should_manage_home_integrations, should_register_windows_toast_icon};
+
+    #[test]
+    fn windows_toast_icon_and_home_integrations_are_skipped_only_for_private_dev_profiles() {
+        let private = Path::new(r"C:\Temp\runner-private-host");
+        assert!(should_register_windows_toast_icon(None));
+        assert!(!should_register_windows_toast_icon(Some(private)));
+        assert!(should_manage_home_integrations(None));
+        assert!(!should_manage_home_integrations(Some(private)));
     }
 }

@@ -261,9 +261,15 @@ impl AppStore {
     pub(crate) fn command_action_context(&self) -> CommandActionContext {
         CommandActionContext {
             client: self.client.clone(),
-            home_dir: self.home_dir.clone(),
+            home_dir: self
+                .manage_home_integrations
+                .then(|| self.home_dir.clone())
+                .flatten(),
             app_data_dir: self.app_data_dir.clone(),
-            support: self.command_install_support.clone(),
+            support: self
+                .manage_home_integrations
+                .then(|| self.command_install_support.clone())
+                .flatten(),
             seq_counter: Arc::clone(&self.command_status_seq),
             lock: Arc::clone(&self.command_reconcile_lock),
         }
@@ -273,6 +279,9 @@ impl AppStore {
         &self,
         require_finished_discovery: bool,
     ) -> Option<CommandInstallInputs> {
+        if !self.manage_home_integrations {
+            return None;
+        }
         compute_command_install_inputs(
             &self.client,
             self.home_dir.as_deref(),
@@ -321,9 +330,13 @@ impl super::AppStore {
     }
 
     pub(crate) fn command_install_integration(&self) -> Option<CommandInstallIntegration> {
-        self.command_install_support
-            .as_ref()
-            .map(|support| support.integration)
+        self.manage_home_integrations
+            .then(|| {
+                self.command_install_support
+                    .as_ref()
+                    .map(|support| support.integration)
+            })
+            .flatten()
     }
 }
 
