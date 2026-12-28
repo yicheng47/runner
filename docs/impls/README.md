@@ -6,7 +6,7 @@ A plan is written on its feature's branch and lands in the pull request with the
 
 ## Active
 
-[Agent messaging across missions and direct chats](1895-agent-messaging.md) ([#1895](https://github.com/yicheng47/runner/issues/1895)) covers caller identity, message storage, independent reads, operator handoff and question escalation.
+[Agent messaging and delivery](agent-messaging/README.md) ([#1899](https://github.com/yicheng47/runner/issues/1899)) starts with [Phase 1 · Messaging across missions and direct chats](1895-agent-messaging.md) ([#1895](https://github.com/yicheng47/runner/issues/1895)). Later phases cover when to notify a working agent and how the notice reaches it.
 
 [Remote control's 0.22 program](remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)): terminal resume, direct connections over Tailscale, instant typing, remote polish and SSH hosts, in that order. Its [plan](remote-control/plan.md) has each step's detail.
 

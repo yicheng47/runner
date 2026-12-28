@@ -1,6 +1,6 @@
 # Implement agent messaging across missions and direct chats
 
-[Tracking issue #1895](https://github.com/yicheng47/runner/issues/1895) · [Feature spec](../features/1895-agent-messaging.md) · Draft against `main` at `6198942661`
+[Phase 1 of agent messaging and delivery](agent-messaging/README.md) · [Tracking issue #1895](https://github.com/yicheng47/runner/issues/1895) · [Feature spec](../features/1895-agent-messaging.md) · Draft against `main` at `6198942661`
 
 ## Approach
 
