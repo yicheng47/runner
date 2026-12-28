@@ -125,6 +125,8 @@ impl NativeRoot {
                 layout.and_then(|layout| self.pane_review_count(layout, pane_id, window, cx)),
             )
         };
+        let source_is_files = layout
+            .is_some_and(|layout| layout.leaf(pane_id).and_then(PaneLeaf::files_app).is_some());
         let (items, actions) = split_menu_items_and_actions(
             self.split_pane_bounds(tab_id, pane_id, window, cx),
             zoom,
@@ -135,6 +137,7 @@ impl NativeRoot {
                 supports_start_shell,
                 files_enabled,
                 changes_enabled,
+                source_is_files,
                 known_is_git,
                 review_count,
             },
@@ -201,6 +204,7 @@ impl NativeRoot {
                                     tab_id,
                                     source_pane_id: pane_id,
                                     from_click: true,
+                                    from_split_menu: true,
                                 }
                             };
                             this.open_peer_files(origin, intent, window, cx);

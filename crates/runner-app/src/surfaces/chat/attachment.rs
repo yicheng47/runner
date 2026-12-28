@@ -566,6 +566,14 @@ impl NativeRoot {
                 if self.chat_panel_effectively_maximized(cx) {
                     self.focus_chat_panel_shown(window, cx);
                 } else {
+                    if let Some((active_tab_id, pane_id)) = self.tabs.active().and_then(|layout| {
+                        let leaf = layout.focused_leaf()?;
+                        leaf.files_app()
+                            .map(|_| (layout.id.clone(), leaf.id.clone()))
+                    }) {
+                        self.peer_files
+                            .record_files_pane_focus(&active_tab_id, &pane_id);
+                    }
                     self.focus_active_terminal(window, cx);
                 }
             }
@@ -590,29 +598,31 @@ impl NativeRoot {
             return;
         }
 
-        let (tab_id, focused_session, role_id) = self
+        let (tab_id, focused_session, is_files, role_id) = self
             .tabs
             .active()
             .map(|layout| {
-                let session_id = layout
-                    .leaf(pane_id)
-                    .and_then(|leaf| leaf.session_id.clone());
+                let leaf = layout.leaf(pane_id);
+                let session_id = leaf.and_then(|leaf| leaf.session_id.clone());
+                let is_files = leaf.is_some_and(|leaf| leaf.files_app().is_some());
                 let role_id = session_id.as_deref().map(|session_id| {
                     self.session_entry(session_id, cx)
                         .and_then(|entry| entry.role_id.clone())
                 });
-                (Some(layout.id.clone()), session_id, role_id)
+                (Some(layout.id.clone()), session_id, is_files, role_id)
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, false, None));
         if self
             .tabs
             .active_mut()
             .is_some_and(|layout| layout.focus_pane(pane_id))
         {
-            if let (Some(tab_id), Some(session_id)) =
-                (tab_id.as_deref(), focused_session.as_deref())
-            {
-                self.peer_files.record_active_session(tab_id, session_id);
+            if let Some(tab_id) = tab_id.as_deref() {
+                if let Some(session_id) = focused_session.as_deref() {
+                    self.peer_files.record_active_session(tab_id, session_id);
+                } else if is_files {
+                    self.peer_files.record_files_pane_focus(tab_id, pane_id);
+                }
             }
             if let Some(role_id) = role_id {
                 self.last_focused_role_id = role_id;

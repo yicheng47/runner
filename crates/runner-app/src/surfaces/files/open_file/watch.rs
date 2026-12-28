@@ -1135,13 +1135,14 @@ impl UnifiedViewer {
     }
 
     /// Sizes the peer Files pane's navigator column without modifying `file_viewer_width`
-    /// or resizing any outer split.
+    /// or resizing any outer split, updating `file_tree_width` as the default for newly
+    /// opened panes and returning the clamped width for the dragged pane.
     pub(crate) fn resize_peer_tree(
         &mut self,
         tree: f32,
         total_pane_width: f32,
         cx: &mut Context<Self>,
-    ) {
+    ) -> f32 {
         use crate::app_settings::{clamp_file_tree_width, FILE_TREE_MIN, FILE_VIEWER_MIN};
         self.tree_resizing = true;
         let max_tree = (total_pane_width - FILE_VIEWER_MIN - 1.).max(FILE_TREE_MIN);
@@ -1159,6 +1160,7 @@ impl UnifiedViewer {
         });
         self.notify_owner(cx);
         cx.notify();
+        tree
     }
 
     pub(crate) fn finish_tree_resize(&mut self, cx: &mut Context<Self>) {
