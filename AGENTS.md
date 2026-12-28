@@ -165,6 +165,8 @@ A mission's pull request is a clean history on top of `main` (or of the umbrella
 
 `Run #<issue> on <host> with <crew>` names the destination and confirms the crew for that issue. From outside a mission, use `runner node list` and `runner node show <host> --json` to verify the host, the `runner` project directory and the crew. Check `runner --node <host> mission list --json` for an existing run before launching or retrying.
 
+Every remote mission must report to a direct chat on the same host and in the same project. Before launch, run `runner --node "$host" session list --kind chat --live --project runner --json`. Unless Jason names another chat or runtime, reuse a live Antigravity (`agy`) chat with `runtime: "antigravity"`, preferring an idle one. Set `chat` to its `session_id`. If none exists, create one with `chat=$(runner --node "$host" session start --runtime antigravity --project runner -q)`. The mission assignment authorizes this reporting chat. If you cannot obtain a chat, report the blocker before launching.
+
 Commit the spec and brief on the issue branch in the local worktree. Name the destination worktree in the brief. Push the branch with `git push -u origin HEAD` and verify the remote SHA. Run the following from the local worktree with `host`, `crew`, `title` and `brief` set for the mission. Keep the combined goal under 8 KB.
 
 ```sh
@@ -178,9 +180,9 @@ $(cat "$brief")
 EOF
 ```
 
-Runner reads the goal locally and creates or reuses the host worktree. The host resolves the base from its existing Git refs, so the coder fetches the pushed branch. This needs no separate session. Pass `--project runner` for remote launches because `--cwd` alone files the mission in Recents.
+Runner reads the goal locally and creates or reuses the host worktree. The host resolves the base from its existing Git refs, so the coder fetches the pushed branch. Pass `--project runner` for remote launches because `--cwd` alone files the mission in Recents.
 
-Remote missions start unlinked and cannot report to the originating local chat. Discover an existing destination chat on that host with `runner --node "$host" session list --kind chat --project runner --json` (or start one explicitly with `runner --node "$host" session start ...` when requested), then link the mission separately with `runner --node "$host" mission link "$id" --chat "$chat"` (or `mission unlink "$id"` to clear the link). Keep report routing an explicit operator choice. Verify the project, branch, member directories, live slot count and `linked_chat` with `runner --node <host> mission show <id> --json`, and give Jason the ID and reporting destination. Without an explicit destination chat (or on Runner versions without remote `mission link`), Jason can drag the mission onto the destination chat in the host sidebar; a cross-project drop moves and links it in one step.
+Remote missions start unlinked and cannot report to the originating local chat. Immediately set `id` to `.mission.id` from the launch result and run `runner --node "$host" mission link "$id" --chat "$chat"`. Verify the project, branch, member directories and live slot count with `runner --node "$host" mission show "$id" --json`. Confirm that `.mission.linked_chat.session_id` matches `$chat` and `.mission.linked_chat.reports` is `true` before calling the handoff complete. Give Jason the mission ID, host and reporting chat. If the link is missing, repair it on the existing mission or report the blocker. Never relaunch the crew to retry a link.
 
 ### Post-mission cleanup
 
