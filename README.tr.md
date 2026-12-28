@@ -143,7 +143,7 @@ Yazılım geliştirme, yazı ve video üretimi için [örnek ekiplere göz atın
 - Sorular, iş akışları, hata bildirimleri ve katkı tartışmaları için [Runner Discord](https://discord.gg/6BrfZdHKNf) sunucusuna katılın.
 - Hatalar ve özellik istekleri: [GitHub Issues](https://github.com/yicheng47/runner/issues).
 - Açık kaynaklı projeleri tartışmak ve paylaşmak için bir topluluk sağladığı için [LINUX DO](https://linux.do) topluluğuna teşekkürler.
-- Kurulum yardımı, iş akışları ve geri bildirim için Runner WeChat grubuna katılmak üzere aşağıdaki QR kodunu tarayın. Kod 2026-12-22 tarihinde güncellendi ve 7 gün geçerlidir. Süresi dolmuşsa yenileyebilmem için [bir issue açın](https://github.com/yicheng47/runner/issues/new).
+- Kurulum yardımı, iş akışları ve geri bildirim için Runner WeChat grubuna katılmak üzere aşağıdaki QR kodunu tarayın. Kod 2026-12-28 tarihinde güncellendi ve 7 gün geçerlidir. Süresi dolmuşsa yenileyebilmem için [bir issue açın](https://github.com/yicheng47/runner/issues/new).
 
 <img src="assets/wechat_group_qr.png" alt="Runner WeChat grubunun QR kodu" width="200" />
 
