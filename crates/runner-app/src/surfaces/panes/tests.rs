@@ -3876,12 +3876,51 @@ fn the_split_menu_offers_two_directions_with_live_pills_and_says_why_it_is_off()
             supports_start_shell: true,
             files_enabled: false,
             changes_enabled: true,
+            source_is_files: false,
             known_is_git: Some(true),
             review_count: Some(3),
         },
     );
     assert_eq!(changes_items[2].label.as_ref(), "Changes");
     assert_eq!(changes_items[2].badge.as_deref(), Some("3"));
+    assert!(changes_items[2].shortcut.is_some());
+
+    // From an existing Files pane, Split -> Files / Changes omits ⇧⌘E/G because those shortcuts
+    // operate in place on the focused Files pane while Split opens a new peer Files pane.
+    let (files_src_items, _) = super::split_menu_items_and_actions(
+        Some(roomy),
+        1.,
+        &keymap::KeymapOverrides::new(),
+        super::SplitMenuOptions {
+            remote: false,
+            remote_layout_locked: false,
+            supports_start_shell: true,
+            files_enabled: true,
+            changes_enabled: true,
+            source_is_files: true,
+            known_is_git: Some(true),
+            review_count: Some(3),
+        },
+    );
+    assert_eq!(files_src_items[2].label.as_ref(), "Files");
+    assert_eq!(files_src_items[2].shortcut, None);
+    let (changes_src_items, _) = super::split_menu_items_and_actions(
+        Some(roomy),
+        1.,
+        &keymap::KeymapOverrides::new(),
+        super::SplitMenuOptions {
+            remote: false,
+            remote_layout_locked: false,
+            supports_start_shell: true,
+            files_enabled: false,
+            changes_enabled: true,
+            source_is_files: true,
+            known_is_git: Some(true),
+            review_count: Some(3),
+        },
+    );
+    assert_eq!(changes_src_items[2].label.as_ref(), "Changes");
+    assert_eq!(changes_src_items[2].shortcut, None);
 
     // Remote panes omit Files/Changes from Split.
     let (remote_items, _) = super::split_menu_items_and_actions(
@@ -3894,6 +3933,7 @@ fn the_split_menu_offers_two_directions_with_live_pills_and_says_why_it_is_off()
             supports_start_shell: true,
             files_enabled: true,
             changes_enabled: true,
+            source_is_files: false,
             known_is_git: Some(true),
             review_count: Some(3),
         },

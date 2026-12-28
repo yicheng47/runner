@@ -18,7 +18,7 @@ use runner_app::ui::resize::{resize_strip, resize_strip_inset, ResizeAxis};
 use runner_app::ui::{Button, ButtonVariant, IconButton, IconButtonSize};
 use runner_core::app_paths::{
     checkout_alias_lookup_key, is_existing_dir, is_wsl_unc_lexical, normalize_checkout_path,
-    normalize_checkout_path_lexical, normalized_checkout_starts_with, path_contains_parent_dir,
+    normalize_checkout_path_lexical, normalized_checkout_starts_with,
     same_normalized_checkout_path,
 };
 use runner_core::pane_layout::{FilesPaneNavigator, FilesPaneState, PaneApp, PaneLayout, PaneLeaf};
@@ -70,7 +70,11 @@ pub(crate) struct PeerFilesBundle {
     pub(crate) files: Option<Entity<FilesView>>,
     pub(crate) changes: Option<Entity<ChangesView>>,
     pub(crate) narrow_show_navigator: bool,
+    nav_visible: bool,
+    pub(crate) nav_width: f32,
     pub(crate) pane_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pane_focus: gpui::FocusHandle,
+    focus_subscription: Option<(PaneKey, gpui::Subscription)>,
     resolved_root: Option<(PathBuf, PathBuf, ResolvedCheckoutKey)>,
     #[cfg(test)]
     assert_no_foreground_fs: bool,
@@ -78,6 +82,12 @@ pub(crate) struct PeerFilesBundle {
 
 impl PeerFilesBundle {
     pub(super) fn new(context: PanelContext, cx: &mut App) -> Self {
+        let nav_width = clamp_file_tree_width(
+            crate::app_store::global_app_store(cx)
+                .read(cx)
+                .settings
+                .file_tree_width,
+        );
         let resolved_root = context.peer_root.as_ref().and_then(|spec| {
             spec.normalized_root.as_ref().map(|norm| {
                 (
@@ -87,13 +97,18 @@ impl PeerFilesBundle {
                 )
             })
         });
+        let pane_focus = cx.focus_handle();
         let viewer = cx.new(|cx| UnifiedViewer::new(context, cx));
         Self {
             viewer,
             files: None,
             changes: None,
             narrow_show_navigator: false,
+            nav_visible: true,
+            nav_width,
             pane_bounds: Rc::default(),
+            pane_focus,
+            focus_subscription: None,
             resolved_root,
             #[cfg(test)]
             assert_no_foreground_fs: false,
@@ -154,7 +169,7 @@ impl PeerFilesBundle {
         }
     }
 
-    fn deactivate(&self, cx: &mut App) {
+    pub(super) fn deactivate(&self, cx: &mut App) {
         if let Some(files) = &self.files {
             files.update(cx, |v, cx| v.set_shown(false, cx));
         }
@@ -210,6 +225,11 @@ impl PeerFilesBundle {
         {
             changes.update(cx, |v, cx| v.set_context(context.clone(), cx));
         }
+    }
+
+    fn is_viewer_only(&self, cx: &App) -> bool {
+        let viewer = self.viewer.read(cx);
+        viewer.has_tabs() && (viewer.tree_hidden || !self.nav_visible)
     }
 
     fn contains_focus(&self, window: &Window, cx: &App) -> bool {
@@ -296,6 +316,7 @@ pub(super) struct HiddenPeerFiles {
     pub(super) navigator: FilesPaneNavigator,
     pub(super) bundle: PeerFilesBundle,
     pub(super) anchor: Option<HiddenSiblingAnchor>,
+    pub(super) hidden_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -363,9 +384,11 @@ pub(crate) struct PendingPeerGate {
 pub(crate) struct PeerFilesManager {
     pub(crate) window_handle: Option<gpui::AnyWindowHandle>,
     pub(crate) bundles: HashMap<PaneKey, PeerFilesBundle>,
-    pub(super) hidden: HashMap<(String, HiddenCheckoutKey), HiddenPeerFiles>,
+    pub(super) hidden: HashMap<(String, HiddenCheckoutKey), Vec<HiddenPeerFiles>>,
+    hidden_seq: u64,
     pub(super) fallback_tabs: HashMap<(String, ResolvedCheckoutKey), String>,
     pub(crate) last_active_session_by_tab: HashMap<String, String>,
+    pub(crate) files_focus_recency_by_tab: HashMap<String, Vec<String>>,
     pub(crate) invoking_session_by_pane: HashMap<PaneKey, String>,
     pub(crate) open_seq: u64,
     pub(crate) committing_tab: Option<String>,
@@ -501,8 +524,10 @@ impl PeerFilesManager {
             .cloned()
             .collect();
         for key in stale_hidden {
-            if let Some(hidden) = self.hidden.remove(&key) {
-                hidden.bundle.deactivate(cx);
+            if let Some(stack) = self.hidden.remove(&key) {
+                for hidden in stack {
+                    hidden.bundle.deactivate(cx);
+                }
             }
         }
         self.fallback_tabs.retain(|(source_tab, _), fallback_tab| {
@@ -510,6 +535,16 @@ impl PeerFilesManager {
         });
         self.last_active_session_by_tab
             .retain(|tab_id, _| live_tabs.contains(tab_id.as_str()));
+        self.files_focus_recency_by_tab.retain(|tab_id, pane_ids| {
+            if !live_tabs.contains(tab_id.as_str()) {
+                return false;
+            }
+            if self.committing_tab.as_ref() == Some(tab_id) {
+                return true;
+            }
+            pane_ids.retain(|pane_id| live_files_keys.contains(&PaneKey::new(tab_id, pane_id)));
+            !pane_ids.is_empty()
+        });
         self.invoking_session_by_pane
             .retain(|key, _| live_files_keys.contains(key));
     }
@@ -518,11 +553,14 @@ impl PeerFilesManager {
         for (_, bundle) in self.bundles.drain() {
             bundle.deactivate(cx);
         }
-        for (_, hidden) in self.hidden.drain() {
-            hidden.bundle.deactivate(cx);
+        for (_, stack) in self.hidden.drain() {
+            for hidden in stack {
+                hidden.bundle.deactivate(cx);
+            }
         }
         self.fallback_tabs.clear();
         self.last_active_session_by_tab.clear();
+        self.files_focus_recency_by_tab.clear();
         self.invoking_session_by_pane.clear();
         if let Some(badges) = try_checkout_badges(cx) {
             badges.update(cx, |service, cx| service.release_window(window_id, cx));
@@ -532,6 +570,48 @@ impl PeerFilesManager {
     pub(crate) fn record_active_session(&mut self, tab_id: &str, session_id: &str) {
         self.last_active_session_by_tab
             .insert(tab_id.to_owned(), session_id.to_owned());
+    }
+
+    pub(crate) fn record_files_pane_focus(&mut self, tab_id: &str, pane_id: &str) {
+        let list = self
+            .files_focus_recency_by_tab
+            .entry(tab_id.to_owned())
+            .or_default();
+        if list.first().map(String::as_str) == Some(pane_id) {
+            return;
+        }
+        list.retain(|id| id != pane_id);
+        list.insert(0, pane_id.to_owned());
+    }
+
+    pub(crate) fn remove_files_pane_focus(&mut self, tab_id: &str, pane_id: &str) {
+        if let Some(list) = self.files_focus_recency_by_tab.get_mut(tab_id) {
+            list.retain(|id| id != pane_id);
+            if list.is_empty() {
+                self.files_focus_recency_by_tab.remove(tab_id);
+            }
+        }
+    }
+
+    pub(crate) fn files_focus_recency(&self, tab_id: &str) -> &[String] {
+        self.files_focus_recency_by_tab
+            .get(tab_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn next_hidden_seq(&mut self) -> u64 {
+        self.hidden_seq = self.hidden_seq.wrapping_add(1);
+        self.hidden_seq
+    }
+
+    pub(super) fn push_hidden(
+        &mut self,
+        tab_id: String,
+        key: HiddenCheckoutKey,
+        entry: HiddenPeerFiles,
+    ) {
+        self.hidden.entry((tab_id, key)).or_default().push(entry);
     }
 
     pub(super) fn resolved_key_for_pane(
@@ -558,49 +638,6 @@ impl PeerFilesManager {
             .and_then(|bundle| bundle.resolved_normalized_for(raw_root, cx))
     }
 
-    pub(super) fn forget_hidden_by_key(
-        &mut self,
-        tab_id: &str,
-        key: Option<&ResolvedCheckoutKey>,
-        raw_root: &Path,
-        cx: &mut App,
-    ) {
-        let raw_alias = checkout_alias_lookup_key(raw_root);
-        let raw_lexical = (!path_contains_parent_dir(raw_root))
-            .then(|| ResolvedCheckoutKey::from_lexical(raw_root));
-        let matches: Vec<(String, HiddenCheckoutKey)> = self
-            .hidden
-            .iter()
-            .filter(|((t, stored_key), entry)| {
-                if t != tab_id {
-                    return false;
-                }
-                match (key, stored_key) {
-                    (Some(closing_key), HiddenCheckoutKey::Resolved(hidden_key)) => {
-                        closing_key == hidden_key
-                    }
-                    (Some(closing_key), HiddenCheckoutKey::Provisional(hidden_alias)) => {
-                        hidden_alias == &raw_alias
-                            || (!path_contains_parent_dir(&entry.root)
-                                && ResolvedCheckoutKey::from_lexical(&entry.root) == *closing_key)
-                    }
-                    (None, HiddenCheckoutKey::Resolved(hidden_key)) => {
-                        raw_lexical.as_ref().is_some_and(|lex| lex == hidden_key)
-                    }
-                    (None, HiddenCheckoutKey::Provisional(hidden_alias)) => {
-                        hidden_alias == &raw_alias
-                    }
-                }
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in matches {
-            if let Some(hidden) = self.hidden.remove(&key) {
-                hidden.bundle.deactivate(cx);
-            }
-        }
-    }
-
     pub(super) fn peek_hidden(
         &self,
         tab_id: &str,
@@ -608,7 +645,8 @@ impl PeerFilesManager {
     ) -> Option<HiddenRestoreInfo> {
         let hidden = self
             .hidden
-            .get(&(tab_id.to_owned(), HiddenCheckoutKey::Resolved(key.clone())))?;
+            .get(&(tab_id.to_owned(), HiddenCheckoutKey::Resolved(key.clone())))?
+            .last()?;
         Some(HiddenRestoreInfo {
             tree_filter: hidden.tree_filter.clone(),
             navigator: hidden.navigator,
@@ -621,8 +659,12 @@ impl PeerFilesManager {
         tab_id: &str,
         key: &ResolvedCheckoutKey,
     ) -> Option<HiddenPeerFiles> {
-        self.hidden
-            .remove(&(tab_id.to_owned(), HiddenCheckoutKey::Resolved(key.clone())))
+        let map_key = (tab_id.to_owned(), HiddenCheckoutKey::Resolved(key.clone()));
+        let entry = self.hidden.get_mut(&map_key)?.pop();
+        if self.hidden.get(&map_key).is_some_and(Vec::is_empty) {
+            self.hidden.remove(&map_key);
+        }
+        entry
     }
 
     pub(crate) fn collect_resolution_batch(
@@ -648,13 +690,14 @@ impl PeerFilesManager {
                 }
             }
         }
-        for ((tid, stored_key), entry) in &self.hidden {
+        for ((tid, stored_key), entries) in &self.hidden {
             if tid == tab_id
                 && let HiddenCheckoutKey::Provisional(alias_key) = stored_key
+                && let Some(first) = entries.first()
             {
                 batch
                     .hidden_entries
-                    .push((tid.clone(), alias_key.clone(), entry.root.clone()));
+                    .push((tid.clone(), alias_key.clone(), first.root.clone()));
             }
         }
         for ((source_tid, _), fallback_tid) in &self.fallback_tabs {
@@ -699,32 +742,34 @@ impl PeerFilesManager {
                 tab_id.clone(),
                 HiddenCheckoutKey::Provisional(provisional_alias_key.clone()),
             );
-            let matches_raw = self.hidden.get(&old_map_key).is_some_and(|entry| {
-                checkout_alias_lookup_key(&entry.root) == checkout_alias_lookup_key(raw_root)
-            });
+            let matches_raw = self
+                .hidden
+                .get(&old_map_key)
+                .and_then(|stack| stack.first())
+                .is_some_and(|entry| {
+                    checkout_alias_lookup_key(&entry.root) == checkout_alias_lookup_key(raw_root)
+                });
             if !matches_raw {
                 continue;
             }
-            if let Some(mut entry) = self.hidden.remove(&old_map_key) {
-                let new_map_key = (
-                    tab_id.clone(),
-                    HiddenCheckoutKey::Resolved(resolved_key.clone()),
-                );
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    self.hidden.entry(new_map_key)
-                {
+            if let Some(mut promoted) = self.hidden.remove(&old_map_key) {
+                for entry in &mut promoted {
                     entry.bundle.set_resolved_root(
-                        raw_root.clone(),
+                        entry.root.clone(),
                         normalized_root.clone(),
                         resolved_key.clone(),
                     );
                     entry
                         .bundle
-                        .stamp_normalized_root(raw_root, normalized_root, cx);
-                    slot.insert(entry);
-                } else {
-                    entry.bundle.deactivate(cx);
+                        .stamp_normalized_root(&entry.root, normalized_root, cx);
                 }
+                let new_map_key = (
+                    tab_id.clone(),
+                    HiddenCheckoutKey::Resolved(resolved_key.clone()),
+                );
+                let target = self.hidden.entry(new_map_key).or_default();
+                target.extend(promoted);
+                target.sort_by_key(|entry| entry.hidden_seq);
             }
         }
         for (fallback_tid, raw_root, normalized_root, key) in &resolved.fallback_tabs {
@@ -850,6 +895,12 @@ impl PeerFilesManager {
         let Some(bundle) = self.bundles.get(&PaneKey::new(tab_id, pane_id)) else {
             return false;
         };
+        if bundle.is_viewer_only(cx) {
+            bundle
+                .viewer
+                .update(cx, |viewer, cx| viewer.focus_active(window, cx));
+            return true;
+        }
         match navigator {
             FilesPaneNavigator::Files => {
                 if let Some(files) = &bundle.files {
@@ -894,6 +945,7 @@ pub(crate) enum PeerFilesOrigin {
         tab_id: String,
         source_pane_id: String,
         from_click: bool,
+        from_split_menu: bool,
     },
 }
 
@@ -1650,6 +1702,7 @@ impl NativeRoot {
                 tab_id: layout.id,
                 source_pane_id: focused_pane_id,
                 from_click: false,
+                from_split_menu: false,
             },
             intent,
             window,
@@ -1904,8 +1957,10 @@ impl NativeRoot {
             PeerFilesOrigin::TabPane {
                 tab_id,
                 source_pane_id,
+                from_split_menu,
                 ..
-            } if !matches!(intent, PeerFilesIntent::Toggle)
+            } if !from_split_menu
+                && !matches!(intent, PeerFilesIntent::Toggle)
                 && self.tabs.active().is_some_and(|tab| {
                     tab.id == *tab_id
                         && tab
@@ -1972,6 +2027,7 @@ impl NativeRoot {
             tab_id,
             source_pane_id,
             from_click,
+            from_split_menu,
         } = &origin
             && let Some(layout) = self
                 .tabs
@@ -2011,6 +2067,7 @@ impl NativeRoot {
             match decide_direct_files_pane_action(DirectFilesPaneInput {
                 intent: intent.placement_intent(),
                 from_click: *from_click,
+                from_split_menu: *from_split_menu,
                 tab_is_passive: passive,
                 tab_is_app_only: layout.is_app_only(),
                 source_files_navigator,
@@ -2076,6 +2133,23 @@ impl NativeRoot {
                 .is_some_and(|leaf| leaf.files_app().is_some()),
         };
 
+        let source_files_split_root = match &origin {
+            PeerFilesOrigin::TabPane {
+                tab_id,
+                source_pane_id,
+                from_split_menu: true,
+                ..
+            } => self
+                .tabs
+                .tabs()
+                .iter()
+                .find(|t| &t.id == tab_id)
+                .and_then(|layout| layout.leaf(source_pane_id))
+                .and_then(PaneLeaf::files_app)
+                .map(|state| (state.root.clone(), state.tree_filter.clone())),
+            _ => None,
+        };
+
         let mut source_spec = match &origin {
             PeerFilesOrigin::NewTabLauncher {
                 project_id, cwd, ..
@@ -2111,13 +2185,20 @@ impl NativeRoot {
                 tab_id,
                 source_pane_id,
                 ..
-            } => self
-                .tabs
-                .tabs()
-                .iter()
-                .find(|t| &t.id == tab_id)
-                .map(|layout| self.pane_source_spec(layout, source_pane_id, cx))
-                .unwrap_or_default(),
+            } => {
+                if let Some((root, _)) = &source_files_split_root {
+                    let mut spec = SourcePathSpec::default();
+                    spec.push_direct(root.clone());
+                    spec
+                } else {
+                    self.tabs
+                        .tabs()
+                        .iter()
+                        .find(|t| &t.id == tab_id)
+                        .map(|layout| self.pane_source_spec(layout, source_pane_id, cx))
+                        .unwrap_or_default()
+                }
+            }
         };
 
         // For terminal link previews from a session without a usable folder,
@@ -2158,12 +2239,22 @@ impl NativeRoot {
                 let _ = gate.rx.await;
             }
             let outcome = resolve_source_candidates_off_thread(&client, &source_spec, false);
-            resolve_peer_files_outcome_off_thread(
+            let mut resolved = resolve_peer_files_outcome_off_thread(
                 outcome,
                 preserve_subfolder_filter,
                 link_canonical.as_deref(),
                 batch,
-            )
+            );
+            if let Some((_, Some(rel_filter))) = source_files_split_root
+                && let BackgroundOpenOutcome::Resolved { dest, .. } = &mut resolved
+                && dest.tree_filter.is_none()
+                && !rel_filter.is_empty()
+                && (is_wsl_unc_lexical(&dest.root.to_string_lossy())
+                    || is_existing_dir(&dest.root.join(&rel_filter)))
+            {
+                dest.tree_filter = Some(rel_filter);
+            }
+            resolved
         });
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = resolve_task.await;
@@ -2437,13 +2528,10 @@ impl NativeRoot {
                     return;
                 };
                 let passive = self.is_passive_local_tab(&layout, cx);
-                let maximized_pane_id = self
-                    .panes
-                    .maximized_leaf(&layout)
-                    .map(|leaf| leaf.id.clone());
                 let open_files_keys =
                     self.peer_files
                         .open_files_keys_for_tab(&layout, &resolved_batch, cx);
+                let preferred_pane_ids = self.peer_files.files_focus_recency(&tab_id);
                 let hidden = (!passive)
                     .then(|| self.peer_files.peek_hidden(&tab_id, &dest.key))
                     .flatten();
@@ -2463,8 +2551,8 @@ impl NativeRoot {
                         tab: &layout,
                         pane_id: &pane_id,
                         passive,
-                        maximized_pane_id: maximized_pane_id.as_deref(),
                         open_files_keys: &open_files_keys,
+                        preferred_pane_ids,
                         hidden,
                         fallback_tab,
                     },
@@ -2477,6 +2565,7 @@ impl NativeRoot {
             PeerFilesOrigin::TabPane {
                 tab_id,
                 source_pane_id,
+                from_split_menu,
                 ..
             } => {
                 let Some(layout) = self
@@ -2496,6 +2585,7 @@ impl NativeRoot {
                 let open_files_keys =
                     self.peer_files
                         .open_files_keys_for_tab(&layout, &resolved_batch, cx);
+                let preferred_pane_ids = self.peer_files.files_focus_recency(&tab_id);
                 let hidden = (!passive)
                     .then(|| self.peer_files.peek_hidden(&tab_id, &dest.key))
                     .flatten();
@@ -2520,9 +2610,11 @@ impl NativeRoot {
                     origin: PlacementOrigin::TabPane {
                         tab: &layout,
                         source_pane_id: &source_pane_id,
+                        from_split_menu,
                         passive,
                         maximized_pane_id: maximized_pane_id.as_deref(),
                         open_files_keys: &open_files_keys,
+                        preferred_pane_ids,
                         hidden,
                         anchor_sibling_bounds,
                         source_pane_bounds,
@@ -2621,6 +2713,14 @@ impl NativeRoot {
     ) {
         use FilesPlacementDecision::*;
         let mut restore_from = None;
+        let created_or_restored = matches!(
+            decision,
+            FillEmptyNewTab { .. }
+                | CreateStandaloneTab { .. }
+                | FillEmptySplitLeaf { .. }
+                | SplitTabPane { .. }
+                | CreateFallbackTab { .. }
+        );
         let (tab_id, pane_id, navigator) = match decision {
             Noop | HideExistingPane { .. } => return,
             FillEmptyNewTab {
@@ -2727,6 +2827,9 @@ impl NativeRoot {
             let project = self.tab_project_id(layout, cx);
             self.restore_hidden_bundle(&tab_id, &pane_id, project, &state, dest, hidden, cx);
         }
+        if created_or_restored {
+            self.peer_files.record_files_pane_focus(&tab_id, &pane_id);
+        }
         if focus {
             self.tabs.activate(&tab_id);
             self.set_route(AppRoute::Chat, cx);
@@ -2775,8 +2878,14 @@ impl NativeRoot {
         if let Some(active) = self.tabs.active_mut()
             && active.id == tab_id
         {
+            if active.focused_pane_id != pane_id
+                && let Some(sid) = active.focused_session_id().map(str::to_owned)
+            {
+                self.peer_files.record_active_session(tab_id, &sid);
+            }
             active.focus_pane(pane_id);
         }
+        self.peer_files.record_files_pane_focus(tab_id, pane_id);
         let Some(layout) = self.tabs.tabs().iter().find(|t| t.id == tab_id).cloned() else {
             return;
         };
@@ -2845,11 +2954,7 @@ impl NativeRoot {
                 });
             }
             PeerFilesIntent::Toggle => {
-                let viewer_only = {
-                    let viewer = bundle.viewer.read(cx);
-                    viewer.tree_hidden && viewer.has_tabs()
-                };
-                if viewer_only {
+                if bundle.is_viewer_only(cx) {
                     bundle.viewer.update(cx, |v, cx| v.focus_active(window, cx));
                 } else if navigator == FilesPaneNavigator::Changes {
                     let changes = bundle.ensure_changes(&context, cx);
@@ -2921,25 +3026,31 @@ impl NativeRoot {
             TabWrite::Save(draft),
             Some(window),
             move |root, window, current, cx| {
-                if let Some(bundle) = root.peer_files.bundles.remove(&key) {
+                if let Some(mut bundle) = root.peer_files.bundles.remove(&key) {
                     let hidden_key = match bundle.resolved_key_for(&state.root, cx) {
                         Some(key) => HiddenCheckoutKey::Resolved(key),
                         None => {
                             HiddenCheckoutKey::Provisional(checkout_alias_lookup_key(&state.root))
                         }
                     };
+                    bundle.focus_subscription = None;
                     bundle.deactivate(cx);
-                    root.peer_files.hidden.insert(
-                        (tab_id.to_owned(), hidden_key),
+                    let hidden_seq = root.peer_files.next_hidden_seq();
+                    root.peer_files.push_hidden(
+                        tab_id.to_owned(),
+                        hidden_key,
                         HiddenPeerFiles {
                             root: state.root.clone(),
                             tree_filter: state.tree_filter.clone(),
                             navigator: state.navigator,
                             bundle,
                             anchor,
+                            hidden_seq,
                         },
                     );
                 }
+                root.peer_files
+                    .remove_files_pane_focus(&tab_id, &key.pane_id);
                 root.peer_files.invoking_session_by_pane.remove(&key);
 
                 if root.panes.is_pane_maximized(&layout, &key.pane_id) {
@@ -2952,7 +3063,17 @@ impl NativeRoot {
                 if return_focus_to_session
                     && !root.focus_last_active_session_in_tab(&tab_id, window, cx)
                 {
-                    root.focus_active_terminal(window, cx);
+                    if let Some(surviving_pane_id) = root
+                        .tabs
+                        .tabs()
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .map(|tab| tab.focused_pane_id.clone())
+                    {
+                        root.focus_pane_by_kind(&tab_id, &surviving_pane_id, window, cx);
+                    } else {
+                        root.focus_active_terminal(window, cx);
+                    }
                 }
             },
             cx,
@@ -3029,9 +3150,9 @@ impl NativeRoot {
         if self.is_passive_local_tab(&layout, cx) {
             return;
         }
-        let Some(state) = layout.leaf(pane_id).and_then(PaneLeaf::files_app).cloned() else {
+        if layout.leaf(pane_id).and_then(PaneLeaf::files_app).is_none() {
             return;
-        };
+        }
         let key = PaneKey::new(tab_id, pane_id);
         let invoking_session = self.peer_files.invoking_session_by_pane.get(&key).cloned();
 
@@ -3085,15 +3206,12 @@ impl NativeRoot {
             Some(window),
             move |root, window, current, cx| {
                 let tab_id = key.tab_id.as_str();
-                let resolved_key =
-                    root.peer_files
-                        .resolved_key_for_pane(tab_id, &key.pane_id, &state.root, cx);
-                root.peer_files.forget_hidden_by_key(
-                    tab_id,
-                    resolved_key.as_ref(),
-                    &state.root,
-                    cx,
-                );
+                if let Some(bundle) = root.peer_files.bundles.remove(&key) {
+                    bundle.deactivate(cx);
+                }
+                root.peer_files
+                    .remove_files_pane_focus(tab_id, &key.pane_id);
+                root.peer_files.invoking_session_by_pane.remove(&key);
                 if root.panes.is_pane_maximized(&layout, &key.pane_id) {
                     root.panes.clear_maximized_tab(tab_id);
                 }
@@ -3179,6 +3297,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         self.focus_pane(pane_id, cx);
+        self.peer_files.record_files_pane_focus(tab_id, pane_id);
         if !self
             .peer_files
             .focus_pane_contents(tab_id, pane_id, navigator, window, cx)
@@ -3212,6 +3331,7 @@ impl NativeRoot {
                     tab_id: tab_id.to_owned(),
                     source_pane_id: pane_id.to_owned(),
                     from_click: true,
+                    from_split_menu: false,
                 },
                 intent,
                 window,
@@ -3235,6 +3355,19 @@ impl NativeRoot {
                 TabEdit::Navigator(pane_id.into(), state.root.clone(), navigator),
                 cx,
             );
+        }
+        if focus {
+            if let Some(sid) = self
+                .tabs
+                .active()
+                .filter(|active| active.id == tab_id && active.focused_pane_id != pane_id)
+                .and_then(|active| active.focused_session_id())
+                .map(str::to_owned)
+            {
+                self.peer_files.record_active_session(tab_id, &sid);
+            }
+            self.focus_pane(pane_id, cx);
+            self.peer_files.record_files_pane_focus(tab_id, pane_id);
         }
         let project_id = self.tab_project_id(&layout, cx);
         let normalized_root =
@@ -3283,9 +3416,6 @@ impl NativeRoot {
                 });
             }
         }
-        if focus {
-            self.focus_pane(pane_id, cx);
-        }
         cx.notify();
     }
 
@@ -3306,6 +3436,7 @@ impl NativeRoot {
                     tab_id: tab_id.to_owned(),
                     source_pane_id: pane_id.to_owned(),
                     from_click: true,
+                    from_split_menu: false,
                 },
                 PeerFilesIntent::SearchFiles,
                 window,
@@ -3547,13 +3678,6 @@ impl NativeRoot {
         self.peer_files
             .apply_resolved_batch(&commit.resolved_batch, Some(&calling_pane), cx);
         let passive = self.is_passive_local_tab(&layout, cx);
-        let maximized_pane_id = self
-            .panes
-            .maximized_leaf(&layout)
-            .map(|leaf| leaf.id.clone());
-        let open_files_keys =
-            self.peer_files
-                .open_files_keys_for_tab(&layout, &commit.resolved_batch, cx);
         let fallback_tab = passive
             .then(|| {
                 self.peer_files.fallback_candidate_for(
@@ -3577,8 +3701,6 @@ impl NativeRoot {
             tab: &layout,
             pane_id,
             passive,
-            maximized_pane_id: maximized_pane_id.as_deref(),
-            open_files_keys: &open_files_keys,
             dest: dest.placement_destination(),
             fallback_tab,
         });
@@ -3628,57 +3750,6 @@ impl NativeRoot {
                         });
                     });
                 }
-                gpui::Task::ready(false)
-            }
-            PeerRootSelectionDecision::FocusExistingPeer {
-                pane_id: other_id,
-                navigator: other_nav,
-                clear_maximized,
-                ..
-            } => {
-                if !self.peer_files_root_focus_unchanged(tab_id, commit.token) {
-                    return gpui::Task::ready(false);
-                }
-                if clear_maximized {
-                    self.panes.clear_maximized_tab(tab_id);
-                }
-                self.focus_pane(&other_id, cx);
-                if let Some(window_handle) = self.peer_files.window_handle {
-                    let focus_tab = tab_id.to_owned();
-                    let source_pane = pane_id.to_owned();
-                    let focus_pane = other_id;
-                    let token = commit.token;
-                    let weak = cx.weak_entity();
-                    cx.defer(move |cx| {
-                        let _ = window_handle.update(cx, |_, window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if !this.peer_files_root_token_valid(
-                                    &focus_tab,
-                                    &source_pane,
-                                    token,
-                                ) {
-                                    return;
-                                }
-                                if !this.tabs.active().is_some_and(|l| {
-                                    l.focused_pane_id == focus_pane
-                                        && l.leaf(&focus_pane)
-                                            .and_then(PaneLeaf::files_app)
-                                            .is_some()
-                                }) {
-                                    return;
-                                }
-                                this.focus_peer_files_pane(
-                                    &focus_tab,
-                                    &focus_pane,
-                                    other_nav,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        });
-                    });
-                }
-                cx.notify();
                 gpui::Task::ready(false)
             }
             PeerRootSelectionDecision::UpdatePaneRoot { state, draft, .. } => {
@@ -3955,6 +4026,7 @@ impl NativeRoot {
             tab_id,
             source_pane_id,
             from_click: true,
+            from_split_menu: false,
         };
         let guard = self.capture_open_peer_guard(
             &origin,
@@ -4088,13 +4160,65 @@ impl NativeRoot {
             self.peer_files_context(&tab_id, &pane_id, project_id, &state, normalized_root);
 
         // Ensure bundle exists and has current context.
-        let bundle = self
-            .peer_files
-            .bundles
-            .entry(key.clone())
-            .or_insert_with(|| PeerFilesBundle::new(context.clone(), cx));
-        bundle.update_context(&context, None, cx);
-        let pane_bounds = bundle.pane_bounds.clone();
+        let (pane_bounds, pane_focus, needs_focus_sub) = {
+            let bundle = self
+                .peer_files
+                .bundles
+                .entry(key.clone())
+                .or_insert_with(|| PeerFilesBundle::new(context.clone(), cx));
+            bundle.update_context(&context, None, cx);
+            let needs_focus_sub = bundle
+                .focus_subscription
+                .as_ref()
+                .is_none_or(|(sub_key, _)| sub_key != &key);
+            (
+                bundle.pane_bounds.clone(),
+                bundle.pane_focus.clone(),
+                needs_focus_sub,
+            )
+        };
+        if needs_focus_sub {
+            let sub_tab_id = tab_id.clone();
+            let sub_pane_id = pane_id.clone();
+            let sub = cx.on_focus_in(&pane_focus, window, move |this, window, cx| {
+                if !this.remote_client.is_local() || this.route != AppRoute::Chat {
+                    return;
+                }
+                if !this
+                    .peer_files
+                    .contains_focus(&sub_tab_id, &sub_pane_id, window, cx)
+                {
+                    return;
+                }
+                let Some((changed_pane, session_id)) = this.tabs.active().and_then(|layout| {
+                    (layout.id == sub_tab_id
+                        && layout
+                            .leaf(&sub_pane_id)
+                            .and_then(PaneLeaf::files_app)
+                            .is_some())
+                    .then(|| {
+                        (
+                            layout.focused_pane_id != sub_pane_id,
+                            layout.focused_session_id().map(str::to_owned),
+                        )
+                    })
+                }) else {
+                    return;
+                };
+                if changed_pane {
+                    if let Some(sid) = session_id {
+                        this.peer_files.record_active_session(&sub_tab_id, &sid);
+                    }
+                    this.focus_pane(&sub_pane_id, cx);
+                } else {
+                    this.peer_files
+                        .record_files_pane_focus(&sub_tab_id, &sub_pane_id);
+                }
+            });
+            if let Some(bundle) = self.peer_files.bundles.get_mut(&key) {
+                bundle.focus_subscription = Some((key.clone(), sub));
+            }
+        }
 
         let mut grip_element: Option<AnyElement> = grouped.then(|| {
             let drag_pane = pane_id.clone();
@@ -4347,6 +4471,7 @@ impl NativeRoot {
                 allow_resize,
                 incoming_target_size,
                 pane_bounds,
+                &pane_focus,
                 div()
                     .flex_1()
                     .min_h(px(0.))
@@ -4412,7 +4537,12 @@ impl NativeRoot {
             });
         });
 
-        let nav_width = clamp_file_tree_width(settings.file_tree_width);
+        let nav_width = clamp_file_tree_width(
+            self.peer_files
+                .bundles
+                .get(&key)
+                .map_or(settings.file_tree_width, |b| b.nav_width),
+        );
         let measured_w = {
             let w = f32::from(pane_bounds.get().size.width) / zoom;
             if w > 0. {
@@ -4455,6 +4585,21 @@ impl NativeRoot {
         let tree_hidden = has_tabs && viewer.read(cx).tree_hidden;
         let show_doc_viewer = has_tabs && !(narrow && narrow_show_nav);
         let show_nav = !show_doc_viewer || (!narrow && !tree_hidden);
+        if let Some(bundle) = self.peer_files.bundles.get_mut(&key) {
+            bundle.nav_visible = show_nav;
+        }
+        if !show_nav
+            && show_doc_viewer
+            && focused
+            && (files_opt
+                .as_ref()
+                .is_some_and(|f| f.read(cx).contains_focus(window, cx))
+                || changes_opt
+                    .as_ref()
+                    .is_some_and(|c| c.read(cx).contains_focus(window, cx)))
+        {
+            viewer.update(cx, |v, cx| v.focus_active(window, cx));
+        }
         let viewer_maximized = !grouped || maximized;
 
         let mut rail_watches = false;
@@ -4889,10 +5034,13 @@ impl NativeRoot {
             let max_tab = tab_id.clone();
             let max_pane = pane_id.clone();
             Rc::new(move |maximize: bool, window: &mut Window, cx: &mut App| {
+                let max_weak = max_weak.clone();
                 let t = max_tab.clone();
                 let p = max_pane.clone();
-                let _ = max_weak.update(cx, |this, cx| {
-                    this.set_pane_maximized(&t, &p, maximize, window, cx);
+                window.defer(cx, move |window, cx| {
+                    let _ = max_weak.update(cx, |this, cx| {
+                        this.set_pane_maximized(&t, &p, maximize, window, cx);
+                    });
                 });
             }) as PanelMaximizeCallback
         });
@@ -5048,15 +5196,23 @@ impl NativeRoot {
                         return;
                     }
                     root.update(cx, |this, cx| {
-                        let focused_session = this.front_page_layout().and_then(|layout| {
-                            (layout.id == tab_id && layout.focused_pane_id != pane_id)
-                                .then(|| layout.focused_session_id().map(str::to_owned))
+                        let focused_state = this.front_page_layout().and_then(|layout| {
+                            (layout.id == tab_id).then(|| {
+                                (
+                                    layout.focused_pane_id != pane_id,
+                                    layout.focused_session_id().map(str::to_owned),
+                                )
+                            })
                         });
-                        if let Some(session_id) = focused_session {
-                            if let Some(sid) = session_id {
-                                this.peer_files.record_active_session(&tab_id, &sid);
+                        if let Some((changed_pane, session_id)) = focused_state {
+                            if changed_pane {
+                                if let Some(sid) = session_id {
+                                    this.peer_files.record_active_session(&tab_id, &sid);
+                                }
+                                this.focus_pane(&pane_id, cx);
+                            } else {
+                                this.peer_files.record_files_pane_focus(&tab_id, &pane_id);
                             }
-                            this.focus_pane(&pane_id, cx);
                         }
                     });
                 })
@@ -5205,6 +5361,8 @@ impl NativeRoot {
                 )
             };
             let nav_pane = pane_id.clone();
+            let drag_root = root_entity.clone();
+            let drag_key = key.clone();
             let drag_viewer = viewer.clone();
             let drop_viewer = viewer.clone();
             let up_viewer = viewer.clone();
@@ -5250,7 +5408,14 @@ impl NativeRoot {
                         }
                         let tree = f32::from(event.bounds.right() - event.event.position.x) / zoom;
                         let total = f32::from(event.bounds.size.width) / zoom;
-                        drag_viewer.update(cx, |v, cx| v.resize_peer_tree(tree, total, cx));
+                        let clamped =
+                            drag_viewer.update(cx, |v, cx| v.resize_peer_tree(tree, total, cx));
+                        drag_root.update(cx, |this, cx| {
+                            if let Some(bundle) = this.peer_files.bundles.get_mut(&drag_key) {
+                                bundle.nav_width = clamped;
+                            }
+                            cx.notify();
+                        });
                     },
                 )
                 .on_drop(move |drag: &PeerFileTreeResizeDrag, _, cx| {
@@ -5306,6 +5471,7 @@ impl NativeRoot {
                             back_root.update(cx, |this, cx| {
                                 if let Some(bundle) = this.peer_files.bundles.get_mut(&k) {
                                     bundle.narrow_show_navigator = false;
+                                    this.focus_pane(&k.pane_id, cx);
                                     cx.notify();
                                 }
                             });
@@ -5350,6 +5516,7 @@ impl NativeRoot {
             allow_resize,
             incoming_target_size,
             pane_bounds,
+            &pane_focus,
             inner_content,
             window,
             cx,
@@ -5366,6 +5533,7 @@ impl NativeRoot {
         allow_resize: bool,
         incoming_target_size: Option<Size<Pixels>>,
         pane_bounds: Rc<Cell<Bounds<Pixels>>>,
+        pane_focus: &gpui::FocusHandle,
         content: AnyElement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5404,6 +5572,7 @@ impl NativeRoot {
         let selector_pane = pane_id.to_owned();
         let card = div()
             .id(SharedString::from(format!("pane-{pane_id}")))
+            .track_focus(pane_focus)
             .debug_selector(move || format!("PANE_ISLAND:{selector_pane}"))
             .when(cfg!(test), |el| {
                 let p = pane_id.to_owned();

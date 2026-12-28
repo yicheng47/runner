@@ -243,6 +243,7 @@ pub(crate) struct SplitMenuOptions {
     pub(crate) supports_start_shell: bool,
     pub(crate) files_enabled: bool,
     pub(crate) changes_enabled: bool,
+    pub(crate) source_is_files: bool,
     pub(crate) known_is_git: Option<bool>,
     pub(crate) review_count: Option<usize>,
 }
@@ -300,7 +301,9 @@ pub(crate) fn split_menu_items_and_actions(
             {
                 item = item.badge(count.to_string());
             }
-            if let Some(combo) = keymap::effective_binding("show-files", overrides) {
+            if !opts.source_is_files
+                && let Some(combo) = keymap::effective_binding("show-files", overrides)
+            {
                 item = item.shortcut(keymap::format_combo(&combo));
             }
             items.push(item);
@@ -313,7 +316,9 @@ pub(crate) fn split_menu_items_and_actions(
             if let Some(count) = opts.review_count.filter(|&n| n > 0) {
                 item = item.badge(count.to_string());
             }
-            if let Some(combo) = keymap::effective_binding("show-changes", overrides) {
+            if !opts.source_is_files
+                && let Some(combo) = keymap::effective_binding("show-changes", overrides)
+            {
                 item = item.shortcut(keymap::format_combo(&combo));
             }
             items.push(item);
@@ -362,6 +367,7 @@ fn split_menu_items(
             supports_start_shell: true,
             files_enabled: true,
             changes_enabled: true,
+            source_is_files: false,
             known_is_git: None,
             review_count: None,
         },

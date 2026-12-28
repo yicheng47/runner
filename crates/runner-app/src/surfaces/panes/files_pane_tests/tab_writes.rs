@@ -253,6 +253,7 @@ fn tab_write_holds_viewer_through_failure_switch_and_other_window_conflict() {
                 tab_id: f.a.clone(),
                 source_pane_id: f.files.clone(),
                 from_click: false,
+                from_split_menu: false,
             };
             root.panes
                 .toggle_maximized(root.tabs.active().unwrap(), &f.files);
@@ -323,6 +324,8 @@ fn tab_write_holds_viewer_through_failure_switch_and_other_window_conflict() {
                     .values()
                     .next()
                     .unwrap()
+                    .last()
+                    .unwrap()
                     .bundle
                     .viewer,
                 viewer
@@ -351,6 +354,8 @@ fn tab_write_holds_viewer_through_failure_switch_and_other_window_conflict() {
                     .values()
                     .next()
                     .unwrap()
+                    .last()
+                    .unwrap()
                     .bundle
                     .viewer,
                 viewer
@@ -376,6 +381,8 @@ fn tab_write_holds_viewer_through_failure_switch_and_other_window_conflict() {
                     .hidden
                     .values()
                     .next()
+                    .unwrap()
+                    .last()
                     .unwrap()
                     .bundle
                     .viewer,

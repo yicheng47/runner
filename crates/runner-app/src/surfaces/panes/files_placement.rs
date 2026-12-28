@@ -46,12 +46,6 @@ impl ResolvedCheckoutKey {
         Self(checkout_path_lookup_key(normalized))
     }
 
-    /// Pure lexical lookup key used when a path has no `..` components and
-    /// needs lexical matching against a canonical key. Performs zero FS syscalls.
-    pub(super) fn from_lexical(path: &Path) -> Self {
-        Self(checkout_path_lookup_key(path))
-    }
-
     /// Provisional lookup key preserving `..` components so uncanonicalized
     /// symlink-parent paths (`nested/link/../target`) never conflate with
     /// `nested/target` prior to off-thread canonicalization. Zero FS syscalls.
@@ -341,6 +335,7 @@ pub(crate) enum PlacementIntent {
 pub(crate) struct DirectFilesPaneInput {
     pub(crate) intent: PlacementIntent,
     pub(crate) from_click: bool,
+    pub(crate) from_split_menu: bool,
     pub(crate) tab_is_passive: bool,
     pub(crate) tab_is_app_only: bool,
     pub(crate) source_files_navigator: Option<FilesPaneNavigator>,
@@ -399,6 +394,14 @@ pub(crate) fn decide_direct_files_pane_action(
     let Some(current_nav) = input.source_files_navigator else {
         return DirectFilesPaneDecision::ProceedAsync;
     };
+    if input.from_split_menu
+        && matches!(
+            input.intent,
+            PlacementIntent::ShowFiles | PlacementIntent::ShowChanges { .. }
+        )
+    {
+        return DirectFilesPaneDecision::ProceedAsync;
+    }
     let effective_nav = effective_navigator_for_settings(
         current_nav,
         input.files_enabled,
@@ -494,17 +497,19 @@ pub(super) enum PlacementOrigin<'a> {
         tab: &'a PaneLayout,
         pane_id: &'a str,
         passive: bool,
-        maximized_pane_id: Option<&'a str>,
         open_files_keys: &'a HashMap<String, ResolvedCheckoutKey>,
+        preferred_pane_ids: &'a [String],
         hidden: Option<HiddenRestoreInfo>,
         fallback_tab: Option<FallbackTabCandidate<'a>>,
     },
     TabPane {
         tab: &'a PaneLayout,
         source_pane_id: &'a str,
+        from_split_menu: bool,
         passive: bool,
         maximized_pane_id: Option<&'a str>,
         open_files_keys: &'a HashMap<String, ResolvedCheckoutKey>,
+        preferred_pane_ids: &'a [String],
         hidden: Option<HiddenRestoreInfo>,
         anchor_sibling_bounds: Option<Size<Pixels>>,
         source_pane_bounds: Option<Size<Pixels>>,
@@ -586,12 +591,22 @@ fn find_open_files_pane_by_key<'a>(
     layout: &'a PaneLayout,
     open_files_keys: &HashMap<String, ResolvedCheckoutKey>,
     dest_key: &ResolvedCheckoutKey,
+    preferred_pane_ids: &[String],
 ) -> Option<&'a PaneLeaf> {
-    layout
-        .root
-        .leaves()
-        .into_iter()
-        .find(|leaf| leaf.files_app().is_some() && open_files_keys.get(&leaf.id) == Some(dest_key))
+    let leaves = layout.root.leaves();
+    let matches = |leaf: &PaneLeaf| {
+        leaf.files_app().is_some() && open_files_keys.get(&leaf.id) == Some(dest_key)
+    };
+    for pane_id in preferred_pane_ids {
+        if let Some(leaf) = leaves
+            .iter()
+            .copied()
+            .find(|leaf| leaf.id == *pane_id && matches(leaf))
+        {
+            return Some(leaf);
+        }
+    }
+    leaves.into_iter().find(|leaf| matches(leaf))
 }
 
 fn decide_fallback_tab(
@@ -602,7 +617,10 @@ fn decide_fallback_tab(
     fallback_tab: Option<FallbackTabCandidate<'_>>,
     restore_hidden: bool,
 ) -> FilesPlacementDecision {
-    if let Some(candidate) = fallback_tab {
+    // When popping a hidden bundle into a fallback tab, always create a fresh
+    // standalone tab so restoring stacked hidden panes never gets stuck
+    // refocusing an already-restored fallback tab.
+    if !restore_hidden && let Some(candidate) = fallback_tab {
         let leaves = candidate.tab.root.leaves();
         if leaves.len() == 1
             && let Some(existing_state) = leaves[0].files_app()
@@ -701,8 +719,8 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
             tab,
             pane_id,
             passive,
-            maximized_pane_id,
             open_files_keys,
+            preferred_pane_ids,
             hidden,
             fallback_tab,
         } => {
@@ -725,45 +743,31 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
             if !tab.leaf(pane_id).is_some_and(PaneLeaf::is_empty) {
                 return FilesPlacementDecision::Noop;
             }
-            if let Some(existing) =
-                find_open_files_pane_by_key(tab, open_files_keys, &input.dest.key)
+            if matches!(input.intent, PlacementIntent::Toggle) && tab.is_app_only() {
+                return FilesPlacementDecision::Noop;
+            }
+            let existing = find_open_files_pane_by_key(
+                tab,
+                open_files_keys,
+                &input.dest.key,
+                preferred_pane_ids,
+            );
+            if matches!(input.intent, PlacementIntent::Toggle)
+                && let Some(existing) = existing
             {
-                let match_id = existing.id.clone();
-                if matches!(input.intent, PlacementIntent::Toggle) {
-                    return FilesPlacementDecision::HideExistingPane {
-                        tab_id: tab.id.clone(),
-                        pane_id: match_id,
-                        return_focus_to_session: false,
-                    };
-                }
-                let mut draft = tab.clone();
-                if !draft.close_pane(pane_id) {
-                    return FilesPlacementDecision::Noop;
-                }
-                let next_nav = wanted_nav.unwrap_or_else(|| {
-                    existing
-                        .files_app()
-                        .map_or(FilesPaneNavigator::Files, |s| s.navigator)
-                });
-                if let Some(mut updated) =
-                    draft.leaf(&match_id).and_then(PaneLeaf::files_app).cloned()
-                {
-                    updated.navigator = next_nav;
-                    let _ = draft.update_app(&match_id, PaneApp::Files(updated));
-                }
-                draft.focus_pane(&match_id);
-                return FilesPlacementDecision::ReuseExistingPane {
+                return FilesPlacementDecision::HideExistingPane {
                     tab_id: tab.id.clone(),
-                    pane_id: match_id.clone(),
-                    navigator: next_nav,
-                    draft_to_save: Some(draft),
-                    clear_maximized: maximized_pane_id.is_some_and(|max| max != match_id.as_str()),
-                    record_active_session_id: tab.focused_session_id().map(str::to_owned),
+                    pane_id: existing.id.clone(),
+                    return_focus_to_session: false,
                 };
             }
+            // When another Files pane for this checkout is already open, fill
+            // the empty split leaf with a fresh pane and keep hidden panes intact.
+            let restore_hidden = existing.is_none() && hidden.is_some();
+            let hidden_for_fill = restore_hidden.then_some(hidden).flatten();
             let navigator = wanted_nav
                 .or_else(|| {
-                    hidden.as_ref().and_then(|h| {
+                    hidden_for_fill.as_ref().and_then(|h| {
                         effective_navigator_for_settings(
                             h.navigator,
                             input.files_enabled,
@@ -773,7 +777,7 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
                     })
                 })
                 .unwrap_or(FilesPaneNavigator::Files);
-            let tree_filter = hidden
+            let tree_filter = hidden_for_fill
                 .as_ref()
                 .and_then(|h| h.tree_filter.clone())
                 .or(input.dest.tree_filter);
@@ -794,15 +798,17 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
                 pane_id: pane_id.to_owned(),
                 state,
                 draft,
-                restore_hidden: hidden.is_some(),
+                restore_hidden,
             }
         }
         PlacementOrigin::TabPane {
             tab,
             source_pane_id,
+            from_split_menu,
             passive,
             maximized_pane_id,
             open_files_keys,
+            preferred_pane_ids,
             hidden,
             anchor_sibling_bounds,
             source_pane_bounds,
@@ -828,8 +834,22 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
             let Some(source_leaf) = tab.leaf(source_pane_id) else {
                 return FilesPlacementDecision::Noop;
             };
-            if let Some(existing) =
-                find_open_files_pane_by_key(tab, open_files_keys, &input.dest.key)
+            if matches!(input.intent, PlacementIntent::Toggle) && tab.is_app_only() {
+                return FilesPlacementDecision::Noop;
+            }
+            let force_fresh_split = from_split_menu
+                && source_leaf.files_app().is_some()
+                && matches!(
+                    input.intent,
+                    PlacementIntent::ShowFiles | PlacementIntent::ShowChanges { .. }
+                );
+            if !force_fresh_split
+                && let Some(existing) = find_open_files_pane_by_key(
+                    tab,
+                    open_files_keys,
+                    &input.dest.key,
+                    preferred_pane_ids,
+                )
             {
                 let match_id = existing.id.clone();
                 if matches!(input.intent, PlacementIntent::Toggle) {
@@ -866,9 +886,10 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
                 };
             }
 
+            let effective_hidden = (!force_fresh_split).then_some(hidden).flatten();
             let navigator = wanted_nav
                 .or_else(|| {
-                    hidden.as_ref().and_then(|h| {
+                    effective_hidden.as_ref().and_then(|h| {
                         effective_navigator_for_settings(
                             h.navigator,
                             input.files_enabled,
@@ -878,7 +899,7 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
                     })
                 })
                 .unwrap_or(FilesPaneNavigator::Files);
-            let tree_filter = hidden
+            let tree_filter = effective_hidden
                 .as_ref()
                 .and_then(|h| h.tree_filter.clone())
                 .or(input.dest.tree_filter);
@@ -888,7 +909,7 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
                 navigator,
             };
 
-            let anchor_target = hidden
+            let anchor_target = effective_hidden
                 .as_ref()
                 .and_then(|h| h.anchor.as_ref())
                 .filter(|anchor| tab.leaf(&anchor.sibling_pane_id).is_some())
@@ -909,7 +930,7 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
                             state,
                             &input.dest.key,
                             fallback_tab,
-                            hidden.is_some(),
+                            effective_hidden.is_some(),
                         );
                     }
                     (
@@ -935,7 +956,7 @@ pub(super) fn decide_files_placement(input: FilesPlacementInput<'_>) -> FilesPla
                 split_target_id: split_target_id.clone(),
                 state,
                 draft,
-                restore_hidden: hidden.is_some(),
+                restore_hidden: effective_hidden.is_some(),
                 used_hidden_anchor,
                 invoking_session_id: source_leaf.session_id.clone(),
                 clear_maximized: maximized_pane_id.is_some(),
@@ -950,8 +971,6 @@ pub(super) struct PeerRootSelectionInput<'a> {
     pub(super) tab: &'a PaneLayout,
     pub(super) pane_id: &'a str,
     pub(super) passive: bool,
-    pub(super) maximized_pane_id: Option<&'a str>,
-    pub(super) open_files_keys: &'a HashMap<String, ResolvedCheckoutKey>,
     pub(super) dest: PlacementDestination,
     pub(super) fallback_tab: Option<FallbackTabCandidate<'a>>,
 }
@@ -962,12 +981,6 @@ pub(super) enum PeerRootSelectionDecision {
     Fallback {
         decision: FilesPlacementDecision,
         navigator: FilesPaneNavigator,
-    },
-    FocusExistingPeer {
-        tab_id: String,
-        pane_id: String,
-        navigator: FilesPaneNavigator,
-        clear_maximized: bool,
     },
     UpdatePaneRoot {
         tab_id: String,
@@ -1012,23 +1025,6 @@ pub(super) fn decide_peer_root_selection(
         return PeerRootSelectionDecision::Fallback {
             decision,
             navigator,
-        };
-    }
-    if let Some(other) = input.tab.root.leaves().into_iter().find(|leaf| {
-        leaf.id != input.pane_id
-            && leaf.files_app().is_some()
-            && input.open_files_keys.get(&leaf.id) == Some(&input.dest.key)
-    }) {
-        let other_nav = other
-            .files_app()
-            .map_or(FilesPaneNavigator::Files, |s| s.navigator);
-        return PeerRootSelectionDecision::FocusExistingPeer {
-            tab_id: input.tab.id.clone(),
-            pane_id: other.id.clone(),
-            navigator: other_nav,
-            clear_maximized: input
-                .maximized_pane_id
-                .is_some_and(|max| max != other.id.as_str()),
         };
     }
     state.root = input.dest.root;
@@ -1112,6 +1108,7 @@ mod tests {
         let base = DirectFilesPaneInput {
             intent: PlacementIntent::ShowFiles,
             from_click: false,
+            from_split_menu: false,
             tab_is_passive: false,
             tab_is_app_only: false,
             source_files_navigator: Some(FilesPaneNavigator::Files),
@@ -1287,6 +1284,40 @@ mod tests {
                 expected: DirectFilesPaneDecision::ProceedAsync,
             },
             Case {
+                name: "Split -> Files on existing Files pane delegates to async right split",
+                input: DirectFilesPaneInput {
+                    from_click: true,
+                    from_split_menu: true,
+                    focused_navigator: Some(FilesPaneNavigator::Files),
+                    ..base
+                },
+                expected: DirectFilesPaneDecision::ProceedAsync,
+            },
+            Case {
+                name: "Split -> Changes on existing Files pane delegates to async right split",
+                input: DirectFilesPaneInput {
+                    intent: PlacementIntent::ShowChanges {
+                        force_uncommitted: false,
+                    },
+                    from_click: true,
+                    from_split_menu: true,
+                    source_files_navigator: Some(FilesPaneNavigator::Changes),
+                    focused_navigator: Some(FilesPaneNavigator::Changes),
+                    ..base
+                },
+                expected: DirectFilesPaneDecision::ProceedAsync,
+            },
+            Case {
+                name: "Split -> Files when Files disabled is noop",
+                input: DirectFilesPaneInput {
+                    from_click: true,
+                    from_split_menu: true,
+                    files_enabled: false,
+                    ..base
+                },
+                expected: DirectFilesPaneDecision::Noop,
+            },
+            Case {
                 name: "session source leaf delegates to async pipeline",
                 input: DirectFilesPaneInput {
                     source_files_navigator: None,
@@ -1404,8 +1435,8 @@ mod tests {
                         tab: &split_tab,
                         pane_id: &empty_id,
                         passive: false,
-                        maximized_pane_id: None,
                         open_files_keys: &HashMap::new(),
+                        preferred_pane_ids: &[],
                         hidden: Some(hidden_info.clone()),
                         fallback_tab: None,
                     },
@@ -1432,10 +1463,11 @@ mod tests {
                 }
             }
 
-            // 5. SplitLauncher with existing matching Files pane collapses ONLY invoking empty leaf,
-            //    leaving an unrelated empty leaf untouched, and clears maximized sibling.
-            let mut reuse_tab = tab_with_id("tab-reuse", PaneLayout::single(Some("s1"), &[]));
-            let files_id = reuse_tab
+            // 5. SplitLauncher with existing matching Files pane fills invoking empty leaf in place
+            //    with a fresh Files pane instead of collapsing, preserves unrelated empty leaves,
+            //    and preserves separately hidden panes in the hidden stack (`restore_hidden == false`).
+            let mut dup_tab = tab_with_id("tab-dup", PaneLayout::single(Some("s1"), &[]));
+            let files_a = dup_tab
                 .split_with_app(
                     "p1",
                     DropSide::Right,
@@ -1443,66 +1475,86 @@ mod tests {
                     PaneApp::Files(files_state("/repo/a", None, FilesPaneNavigator::Files)),
                 )
                 .unwrap();
-            let invoking_empty = reuse_tab.split("p1", SplitOrientation::Column).unwrap();
-            let unrelated_empty = reuse_tab
-                .split(&files_id, SplitOrientation::Column)
+            let files_b = dup_tab
+                .split_with_app(
+                    &files_a,
+                    DropSide::Right,
+                    [50., 50.],
+                    PaneApp::Files(files_state("/repo/a", None, FilesPaneNavigator::Files)),
+                )
                 .unwrap();
-            reuse_tab.focus_pane("p1");
-            let open_keys = HashMap::from([(files_id.clone(), key("/repo/a"))]);
-            let decision = decide_files_placement(FilesPlacementInput {
-                origin: PlacementOrigin::SplitLauncher {
-                    tab: &reuse_tab,
-                    pane_id: &invoking_empty,
-                    passive: false,
-                    maximized_pane_id: Some("p1"),
-                    open_files_keys: &open_keys,
-                    hidden: None,
-                    fallback_tab: None,
-                },
-                intent: PlacementIntent::ShowChanges {
-                    force_uncommitted: false,
-                },
-                dest: dest("/repo/a", None, true),
-                files_enabled: true,
-                changes_enabled: true,
-            });
-            match decision {
-                FilesPlacementDecision::ReuseExistingPane {
-                    pane_id,
-                    navigator,
-                    draft_to_save,
-                    clear_maximized,
-                    record_active_session_id,
-                    ..
-                } => {
-                    assert_eq!(pane_id, files_id);
-                    assert_eq!(navigator, FilesPaneNavigator::Changes);
-                    assert!(clear_maximized);
-                    assert_eq!(record_active_session_id.as_deref(), Some("s1"));
-                    let draft = draft_to_save.expect("collapsing invoking empty leaf must save");
-                    assert!(draft.leaf(&invoking_empty).is_none());
-                    assert!(draft.leaf(&unrelated_empty).is_some_and(PaneLeaf::is_empty));
-                    assert_eq!(draft.focused_pane_id, files_id);
-                    assert_eq!(
-                        draft
-                            .leaf(&files_id)
+            let invoking_empty = dup_tab.split("p1", SplitOrientation::Column).unwrap();
+            let unrelated_empty = dup_tab.split(&files_a, SplitOrientation::Column).unwrap();
+            dup_tab.focus_pane("p1");
+            let open_keys = HashMap::from([
+                (files_a.clone(), key("/repo/a")),
+                (files_b.clone(), key("/repo/a")),
+            ]);
+            for (intent, expected_nav) in [
+                (PlacementIntent::ShowFiles, FilesPaneNavigator::Files),
+                (
+                    PlacementIntent::ShowChanges {
+                        force_uncommitted: false,
+                    },
+                    FilesPaneNavigator::Changes,
+                ),
+                (PlacementIntent::SearchFiles, FilesPaneNavigator::Files),
+            ] {
+                let decision = decide_files_placement(FilesPlacementInput {
+                    origin: PlacementOrigin::SplitLauncher {
+                        tab: &dup_tab,
+                        pane_id: &invoking_empty,
+                        passive: false,
+                        open_files_keys: &open_keys,
+                        preferred_pane_ids: &[files_b.clone(), files_a.clone()],
+                        hidden: Some(hidden_info.clone()),
+                        fallback_tab: None,
+                    },
+                    intent,
+                    dest: dest("/repo/a", Some("fresh/sub"), true),
+                    files_enabled: true,
+                    changes_enabled: true,
+                });
+                match decision {
+                    FilesPlacementDecision::FillEmptySplitLeaf {
+                        pane_id,
+                        state,
+                        draft,
+                        restore_hidden,
+                        ..
+                    } => {
+                        assert_eq!(pane_id, invoking_empty);
+                        assert!(
+                            !restore_hidden,
+                            "must preserve separately hidden panes when an open pane exists"
+                        );
+                        assert_eq!(state.navigator, expected_nav);
+                        assert_eq!(
+                            state.tree_filter.as_deref(),
+                            Some("fresh/sub"),
+                            "must use fresh split launcher filter rather than hidden filter"
+                        );
+                        assert!(draft
+                            .leaf(&invoking_empty)
                             .and_then(PaneLeaf::files_app)
-                            .map(|s| s.navigator),
-                        Some(FilesPaneNavigator::Changes)
-                    );
+                            .is_some());
+                        assert!(draft.leaf(&unrelated_empty).is_some_and(PaneLeaf::is_empty));
+                        assert_eq!(draft.root.leaves().len(), dup_tab.root.leaves().len());
+                    }
+                    other => panic!("expected FillEmptySplitLeaf for {intent:?}, got {other:?}"),
                 }
-                other => panic!("expected ReuseExistingPane, got {other:?}"),
             }
 
-            // 6. SplitLauncher Toggle with existing match hides it without stealing session focus.
+            // 6. SplitLauncher Toggle with multiple existing matches hides the MRU open pane
+            //    without stealing launcher focus (falling back to leaf order when recency is empty).
             assert_eq!(
                 decide_files_placement(FilesPlacementInput {
                     origin: PlacementOrigin::SplitLauncher {
-                        tab: &reuse_tab,
+                        tab: &dup_tab,
                         pane_id: &invoking_empty,
                         passive: false,
-                        maximized_pane_id: None,
                         open_files_keys: &open_keys,
+                        preferred_pane_ids: &[files_b.clone(), files_a.clone()],
                         hidden: None,
                         fallback_tab: None,
                     },
@@ -1512,20 +1564,74 @@ mod tests {
                     changes_enabled: true,
                 }),
                 FilesPlacementDecision::HideExistingPane {
-                    tab_id: "tab-reuse".into(),
-                    pane_id: files_id.clone(),
+                    tab_id: "tab-dup".into(),
+                    pane_id: files_b.clone(),
                     return_focus_to_session: false,
                 }
+            );
+            assert_eq!(
+                decide_files_placement(FilesPlacementInput {
+                    origin: PlacementOrigin::SplitLauncher {
+                        tab: &dup_tab,
+                        pane_id: &invoking_empty,
+                        passive: false,
+                        open_files_keys: &open_keys,
+                        preferred_pane_ids: &[],
+                        hidden: None,
+                        fallback_tab: None,
+                    },
+                    intent: PlacementIntent::Toggle,
+                    dest: dest("/repo/a", None, true),
+                    files_enabled: true,
+                    changes_enabled: true,
+                }),
+                FilesPlacementDecision::HideExistingPane {
+                    tab_id: "tab-dup".into(),
+                    pane_id: files_a.clone(),
+                    return_focus_to_session: false,
+                }
+            );
+
+            // 6b. SplitLauncher Toggle on a Files-only tab (no sessions) is a no-op.
+            let mut app_only_with_split = tab_with_id(
+                "tab-app-only",
+                PaneLayout::single_app(PaneApp::Files(files_state(
+                    "/repo/a",
+                    None,
+                    FilesPaneNavigator::Files,
+                ))),
+            );
+            let app_only_empty = app_only_with_split
+                .split("p1", SplitOrientation::Row)
+                .unwrap();
+            let app_only_keys = HashMap::from([("p1".into(), key("/repo/a"))]);
+            assert_eq!(
+                decide_files_placement(FilesPlacementInput {
+                    origin: PlacementOrigin::SplitLauncher {
+                        tab: &app_only_with_split,
+                        pane_id: &app_only_empty,
+                        passive: false,
+                        open_files_keys: &app_only_keys,
+                        preferred_pane_ids: &[],
+                        hidden: None,
+                        fallback_tab: None,
+                    },
+                    intent: PlacementIntent::Toggle,
+                    dest: dest("/repo/a", None, true),
+                    files_enabled: true,
+                    changes_enabled: true,
+                }),
+                FilesPlacementDecision::Noop
             );
 
             // 7. Passive SplitLauncher never mutates shared tab, even with open match.
             let passive_decision = decide_files_placement(FilesPlacementInput {
                 origin: PlacementOrigin::SplitLauncher {
-                    tab: &reuse_tab,
+                    tab: &dup_tab,
                     pane_id: &invoking_empty,
                     passive: true,
-                    maximized_pane_id: None,
                     open_files_keys: &open_keys,
+                    preferred_pane_ids: &[],
                     hidden: None,
                     fallback_tab: None,
                 },
@@ -1565,9 +1671,11 @@ mod tests {
                 origin: PlacementOrigin::TabPane {
                     tab: &mixed,
                     source_pane_id: "p1",
+                    from_split_menu: false,
                     passive: false,
                     maximized_pane_id: Some("p1"),
                     open_files_keys: &open_keys,
+                    preferred_pane_ids: &[],
                     hidden: None,
                     anchor_sibling_bounds: None,
                     source_pane_bounds: Some(size(px(1200.), px(800.))),
@@ -1598,9 +1706,11 @@ mod tests {
                 origin: PlacementOrigin::TabPane {
                     tab: &mixed,
                     source_pane_id: "p1",
+                    from_split_menu: false,
                     passive: false,
                     maximized_pane_id: None,
                     open_files_keys: &open_keys,
+                    preferred_pane_ids: &[],
                     hidden: None,
                     anchor_sibling_bounds: None,
                     source_pane_bounds: Some(size(px(1200.), px(800.))),
@@ -1630,9 +1740,11 @@ mod tests {
                     origin: PlacementOrigin::TabPane {
                         tab: &mixed,
                         source_pane_id: "p1",
+                        from_split_menu: false,
                         passive: false,
                         maximized_pane_id: None,
                         open_files_keys: &open_keys,
+                        preferred_pane_ids: &[],
                         hidden: None,
                         anchor_sibling_bounds: None,
                         source_pane_bounds: Some(size(px(1200.), px(800.))),
@@ -1649,6 +1761,272 @@ mod tests {
                     pane_id: files_id.clone(),
                     return_focus_to_session: false,
                 }
+            );
+
+            // 1b. Multiple open Files panes on the same checkout:
+            //     - MRU targeting chooses earliest matching preferred_pane_ids (ignoring stale &
+            //       other-checkout IDs), falling back to leaf order when recency is empty.
+            //     - Split -> Files / Changes from a session pane reuses MRU open Files pane.
+            //     - Split -> Files / Changes from an existing Files pane splits right 50/50 fresh,
+            //       ignoring both open peers and hidden entries, and falls back to standalone when narrow.
+            let mut multi = mixed.clone();
+            let files_other_checkout = multi
+                .split_with_app(
+                    &files_id,
+                    DropSide::Right,
+                    [50., 50.],
+                    PaneApp::Files(files_state("/repo/other", None, FilesPaneNavigator::Files)),
+                )
+                .unwrap();
+            let files_second = multi
+                .split_with_app(
+                    &files_other_checkout,
+                    DropSide::Right,
+                    [50., 50.],
+                    PaneApp::Files(files_state("/repo/a", None, FilesPaneNavigator::Files)),
+                )
+                .unwrap();
+            multi.focus_pane("p1");
+            let multi_keys = HashMap::from([
+                (files_id.clone(), key("/repo/a")),
+                (files_other_checkout.clone(), key("/repo/other")),
+                (files_second.clone(), key("/repo/a")),
+            ]);
+            let recency_second_first = vec![
+                "stale-pane".into(),
+                files_other_checkout.clone(),
+                files_second.clone(),
+                files_id.clone(),
+            ];
+            for (intent, from_split_menu) in [
+                (PlacementIntent::ShowFiles, false),
+                (PlacementIntent::ShowFiles, true),
+                (
+                    PlacementIntent::ShowChanges {
+                        force_uncommitted: false,
+                    },
+                    false,
+                ),
+                (PlacementIntent::SearchFiles, false),
+                (PlacementIntent::OpenLink, false),
+            ] {
+                match decide_files_placement(FilesPlacementInput {
+                    origin: PlacementOrigin::TabPane {
+                        tab: &multi,
+                        source_pane_id: "p1",
+                        from_split_menu,
+                        passive: false,
+                        maximized_pane_id: None,
+                        open_files_keys: &multi_keys,
+                        preferred_pane_ids: &recency_second_first,
+                        hidden: None,
+                        anchor_sibling_bounds: None,
+                        source_pane_bounds: Some(size(px(1200.), px(800.))),
+                        zoom: 1.0,
+                        fallback_tab: None,
+                    },
+                    intent,
+                    dest: dest("/repo/a", None, true),
+                    files_enabled: true,
+                    changes_enabled: true,
+                }) {
+                    FilesPlacementDecision::ReuseExistingPane { pane_id, .. } => {
+                        assert_eq!(
+                            pane_id, files_second,
+                            "MRU must pick files_second for {intent:?}"
+                        );
+                    }
+                    other => panic!("expected MRU ReuseExistingPane for {intent:?}, got {other:?}"),
+                }
+            }
+            // Empty recency falls back to layout leaf order (files_id before files_second).
+            match decide_files_placement(FilesPlacementInput {
+                origin: PlacementOrigin::TabPane {
+                    tab: &multi,
+                    source_pane_id: "p1",
+                    from_split_menu: false,
+                    passive: false,
+                    maximized_pane_id: None,
+                    open_files_keys: &multi_keys,
+                    preferred_pane_ids: &[],
+                    hidden: None,
+                    anchor_sibling_bounds: None,
+                    source_pane_bounds: Some(size(px(1200.), px(800.))),
+                    zoom: 1.0,
+                    fallback_tab: None,
+                },
+                intent: PlacementIntent::ShowFiles,
+                dest: dest("/repo/a", None, true),
+                files_enabled: true,
+                changes_enabled: true,
+            }) {
+                FilesPlacementDecision::ReuseExistingPane { pane_id, .. } => {
+                    assert_eq!(pane_id, files_id);
+                }
+                other => panic!("expected leaf-order ReuseExistingPane, got {other:?}"),
+            }
+            // Toggle from session pane hides MRU matching pane first.
+            assert_eq!(
+                decide_files_placement(FilesPlacementInput {
+                    origin: PlacementOrigin::TabPane {
+                        tab: &multi,
+                        source_pane_id: "p1",
+                        from_split_menu: false,
+                        passive: false,
+                        maximized_pane_id: None,
+                        open_files_keys: &multi_keys,
+                        preferred_pane_ids: &recency_second_first,
+                        hidden: None,
+                        anchor_sibling_bounds: None,
+                        source_pane_bounds: Some(size(px(1200.), px(800.))),
+                        zoom: 1.0,
+                        fallback_tab: None,
+                    },
+                    intent: PlacementIntent::Toggle,
+                    dest: dest("/repo/a", None, true),
+                    files_enabled: true,
+                    changes_enabled: true,
+                }),
+                FilesPlacementDecision::HideExistingPane {
+                    tab_id: "tab-m".into(),
+                    pane_id: files_second.clone(),
+                    return_focus_to_session: false,
+                }
+            );
+            // Split -> Changes from an existing Files pane splits right 50/50 fresh, ignores hidden
+            // cache/anchor, clears maximize on the source pane, and preserves source tree_filter.
+            match decide_files_placement(FilesPlacementInput {
+                origin: PlacementOrigin::TabPane {
+                    tab: &multi,
+                    source_pane_id: &files_id,
+                    from_split_menu: true,
+                    passive: false,
+                    maximized_pane_id: Some(&files_id),
+                    open_files_keys: &multi_keys,
+                    preferred_pane_ids: &recency_second_first,
+                    hidden: Some(HiddenRestoreInfo {
+                        tree_filter: Some("stale-hidden-filter".into()),
+                        navigator: FilesPaneNavigator::Files,
+                        anchor: Some(HiddenSiblingAnchor {
+                            sibling_pane_id: "p1".into(),
+                            side: DropSide::Left,
+                            sizes: [30., 70.],
+                        }),
+                    }),
+                    anchor_sibling_bounds: Some(size(px(1200.), px(800.))),
+                    source_pane_bounds: Some(size(px(800.), px(600.))),
+                    zoom: 1.0,
+                    fallback_tab: None,
+                },
+                intent: PlacementIntent::ShowChanges {
+                    force_uncommitted: false,
+                },
+                dest: dest("/repo/a", Some("src"), true),
+                files_enabled: true,
+                changes_enabled: true,
+            }) {
+                FilesPlacementDecision::SplitTabPane {
+                    new_pane_id,
+                    split_target_id,
+                    state,
+                    draft,
+                    restore_hidden,
+                    used_hidden_anchor,
+                    invoking_session_id,
+                    clear_maximized,
+                    restore_maximized_target_bounds,
+                    ..
+                } => {
+                    assert_eq!(split_target_id, files_id);
+                    assert!(!restore_hidden);
+                    assert!(!used_hidden_anchor);
+                    assert_eq!(invoking_session_id, None);
+                    assert!(clear_maximized);
+                    assert!(restore_maximized_target_bounds);
+                    assert_eq!(state.navigator, FilesPaneNavigator::Changes);
+                    assert_eq!(state.tree_filter.as_deref(), Some("src"));
+                    let anchor = find_sibling_anchor(&draft.root, &new_pane_id).unwrap();
+                    assert_eq!(anchor.sibling_pane_id, files_id);
+                    assert_eq!(anchor.side, DropSide::Right);
+                    assert_eq!(anchor.sizes, [50., 50.]);
+                }
+                other => panic!("expected fresh SplitTabPane from Files Split menu, got {other:?}"),
+            }
+            // Split -> Files from a narrow existing Files pane uses standalone fallback without
+            // popping hidden panes or resizing the source pane.
+            assert!(matches!(
+                decide_files_placement(FilesPlacementInput {
+                    origin: PlacementOrigin::TabPane {
+                        tab: &multi,
+                        source_pane_id: &files_id,
+                        from_split_menu: true,
+                        passive: false,
+                        maximized_pane_id: None,
+                        open_files_keys: &multi_keys,
+                        preferred_pane_ids: &[],
+                        hidden: Some(HiddenRestoreInfo {
+                            tree_filter: Some("hidden".into()),
+                            navigator: FilesPaneNavigator::Changes,
+                            anchor: None,
+                        }),
+                        anchor_sibling_bounds: None,
+                        source_pane_bounds: Some(size(px(400.), px(600.))),
+                        zoom: 1.0,
+                        fallback_tab: None,
+                    },
+                    intent: PlacementIntent::ShowFiles,
+                    dest: dest("/repo/a", None, true),
+                    files_enabled: true,
+                    changes_enabled: true,
+                }),
+                FilesPlacementDecision::CreateFallbackTab {
+                    restore_hidden: false,
+                    ..
+                }
+            ));
+            // Toggle on a multi-Files app-only tab is always a no-op.
+            let mut app_only_two = tab_with_id(
+                "tab-two-files",
+                PaneLayout::single_app(PaneApp::Files(files_state(
+                    "/repo/a",
+                    None,
+                    FilesPaneNavigator::Files,
+                ))),
+            );
+            let second_app_only = app_only_two
+                .split_with_app(
+                    "p1",
+                    DropSide::Right,
+                    [50., 50.],
+                    PaneApp::Files(files_state("/repo/a", None, FilesPaneNavigator::Changes)),
+                )
+                .unwrap();
+            let two_keys = HashMap::from([
+                ("p1".into(), key("/repo/a")),
+                (second_app_only.clone(), key("/repo/a")),
+            ]);
+            assert_eq!(
+                decide_files_placement(FilesPlacementInput {
+                    origin: PlacementOrigin::TabPane {
+                        tab: &app_only_two,
+                        source_pane_id: "p1",
+                        from_split_menu: false,
+                        passive: false,
+                        maximized_pane_id: None,
+                        open_files_keys: &two_keys,
+                        preferred_pane_ids: &[],
+                        hidden: None,
+                        anchor_sibling_bounds: None,
+                        source_pane_bounds: Some(size(px(1200.), px(800.))),
+                        zoom: 1.0,
+                        fallback_tab: None,
+                    },
+                    intent: PlacementIntent::Toggle,
+                    dest: dest("/repo/a", None, true),
+                    files_enabled: true,
+                    changes_enabled: true,
+                }),
+                FilesPlacementDecision::Noop
             );
 
             // 2. Hidden restore with remembered anchor across all 4 DropSides & moved sibling.
@@ -1672,9 +2050,11 @@ mod tests {
                     origin: PlacementOrigin::TabPane {
                         tab: &tab,
                         source_pane_id: &s2,
+                        from_split_menu: false,
                         passive: false,
                         maximized_pane_id: Some("p1"),
                         open_files_keys: &HashMap::new(),
+                        preferred_pane_ids: &[],
                         hidden: Some(HiddenRestoreInfo {
                             tree_filter: Some("src".into()),
                             navigator: FilesPaneNavigator::Changes,
@@ -1733,9 +2113,11 @@ mod tests {
                     origin: PlacementOrigin::TabPane {
                         tab: &tab,
                         source_pane_id: "p1",
+                        from_split_menu: false,
                         passive: false,
                         maximized_pane_id: None,
                         open_files_keys: &HashMap::new(),
+                        preferred_pane_ids: &[],
                         hidden: Some(HiddenRestoreInfo {
                             tree_filter: None,
                             navigator: FilesPaneNavigator::Files,
@@ -1781,9 +2163,11 @@ mod tests {
                 origin: PlacementOrigin::TabPane {
                     tab: &tab,
                     source_pane_id: "p1",
+                    from_split_menu: false,
                     passive: false,
                     maximized_pane_id: None,
                     open_files_keys: &HashMap::new(),
+                    preferred_pane_ids: &[],
                     hidden: Some(HiddenRestoreInfo {
                         tree_filter: Some("pkg".into()),
                         navigator: FilesPaneNavigator::Changes,
@@ -1824,6 +2208,51 @@ mod tests {
                     FilesPaneNavigator::Files,
                 ))),
             );
+            // Matching single-leaf fallback WITH a remaining hidden entry skips reuse so stacked
+            // hidden panes restore into separate standalone tabs without clobbering the first!
+            match decide_files_placement(FilesPlacementInput {
+                origin: PlacementOrigin::TabPane {
+                    tab: &tab,
+                    source_pane_id: "p1",
+                    from_split_menu: false,
+                    passive: false,
+                    maximized_pane_id: None,
+                    open_files_keys: &HashMap::new(),
+                    preferred_pane_ids: &[],
+                    hidden: Some(HiddenRestoreInfo {
+                        tree_filter: Some("stacked".into()),
+                        navigator: FilesPaneNavigator::Changes,
+                        anchor: None,
+                    }),
+                    anchor_sibling_bounds: None,
+                    source_pane_bounds: Some(size(px(400.), px(600.))),
+                    zoom: 1.0,
+                    fallback_tab: Some(FallbackTabCandidate {
+                        tab: &existing_fb,
+                        sole_files_key: Some(key("/repo/a")),
+                    }),
+                },
+                intent: PlacementIntent::Toggle,
+                dest: dest("/repo/a", None, true),
+                files_enabled: true,
+                changes_enabled: true,
+            }) {
+                FilesPlacementDecision::CreateFallbackTab {
+                    source_tab_id,
+                    state,
+                    restore_hidden,
+                    ..
+                } => {
+                    assert_eq!(source_tab_id, "tab-fb-split");
+                    assert!(restore_hidden);
+                    assert_eq!(state.navigator, FilesPaneNavigator::Changes);
+                    assert_eq!(state.tree_filter.as_deref(), Some("stacked"));
+                }
+                other => panic!(
+                    "expected CreateFallbackTab when restoring hidden over existing fallback, got {other:?}"
+                ),
+            }
+
             // Matching single-leaf fallback -> ReuseFallbackTab (same nav => no save; new nav => save).
             for (intent, expect_save, expected_nav) in [
                 (PlacementIntent::ShowFiles, false, FilesPaneNavigator::Files),
@@ -1839,9 +2268,11 @@ mod tests {
                     origin: PlacementOrigin::TabPane {
                         tab: &tab,
                         source_pane_id: "p1",
+                        from_split_menu: false,
                         passive: false,
                         maximized_pane_id: None,
                         open_files_keys: &HashMap::new(),
+                        preferred_pane_ids: &[],
                         hidden: None,
                         anchor_sibling_bounds: None,
                         source_pane_bounds: Some(size(px(400.), px(600.))),
@@ -1882,9 +2313,11 @@ mod tests {
                         origin: PlacementOrigin::TabPane {
                             tab: &tab,
                             source_pane_id: "p1",
+                            from_split_menu: false,
                             passive: false,
                             maximized_pane_id: None,
                             open_files_keys: &HashMap::new(),
+                            preferred_pane_ids: &[],
                             hidden: None,
                             anchor_sibling_bounds: None,
                             source_pane_bounds: Some(size(px(400.), px(600.))),
@@ -1918,9 +2351,11 @@ mod tests {
                         origin: PlacementOrigin::TabPane {
                             tab: &mixed,
                             source_pane_id: "p1",
+                            from_split_menu: false,
                             passive: true,
                             maximized_pane_id: None,
                             open_files_keys: &open_keys,
+                            preferred_pane_ids: &[],
                             hidden: None,
                             anchor_sibling_bounds: None,
                             source_pane_bounds: Some(size(px(1600.), px(900.))),
@@ -1961,35 +2396,42 @@ mod tests {
                     PaneApp::Files(files_state("/repo/b", None, FilesPaneNavigator::Changes)),
                 )
                 .unwrap();
-            let open_keys =
-                HashMap::from([(f1.clone(), key("/repo/a")), (f2.clone(), key("/repo/b"))]);
 
-            // 1. Selecting a checkout already open in f2 focuses f2 and clears maximize on f1.
-            assert_eq!(
-                decide_peer_root_selection(PeerRootSelectionInput {
-                    tab: &tab,
-                    pane_id: &f1,
-                    passive: false,
-                    maximized_pane_id: Some(&f1),
-                    open_files_keys: &open_keys,
-                    dest: dest("/repo/b", None, true),
-                    fallback_tab: None,
-                }),
-                PeerRootSelectionDecision::FocusExistingPeer {
-                    tab_id: "tab-root".into(),
-                    pane_id: f2.clone(),
-                    navigator: FilesPaneNavigator::Changes,
-                    clear_maximized: true,
+            // 1. Selecting a checkout already open in f2 updates f1 in place (`UpdatePaneRoot`)
+            //    while leaving sibling f2 intact.
+            match decide_peer_root_selection(PeerRootSelectionInput {
+                tab: &tab,
+                pane_id: &f1,
+                passive: false,
+                dest: dest("/repo/b", Some("pkg"), true),
+                fallback_tab: None,
+            }) {
+                PeerRootSelectionDecision::UpdatePaneRoot {
+                    tab_id,
+                    pane_id,
+                    state,
+                    draft,
+                } => {
+                    assert_eq!(tab_id, "tab-root");
+                    assert_eq!(pane_id, f1);
+                    assert_eq!(
+                        state,
+                        files_state("/repo/b", Some("pkg"), FilesPaneNavigator::Files)
+                    );
+                    assert_eq!(draft.leaf(&f1).and_then(PaneLeaf::files_app), Some(&state));
+                    assert_eq!(
+                        draft.leaf(&f2).and_then(PaneLeaf::files_app),
+                        Some(&files_state("/repo/b", None, FilesPaneNavigator::Changes))
+                    );
                 }
-            );
+                other => panic!("expected UpdatePaneRoot for duplicate checkout, got {other:?}"),
+            }
 
             // 2. Selecting a fresh checkout updates f1 in place preserving its navigator.
             match decide_peer_root_selection(PeerRootSelectionInput {
                 tab: &tab,
                 pane_id: &f1,
                 passive: false,
-                maximized_pane_id: None,
-                open_files_keys: &open_keys,
                 dest: dest("/repo/c", Some("sub"), true),
                 fallback_tab: None,
             }) {
@@ -2009,14 +2451,12 @@ mod tests {
                 other => panic!("expected UpdatePaneRoot, got {other:?}"),
             }
 
-            // 3. Re-selecting f1's own checkout with a subfolder updates f1 (not treated as duplicate).
+            // 3. Re-selecting f1's own checkout with a subfolder updates f1.
             assert!(matches!(
                 decide_peer_root_selection(PeerRootSelectionInput {
                     tab: &tab,
                     pane_id: &f1,
                     passive: false,
-                    maximized_pane_id: None,
-                    open_files_keys: &open_keys,
                     dest: dest("/repo/a", Some("pkg"), true),
                     fallback_tab: None,
                 }),
@@ -2028,8 +2468,6 @@ mod tests {
                 tab: &tab,
                 pane_id: &f2,
                 passive: true,
-                maximized_pane_id: None,
-                open_files_keys: &open_keys,
                 dest: dest("/plain/folder", None, false),
                 fallback_tab: None,
             }) {
@@ -2208,9 +2646,11 @@ mod tests {
                 origin: PlacementOrigin::TabPane {
                     tab: &legacy,
                     source_pane_id: "p1",
+                    from_split_menu: false,
                     passive: false,
                     maximized_pane_id: None,
                     open_files_keys: &HashMap::new(),
+                    preferred_pane_ids: &[],
                     hidden: None,
                     anchor_sibling_bounds: None,
                     source_pane_bounds: Some(size(px(1200.), px(800.))),
@@ -2245,20 +2685,23 @@ mod tests {
                 Some(&state)
             );
 
-            // SplitLauncher collapse-and-reuse on that mixed tab keeps slots aligned (`["s1", null, "s2"]`).
+            // SplitLauncher fills the empty leaf with a second same-checkout Files pane
+            // keeping positional slots aligned (`["s1", null, "s2", null]`).
             let mut with_empty = reloaded.clone();
             let empty_leaf = with_empty.split("p2", SplitOrientation::Column).unwrap();
             let open_keys = HashMap::from([(new_pane_id.clone(), key("/repo/legacy"))]);
-            let FilesPlacementDecision::ReuseExistingPane {
-                draft_to_save: Some(collapsed),
+            let FilesPlacementDecision::FillEmptySplitLeaf {
+                pane_id: filled_pane_id,
+                draft: filled,
+                restore_hidden,
                 ..
             } = decide_files_placement(FilesPlacementInput {
                 origin: PlacementOrigin::SplitLauncher {
                     tab: &with_empty,
                     pane_id: &empty_leaf,
                     passive: false,
-                    maximized_pane_id: None,
                     open_files_keys: &open_keys,
+                    preferred_pane_ids: &[],
                     hidden: None,
                     fallback_tab: None,
                 },
@@ -2268,22 +2711,31 @@ mod tests {
                 changes_enabled: true,
             })
             else {
-                panic!("expected ReuseExistingPane with saved draft");
+                panic!("expected FillEmptySplitLeaf for second same-checkout Files pane");
             };
-            let collapsed_json: serde_json::Value =
-                serde_json::from_str(&collapsed.serialize().unwrap()).unwrap();
+            assert_eq!(filled_pane_id, empty_leaf);
+            assert!(!restore_hidden);
+            let filled_json: serde_json::Value =
+                serde_json::from_str(&filled.serialize().unwrap()).unwrap();
             assert_eq!(
-                collapsed_json["slots"],
-                serde_json::json!(["s1", null, "s2"])
+                filled_json["slots"],
+                serde_json::json!(["s1", null, "s2", null])
             );
-            tabs.replace_rows(&[tab_row("tab-legacy", &collapsed)]);
+            tabs.replace_rows(&[tab_row("tab-legacy", &filled)]);
             assert_eq!(tabs.active().unwrap().focused_session_id(), Some("s2"));
-            let reloaded_collapsed =
-                PaneLayout::from_node_row(&tab_row("tab-legacy", &collapsed)).unwrap();
-            assert_eq!(reloaded_collapsed.session_ids(), ["s1", "s2"]);
+            let reloaded_filled =
+                PaneLayout::from_node_row(&tab_row("tab-legacy", &filled)).unwrap();
+            assert_eq!(reloaded_filled.session_ids(), ["s1", "s2"]);
             assert_eq!(
-                reloaded_collapsed
+                reloaded_filled
                     .leaf(&new_pane_id)
+                    .and_then(PaneLeaf::files_app)
+                    .map(|s| s.navigator),
+                Some(FilesPaneNavigator::Changes)
+            );
+            assert_eq!(
+                reloaded_filled
+                    .leaf(&filled_pane_id)
                     .and_then(PaneLeaf::files_app)
                     .map(|s| s.navigator),
                 Some(FilesPaneNavigator::Files)
