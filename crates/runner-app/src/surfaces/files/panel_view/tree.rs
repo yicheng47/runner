@@ -622,6 +622,7 @@ impl FilesView {
                 .into_any_element()
         };
         div()
+            .track_focus(&self.focus)
             .flex_1()
             .min_h(px(0.))
             .flex()

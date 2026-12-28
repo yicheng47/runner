@@ -884,7 +884,7 @@ impl PeerFilesManager {
         }
     }
 
-    pub(crate) fn focus_pane_contents(
+    fn focus_pane_contents(
         &self,
         tab_id: &str,
         pane_id: &str,
@@ -3298,12 +3298,43 @@ impl NativeRoot {
     ) {
         self.focus_pane(pane_id, cx);
         self.peer_files.record_files_pane_focus(tab_id, pane_id);
-        if !self
-            .peer_files
-            .focus_pane_contents(tab_id, pane_id, navigator, window, cx)
+        self.focus_peer_files_contents(tab_id, pane_id, navigator, window, cx);
+    }
+
+    pub(crate) fn focus_peer_files_contents(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        preferred: FilesPaneNavigator,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(layout) = self.tabs.active().filter(|tab| tab.id == tab_id)
+            && let Some(nav) = self.peer_files_navigator(layout, pane_id, preferred, window, cx)
+            && self
+                .peer_files
+                .focus_pane_contents(tab_id, pane_id, nav, window, cx)
         {
-            self.chat_focus.focus(window, cx);
+            return;
         }
+        self.chat_focus.focus(window, cx);
+    }
+
+    fn peer_files_navigator(
+        &self,
+        layout: &PaneLayout,
+        pane_id: &str,
+        preferred: FilesPaneNavigator,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FilesPaneNavigator> {
+        let settings = self.settings(cx);
+        effective_navigator_for_settings(
+            preferred,
+            settings.files_view,
+            settings.changes_view,
+            self.pane_source_is_git(layout, pane_id, Some(window), cx),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3843,10 +3874,10 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(layout) = self.tabs.tabs().iter().find(|t| t.id == tab_id).cloned() else {
+        let Some(layout) = self.front_page_layout().filter(|t| t.id == tab_id) else {
             return;
         };
-        let currently = self.panes.is_pane_maximized(&layout, pane_id);
+        let currently = self.panes.is_pane_maximized(layout, pane_id);
         if currently != maximize {
             self.toggle_maximize_pane(pane_id, window, cx);
         }
@@ -4361,18 +4392,9 @@ impl NativeRoot {
 
         // Disabled state when neither navigator is available (both settings off,
         // or Files off on a confirmed non-Git plain folder).
-        let known_git = self
-            .peer_files
-            .bundles
-            .get(&key)
-            .and_then(|b| b.is_git(cx))
-            .or_else(|| self.pane_source_is_git(layout, &pane_id, Some(window), cx));
-        let Some(active_nav) = effective_navigator_for_settings(
-            state.navigator,
-            files_enabled,
-            changes_enabled,
-            known_git,
-        ) else {
+        let Some(active_nav) =
+            self.peer_files_navigator(layout, &pane_id, state.navigator, window, cx)
+        else {
             if let Some(bundle) = self.peer_files.bundles.get(&key) {
                 bundle.deactivate(cx);
             }
