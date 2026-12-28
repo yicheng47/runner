@@ -3618,8 +3618,59 @@ fn peer_files_discovery_settings_matrix_chat_vs_mission_and_find_precedence() {
         v.debug_bounds("PEER_FILES_TAB_FILES active").is_some()
     });
 
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(cx, &Default::default(), Default::default(), false)
+    });
+    let check_cycle = |visual: &mut VisualTestContext, expected: Option<FilesPaneNavigator>| {
+        host.update(visual, |root, window, cx| {
+            root.focus_terminal("p1", "disc-sess", window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-]"));
+        visual.run_until_parked();
+        host.update(visual, |root, window, cx| {
+            let tab = root.tabs.active().unwrap();
+            assert!(tab.focused_leaf().unwrap().files_app().is_some());
+            if let Some(nav) = expected {
+                assert!(
+                    root.peer_files.navigator_contains_focus(
+                        &tab_id,
+                        &tab.focused_pane_id,
+                        nav,
+                        window,
+                        cx,
+                    ),
+                    "expected focus in {nav:?}"
+                );
+            } else {
+                assert!(root.chat_focus.is_focused(window));
+            }
+        })
+        .unwrap();
+        visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-["));
+        visual.run_until_parked();
+        host.read_with(visual, |root, _| {
+            assert_eq!(root.tabs.active().unwrap().focused_pane_id, "p1");
+        })
+        .unwrap();
+    };
+    wait_until(&mut visual, "Git filter available", |v| {
+        v.debug_bounds("FILES_FILTER_CHANGED").is_some()
+    });
+    click(&mut visual, "FILES_FILTER_CHANGED");
+    wait_until(&mut visual, "changed file listed", |v| {
+        v.debug_bounds("FILES_CHANGED_ROW lib.rs").is_some()
+    });
+    check_cycle(&mut visual, Some(FilesPaneNavigator::Files));
+    click(&mut visual, "FILES_FILTER_ALL");
+    click(&mut visual, "PEER_FILES_TAB_CHANGES");
+    wait_until(&mut visual, "Changes list ready before disabling it", |v| {
+        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+
     // 2. Settings matrix (files_view x changes_view):
-    //    (true, false): Files stays open without Changes tab or dirty dot.
+    //    (true, false): fall back to Files while the saved navigator is Changes.
     store.update(&mut visual, |store, cx| {
         store.update_settings(
             |s| {
@@ -3634,6 +3685,8 @@ fn peer_files_discovery_settings_matrix_chat_vs_mission_and_find_precedence() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("PEER_FILES_TAB_FILES active").is_some());
     assert!(visual.debug_bounds("PEER_FILES_TAB_CHANGES").is_none());
+    check_cycle(&mut visual, Some(FilesPaneNavigator::Files));
+    click(&mut visual, "PEER_FILES_TAB_FILES active");
 
     //    (false, true): switches to Changes; file links fall back to Editor.
     store.update(&mut visual, |store, cx| {
@@ -3652,6 +3705,10 @@ fn peer_files_discovery_settings_matrix_chat_vs_mission_and_find_precedence() {
         .debug_bounds("PEER_FILES_TAB_CHANGES active")
         .is_some());
     assert!(visual.debug_bounds("PEER_FILES_TAB_FILES").is_none());
+    wait_until(&mut visual, "fallback Changes list ready", |v| {
+        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+    check_cycle(&mut visual, Some(FilesPaneNavigator::Changes));
     let route_no_files = host
         .update(&mut visual, |root, _, cx| {
             root.file_link_route("disc-sess", cx)
@@ -3682,6 +3739,7 @@ fn peer_files_discovery_settings_matrix_chat_vs_mission_and_find_precedence() {
     assert!(host
         .read_with(&visual, |r, _| r.tabs.tabs().iter().any(|t| t.id == tab_id))
         .unwrap());
+    check_cycle(&mut visual, None);
     let route_master_off = host
         .update(&mut visual, |root, _, cx| {
             root.file_link_route("disc-sess", cx)
@@ -5370,7 +5428,7 @@ fn peer_files_split_launcher_click_search_syncs_focus_and_cmd_t_fills_inherited_
     );
     assert_eq!(
         visual.update(|window, cx| window.focused(cx)),
-        Some(files_tree_focus)
+        Some(files_tree_focus.clone())
     );
 
     let launcher_search_bounds = visual
@@ -5436,9 +5494,6 @@ fn peer_files_split_launcher_click_search_syncs_focus_and_cmd_t_fills_inherited_
         "Cmd+T in focused split launcher must inherit the source Files pane's plain folder"
     );
 
-    // 7. Focused live shell -> click sibling Files pane's `Find files` -> Escape without
-    //    choosing a match must return BOTH actual keyboard focus AND `layout.focused_pane_id`
-    //    to the live shell so shortcuts (⇧⌘↵, ⌘W) target the shell, not Files.
     wait_until(
         &mut visual,
         "spawned split shell is running and attached",
@@ -5451,6 +5506,65 @@ fn peer_files_split_launcher_click_search_syncs_focus_and_cmd_t_fills_inherited_
             .unwrap()
         },
     );
+    visual.update(|_, cx| {
+        crate::keymap::install_bindings(cx, &Default::default(), Default::default(), false)
+    });
+    let next = crate::keymap::platform_default("cmd-]");
+    let previous = crate::keymap::platform_default("cmd-[");
+    let check_pane_shortcuts = |visual: &mut VisualTestContext, tree_visible: bool| {
+        host.update(visual, |root, window, cx| {
+            root.focus_terminal(&split_pane_id, &shell_sid, window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        for (enter, leave) in [(&next, &previous), (&previous, &next)] {
+            visual.simulate_keystrokes(enter);
+            visual.run_until_parked();
+            host.update(visual, |root, window, cx| {
+                assert_eq!(root.tabs.active().unwrap().focused_pane_id, files_pane_id);
+                if tree_visible {
+                    assert!(files_tree_focus.is_focused(window));
+                } else {
+                    let viewer = root
+                        .peer_files
+                        .viewer(&files_tab_id, &files_pane_id)
+                        .unwrap();
+                    assert!(
+                        viewer.read(cx).contains_focus(window, cx),
+                        "{enter} must focus the preview"
+                    );
+                }
+            })
+            .unwrap();
+            visual.simulate_keystrokes(leave);
+            visual.run_until_parked();
+            host.update(visual, |root, window, _| {
+                assert_eq!(root.tabs.active().unwrap().focused_pane_id, split_pane_id);
+                assert!(
+                    root.attached[&shell_sid].terminal_focus.is_focused(window),
+                    "{leave} must restore shell focus"
+                );
+            })
+            .unwrap();
+        }
+    };
+    check_pane_shortcuts(&mut visual, true);
+    visual.simulate_resize(size(px(540.), px(900.)));
+    wait_until(&mut visual, "narrow preview without tree", |v| {
+        v.debug_bounds("FILE_CODE").is_some() && v.debug_bounds("FILES_SEARCH").is_none()
+    });
+    check_pane_shortcuts(&mut visual, false);
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    wait_until(&mut visual, "wide tree restored", |v| {
+        v.debug_bounds("FILES_SEARCH").is_some()
+    });
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    check_pane_shortcuts(&mut visual, false);
+    click(&mut visual, "FILE_TREE_TOGGLE");
+
+    // 7. Focused live shell -> click sibling Files pane's `Find files` -> Escape without
+    //    choosing a match must return BOTH actual keyboard focus AND `layout.focused_pane_id`
+    //    to the live shell so shortcuts (⇧⌘↵, ⌘W) target the shell, not Files.
     let shell_focus = host
         .update(&mut visual, |root, window, cx| {
             root.focus_terminal(&split_pane_id, &shell_sid, window, cx);

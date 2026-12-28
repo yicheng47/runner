@@ -40,8 +40,8 @@ macOS 终端窗格中， **设置 → 终端 → 将 Option 用作 Meta 键（Se
 
 | 操作 | macOS | Windows / Linux |
 | --- | --- | --- |
-| 上一个聊天窗格 | ⌘[ | Ctrl+[ |
-| 下一个聊天窗格 | ⌘] | Ctrl+] |
+| 拆分标签页中的上一个窗格 | ⌘[ | Ctrl+[ |
+| 拆分标签页中的下一个窗格 | ⌘] | Ctrl+] |
 | 向右拆分 | ⌘D | Ctrl+Shift+D |
 | 向下拆分 | ⇧⌘D | Alt+Shift+D |
 | 最大化拆分标签页中的焦点窗格或获得焦点的右侧边栏，或将其还原 | ⇧⌘↩ | Ctrl+Shift+Enter |
@@ -52,6 +52,8 @@ macOS 终端窗格中， **设置 → 终端 → 将 Option 用作 Meta 键（Se
 | 下一个任务消息流/会话标签页 | ⌘] | Ctrl+] |
 | 复制终端选区 | ⌘C | Ctrl+C（Windows 上也可使用 Ctrl+Insert） |
 | 粘贴 | ⌘V | Ctrl+V |
+
+切换到 **文件** 窗格时，焦点会移到导航器。如果导航器已隐藏，焦点会移到预览区。用同一组窗格快捷键即可切回原窗格，无需关闭文件。
 
 Windows 和 Linux 上，终端有选区时 **Ctrl+C** 复制并清除选区，因此下一次 **Ctrl+C** 会作为中断送入终端；没有选区时直接作为中断。Windows 上，终端有选区时 **Ctrl+Insert** 也会复制所选文本，且不清除选区、不滚动视图；没有选区时照常送入终端。 **Ctrl+W**、 **Ctrl+D**、 **Ctrl+K**、 **Ctrl+S** 和 **Ctrl+M** 留给终端程序：Runner 使用 **Ctrl+Shift+W** 关闭窗格或标签页，使用 **Ctrl+Shift+D** 和 **Alt+Shift+D** 拆分，使用 **Ctrl+Shift+K** 打开搜索、**Ctrl+Shift+P** 打开根级命令，使用 **Ctrl+B** 切换左侧边栏。
 

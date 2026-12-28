@@ -509,15 +509,7 @@ impl NativeRoot {
             && let Some(leaf) = layout.focused_leaf()
             && let Some(files) = leaf.files_app()
         {
-            if !self.peer_files.focus_pane_contents(
-                &layout.id,
-                &leaf.id,
-                files.navigator,
-                window,
-                cx,
-            ) {
-                self.chat_focus.focus(window, cx);
-            }
+            self.focus_peer_files_contents(&layout.id, &leaf.id, files.navigator, window, cx);
             return;
         }
         let Some(session_id) = self.active_focused_session_id() else {
