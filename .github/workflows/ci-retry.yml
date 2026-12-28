@@ -1,0 +1,107 @@
+name: Retry CI runner allocation
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/ci.yaml' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       github.event.workflow_run.event == 'push') &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt <= 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retry only CI jobs that never acquired a hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          jobs=$(gh api "$repo/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs')
+          if ! jq -e '
+            def is_missed:
+              (.conclusion == "cancelled" or .conclusion == "failure") and .runner_id == 0 and .steps == [];
+            def is_explained_summary($missed):
+              .conclusion == "failure" and (
+                (.name == "Rust / macOS" and ($missed | any(.name == "Detect changes" or (.name | startswith("Rust / macOS ("))))) or
+                (.name == "Rust / Windows" and ($missed | any(.name == "Detect changes" or (.name | startswith("Rust / Windows (")))))
+              );
+            (map(select(is_missed))) as $missed |
+            ($missed | length) > 0 and
+            all(.conclusion == "success" or .conclusion == "skipped" or is_missed or is_explained_summary($missed))
+          ' <<< "$jobs" >/dev/null; then
+            echo "A CI job ran and failed or no job missed runner allocation."
+            exit 0
+          fi
+
+          ids=$(jq -r '[.[] | select((.conclusion == "cancelled" or .conclusion == "failure") and .runner_id == 0 and .steps == []) | .id] | @tsv' <<< "$jobs")
+          if [[ -z "$ids" ]]; then exit 0; fi
+          read -r -a missed <<< "$ids"
+          for job in "${missed[@]}"; do
+            annotations=$(gh api "$repo/check-runs/$job/annotations")
+            if ! jq -e 'any(.annotation_level == "failure" and (.message | contains("The job was not acquired by Runner of type hosted")))' <<< "$annotations" >/dev/null; then
+              echo "Job $job has no hosted runner allocation error."
+              exit 0
+            fi
+          done
+
+          if [[ "$EVENT" == "push" ]]; then
+            if [[ -z "$HEAD_BRANCH" ]]; then exit 0; fi
+            latest=$(gh api -X GET "$repo/actions/workflows/ci.yaml/runs" \
+              -f event=push -f branch="$HEAD_BRANCH" -f per_page=1 \
+              --jq '(.workflow_runs[0] // {}) | [.id, .run_attempt, .conclusion] | join("/")')
+            if [[ "$latest" != "$RUN_ID/$ATTEMPT/failure" ]]; then
+              echo "CI push run $RUN_ID attempt $ATTEMPT on $HEAD_BRANCH has been superseded."
+              exit 0
+            fi
+          elif [[ "$EVENT" == "pull_request" ]]; then
+            if [[ -z "$HEAD_OWNER" || -z "$HEAD_BRANCH" || -z "$HEAD_REPO" || -z "$HEAD_SHA" ]]; then
+              echo "Missing pull request head metadata; skipping retry."
+              exit 0
+            fi
+            open_matching=$(gh api -X GET "$repo/pulls" \
+              -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" | \
+              jq -r --arg sha "$HEAD_SHA" '[.[] | select(.head.sha == $sha)] | length')
+            if [[ "$open_matching" == "0" ]]; then
+              echo "No open pull request matches $HEAD_OWNER:$HEAD_BRANCH at $HEAD_SHA."
+              exit 0
+            fi
+            latest=$(gh api -X GET "$repo/actions/workflows/ci.yaml/runs" \
+              -f event=pull_request -f branch="$HEAD_BRANCH" -f per_page=20 | \
+              jq -r --arg head_repo "$HEAD_REPO" '([.workflow_runs[] | select(.head_repository.full_name == $head_repo)][0] // {}) | [.id, .run_attempt, .conclusion] | join("/")')
+            if [[ "$latest" != "$RUN_ID/$ATTEMPT/failure" ]]; then
+              echo "CI pull_request run $RUN_ID attempt $ATTEMPT for $HEAD_REPO:$HEAD_BRANCH has been superseded."
+              exit 0
+            fi
+          else
+            echo "Unsupported CI event: $EVENT"
+            exit 0
+          fi
+
+          echo "Retry $ATTEMPT of 3 for CI $RUN_ID, jobs ${missed[*]}"
+          if (( ${#missed[@]} == 1 )); then
+            gh api --method POST "$repo/actions/jobs/${missed[0]}/rerun"
+          else
+            gh api --method POST "$repo/actions/runs/$RUN_ID/rerun-failed-jobs"
+          fi

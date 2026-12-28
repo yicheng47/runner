@@ -24,7 +24,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CI_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8"))
+CI_RETRY_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci-retry.yml").read_text(encoding="utf-8"))
 NIGHTLY_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8"))
+NIGHTLY_RETRY_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/nightly-retry.yml").read_text(encoding="utf-8"))
 RELEASE_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
 
 
@@ -416,7 +418,9 @@ class WorkflowIntegrityTests(unittest.TestCase):
     def test_cache_trust_and_bash_syntax_across_all_workflows(self) -> None:
         for filename, wf in (
             ("ci.yaml", CI_WORKFLOW),
+            ("ci-retry.yml", CI_RETRY_WORKFLOW),
             ("nightly.yml", NIGHTLY_WORKFLOW),
+            ("nightly-retry.yml", NIGHTLY_RETRY_WORKFLOW),
             ("release.yml", RELEASE_WORKFLOW),
         ):
             for job_id, job in wf["jobs"].items():
@@ -479,6 +483,210 @@ class WorkflowIntegrityTests(unittest.TestCase):
         ci_gate = next(s for s in publish_steps if s["name"] == "Require CI green for this commit")
         self.assertIn('gh run list --commit "$GITHUB_SHA" --workflow ci.yaml', ci_gate["run"])
         self.assertIn('gh run watch "$ci_run_id" --exit-status', ci_gate["run"])
+
+    def test_ci_allocation_retry_workflow_guards_and_execution(self) -> None:
+        triggers = CI_RETRY_WORKFLOW[True]["workflow_run"]
+        self.assertEqual(triggers["workflows"], ["CI"])
+        self.assertEqual(triggers["types"], ["completed"])
+        self.assertNotIn("branches", triggers)
+        self.assertEqual(
+            CI_RETRY_WORKFLOW["permissions"],
+            {"actions": "write", "checks": "read", "pull-requests": "read"},
+        )
+        job = CI_RETRY_WORKFLOW["jobs"]["retry"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertIn("github.event.workflow_run.path == '.github/workflows/ci.yaml'", job["if"])
+        self.assertIn("github.event.workflow_run.run_attempt <= 3", job["if"])
+        self.assertFalse(any(s.get("uses", "").startswith("actions/checkout@") for s in job["steps"]))
+        [step] = job["steps"]
+        # Untrusted webhook fields must pass via env, never interpolated into bash.
+        self.assertNotIn("${{", step["run"])
+
+        mock = r'''
+gh() {
+  if [[ "$1" == api && "$2" == --method && "$3" == POST ]]; then
+    printf 'POST %s\n' "$4" >> "$CALLS"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == repos/test/runner/actions/runs/500/attempts/1/jobs?per_page=100 ]]; then
+    jq -r '.jobs' <<< "$JOBS_JSON"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == repos/test/runner/check-runs/*/annotations ]]; then
+    local job_id="${2#repos/test/runner/check-runs/}"
+    job_id="${job_id%/annotations}"
+    jq --arg id "$job_id" '.[$id] // []' <<< "$ANNOTATIONS_JSON"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == -X && "$3" == GET && "$4" == repos/test/runner/actions/workflows/ci.yaml/runs ]]; then
+    if [[ "$*" == *--jq* ]]; then
+      jq -r '(.workflow_runs[0] // {}) | [.id, .run_attempt, .conclusion] | join("/")' <<< "$RUNS_JSON"
+    else
+      printf '%s\n' "$RUNS_JSON"
+    fi
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == -X && "$3" == GET && "$4" == repos/test/runner/pulls ]]; then
+    printf '%s\n' "$PULLS_JSON"
+    return 0
+  fi
+  echo "unexpected gh call: $*" >&2
+  return 90
+}
+'''
+
+        alloc_err = [{"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+        cancel_only = [{"annotation_level": "notice", "message": "Canceled by user"}]
+
+        def run_case(
+            *,
+            event: str,
+            jobs: list[dict[str, object]],
+            annotations: dict[str, list[dict[str, str]]],
+            runs_list: list[dict[str, object]],
+            pulls_list: list[dict[str, object]] | None = None,
+            head_branch: str = "main",
+            head_sha: str = "deadbeef",
+            head_repo: str = "test/runner",
+            head_owner: str = "test",
+        ) -> list[str]:
+            with tempfile.TemporaryDirectory(prefix="runner-ci-retry-") as tmp:
+                calls_file = Path(tmp) / "calls"
+                env = dict(
+                    os.environ,
+                    GITHUB_REPOSITORY="test/runner",
+                    RUN_ID="500",
+                    ATTEMPT="1",
+                    EVENT=event,
+                    HEAD_BRANCH=head_branch,
+                    HEAD_SHA=head_sha,
+                    HEAD_REPO=head_repo,
+                    HEAD_OWNER=head_owner,
+                    CALLS=str(calls_file),
+                    JOBS_JSON=json.dumps({"jobs": jobs}),
+                    ANNOTATIONS_JSON=json.dumps(annotations),
+                    RUNS_JSON=json.dumps({"workflow_runs": runs_list}),
+                    PULLS_JSON=json.dumps(pulls_list or []),
+                )
+                res = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", mock + step["run"]],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return calls_file.read_text(encoding="utf-8").splitlines() if calls_file.exists() else []
+
+        ok_step = [{"name": "Run", "conclusion": "success"}]
+        base_ok = [
+            {"id": 10, "name": "Detect changes", "conclusion": "success", "runner_id": 1, "steps": ok_step},
+            {"id": 12, "name": "Rust / Windows (checks)", "conclusion": "success", "runner_id": 2, "steps": ok_step},
+            {"id": 13, "name": "Rust / Windows", "conclusion": "success", "runner_id": 3, "steps": ok_step},
+            {"id": 14, "name": "Rust / Linux (x86_64)", "conclusion": "success", "runner_id": 4, "steps": ok_step},
+        ]
+        mac_missed = [
+            {"id": 11, "name": "Rust / macOS (checks & test)", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+            {"id": 15, "name": "Rust / macOS", "conclusion": "failure", "runner_id": 5, "steps": ok_step},
+        ]
+        latest_run = [{"id": 500, "run_attempt": 1, "conclusion": "failure", "head_repository": {"full_name": "test/runner"}}]
+
+        # 1. Single macOS acquisition failure on main push -> retries single job.
+        self.assertEqual(
+            run_case(event="push", jobs=base_ok + mac_missed, annotations={"11": alloc_err}, runs_list=latest_run),
+            ["POST repos/test/runner/actions/jobs/11/rerun"],
+        )
+
+        # 2. Superseded push on main -> no retry.
+        self.assertEqual(
+            run_case(
+                event="push",
+                jobs=base_ok + mac_missed,
+                annotations={"11": alloc_err},
+                runs_list=[{"id": 501, "run_attempt": 1, "conclusion": "success"}],
+            ),
+            [],
+        )
+
+        # 3. Open fork PR matching SHA and latest run -> retries single job.
+        fork_runs = [{"id": 500, "run_attempt": 1, "conclusion": "failure", "head_repository": {"full_name": "contrib/runner"}}]
+        self.assertEqual(
+            run_case(
+                event="pull_request",
+                jobs=base_ok + mac_missed,
+                annotations={"11": alloc_err},
+                runs_list=fork_runs,
+                pulls_list=[{"head": {"sha": "abc123"}}],
+                head_branch="feat/test",
+                head_sha="abc123",
+                head_repo="contrib/runner",
+                head_owner="contrib",
+            ),
+            ["POST repos/test/runner/actions/jobs/11/rerun"],
+        )
+
+        # 4. Closed PR or PR with newer commit SHA -> no retry.
+        self.assertEqual(
+            run_case(
+                event="pull_request",
+                jobs=base_ok + mac_missed,
+                annotations={"11": alloc_err},
+                runs_list=fork_runs,
+                pulls_list=[{"head": {"sha": "newer999"}}],
+                head_branch="feat/test",
+                head_sha="abc123",
+                head_repo="contrib/runner",
+                head_owner="contrib",
+            ),
+            [],
+        )
+
+        # 5. Multiple jobs missed acquisition (macOS + Windows shard) -> rerun-failed-jobs.
+        both_missed = [
+            {"id": 10, "name": "Detect changes", "conclusion": "success", "runner_id": 1, "steps": ok_step},
+            {"id": 11, "name": "Rust / macOS (checks & test)", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+            {"id": 15, "name": "Rust / macOS", "conclusion": "failure", "runner_id": 5, "steps": ok_step},
+            {"id": 12, "name": "Rust / Windows (2/3)", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+            {"id": 13, "name": "Rust / Windows", "conclusion": "failure", "runner_id": 3, "steps": ok_step},
+            {"id": 14, "name": "Rust / Linux (x86_64)", "conclusion": "success", "runner_id": 4, "steps": ok_step},
+        ]
+        self.assertEqual(
+            run_case(
+                event="push",
+                jobs=both_missed,
+                annotations={"11": alloc_err, "12": alloc_err},
+                runs_list=latest_run,
+            ),
+            ["POST repos/test/runner/actions/runs/500/rerun-failed-jobs"],
+        )
+
+        # 6. Real Linux failure alongside macOS acquisition miss -> no retry.
+        real_fail = [
+            *base_ok[:-1],
+            {"id": 14, "name": "Rust / Linux (x86_64)", "conclusion": "failure", "runner_id": 4, "steps": ok_step},
+            *mac_missed,
+        ]
+        self.assertEqual(
+            run_case(event="push", jobs=real_fail, annotations={"11": alloc_err}, runs_list=latest_run),
+            [],
+        )
+
+        # 7. Unexplained summary failure (Rust / Windows failed while only macOS missed) -> no retry.
+        unexplained_summary = [
+            {"id": 10, "name": "Detect changes", "conclusion": "success", "runner_id": 1, "steps": ok_step},
+            {"id": 12, "name": "Rust / Windows (checks)", "conclusion": "success", "runner_id": 2, "steps": ok_step},
+            {"id": 13, "name": "Rust / Windows", "conclusion": "failure", "runner_id": 3, "steps": ok_step},
+            *mac_missed,
+        ]
+        self.assertEqual(
+            run_case(event="push", jobs=unexplained_summary, annotations={"11": alloc_err}, runs_list=latest_run),
+            [],
+        )
+
+        # 8. Cancelled without hosted-runner allocation error -> no retry.
+        self.assertEqual(
+            run_case(event="push", jobs=base_ok + mac_missed, annotations={"11": cancel_only}, runs_list=latest_run),
+            [],
+        )
 
 
 class GhosttyCacheKeyTests(unittest.TestCase):

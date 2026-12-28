@@ -23,6 +23,7 @@ RELEASE_WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_
 JOBS = WORKFLOW['jobs']
 PREVIEW_PATH = ROOT / '.github/workflows/preview-nightly.yml'
 ON_MERGE = yaml.safe_load((ROOT / '.github/workflows/nightly-on-merge.yml').read_text())
+NIGHTLY_RETRY = yaml.safe_load((ROOT / '.github/workflows/nightly-retry.yml').read_text())
 STAMP = '20260908.0100'
 SHA = '99e32efa36578ffc484a9cbb046b46203278f93b'
 VERSION = f'nightly.{SHA[:7]}.{STAMP}'
@@ -486,8 +487,12 @@ gh() {
     def test_bash_syntax_and_shared_source_artifacts(self):
         self.assertIsNone(re.search(r'nightly-win\b', (ROOT / '.github/workflows/nightly.yml').read_text()))
         for name, job in JOBS.items():
-            checkout = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@'))
-            self.assertEqual(checkout['with']['ref'], '${{ github.sha }}' if name == 'prepare' else '${{ needs.prepare.outputs.sha }}')
+            if name == 'request-retry':
+                self.assertFalse(any(step.get('uses', '').startswith('actions/checkout@') for step in job['steps']))
+                self.assertEqual(job['permissions'], {'actions': 'write', 'checks': 'read'})
+            else:
+                checkout = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@'))
+                self.assertEqual(checkout['with']['ref'], '${{ github.sha }}' if name == 'prepare' else '${{ needs.prepare.outputs.sha }}')
             for step in job['steps']:
                 if 'run' in step and step.get('shell', 'bash') == 'bash':
                     script = re.sub(r'\$\{\{.*?\}\}', 'fixture', step['run'])
@@ -771,6 +776,219 @@ gh() {
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('refusing to prune', result.stderr)
                 self.assertFalse(any('delete-asset' in line for line in self.calls()))
+
+    def test_nightly_allocation_retry_dispatch_and_worker(self):
+        # Verify nightly.yml request-retry trigger structure and nightly-retry.yml dispatch contract.
+        req_job = JOBS['request-retry']
+        self.assertEqual(req_job['needs'], ['prepare', 'build-macos', 'build-windows', 'build-linux', 'publish'])
+        self.assertEqual(req_job['runs-on'], 'ubuntu-latest')
+        self.assertIn("github.ref == 'refs/heads/main'", req_job['if'])
+        self.assertIn("inputs.channel == 'nightly'", req_job['if'])
+        self.assertIn('fromJSON(github.run_attempt) <= 3', req_job['if'])
+        self.assertIn("needs.publish.result == 'skipped'", req_job['if'])
+        [req_step] = req_job['steps']
+        self.assertNotIn('${{', req_step['run'])
+
+        self.assertEqual(list(NIGHTLY_RETRY[True]), ['workflow_dispatch'])
+        self.assertEqual(NIGHTLY_RETRY['permissions'], {'actions': 'write', 'checks': 'read'})
+        retry_job = NIGHTLY_RETRY['jobs']['retry']
+        self.assertEqual(retry_job['runs-on'], 'ubuntu-latest')
+        [retry_step] = retry_job['steps']
+        self.assertNotIn('${{', retry_step['run'])
+
+        alloc_err = [{'annotation_level': 'failure', 'message': 'The job was not acquired by Runner of type hosted even after multiple attempts'}]
+        other_err = [{'annotation_level': 'failure', 'message': 'Process completed with exit code 1.'}]
+        ok_step = [{'name': 'Build', 'conclusion': 'success'}]
+
+        req_mock = r'''
+gh() {
+  if [[ "$1" == workflow && "$2" == run ]]; then
+    printf 'DISPATCH %s\n' "$*" >> "$CALLS"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == repos/test/runner/actions/runs/900/attempts/1/jobs?per_page=100 ]]; then
+    jq -r '.jobs' <<< "$JOBS_JSON"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == repos/test/runner/check-runs/*/annotations ]]; then
+    local job_id="${2#repos/test/runner/check-runs/}"
+    job_id="${job_id%/annotations}"
+    jq --arg id "$job_id" '.[$id] // []' <<< "$ANNOTATIONS_JSON"
+    return 0
+  fi
+  echo "unexpected gh call: $*" >&2
+  return 90
+}
+'''
+        def run_req(jobs, annotations):
+            calls = self.root / 'req-calls'
+            calls.unlink(missing_ok=True)
+            env = dict(
+                os.environ,
+                GITHUB_REPOSITORY='test/runner',
+                RUN_ID='900',
+                ATTEMPT='1',
+                CALLS=str(calls),
+                JOBS_JSON=json.dumps({'jobs': jobs}),
+                ANNOTATIONS_JSON=json.dumps(annotations),
+            )
+            res = subprocess.run(['bash', '-euo', 'pipefail', '-c', req_mock + req_step['run']],
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return calls.read_text().splitlines() if calls.exists() else []
+
+        in_progress_req = {'id': 99, 'name': 'Request allocation retry', 'conclusion': None, 'runner_id': 7, 'steps': ok_step}
+        missed_arm = {'id': 21, 'name': 'build-macos (arm64)', 'conclusion': 'cancelled', 'runner_id': 0, 'steps': []}
+        ok_base = [
+            {'id': 20, 'name': 'prepare', 'conclusion': 'success', 'runner_id': 1, 'steps': ok_step},
+            {'id': 22, 'name': 'build-macos (x64)', 'conclusion': 'success', 'runner_id': 2, 'steps': ok_step},
+            {'id': 23, 'name': 'build-windows', 'conclusion': 'success', 'runner_id': 3, 'steps': ok_step},
+            {'id': 24, 'name': 'publish', 'conclusion': 'skipped', 'runner_id': 0, 'steps': []},
+        ]
+        # Dispatches nightly-retry.yml when only build-* jobs missed runner acquisition.
+        self.assertEqual(
+            run_req(ok_base + [missed_arm, in_progress_req], {'21': alloc_err}),
+            ['DISPATCH workflow run nightly-retry.yml --repo test/runner --ref main -f run_id=900 -f attempt=1'],
+        )
+        # Does not dispatch if another build job ran and failed.
+        real_fail_x64 = dict(ok_base[1], conclusion='failure')
+        self.assertEqual(
+            run_req([ok_base[0], real_fail_x64, ok_base[2], ok_base[3], missed_arm, in_progress_req], {'21': alloc_err}),
+            [],
+        )
+        # Does not dispatch without the hosted-runner annotation.
+        self.assertEqual(
+            run_req(ok_base + [missed_arm, in_progress_req], {'21': other_err}),
+            [],
+        )
+
+        # Test nightly-retry.yml polling, guards, and rerun dispatch.
+        retry_mock = r'''
+sleep() { :; }
+gh() {
+  if [[ "$1" == api && "$2" == --method && "$3" == POST ]]; then
+    printf 'POST %s\n' "$4" >> "$CALLS"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == repos/test/runner/actions/runs/*/attempts/* && "$2" != */jobs* ]]; then
+    local idx
+    idx=$(cat "$POLL_IDX")
+    echo $((idx + 1)) > "$POLL_IDX"
+    jq --argjson i "$idx" '.[$i] // .[-1]' <<< "$RUN_STATES_JSON"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == repos/test/runner/actions/runs/*/attempts/*/jobs?per_page=100 ]]; then
+    jq -r '.jobs' <<< "$JOBS_JSON"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == repos/test/runner/check-runs/*/annotations ]]; then
+    local job_id="${2#repos/test/runner/check-runs/}"
+    job_id="${job_id%/annotations}"
+    jq --arg id "$job_id" '.[$id] // []' <<< "$ANNOTATIONS_JSON"
+    return 0
+  fi
+  if [[ "$1" == api && "$2" == -X && "$3" == GET && "$4" == repos/test/runner/actions/workflows/nightly.yml/runs ]]; then
+    jq -r '(.workflow_runs[0] // {}) | [.id, .run_attempt, .conclusion] | join("/")' <<< "$LATEST_JSON"
+    return 0
+  fi
+  echo "unexpected gh call: $*" >&2
+  return 90
+}
+'''
+        def run_worker(*, run_id='900', attempt='1', run_states, jobs, annotations, latest_runs):
+            calls = self.root / 'worker-calls'
+            calls.unlink(missing_ok=True)
+            poll_idx = self.root / 'poll-idx'
+            poll_idx.write_text('0')
+            env = dict(
+                os.environ,
+                GITHUB_REPOSITORY='test/runner',
+                RUN_ID=run_id,
+                ATTEMPT=attempt,
+                CALLS=str(calls),
+                POLL_IDX=str(poll_idx),
+                RUN_STATES_JSON=json.dumps(run_states),
+                JOBS_JSON=json.dumps({'jobs': jobs}),
+                ANNOTATIONS_JSON=json.dumps(annotations),
+                LATEST_JSON=json.dumps({'workflow_runs': latest_runs}),
+            )
+            res = subprocess.run(['bash', '-euo', 'pipefail', '-c', retry_mock + retry_step['run']],
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return calls.read_text().splitlines() if calls.exists() else []
+
+        done_req = dict(in_progress_req, conclusion='success')
+        completed_fail = {
+            'status': 'completed',
+            'conclusion': 'failure',
+            'path': '.github/workflows/nightly.yml',
+            'head_branch': 'main',
+            'event': 'workflow_dispatch',
+        }
+        in_progress_run = dict(completed_fail, status='in_progress', conclusion=None)
+        latest_ok = [{'id': 900, 'run_attempt': 1, 'conclusion': 'failure'}]
+
+        # Polls until completed and retries single missed job.
+        self.assertEqual(
+            run_worker(
+                run_states=[in_progress_run, completed_fail],
+                jobs=ok_base + [missed_arm, done_req],
+                annotations={'21': alloc_err},
+                latest_runs=latest_ok,
+            ),
+            ['POST repos/test/runner/actions/jobs/21/rerun'],
+        )
+        # Multiple missed build jobs -> rerun-failed-jobs.
+        missed_win = {'id': 23, 'name': 'build-windows', 'conclusion': 'cancelled', 'runner_id': 0, 'steps': []}
+        self.assertEqual(
+            run_worker(
+                run_states=[completed_fail],
+                jobs=[ok_base[0], ok_base[1], missed_win, ok_base[3], missed_arm, done_req],
+                annotations={'21': alloc_err, '23': alloc_err},
+                latest_runs=latest_ok,
+            ),
+            ['POST repos/test/runner/actions/runs/900/rerun-failed-jobs'],
+        )
+        # Superseded nightly -> no retry.
+        self.assertEqual(
+            run_worker(
+                run_states=[completed_fail],
+                jobs=ok_base + [missed_arm, done_req],
+                annotations={'21': alloc_err},
+                latest_runs=[{'id': 901, 'run_attempt': 1, 'conclusion': 'success'}],
+            ),
+            [],
+        )
+        # Attempt 4 or invalid input or wrong branch -> no retry.
+        self.assertEqual(
+            run_worker(
+                attempt='4',
+                run_states=[completed_fail],
+                jobs=ok_base + [missed_arm, done_req],
+                annotations={'21': alloc_err},
+                latest_runs=[{'id': 900, 'run_attempt': 4, 'conclusion': 'failure'}],
+            ),
+            [],
+        )
+        self.assertEqual(
+            run_worker(
+                run_states=[dict(completed_fail, head_branch='preview')],
+                jobs=ok_base + [missed_arm, done_req],
+                annotations={'21': alloc_err},
+                latest_runs=latest_ok,
+            ),
+            [],
+        )
+        # Never completes within poll window -> exits cleanly without retry.
+        self.assertEqual(
+            run_worker(
+                run_states=[in_progress_run],
+                jobs=ok_base + [missed_arm, done_req],
+                annotations={'21': alloc_err},
+                latest_runs=latest_ok,
+            ),
+            [],
+        )
 
 
 if __name__ == '__main__':

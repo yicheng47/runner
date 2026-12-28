@@ -811,3 +811,55 @@ jobs:
         if: failure() || cancelled()
         run: |
           echo "Incomplete $PLATFORM nightly $NIGHTLY_VERSION from $SOURCE_SHA. Some files may already be uploaded; inspect release $CHANNEL before another cut." >> "$GITHUB_STEP_SUMMARY"
+
+  request-retry:
+    name: Request allocation retry
+    needs: [prepare, build-macos, build-windows, build-linux, publish]
+    if: >-
+      always() && !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      inputs.channel == 'nightly' &&
+      fromJSON(github.run_attempt) <= 3 &&
+      needs.prepare.result == 'success' &&
+      needs.publish.result == 'skipped' &&
+      (needs.build-macos.result == 'cancelled' || needs.build-macos.result == 'failure' ||
+       needs.build-windows.result == 'cancelled' || needs.build-windows.result == 'failure' ||
+       needs.build-linux.result == 'cancelled' || needs.build-linux.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Dispatch retry only for builds that never acquired a hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          jobs=$(gh api "$repo/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs')
+          if ! jq -e '
+            any(.name == "publish" and .conclusion == "skipped") and
+            all(.name == "Request allocation retry" or .conclusion == "success" or .conclusion == "skipped" or
+                ((.name | startswith("build-")) and (.conclusion == "cancelled" or .conclusion == "failure")
+                 and .runner_id == 0 and .steps == []))
+          ' <<< "$jobs" >/dev/null; then
+            echo "A job ran and failed or publication was not skipped."
+            exit 0
+          fi
+
+          ids=$(jq -r '[.[] | select(.name != "Request allocation retry" and (.conclusion == "cancelled" or .conclusion == "failure")) | .id] | @tsv' <<< "$jobs")
+          if [[ -z "$ids" ]]; then exit 0; fi
+          read -r -a missed <<< "$ids"
+          for job in "${missed[@]}"; do
+            annotations=$(gh api "$repo/check-runs/$job/annotations")
+            if ! jq -e 'any(.annotation_level == "failure" and (.message | contains("The job was not acquired by Runner of type hosted")))' <<< "$annotations" >/dev/null; then
+              echo "Job $job has no hosted runner allocation error."
+              exit 0
+            fi
+          done
+
+          echo "Dispatching allocation retry $ATTEMPT of 3 for nightly $RUN_ID, jobs ${missed[*]}"
+          gh workflow run nightly-retry.yml --repo "$GITHUB_REPOSITORY" --ref main -f run_id="$RUN_ID" -f attempt="$ATTEMPT"
