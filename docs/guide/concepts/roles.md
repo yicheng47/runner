@@ -19,6 +19,8 @@ Create and edit roles under **Roles** in the left sidebar switcher (**TEAM**). K
 
 Pick a saved role in the launcher to start a chat with its runtime, model, and instructions. On **Claude Code**, **pi**, **OpenCode v2**, and **oh-my-pi**, Runner passes the system prompt through the CLI's native instruction channel so the chat starts cleanly and keeps its role across compaction; other runtimes receive the role brief in the first turn.
 
+To start a role chat in a specific repository, choose a [project](projects.md) with a default folder in the launcher or click **+** beside that project. Its folder takes precedence over the role’s saved working directory. If the launcher preselects a project and you leave it unchanged, the role’s saved directory still applies. Use **Change** or **Checkout** to override the folder for this chat.
+
 A [crew slot](crews.md) references a role and assigns an in-crew handle. One role can fill multiple slots under different handles, and each slot can override the runtime, model, effort, or Codex speed.
 
 Editing a role never changes already-running, resumed, or forked sessions, because every session snapshots its instructions at launch. New chats, new missions, and explicit mission slot **Restarts** pick up the updated role.

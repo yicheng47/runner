@@ -458,6 +458,121 @@ fn split_role_launch_in_all_hosts_unfolds_folded_host_without_mutating_active_se
 }
 
 #[test]
+fn remote_role_chat_honors_explicit_project_directory() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    #[derive(Debug)]
+    enum Entry {
+        Picker,
+        ProjectPlus,
+        ReusedProjectPlus,
+        RoleDuringRefresh,
+        FolderDuringRefresh,
+    }
+    use Entry::*;
+    for entry in [
+        Picker,
+        ProjectPlus,
+        ReusedProjectPlus,
+        RoleDuringRefresh,
+        FolderDuringRefresh,
+    ] {
+        let reuse = !matches!(entry, Picker | ProjectPlus);
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, _) = fixture(&mut cx, temp.path());
+        fake.set_features(&["catalog", "startChat", "layout", "role"]);
+        let mut data = overview();
+        data.projects[0].id = "host-project".into();
+        data.tabs[0].project = None;
+        fake.set_overview(data);
+        let window = add_window(&mut cx, &store, temp.path(), "remote-role-project");
+        window.update(&mut cx, choose_host).unwrap();
+        cx.run_until_parked();
+        if reuse {
+            fake.queue_result("catalog", Ok(worktree_windows_catalog()));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.open_new_tab_modal(&NewTab, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let launcher = root.render_launcher(None, true, window, cx);
+                    launcher.update(cx, |view, cx| {
+                        assert!(view.project.choice("host-project").is_none());
+                        view.choose_project("proj-repo", cx);
+                        assert_eq!(view.cwd.read(cx).text(), r"C:\Users\dev\repo");
+                    });
+                })
+                .unwrap();
+        }
+        window
+            .update(&mut cx, |root, window, cx| {
+                if !matches!(entry, Picker) {
+                    root.open_sidebar_chat_modal(
+                        ProjectScope::Project("host-project".into()),
+                        window,
+                        cx,
+                    );
+                    if matches!(entry, RoleDuringRefresh) {
+                        root.open_role_chat_launcher(
+                            Some(RolePreselect::Id("host-role".into())),
+                            window,
+                            cx,
+                        );
+                    }
+                    if reuse {
+                        let launcher = root.render_launcher(None, true, window, cx);
+                        launcher.update(cx, |view, cx| {
+                            assert!(view.loading);
+                            assert!(view.rows(cx).0.is_empty());
+                            if matches!(entry, FolderDuringRefresh) {
+                                view.cwd
+                                    .update(cx, |field, cx| field.reset(r"C:\custom", cx));
+                                view.changed_directory = true;
+                            }
+                        });
+                    }
+                } else {
+                    root.open_new_tab_modal(&NewTab, window, cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let expected = if matches!(entry, FolderDuringRefresh) {
+            r"C:\custom"
+        } else {
+            r"C:\work"
+        };
+        window
+            .update(&mut cx, |root, window, cx| {
+                let launcher = root.render_launcher(None, true, window, cx);
+                launcher.update(cx, |view, cx| {
+                    if matches!(entry, Picker) {
+                        view.choose_project("host-project", cx);
+                    }
+                    assert_eq!(view.scope().project_id(), Some("host-project"));
+                    assert_eq!(view.cwd.read(cx).text(), expected);
+                    view.start(
+                        Choice::Chat(EntryKey::Role("host-role".into())),
+                        false,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fake.request_count("role"), 0, "{entry:?}");
+        let calls = action_trace(&fake, "startChat");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["project"], "host-project");
+        assert_eq!(calls[0]["cwd"], expected);
+    }
+}
+
+#[test]
 fn host_role_directory_metadata_and_explicit_change_keep_role_settings_without_overrides() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for (metadata, changed) in [(true, false), (true, true), (false, false)] {

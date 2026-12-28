@@ -177,8 +177,7 @@ pub(crate) struct ChatLauncher {
     page_project: Option<String>,
     cwd: Entity<TextField>,
     changed_directory: bool,
-    /// True when locked `+` on an unbound project seeded (or kept) an explicit
-    /// displayed directory that should take precedence over a role's default.
+    /// A project pick or its + overrides the role folder. An inherited project does not.
     honors_displayed_cwd: bool,
     height: Option<f32>,
     query: Entity<TextField>,
@@ -550,7 +549,6 @@ impl ChatLauncher {
         self.initial_project = project.map(str::to_owned);
         self.page_project = project.filter(|_| locked).map(str::to_owned);
         self.project.set_locked(false, cx);
-        let mut honors_displayed_cwd = false;
         if project.is_none() {
             let directory = self.default_directory(cx);
             self.cwd.update(cx, |input, cx| input.reset(directory, cx));
@@ -560,16 +558,10 @@ impl ChatLauncher {
                 .project
                 .choice(project_id)
                 .is_some_and(|choice| choice.path.is_none());
-            if is_unbound {
-                if self.client.is_remote() {
-                    honors_displayed_cwd = locked && !self.cwd.read(cx).text().trim().is_empty();
-                } else {
-                    let directory = self.unbound_project_seed_directory(project_id, cx);
-                    self.cwd
-                        .update(cx, |input, cx| input.reset(directory.clone(), cx));
-                    self.sync_sample_prompt_to_cwd(cx);
-                    honors_displayed_cwd = locked && !directory.trim().is_empty();
-                }
+            if is_unbound && !self.client.is_remote() {
+                let directory = self.unbound_project_seed_directory(project_id, cx);
+                self.cwd.update(cx, |input, cx| input.reset(directory, cx));
+                self.sync_sample_prompt_to_cwd(cx);
             }
         }
         let project = project.unwrap_or_default();
@@ -578,7 +570,8 @@ impl ChatLauncher {
             .update(cx, |select, cx| select.set_value(project, cx));
         self.choose_project(project, cx);
         self.changed_directory = false;
-        self.honors_displayed_cwd = honors_displayed_cwd;
+        self.honors_displayed_cwd = self.page_project.is_some()
+            && (self.project.chosen().is_none() || !self.cwd.read(cx).text().trim().is_empty());
         self.project.set_locked(self.page_project.is_some(), cx);
         self.redraw_page_row(cx);
     }
@@ -1450,6 +1443,11 @@ impl ChatLauncher {
         }
     }
 
+    // The sidebar can learn about a new project before an open launcher does.
+    fn awaiting_host_project(&self) -> bool {
+        self.client.is_remote() && self.honors_displayed_cwd && self.project.chosen().is_none()
+    }
+
     fn fetch_host_catalog(
         &mut self,
         computer: Option<runner_core::remote::Computer>,
@@ -1510,7 +1508,7 @@ impl ChatLauncher {
         self.catalog_requested = true;
         self.catalog_gen = self.catalog_gen.wrapping_add(1);
         let generation = self.catalog_gen;
-        if !self.catalog_loaded {
+        if !self.catalog_loaded || self.awaiting_host_project() {
             self.loading = true;
         }
         let task = cx.background_spawn(async move { client.catalog() });
@@ -1578,30 +1576,26 @@ impl ChatLauncher {
                     });
                 }));
             });
-            if self.page_project.is_some() && self.project.chosen().is_none() {
-                self.retarget_page(None, false, cx);
-            }
-            if self.cwd.read(cx).text().is_empty() {
-                if let Some(path) = self
-                    .project
-                    .chosen()
-                    .and_then(|project| project.path.clone())
-                {
-                    self.cwd.update(cx, |input, cx| input.reset(path, cx));
-                }
-            } else if self.page_project.is_some()
-                && self
-                    .project
-                    .chosen()
-                    .is_some_and(|project| project.path.is_none())
-            {
-                self.honors_displayed_cwd = true;
-            }
         } else {
             self.project.set_choices(ProjectChoice::host(&catalog), cx);
-            if self.page_project.is_some() && self.project.chosen().is_none() {
-                self.retarget_page(None, false, cx);
-            }
+        }
+        let explicit_project = self.page_project.is_some() || self.honors_displayed_cwd;
+        if explicit_project && self.project.chosen().is_none() {
+            self.retarget_page(None, false, cx);
+        } else if (explicit_project || (initial && self.cwd.read(cx).text().is_empty()))
+            && !self.changed_directory
+            && self.new_worktree.is_none()
+            && let Some(path) = self
+                .project
+                .chosen()
+                .and_then(|project| project.path.clone())
+            && path != self.cwd.read(cx).text()
+        {
+            self.cwd.update(cx, |input, cx| input.reset(path, cx));
+        }
+        if explicit_project {
+            self.honors_displayed_cwd =
+                self.project.chosen().is_some() && !self.cwd.read(cx).text().trim().is_empty();
         }
         self.roles = catalog.roles.clone().into_iter().map(Into::into).collect();
         self.runtimes = catalog
@@ -1771,6 +1765,9 @@ impl ChatLauncher {
     }
 
     fn rows_layout(&self, cx: &App) -> (Vec<Row>, usize, usize) {
+        if self.awaiting_host_project() {
+            return (Vec::new(), 0, 0);
+        }
         let (mut rows, total) = match self.step {
             Step::Goal(_) => return (Vec::new(), 0, 0),
             Step::Crews => (self.crew_rows(cx), self.crews.len()),
@@ -2039,6 +2036,7 @@ impl ChatLauncher {
     ) {
         if self.pending.is_some()
             || unavailable
+            || self.awaiting_host_project()
             || !self.client.valid()
             || !self.new_worktree_allows_start()
         {
@@ -2197,7 +2195,7 @@ impl ChatLauncher {
         }
         if !is_unbound_project {
             self.changed_directory = false;
-            self.honors_displayed_cwd = false;
+            self.honors_displayed_cwd = self.project.chosen().is_some();
         }
         cx.notify();
     }
