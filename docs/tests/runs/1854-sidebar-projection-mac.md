@@ -2,7 +2,7 @@
 
 ## Candidate
 
-Reviewed commit `10ab51e571d329b395355b2dcfad4fe80a58ab81` on `refactor/1854-sidebar-projection`, with a clean worktree at handoff. Mac Studio, arm64, macOS 26.6.2 (25G83). This run selects the affected paths named in the [mission brief](../../impls/briefs/1854-sidebar-projection.md).
+Reviewed commit `10ab51e571d329b395355b2dcfad4fe80a58ab81` on `refactor/1854-sidebar-projection`, with a clean worktree at handoff. Mac Studio, arm64, macOS 26.6.2 (25G83). This run selects the affected paths named in the [mission brief at v0.23.0](https://github.com/yicheng47/runner/blob/v0.23.0/docs/impls/briefs/1854-sidebar-projection.md).
 
 ## Selected checks
 

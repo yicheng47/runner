@@ -1,6 +1,6 @@
 # #1878 Windows private-profile development QA
 
-**Pass** on 2026-12-27. Both ends ran the same native Windows debug candidate on one Windows 11 Pro x64 PC (26H2, build 26300) through the hosted Runner relay. Runner and its CLI reported 0.22.3 (dev). Microsoft Edge 159.0.4402.78 supplied the signed-in Runner Hub session. The run covered the four [selected checks](../../features/1878-windows-private-profile-dev.md#targeted-windows-live-qa). Other platforms and release builds were outside this live run.
+**Pass** on 2026-12-27. Both ends ran the same native Windows debug candidate on one Windows 11 Pro x64 PC (26H2, build 26300) through the hosted Runner relay. Runner and its CLI reported 0.22.3 (dev). Microsoft Edge 159.0.4402.78 supplied the signed-in Runner Hub session. The run covered the four [selected checks](https://github.com/yicheng47/runner/blob/v0.23.0/docs/features/1878-windows-private-profile-dev.md#targeted-windows-live-qa). Other platforms and release builds were outside this live run.
 
 ## Candidate and build
 

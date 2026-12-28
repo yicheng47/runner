@@ -116,7 +116,7 @@ Run `make verify` and `python3 script/check-guide-translations.py`, plus `cargo 
 
 ### Live checks
 
-Selected under `AGENTS.md` Test Scope because this adds a major sidebar view, cross-host workspace switching, D1 launcher host switching, Settings UI, and multi-host daemon overview subscriptions. Run on macOS (and Windows when available) using the [same-Mac two-host relay fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) and record results with screenshots in `docs/tests/runs/1665-multi-host-view-<platform>.md`:
+Selected under `AGENTS.md` Test Scope because this adds a major sidebar view, cross-host workspace switching, D1 launcher host switching, Settings UI, and multi-host daemon overview subscriptions. Run on macOS (and Windows when available) using the [same-Mac two-host relay fixture](../../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) and record results with screenshots in `docs/tests/runs/1665-multi-host-view-<platform>.md`:
 
 | Check | Platform | What to verify and why |
 | --- | --- | --- |

@@ -2,7 +2,7 @@
 
 ## 2026-12-26 · reviewed candidate `974b9bf9`
 
-Tested `974b9bf9d3cbc9cf61c925384b66373275879ca7` on `feat/1849-pane-shortcuts-and-spacing` against base `6eaa952a`. The worktree was clean at build and before writing this record. macOS 26.6.2 (25G83), arm64, Runner 0.22.3 (dev), with the [feature's scoped matrix](../../features/1849-pane-shortcuts-and-spacing.md#verification) and design export `e5b0N3` from `c4a4ebf`.
+Tested `974b9bf9d3cbc9cf61c925384b66373275879ca7` on `feat/1849-pane-shortcuts-and-spacing` against base `6eaa952a`. The worktree was clean at build and before writing this record. macOS 26.6.2 (25G83), arm64, Runner 0.22.3 (dev), with the [feature's scoped matrix](https://github.com/yicheng47/runner/blob/v0.23.0/docs/features/1849-pane-shortcuts-and-spacing.md#verification) and design export `e5b0N3` from `c4a4ebf`.
 
 Ran `make run` under `script/qa-lock acquire --timeout 540` with a private HOME and verified each launch through the absolute candidate CLI's `status --json`. Used one native wrapper at a time, with a launcher that sets the private HOME and clears inherited Runner session identity. The wrapper copied the app and sidecar byte-for-byte. The primary fixture used `/private/tmp/q1849.TBKMxT/h`; the separate fresh tip fixture used `/private/tmp/q1849.TBKMxT/h2`. Both sockets were under their respective `Library/Application Support/com.wycstudios.runner-dev` directories. See `status-main.json`, `status-tip.json` and `sha256.txt`. Native computer use drove input and captured screenshots. The real-cursor drag script supplied window resize and toolbar hover.
 

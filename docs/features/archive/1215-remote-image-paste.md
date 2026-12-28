@@ -4,9 +4,9 @@
 
 ## Motivation
 
-In a local window, pasting a screenshot sends the agent’s image-paste shortcut (`Ctrl+V`, or `Alt+V` for Claude Code on Windows) so the agent reads the system clipboard directly, and dropping or copying files inserts their quoted host paths ([`terminal/paste.rs`](../../crates/runner-app/src/terminal/paste.rs)). Both depend on the clipboard, files and agent living on the same machine.
+In a local window, pasting a screenshot sends the agent’s image-paste shortcut (`Ctrl+V`, or `Alt+V` for Claude Code on Windows) so the agent reads the system clipboard directly, and dropping or copying files inserts their quoted host paths ([`terminal/paste.rs`](../../../crates/runner-app/src/terminal/paste.rs)). Both depend on the clipboard, files and agent living on the same machine.
 
-In a remote window, they do not. Every remote terminal renders through [`render_remote_terminal_content`](../../crates/runner-app/src/surfaces/remote_client/workspace/render.rs), whose `Paste` handler reads only text and which has no external file drop target. Pasting a screenshot or copied file does nothing, and dragging a file onto a remote pane is ignored.
+In a remote window, they do not. Every remote terminal renders through [`render_remote_terminal_content`](../../../crates/runner-app/src/surfaces/remote_client/workspace/render.rs), whose `Paste` handler reads only text and which has no external file drop target. Pasting a screenshot or copied file does nothing, and dragging a file onto a remote pane is ignored.
 
 Solving this requires a bounded, chunked client-to-host file upload mechanism inside Companion v1’s `1 MiB` message limit (`MAX_MESSAGE_SIZE`). Designing that transfer layer once as a reusable staged-upload primitive also unblocks remote Mission Feed attachments ([#1745](https://github.com/yicheng47/runner/issues/1745)) and mobile companion uploads ([#912](https://github.com/yicheng47/runner/issues/912)) without building a second transport.
 
@@ -19,19 +19,19 @@ Enable pasting screenshots, pasting copied files and dropping local files into a
   - **Clipboard image pixels** (`ClipboardEntry::Image`): decoded with bounded resources (`runner_core::attachments::decode`, `MAX_SIDE = 16,384`, `MAX_PIXELS = 32 MP`), encoded to PNG in a private client temp file named `Screenshot-<n>.png`, and uploaded.
   - **Copied or dropped image files** (detected by magic bytes or `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp` extension): validated on the client with `attachments::decode` before uploading so corrupt or excessive-dimension images fail immediately without consuming wire bandwidth. Original bytes and format are preserved.
   - **Other regular files** (logs, source files, configs, PDFs, etc.): verified as regular files on the client (`is_file()`, not directories) within the size cap, uploaded as raw bytes, and written non-executable (`0600` on Unix) on the host.
-- **Preflight the whole gesture** before sending any bytes. Accept 1–8 items, up to **10 MiB per file** and **32 MiB total** (1 MiB = 1,048,576 bytes). Count the encoded PNG for clipboard pixels and original bytes for disk files. Apply both byte limits to regular files too. [#987](archive/987-mission-feed-images.md) links those files locally, so `AttachmentSource::inspect` alone does not check their size. Reject invalid images, directories, unreadable items and over-limit batches before the first `uploadStart`. Keep the original resolution.
+- **Preflight the whole gesture** before sending any bytes. Accept 1–8 items, up to **10 MiB per file** and **32 MiB total** (1 MiB = 1,048,576 bytes). Count the encoded PNG for clipboard pixels and original bytes for disk files. Apply both byte limits to regular files too. [#987](987-mission-feed-images.md) links those files locally, so `AttachmentSource::inspect` alone does not check their size. Reject invalid images, directories, unreadable items and over-limit batches before the first `uploadStart`. Keep the original resolution.
 - **Trigger keys stay aligned with local Runner:** native `Paste` (`⌘V` on macOS, `Ctrl+V` on Windows/Linux, and **Edit → Paste**) plus native file drag-and-drop (`ExternalPaths`). Do not intercept raw `Ctrl+V` on macOS so shells and editors like Vim keep their native keystroke.
 - **Out of scope for #1215:** remote Mission Feed composer UI, `PostRequest` attachments and remote attachment viewing ([#1745](https://github.com/yicheng47/runner/issues/1745)); SSH/SFTP host transfer ([#808](https://github.com/yicheng47/runner/issues/808)); iOS/Android companion UI ([#912](https://github.com/yicheng47/runner/issues/912)); local terminal clipboard-shortcut paste behavior; and standalone CLI `runner session put` verbs.
 
 ### Clipboard precedence and terminal drop
 
-Every interactive remote terminal applies the same native precedence established in [#987](archive/987-mission-feed-images.md) ([`mission_workspace/attachments.rs`](../../crates/runner-app/src/surfaces/mission_workspace/attachments.rs)):
+Every interactive remote terminal applies the same native precedence established in [#987](987-mission-feed-images.md) ([`mission_workspace/attachments.rs`](../../../crates/runner-app/src/surfaces/mission_workspace/attachments.rs)):
 
 1. **Native file list first:** `ClipboardEntry::ExternalPaths`, falling back to `session_clipboard_file_paths()` on macOS/Windows when `ExternalPaths` is empty. A copied image file that also carries a preview bitmap or filename text uploads once as that file.
 2. **Image pixels second:** `ClipboardEntry::Image` when no native file list is present.
 3. **Plain text last:** existing `paste_text_from_clipboard` unchanged. Never probe a pasted text string for local filesystem paths.
 
-Interactive remote terminals add [`file_drop_target`](../../crates/runner-app/src/ui/file_drop.rs) only when the pane is interactive (`connected && controlled && running`) and the host advertises both `"upload"` and `"terminalPasteUploads"`. Dropping files focuses the pane (matching local terminals) and enters the same preflight-and-upload flow. Dropping onto an inactive, disconnected or taken-back pane does nothing.
+Interactive remote terminals add [`file_drop_target`](../../../crates/runner-app/src/ui/file_drop.rs) only when the pane is interactive (`connected && controlled && running`) and the host advertises both `"upload"` and `"terminalPasteUploads"`. Dropping files focuses the pane (matching local terminals) and enters the same preflight-and-upload flow. Dropping onto an inactive, disconnected or taken-back pane does nothing.
 
 ### Feedback and input ordering
 
@@ -41,7 +41,7 @@ Use the existing drop highlight and bottom-right toasts. No new screen or Pencil
 - **Reserve the target terminal** from the moment the client recognizes a file or image gesture through preflight and the final result. Allow one batch per computer and session across panes showing the same terminal. Reject a second upload, Enter, other keys, IME commits and text pastes immediately with one coalesced **Wait for the upload to finish** notice. In another local window viewing the same remote tab or mission (including drawer shells), explicit **Take control** (button or passive Enter) is also rejected with that wait notice from preflight through settlement, keeping the current owner without queuing the handoff and requiring a fresh click afterward. Never buffer or replay those attempts. Keep selection, copy, scrolling, output, resizing, unrelated tabs or missions, real host takeover cancellation, automatic promotion on owner departure and input to other sessions working.
 - **Report the specific cause** in a localized `ToastTone::Error`, including separate item, per-file and batch limits, busy host, invalid file, host update required, lost control, timeout or disconnect. If the host may already have accepted the paste, say **Paste unconfirmed. Check the terminal before trying again.** Never retry automatically.
 
-Apply the guard to the input path in [`RemoteTransport`](../../crates/runner-app/src/surfaces/remote_client/transport.rs) as well as the [pane actions](../../crates/runner-app/src/surfaces/remote_client/workspace/render.rs). A key handler alone misses committed text. Release only the matching batch’s guard on success, preflight failure, cancellation or error. A late completion from a previous attachment must leave a new batch alone.
+Apply the guard to the input path in [`RemoteTransport`](../../../crates/runner-app/src/surfaces/remote_client/transport.rs) as well as the [pane actions](../../../crates/runner-app/src/surfaces/remote_client/workspace/render.rs). A key handler alone misses committed text. Release only the matching batch’s guard on success, preflight failure, cancellation or error. A late completion from a previous attachment must leave a new batch alone.
 
 ### Reuse by #1745, #912 and #808
 
@@ -53,28 +53,28 @@ Keep transfer mechanics strictly separate from terminal paste semantics:
 
 ## Local daemon protocol
 
-Preserve the [#877](https://github.com/yicheng47/runner/issues/877) invariant: **no image or file bytes cross the local `runner-app` ↔ `runnerd` IPC socket.** Reuse [`runner_core::attachments::AttachmentSource`](../../crates/runner-core/src/attachments.rs) (`path`, `name`, `require_image`).
+Preserve the [#877](https://github.com/yicheng47/runner/issues/877) invariant: **no image or file bytes cross the local `runner-app` ↔ `runnerd` IPC socket.** Reuse [`runner_core::attachments::AttachmentSource`](../../../crates/runner-core/src/attachments.rs) (`path`, `name`, `require_image`).
 
-- `runner-app` runs preflight off the UI thread. Share the file-list and image staging helpers in [`mission_workspace/attachments.rs`](../../crates/runner-app/src/surfaces/mission_workspace/attachments.rs). Hold a private `tempfile::TempPath` for each clipboard PNG until the call settles, then release it on every exit. Discard preflight results if the originating attachment closed, disconnected or lost control in the meantime.
-- Add `remote_terminal_paste_files(computer: String, session: String, files: Vec<AttachmentSource>) -> u32` to [`protocol/api.rs`](../../crates/runner-core/src/protocol/api.rs) as a non-retryable request. Reject all four upload messages on the generic [`remote_request` path](../../crates/runner-daemon/src/remote/client/mod.rs) alongside other terminal-only operations.
+- `runner-app` runs preflight off the UI thread. Share the file-list and image staging helpers in [`mission_workspace/attachments.rs`](../../../crates/runner-app/src/surfaces/mission_workspace/attachments.rs). Hold a private `tempfile::TempPath` for each clipboard PNG until the call settles, then release it on every exit. Discard preflight results if the originating attachment closed, disconnected or lost control in the meantime.
+- Add `remote_terminal_paste_files(computer: String, session: String, files: Vec<AttachmentSource>) -> u32` to [`protocol/api.rs`](../../../crates/runner-core/src/protocol/api.rs) as a non-retryable request. Reject all four upload messages on the generic [`remote_request` path](../../../crates/runner-daemon/src/remote/client/mod.rs) alongside other terminal-only operations.
 - Client `runnerd` requires an already attached, controlled terminal on a ready route with both capabilities. Capture that route generation before revalidating every source and the full batch on disk. Reserve all files with `uploadStart` before streaming any chunks. Use a shared `remote::client::upload::upload_files` driver for this and future [#1745](https://github.com/yicheng47/runner/issues/1745) posts. If another batch holds quota, cancel the reservations acquired by this attempt and report that the host is busy.
 
 ### Ordering and deadlines
 
-Preserve [#1812](https://github.com/yicheng47/runner/pull/1812)’s one-way input path. The [IPC server](../../crates/runner-daemon/src/daemon/server.rs) handles input and RPCs separately, and the [route](../../crates/runner-daemon/src/remote/client/route.rs) receives input and commands separately. Order the paste after previously accepted input for that session at both boundaries. Use the server’s input barrier for preceding frames and ensure earlier input reaches the route’s outgoing FIFO before `terminalPasteUploads`. Never wait for file I/O or upload replies on the shared input worker or route loop.
+Preserve [#1812](https://github.com/yicheng47/runner/pull/1812)’s one-way input path. The [IPC server](../../../crates/runner-daemon/src/daemon/server.rs) handles input and RPCs separately, and the [route](../../../crates/runner-daemon/src/remote/client/route.rs) receives input and commands separately. Order the paste after previously accepted input for that session at both boundaries. Use the server’s input barrier for preceding frames and ensure earlier input reaches the route’s outgoing FIFO before `terminalPasteUploads`. Never wait for file I/O or upload replies on the shared input worker or route loop.
 
-Give the [local RPC](../../crates/runner-core/src/protocol/socket.rs) **180 s**. Enforce a separate **150 s** absolute batch deadline in client `runnerd` from receipt, including queueing, validation, transfer and commit. Limit each Companion request to the smaller of 30 s and the remaining batch time. Successful chunks never extend the batch deadline. The IPC server can return a timeout while a blocking worker continues, so pass the deadline and connection cancellation into the driver. Check both when queueing a request and immediately before sending a queued commit.
+Give the [local RPC](../../../crates/runner-core/src/protocol/socket.rs) **180 s**. Enforce a separate **150 s** absolute batch deadline in client `runnerd` from receipt, including queueing, validation, transfer and commit. Limit each Companion request to the smaller of 30 s and the remaining batch time. Successful chunks never extend the batch deadline. The IPC server can return a timeout while a blocking worker continues, so pass the deadline and connection cancellation into the driver. Check both when queueing a request and immediately before sending a queued commit.
 
-Before dispatch, expiry or cancellation stops new work and discards unsent batch messages. Once the commit may have reached the host, a lost reply is an **unknown outcome**. Follow [#1736](1736-safe-route-upgrades.md) and report it without replay. A timeout alone cannot prove that the host did nothing.
+Before dispatch, expiry or cancellation stops new work and discards unsent batch messages. Once the commit may have reached the host, a lost reply is an **unknown outcome**. Follow [#1736](https://github.com/yicheng47/runner/blob/v0.22.3/docs/features/1736-safe-route-upgrades.md) and report it without replay. A timeout alone cannot prove that the host did nothing.
 
 ## Companion v1 contract
 
-Keep `companion::VERSION = 1`. Advertise two additive capabilities in [`welcome.features`](../../crates/runner-daemon/src/companion/mod.rs):
+Keep `companion::VERSION = 1`. Advertise two additive capabilities in [`welcome.features`](../../../crates/runner-daemon/src/companion/mod.rs):
 
 - `"upload"` — enables `uploadStart`, `uploadChunk` and `uploadCancel`.
 - `"terminalPasteUploads"` — enables `terminalPasteUploads`.
 
-Register all four top-level [`ClientMessage` variants](../../crates/runner-core/src/companion/messages.rs). Give upload operations a bounded worker separate from the eight-item `ActionRequest` queue. Serialize chunks per upload. Only `terminalPasteUploads` joins the session’s `TerminalJob` queue with `Attach`, `Detach` and `Input`.
+Register all four top-level [`ClientMessage` variants](../../../crates/runner-core/src/companion/messages.rs). Give upload operations a bounded worker separate from the eight-item `ActionRequest` queue. Serialize chunks per upload. Only `terminalPasteUploads` joins the session’s `TerminalJob` queue with `Attach`, `Detach` and `Input`.
 
 | Message (`type`) | Input fields (camelCase) | Host result |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ Register all four top-level [`ClientMessage` variants](../../crates/runner-core/
 
 ### Binding a paste to terminal control
 
-For terminal delivery, send `terminalSession` on **every** `uploadStart`. The host checks that the channel is attached and owns the running terminal under [`SessionManager::terminal_control`](../../crates/runner-daemon/src/session/manager/terminal.rs). Save the channel, session, live terminal instance and its existing `controller_revision` on each staged entry. Read the revision from host state at reservation, before any file bytes arrive. A future Feed upload omits `terminalSession` and cannot be committed to a terminal.
+For terminal delivery, send `terminalSession` on **every** `uploadStart`. The host checks that the channel is attached and owns the running terminal under [`SessionManager::terminal_control`](../../../crates/runner-daemon/src/session/manager/terminal.rs). Save the channel, session, live terminal instance and its existing `controller_revision` on each staged entry. Read the revision from host state at reservation, before any file bytes arrive. A future Feed upload omits `terminalSession` and cannot be committed to a terminal.
 
 A controller change invalidates the batch, even if the same channel gets control back before commit. [#1803](https://github.com/yicheng47/runner/pull/1803) can reclaim a free terminal during recovery. Recheck the original binding on the host independently of the latest UI state. Cancel locally on observed control loss, final detach or terminal replacement. A resize or mirror resync that preserves the same live terminal, channel and control leaves the batch intact.
 
@@ -93,9 +93,9 @@ A controller change invalidates the batch, even if the same channel gets control
 
 - A **full 64 KiB chunk** encodes to 87,384 base64 characters, about 85.4 KiB with the JSON envelope. It fits in two Noise records, below the 1 MiB message limit and 512 KiB initial credit. Short final chunks are valid. Wait for all chunk acknowledgements before commit.
 - Allow **at most four chunks in flight** per batch, in offset order. Across all batches on a route, admit a chunk only if it leaves at least 256 KiB free in the 1 MiB outgoing queue. Wait for capacity off the route loop so input, pings, resizes and other requests can proceed.
-- **Defer voluntary route upgrades** by classifying all four messages in `delays_route_upgrade`. Count `active_uploads` on [`Session`](../../crates/runner-daemon/src/remote/client/route.rs) from the first reservation through commit or bounded cleanup. This protects the gaps between chunks. Release the count exactly once on every exit, including deadline and cancellation. Disconnect, route disablement, pause and sleep still take effect immediately.
+- **Defer voluntary route upgrades** by classifying all four messages in `delays_route_upgrade`. Count `active_uploads` on [`Session`](../../../crates/runner-daemon/src/remote/client/route.rs) from the first reservation through commit or bounded cleanup. This protects the gaps between chunks. Release the count exactly once on every exit, including deadline and cancellation. Disconnect, route disablement, pause and sleep still take effect immediately.
 - **On failure**, stop reading files and send `uploadCancel` for each known ID if the original generation is still available. Never reopen a route for cleanup or extend the deadline to wait for cancellation. Channel teardown or staging expiry recovers reservations whose IDs never reached the client.
-- **Require both capabilities** (`"upload"` and `"terminalPasteUploads"`) in `welcome.features`, and recheck live capabilities in `route.rs` before enqueueing (same invariant as [#1414](archive/1414-remote-worktrees.md)). New hosts accept older clients unchanged. Against an older host, keep plain text paste working. Image or file paste shows a clear localized update toast and never falls back to pasting local client paths.
+- **Require both capabilities** (`"upload"` and `"terminalPasteUploads"`) in `welcome.features`, and recheck live capabilities in `route.rs` before enqueueing (same invariant as [#1414](1414-remote-worktrees.md)). New hosts accept older clients unchanged. Against an older host, keep plain text paste working. Image or file paste shows a clear localized update toast and never falls back to pasting local client paths.
 
 ### Host terminal injection
 
@@ -107,7 +107,7 @@ Handle `terminalPasteUploads` in the session’s `TerminalJob` worker. **Success
 2. Outside `terminal_control`, sync and rename each `.part` file into `<app_data_dir>/remote-uploads/terminal/<session_id>/<ulid>/<safe_name>`. Track every destination created by this attempt. For `ExecutionTarget::Wsl2`, use `runner_core::wsl_paths::host_to_linux_path` and the resolved automount root. Fail on translation errors. Call `format_pasted_paths` in gesture order.
 3. Under `terminal_control`, recheck the attachment, running terminal instance, owning channel and original revision. Expire a pending commit after 30 s from host receipt, including queue time. Check expiry and cancellation in the same critical section as final admission. Read the authoritative `TerminalModeFlags::BRACKETED_PASTE`, encode with `runner_terminal::mappings::encode_paste` and check queue capacity before recording input, as in [#1812](https://github.com/yicheng47/runner/pull/1812). Observe one `InputEvent::Paste` before enqueueing its bytes with `queue_terminal_input`. Append no newline.
 4. On **any failure after claiming the IDs and before admission**, including a failed second rename, translation, cancellation, changed controller or full queue, remove this attempt’s remaining staging files and all destinations it created. Release its quota once. Leave unrelated uploads and earlier pastes intact. No partial path list reaches the terminal.
-5. **After admission**, consume the IDs, release staging quota and clear attention as [`DaemonCore::input`](../../crates/runner-daemon/src/companion/core.rs) does. Treat an attention update failure as a warning. Retain the files even if the reply is lost. A late cancel or duplicate commit can neither remove them nor inject another paste.
+5. **After admission**, consume the IDs, release staging quota and clear attention as [`DaemonCore::input`](../../../crates/runner-daemon/src/companion/core.rs) does. Treat an attention update failure as a warning. Retain the files even if the reply is lost. A late cancel or duplicate commit can neither remove them nor inject another paste.
 
 ## Host storage and cleanup
 
@@ -125,7 +125,7 @@ Build on `main` with [#1803](https://github.com/yicheng47/runner/pull/1803) and 
 1. In **`runner-core`**, move the path quoting helpers, define the four wire messages and capabilities, and share constants for 8 items, 10 MiB per file, 32 MiB per batch and 64 KiB chunks. Add the path-only RPC, deadlines and compatibility fixtures.
 2. In the **host daemon**, implement the staging store and bounded upload worker, control binding at reservation, one terminal job per paste, rollback and cleanup.
 3. In the **client daemon**, implement disk validation and streaming in `remote/client/upload.rs`, ordering with earlier input, route and capability checks, deadline enforcement and cancellation.
-4. In **`runner-app`**, share clipboard preparation, wire paste and drop, guard the target terminal and localize feedback in `i18n/en.toml` and `i18n/zh-hans.toml`. Document limits, input behavior, retention, runtime access and uncertain results in [Remote access](../guide/guides/remote-access.md), [its zh-CN counterpart](../guide/zh-CN/guides/remote-access.md) and [the remote control walkthrough](../tech/remote-control.md).
+4. In **`runner-app`**, share clipboard preparation, wire paste and drop, guard the target terminal and localize feedback in `i18n/en.toml` and `i18n/zh-hans.toml`. Document limits, input behavior, retention, runtime access and uncertain results in [Remote access](../../guide/guides/remote-access.md), [its zh-CN counterpart](../../guide/zh-CN/guides/remote-access.md) and [the remote control walkthrough](../../tech/remote-control.md).
 
 ## Verification
 
@@ -148,7 +148,7 @@ Use explicit gates to pause transfers and a controlled clock for deadlines and c
 
 ### Live QA
 
-Run targeted live QA on macOS using the [same-Mac two-host relay fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) with candidate builds on both instances and a fresh project under `/tmp`, adapting [remote regression cases](../tests/regression/remote.md). Record screenshots, file hashes and cleanup evidence in `docs/tests/runs/1215-remote-image-paste-mac.md`.
+Run targeted live QA on macOS using the [same-Mac two-host relay fixture](../../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) with candidate builds on both instances and a fresh project under `/tmp`, adapting [remote regression cases](../../tests/regression/remote.md). Record screenshots, file hashes and cleanup evidence in `docs/tests/runs/1215-remote-image-paste-mac.md`.
 
 | Check | Why it matters and what must pass |
 | --- | --- |
@@ -162,6 +162,6 @@ Run targeted live QA on macOS using the [same-Mac two-host relay fixture](../tes
 
 Use a fresh screenshot with a random code visible only in the pixels. After verifying that Runner left the clipboard untouched, replace the shared clipboard contents before asking the agent to read the staged file. Record the agent’s answer, runtime version, permission mode and any approval prompt. For a model without image input, ask the agent to hash the staged file and compare it with the source PNG. Record that as file access only. A visible path alone cannot establish that the agent read the image.
 
-- On the Mac fixture, exercise the [first-tier agents](../guide/reference/supported-agents.md) in their normal chat permissions, including a sandboxed chat. Cover Claude Code, Codex, Antigravity CLI and pi. Follow the [test runtime rules](../tests/full-smoke-test.md#computer-use-test-runtimes), including DeepSeek only for pi. Record whether the runtime attaches the image automatically or reads it on request.
+- On the Mac fixture, exercise the [first-tier agents](../../guide/reference/supported-agents.md) in their normal chat permissions, including a sandboxed chat. Cover Claude Code, Codex, Antigravity CLI and pi. Follow the [test runtime rules](../../tests/full-smoke-test.md#computer-use-test-runtimes), including DeepSeek only for pi. Record whether the runtime attaches the image automatically or reads it on request.
 - On Windows, verify the host path locally using the same staging and formatting code. Check native paths and WSL2 paths with the actual distribution and automount root. Verify a matching file hash from inside WSL2 and repeat the image read in a WSL2 agent session. Record this host-side check in `docs/tests/runs/1215-remote-image-paste-win.md`. Keep remote connection tests on the Mac fixture.
 - Record an unavailable runtime, backend or platform as blocked. Report a denied read or wrong answer separately from transport success. Keep existing sandbox settings throughout.

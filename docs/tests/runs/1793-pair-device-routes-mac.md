@@ -1,6 +1,6 @@
 # #1793 Pairing guidance and incoming route switches — macOS live QA
 
-**2026-12-24 · Passed. NO REMAINING MUST-FIX QA ISSUES.** All selected macOS checks passed for the affected parts of `REMOTE-ROUTE-02` and `REMOTE-PAIR-10`. [Approved spec](../../features/1793-pair-device-routes.md)
+**2026-12-24 · Passed. NO REMAINING MUST-FIX QA ISSUES.** All selected macOS checks passed for the affected parts of `REMOTE-ROUTE-02` and `REMOTE-PAIR-10`. [Approved spec at v0.23.0](https://github.com/yicheng47/runner/blob/v0.23.0/docs/features/1793-pair-device-routes.md)
 
 ## Candidate and fixture
 

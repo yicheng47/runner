@@ -1,6 +1,6 @@
 # 1786 — Preview Markdown images inline
 
-[#1786](https://github.com/yicheng47/runner/issues/1786) is part of the Markdown rendering umbrella [#1443](https://github.com/yicheng47/runner/issues/1443) and builds on the unified Markdown renderer ([#1342](archive/1342-unified-markdown-renderer.md)), native image preview ([#1460](archive/1460-image-preview.md)) and Mission Feed attachments ([#987](archive/987-mission-feed-images.md)). Platforms: macOS, Windows and Linux. Frontend-only (`crates/runner-app/`).
+[#1786](https://github.com/yicheng47/runner/issues/1786) is part of the Markdown rendering umbrella [#1443](https://github.com/yicheng47/runner/issues/1443) and builds on the unified Markdown renderer ([#1342](1342-unified-markdown-renderer.md)), native image preview ([#1460](1460-image-preview.md)) and Mission Feed attachments ([#987](987-mission-feed-images.md)). Platforms: macOS, Windows and Linux. Frontend-only (`crates/runner-app/`).
 
 ## Motivation
 
@@ -9,14 +9,14 @@ Standard Markdown images (`![alt](source)`) currently collapse to plain alt text
 - In **Files → Rendered**, relative workspace images already render inline, while HTTPS images such as shields.io badges (`![Build status](https://img.shields.io/badge/build-passing-green.svg)`) and GitHub `user-attachments` screenshots show only their alt text.
 - In the **Mission Feed** and question cards, Compact Markdown collapses both local workspace screenshots (`![Screenshot](assets/shot.png)`) and remote URLs to plain alt text, giving readers no way to inspect a referenced screenshot in context.
 
-Even for images that already render in Files, consecutive images on one line (such as a README badge bar) split into separate vertical rows, and `read_image` hands raw bytes directly to GPUI without the bounded raster/SVG decoders and system-font SVG support already built for [#1460](archive/1460-image-preview.md).
+Even for images that already render in Files, consecutive images on one line (such as a README badge bar) split into separate vertical rows, and `read_image` hands raw bytes directly to GPUI without the bounded raster/SVG decoders and system-font SVG support already built for [#1460](1460-image-preview.md).
 
 ## Design
 
 No new Pencil file is needed for this scope. The visual primitives are already signed off in the private design repo:
 
 - `runner/desktop/specs/1443-markdown-rendering-features.pen` (board `kFV8z`, section `DcxZE`): **R1** automatic `https` image loading in Files and the **Compact alt-text chip** (subtle bordered chip with a leading image icon and alt text, preserving any outer link) for images that do not auto-load in Compact views.
-- `runner/desktop/runner.pen` (`a6t6n` and `llCs8`, from [#987](archive/987-mission-feed-images.md)): Mission Feed rounded image preview containers and the full-size in-app lightbox viewer (**Fit**, **100%** pan, **Copy image**, file reveal and **Escape** to close).
+- `runner/desktop/runner.pen` (`a6t6n` and `llCs8`, from [#987](987-mission-feed-images.md)): Mission Feed rounded image preview containers and the full-size in-app lightbox viewer (**Fit**, **100%** pan, **Copy image**, file reveal and **Escape** to close).
 
 Add the Lucide `image.svg` icon to `crates/runner-app/src/assets.rs` alongside the existing `image-off.svg` icon so the `kFV8z` chip distinguishes a non-loaded/remote image (`image.svg`) from an unavailable or failed image (`image-off.svg`).
 
@@ -40,7 +40,7 @@ Only **local Mission Feed and Question cards** with a configured `mission.cwd` g
 - **Typed image sources.** Replace `ImageRef`'s local-only path string with a typed source: `Local(String)` (a root-contained normalized relative path from `route(dest_url, from)`) or `Remote(String)` (a trimmed `https://` URL). Paths that escape the root (`..`), contain backslashes, or use any scheme other than `https` stay inline fallback text/chips without creating a fetchable image source. In Compact mode with a trusted workspace root, parse relative paths against `""` (the mission `cwd` root) using the same `route` helper; without a root, only `Remote` (`https://`) becomes a non-fetching `kFV8z` chip while relative paths stay alt text.
 - **Consecutive inline image rows.** When a paragraph contains consecutive images separated only by whitespace (for example `[![Stars](https://img.shields.io/...)](...) [![License](https://img.shields.io/...)](...)`), group them into one horizontal wrapping image row (`flex().flex_wrap().items_center().gap(px(6.))`) instead of stacking each badge on its own vertical line. Text before or after an image still splits into neighboring paragraphs so row-based text selection stays clean. Table cells continue rendering `Piece::Image` inline inside the cell's wrapping flex container, and headings continue flattening images to alt text.
 - **Sizing and aspect ratio.** Fit every rendered image to the available column width while preserving its natural aspect ratio and never upscaling small icons or badges beyond their intrinsic logical pixel size. In **Files → Rendered**, cap width to `100%` of the content column (`max_w_full()`). In the **Mission Feed and Question cards**, cap width to `100%` of the message column and cap height to `320 px` so tall screenshots stay scannable without taking over the feed.
-- **Linked vs. unlinked clicks.** Keep linked images (`[![alt](src)](href)`) clickable with pointer cursor and the existing `ClickGuard` drag check so a drag-selection never triggers navigation: in Files, relative file links open in a new tab and `http`/`https`/`mailto` links open in the browser; in Compact views, only `http`/`https`/`mailto` links open in the browser. Clicking an **unlinked** rendered local workspace image in a local Mission Feed opens it in the existing [#987](archive/987-mission-feed-images.md) full-size image viewer overlay (`attachment_view.rs`) with Fit, 100% pan, Copy image, file reveal and Escape-to-close; clicking an unlinked image in Files remains inert (the file is already in the Files viewer and can be opened directly from the tree).
+- **Linked vs. unlinked clicks.** Keep linked images (`[![alt](src)](href)`) clickable with pointer cursor and the existing `ClickGuard` drag check so a drag-selection never triggers navigation: in Files, relative file links open in a new tab and `http`/`https`/`mailto` links open in the browser; in Compact views, only `http`/`https`/`mailto` links open in the browser. Clicking an **unlinked** rendered local workspace image in a local Mission Feed opens it in the existing [#987](987-mission-feed-images.md) full-size image viewer overlay (`attachment_view.rs`) with Fit, 100% pan, Copy image, file reveal and Escape-to-close; clicking an unlinked image in Files remains inert (the file is already in the Files viewer and can be opened directly from the tree).
 - **Selection stability.** Keep `Row::text()` deterministic for image rows regardless of whether an image is `Loading`, `Ready` or `Failed`, so async loads never invalidate an active drag selection (`Page::matches_text`, `WS-FILES-06`).
 
 ### Safe decoding and format detection
@@ -82,8 +82,8 @@ Route both local and remote Markdown images through the bounded decoding helpers
 
 With the implementation, update:
 
-- [Read a file in the right sidebar](../guide/guides/chats-and-windows.md#read-a-file-in-the-right-sidebar) and [在右侧边栏中阅读文件](../guide/zh-CN/guides/chats-and-windows.md#在右侧边栏中阅读文件) — note that rendered Markdown shows both project images and HTTPS images (with plain HTTP and broken sources falling back to alt text).
-- [Feed, attachments, and inbox push](../guide/concepts/missions.md#feed-attachments-and-inbox-push) and [动态、附件与收件箱推送](../guide/zh-CN/concepts/missions.md#动态附件与收件箱推送) — note that Markdown image references to workspace files render inline in local missions (click to inspect full size), while remote image URLs stay as alt-text chips without auto-fetching.
+- [Read a file](../../guide/guides/chats-and-windows.md#read-a-file) and [阅读文件](../../guide/zh-CN/guides/chats-and-windows.md#阅读文件) — note that rendered Markdown shows both project images and HTTPS images (with plain HTTP and broken sources falling back to alt text).
+- [Feed, attachments, and inbox push](../../guide/concepts/missions.md#feed-attachments-and-inbox-push) and [动态、附件与收件箱推送](../../guide/zh-CN/concepts/missions.md#动态附件与收件箱推送) — note that Markdown image references to workspace files render inline in local missions (click to inspect full size), while remote image URLs stay as alt-text chips without auto-fetching.
 
 Run `python3 script/check-guide-translations.py` with the implementation.
 
@@ -102,7 +102,7 @@ Add and update tests in `crates/runner-app/src/ui/markdown/tests.rs`, `crates/ru
 
 ### Live checks
 
-Run in the macOS development app via `qa` holding `script/qa-lock`, recording screenshots and results in `docs/tests/runs/1786-markdown-inline-images-mac.md`. Selected regression cases: [WS-FILES-03](../tests/regression/workspace.md), [WS-FILES-06](../tests/regression/workspace.md), [MIS-FEED-05](../tests/regression/missions.md), [MIS-FEED-06](../tests/regression/missions.md) and [MIS-CREW-03](../tests/regression/missions.md).
+Run in the macOS development app via `qa` holding `script/qa-lock`, recording screenshots and results in `docs/tests/runs/1786-markdown-inline-images-mac.md`. Selected regression cases: [WS-FILES-03](../../tests/regression/workspace.md), [WS-FILES-06](../../tests/regression/workspace.md), [MIS-FEED-05](../../tests/regression/missions.md), [MIS-FEED-06](../../tests/regression/missions.md) and [MIS-CREW-03](../../tests/regression/missions.md).
 
 | Check | Why it matters and what must pass |
 | --- | --- |
