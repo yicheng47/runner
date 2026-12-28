@@ -8,6 +8,16 @@ pub(crate) struct RosterEntry {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct UploadProgressState {
+    pub op_id: String,
+    pub completed_items: usize,
+    pub total_items: usize,
+    pub sent_bytes: u64,
+    pub total_bytes: u64,
+    pub committing: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ComposerState {
     pub draft: String,
     pub caret: usize,
@@ -18,6 +28,7 @@ pub(crate) struct ComposerState {
     pub pending: Vec<super::attachments::Incoming>,
     pub preparing: bool,
     pub posting: bool,
+    pub upload: Option<UploadProgressState>,
     pub errors: Vec<String>,
 }
 

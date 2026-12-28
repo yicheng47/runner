@@ -1,4 +1,5 @@
 mod actions;
+pub mod attachments;
 pub mod core;
 pub(crate) mod feed;
 pub mod linger;
@@ -35,6 +36,8 @@ const MAX_MISSION_WRITES: usize = 8;
 const MAX_UPLOAD_WORKERS: usize = 4;
 const MAX_UPLOAD_PENDING: usize = 64;
 const MAX_UPLOAD_QUEUED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ATTACHMENT_FETCH_WORKERS: usize = 3;
+const MAX_ATTACHMENT_FETCH_PENDING: usize = 32;
 
 // A shutting-down blocking pool drops a rejected task while holding its own lock, so a cleanup
 // dropped unrun moves to its own thread: dropping its captures there could offload again and
@@ -136,6 +139,7 @@ pub const FEATURES: &[&str] = &[
     TERMINAL_OBSERVE_FEATURE,
     UPLOAD_FEATURE,
     TERMINAL_PASTE_UPLOADS_FEATURE,
+    POST_ATTACHMENTS_FEATURE,
     TERMINAL_PRIORITY_FEATURE,
 ];
 
@@ -1428,6 +1432,8 @@ pub struct Adapter {
     upload_work: tokio::task::JoinSet<UploadCompletion>,
     upload_pending: usize,
     upload_queued_bytes: usize,
+    attachment_fetch_slots: Arc<Semaphore>,
+    attachment_fetch_work: tokio::task::JoinSet<(u64, core::Result<serde_json::Value>)>,
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
@@ -1464,6 +1470,7 @@ impl Adapter {
         linger: Option<(Arc<LingerStore>, String, LingerToken)>,
     ) -> core::Result<Self> {
         let events = core.subscribe()?;
+        let attachment_fetch_slots = core.attachment_fetch_slots();
         Ok(Self {
             lease: Arc::new(Lease {
                 core: core.clone(),
@@ -1533,6 +1540,8 @@ impl Adapter {
             upload_work: tokio::task::JoinSet::new(),
             upload_pending: 0,
             upload_queued_bytes: 0,
+            attachment_fetch_slots,
+            attachment_fetch_work: tokio::task::JoinSet::new(),
         })
     }
     pub(crate) fn set_initialize_timeout(&mut self, timeout: Duration) {
@@ -1766,15 +1775,55 @@ impl Adapter {
             if let Some(job) = self.mission_writes.pop_front() {
                 let id = job.id();
                 let core = self.core.clone();
+                let channel = self.channel;
+                let lease = self.lease.clone();
                 self.mission_write_work = Some((
                     id,
-                    tokio::task::spawn_blocking(move || match job {
-                        MissionWriteJob::Answer(request) => core.answer(request),
-                        MissionWriteJob::Post(request) => core.post(request),
+                    tokio::task::spawn_blocking(move || {
+                        let _lease = lease;
+                        match job {
+                            MissionWriteJob::Answer(request) => core.answer(request),
+                            MissionWriteJob::Post(request) => core.post(channel, request),
+                        }
                     }),
                 ));
             }
         }
+    }
+    fn enqueue_attachment_fetch(
+        &mut self,
+        request: AttachmentFetchRequest,
+    ) -> Result<(), &'static str> {
+        if self.attachment_fetch_work.len() >= MAX_ATTACHMENT_FETCH_PENDING {
+            return self.reply(
+                request.id,
+                Err(Failure(
+                    ErrorCode::Failed,
+                    "Too many attachment fetch requests are pending.",
+                    None,
+                )),
+            );
+        }
+        let id = request.id;
+        let core = self.core.clone();
+        let slots = Arc::clone(&self.attachment_fetch_slots);
+        self.attachment_fetch_work.spawn(async move {
+            let Ok(permit) = slots.acquire_owned().await else {
+                return (
+                    id,
+                    Err(Failure(ErrorCode::Failed, "The host has stopped.", None)),
+                );
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                core.attachment_fetch(request)
+                    .and_then(|res| serde_json::to_value(res).map_err(core::failed))
+            })
+            .await
+            .unwrap_or_else(|_| Err(Failure(ErrorCode::Failed, "The host worker failed.", None)));
+            (id, result)
+        });
+        Ok(())
     }
     fn schedule_upload_key(&mut self, key: &str) {
         if !self.upload_active.contains(key)
@@ -2536,6 +2585,9 @@ impl Adapter {
             ClientMessage::Post(request) => {
                 return self.enqueue_mission_write(MissionWriteJob::Post(request))
             }
+            ClientMessage::AttachmentFetch(request) => {
+                return self.enqueue_attachment_fetch(request)
+            }
             message => message,
         };
         let id;
@@ -2552,6 +2604,7 @@ impl Adapter {
             | ClientMessage::TerminalPasteUploads(_)
             | ClientMessage::Answer(_)
             | ClientMessage::Post(_)
+            | ClientMessage::AttachmentFetch(_)
             | ClientMessage::Ping(_)
             | ClientMessage::Action(_)
             | ClientMessage::Feed(_)
@@ -3286,6 +3339,10 @@ impl Adapter {
                 self.start_upload_work();
             }
             result = self.forks.join_next(), if !self.forks.is_empty() => {
+                let (id, result) = result.ok_or("host worker failed")?.map_err(|_| "host worker failed")?;
+                self.reply(id, result)?;
+            }
+            result = self.attachment_fetch_work.join_next(), if !self.attachment_fetch_work.is_empty() => {
                 let (id, result) = result.ok_or("host worker failed")?.map_err(|_| "host worker failed")?;
                 self.reply(id, result)?;
             }

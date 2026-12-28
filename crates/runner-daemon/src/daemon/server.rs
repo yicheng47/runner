@@ -1229,6 +1229,79 @@ impl ConnectionWindows {
             .map_err(ClientError::upload);
             return Some(Response::remote_terminal_paste_files(result));
         }
+        if let Request::remote_mission_post_attachments {
+            computer,
+            mission,
+            to,
+            text,
+            files,
+            op_id,
+        } = request
+        {
+            if self.closed.is_cancelled() {
+                return None;
+            }
+            let result = super::block_on(self.core.remote.remote_mission_post_attachments(
+                computer,
+                mission,
+                to,
+                text,
+                files,
+                op_id,
+                request_cancel,
+                Some(arrived),
+            ))
+            .map_err(ClientError::upload);
+            return Some(Response::remote_mission_post_attachments(result));
+        }
+        if let Request::remote_mission_attachment_fetch {
+            computer,
+            mission,
+            event_id,
+            index,
+            variant,
+            op_id,
+        } = request
+        {
+            if self.closed.is_cancelled() {
+                return None;
+            }
+            let result = super::block_on(self.core.remote.remote_mission_attachment_fetch(
+                computer,
+                mission,
+                event_id,
+                index,
+                variant,
+                op_id,
+                request_cancel,
+            ))
+            .map_err(ClientError::msg);
+            return Some(Response::remote_mission_attachment_fetch(result));
+        }
+        if let Request::remote_mission_attachment_save {
+            computer,
+            mission,
+            event_id,
+            index,
+            dest_path,
+            op_id,
+        } = request
+        {
+            if self.closed.is_cancelled() {
+                return None;
+            }
+            let result = super::block_on(self.core.remote.remote_mission_attachment_save(
+                computer,
+                mission,
+                event_id,
+                index,
+                dest_path,
+                op_id,
+                request_cancel,
+            ))
+            .map_err(ClientError::msg);
+            return Some(Response::remote_mission_attachment_save(result));
+        }
         if let Request::remote_overview { computer } = request {
             return Some(Response::remote_overview(
                 super::block_on(async {

@@ -1757,8 +1757,74 @@ impl FrontPageClient {
                 mission,
                 to,
                 text,
+                uploads: vec![],
             }),
         )
+    }
+
+    pub(crate) fn post_remote_attachments(
+        &self,
+        mission: String,
+        to: Vec<String>,
+        text: String,
+        files: Vec<runner_core::attachments::AttachmentSource>,
+        op_id: String,
+    ) -> ClientResult<()> {
+        let Some(computer) = self.target.computer_id().map(str::to_owned) else {
+            return Err(ClientError::msg(crate::i18n::text("mission.attach_local")));
+        };
+        if !self.supports(&[
+            runner_core::companion::UPLOAD_FEATURE,
+            runner_core::companion::POST_ATTACHMENTS_FEATURE,
+        ]) {
+            return Err(ClientError::upload(
+                runner_core::attachments::RemoteUploadError::HostUpdateRequired,
+            ));
+        }
+        self.daemon
+            .remote_mission_post_attachments(computer, mission, to, text, files, op_id)
+    }
+
+    pub(crate) fn cancel_remote_mission_post(&self, op_id: String) -> ClientResult<bool> {
+        self.daemon.remote_mission_post_cancel(op_id)
+    }
+
+    pub(crate) fn fetch_remote_attachment(
+        &self,
+        mission: String,
+        event_id: String,
+        index: u32,
+        variant: runner_core::remote::RemoteAttachmentVariant,
+        op_id: String,
+    ) -> ClientResult<runner_core::remote::RemoteAttachmentFile> {
+        let Some(computer) = self.target.computer_id().map(str::to_owned) else {
+            return Err(ClientError::msg(
+                "Remote attachment fetch requires a remote host.",
+            ));
+        };
+        self.daemon
+            .remote_mission_attachment_fetch(computer, mission, event_id, index, variant, op_id)
+    }
+
+    pub(crate) fn save_remote_attachment(
+        &self,
+        mission: String,
+        event_id: String,
+        index: u32,
+        dest_path: std::path::PathBuf,
+        op_id: String,
+    ) -> ClientResult<u64> {
+        let Some(computer) = self.target.computer_id().map(str::to_owned) else {
+            return Err(ClientError::msg(
+                "Remote attachment save requires a remote host.",
+            ));
+        };
+        self.daemon
+            .remote_mission_attachment_save(computer, mission, event_id, index, dest_path, op_id)
+    }
+
+    pub(crate) fn cancel_remote_attachment(&self, op_id: String) -> ClientResult<bool> {
+        self.daemon.remote_mission_attachment_cancel(op_id)
     }
 
     pub(crate) fn mission_presentation(

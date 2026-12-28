@@ -572,6 +572,10 @@ struct TestCore {
     upload_paste_admitted: tokio::sync::Notify,
     upload_paste_count_override: StdMutex<Option<u32>>,
     upload_paste_error_override: StdMutex<Option<(c::ErrorCode, &'static str)>>,
+    post_gate: StdMutex<Option<ActionGate>>,
+    attachment_fetch_calls: AtomicU32,
+    attachment_fetch_gate: StdMutex<Option<ActionGate>>,
+    attachment_fetch_fail_offset: StdMutex<Option<u64>>,
     last_attach_channel: AtomicU64,
     last_reattach_channel: AtomicU64,
 }
@@ -712,8 +716,40 @@ impl crate::companion::core::Core for TestCore {
     fn answer(&self, request: c::AnswerRequest) -> crate::companion::core::Result<()> {
         self.backend.get().unwrap().answer(request)
     }
-    fn post(&self, request: c::PostRequest) -> crate::companion::core::Result<()> {
-        self.backend.get().unwrap().post(request)
+    fn post(&self, channel: u64, request: c::PostRequest) -> crate::companion::core::Result<()> {
+        let gate = self.post_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
+        self.backend.get().unwrap().post(channel, request)
+    }
+    fn attachment_fetch(
+        &self,
+        request: c::AttachmentFetchRequest,
+    ) -> crate::companion::core::Result<c::AttachmentFetchResult> {
+        self.attachment_fetch_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(fail_offset) = *self.attachment_fetch_fail_offset.lock().unwrap() {
+            if request.offset >= fail_offset {
+                return Err(crate::companion::core::Failure(
+                    c::ErrorCode::Failed,
+                    "The host could not read the attachment.",
+                    None,
+                ));
+            }
+        }
+        let gate = self.attachment_fetch_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
+        self.backend.get().unwrap().attachment_fetch(request)
+    }
+    fn attachment_fetch_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        match self.backend.get() {
+            Some(core) => core.attachment_fetch_slots(),
+            None => self.fake.attachment_fetch_slots(),
+        }
     }
     fn overview(&self) -> crate::companion::core::Result<c::Overview> {
         self.overviews.fetch_add(1, Ordering::SeqCst);
@@ -892,10 +928,13 @@ impl crate::companion::core::Core for TestCore {
             let _ = gate.entered.send(());
             let _ = gate.release.recv();
         }
-        if let Some(core) = self.backend.get() {
-            return core.upload_chunk(channel, request);
-        }
-        Ok(())
+        let res = if let Some(core) = self.backend.get() {
+            core.upload_chunk(channel, request)
+        } else {
+            Ok(())
+        };
+        self.upload_cancel_notify.notify_waiters();
+        res
     }
     fn upload_cancel(
         &self,
@@ -3364,6 +3403,8 @@ async fn ipc_slow_resync_through_terminal_mirror_keeps_the_final_snapshot_after_
 #[path = "action_tests.rs"]
 mod action_tests;
 
+#[path = "mission_attachment_tests.rs"]
+mod mission_attachment_tests;
 #[path = "upload_tests.rs"]
 mod upload_tests;
 
@@ -19289,6 +19330,141 @@ mod lan_route_tests {
             .await;
         assert_eq!(handle.active_route(), Some(RouteKind::Tailscale));
         drop(term);
+    }
+
+    #[tokio::test]
+    async fn mission_upload_defers_voluntary_higher_route_upgrade_between_chunks() {
+        let fixture = DualFixture::new(true).await;
+        let (tx, rx) = oneshot::channel();
+        fixture
+            .service
+            .tx
+            .send(DualCmd::EnableTailscale(tx))
+            .unwrap();
+        rx.await.unwrap();
+        let link = fixture.open_link_tri(false, true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        fixture.drop_client_routes();
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Refused;
+
+        let host_root = tempfile::tempdir().unwrap();
+        let mut core = crate::test_support::test_core_in(host_root.path().into());
+        core.usage = Arc::new(crate::usage::UsageService::without_fetch());
+        let core = Arc::new(core);
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "role", "coder", "codex", "codex");
+        let now = chrono::Utc::now();
+        crate::repo::crew::insert(
+            &conn,
+            &crate::repo::crew::CrewRow {
+                id: "crew".into(),
+                name: "Test crew".into(),
+                system_prompt_addendum: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .unwrap();
+        crate::test_support::insert_test_slot(&conn, "slot", "crew", "role", "coder", 0, true);
+        drop(conn);
+        let started = crate::ops::mission::mission_start_impl(
+            &core,
+            runner_core::protocol::mission::StartMissionInput {
+                crew_id: Some("crew".into()),
+                project_id: None,
+                title: "Upgrade deferral".into(),
+                goal_override: None,
+                cwd: Some(host_root.path().to_string_lossy().into_owned()),
+                worktree: None,
+                started_by_session_id: None,
+                no_report: false,
+            },
+        )
+        .await
+        .unwrap();
+        let daemon_core = Arc::new(crate::companion::core::DaemonCore::new(Arc::downgrade(
+            &core,
+        )));
+        assert!(fixture.core.backend.set(daemon_core).is_ok());
+
+        let mut events = fixture.client.0.events.subscribe();
+        fixture
+            .client
+            .follow(fixture.host_fp.clone(), 1, true)
+            .await
+            .unwrap();
+        fixture.wait_connected(&mut events, RouteKind::Relay).await;
+
+        let handle = fixture.client.active_route(&fixture.host_fp).unwrap();
+        let relay_gen = handle.generation();
+        assert_eq!(handle.active_route(), Some(RouteKind::Relay));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("mission-chunks.bin");
+        std::fs::write(&file_path, vec![b'm'; 96 * 1024]).unwrap();
+        let between_gate = TestGate::new();
+        *fixture
+            .client
+            .0
+            .hooks
+            .upload_between_chunks_gate
+            .lock()
+            .unwrap() = Some(between_gate.clone());
+
+        let client = fixture.client.clone();
+        let fp = fixture.host_fp.clone();
+        let mission_id = started.mission.id.clone();
+        let upload_task = tokio::spawn(async move {
+            client
+                .remote_mission_post_attachments(
+                    fp,
+                    mission_id,
+                    vec![],
+                    "deferred upgrade".into(),
+                    vec![runner_core::attachments::AttachmentSource::new(
+                        file_path, false,
+                    )],
+                    "op-upgrade".into(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), between_gate.entered())
+            .await
+            .expect("mission upload must pause between chunks");
+
+        tokio::time::pause();
+        *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Live;
+        let ts_opens_before = fixture.service.tailscale_opens.load(Ordering::Relaxed);
+        fixture.network_tx.send_modify(|v| *v += 1);
+        advance_live(5).await;
+
+        assert_eq!(
+            handle.generation(),
+            relay_gen,
+            "voluntary higher-route upgrade must be deferred between mission upload chunks"
+        );
+        assert_eq!(handle.active_route(), Some(RouteKind::Relay));
+        assert_eq!(
+            fixture.service.tailscale_opens.load(Ordering::Relaxed),
+            ts_opens_before,
+            "must not dial voluntary higher-route probe during an active mission upload"
+        );
+
+        tokio::time::resume();
+        between_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), upload_task)
+            .await
+            .expect("mission upload task must complete")
+            .unwrap()
+            .expect("mission upload must succeed on Relay");
+
+        fixture
+            .wait_connected(&mut events, RouteKind::Tailscale)
+            .await;
+        assert_eq!(handle.active_route(), Some(RouteKind::Tailscale));
     }
 
     #[tokio::test]

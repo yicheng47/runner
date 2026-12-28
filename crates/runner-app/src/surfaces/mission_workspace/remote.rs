@@ -21,7 +21,41 @@ struct SavedPresentation {
 #[derive(Clone, Default)]
 pub(crate) struct RemoteMissionSnapshot {
     presentations: HashMap<String, SavedPresentation>,
-    drafts: HashMap<String, ComposerState>,
+    pub(super) drafts: HashMap<String, ComposerState>,
+}
+
+impl RemoteMissionSnapshot {
+    pub(super) fn apply_attachment_post_outcome(
+        &mut self,
+        mission_id: &str,
+        op_id: &str,
+        ok: bool,
+        formatted_error: Option<(bool, String)>,
+    ) {
+        let Some(draft) = self.drafts.get_mut(mission_id) else {
+            return;
+        };
+        if !draft
+            .upload
+            .as_ref()
+            .is_some_and(|upload| upload.op_id == op_id)
+        {
+            return;
+        }
+        if ok {
+            self.drafts.remove(mission_id);
+        } else {
+            draft.posting = false;
+            draft.upload = None;
+            if let Some((cancelled, msg)) = formatted_error {
+                if cancelled {
+                    draft.errors.clear();
+                } else {
+                    draft.errors = vec![msg];
+                }
+            }
+        }
+    }
 }
 
 fn reconcile_handles(
@@ -67,6 +101,8 @@ pub(super) struct RemoteMission {
     pub(super) feed: Option<Entity<MissionFeed>>,
     pub(super) feed_subscription: Option<Subscription>,
     feed_ids: Vec<String>,
+    feed_entries: Vec<FeedEntry>,
+    feed_history_revision: u64,
     pub(super) feed_goal: Option<String>,
     pub(super) generic_signals: HashSet<String>,
     projected_asks: Option<Vec<runner_core::companion::Ask>>,
@@ -99,14 +135,21 @@ impl MissionWorkspace {
     pub(crate) fn snapshot_remote_state(&self) -> Option<RemoteMissionSnapshot> {
         let remote = self.presentation.remote()?;
         let mut presentations = remote.presentations.clone();
-        // Exclude in-flight submissions: their completion updates only the
-        // originating workspace, so snapshotting them would either re-enable a
-        // sent message as editable or strand a parked copy in `posting = true`.
+        // Preserve attachment drafts across computer switches (including in-flight uploads,
+        // whose completion routes back to the saved snapshot or restored workspace), while
+        // excluding plain-text in-flight posts and clearing stale `preparing` flags.
+        let sanitize_draft = |draft: &ComposerState| -> Option<ComposerState> {
+            if draft.posting && draft.upload.is_none() {
+                return None;
+            }
+            let mut copy = draft.clone();
+            copy.preparing = false;
+            (copy != ComposerState::default()).then_some(copy)
+        };
         let mut drafts: HashMap<String, ComposerState> = self
             .drafts
             .iter()
-            .filter(|(_, draft)| !draft.posting)
-            .map(|(id, draft)| (id.clone(), draft.clone()))
+            .filter_map(|(id, draft)| sanitize_draft(draft).map(|copy| (id.clone(), copy)))
             .collect();
         if let Some(id) = &self.mission_id {
             let previous = self.members();
@@ -137,8 +180,8 @@ impl MissionWorkspace {
                     composer_was_focused: self.composer_was_focused,
                 },
             );
-            if self.composer != ComposerState::default() && !self.composer.posting {
-                drafts.insert(id.clone(), self.composer.clone());
+            if let Some(copy) = sanitize_draft(&self.composer) {
+                drafts.insert(id.clone(), copy);
             } else {
                 drafts.remove(id);
             }
@@ -219,6 +262,7 @@ impl MissionWorkspace {
             self.presentation.reset_dialog_focus(had_dialog);
         }
         if host_changed {
+            self.cancel_remote_attachment_work(cx);
             self.presentation.clear_presentations();
             self.drafts.clear();
             self.composer = Default::default();
@@ -226,6 +270,7 @@ impl MissionWorkspace {
         }
         let mut restored = false;
         if changed {
+            self.cancel_remote_attachment_work(cx);
             let saved = self.presentation.switch_mission(
                 self.mission_id.as_deref().filter(|_| !host_changed),
                 mission_id.as_deref(),
@@ -274,7 +319,15 @@ impl MissionWorkspace {
             self.stopping = false;
             self.resuming = false;
             self.archiving = false;
-            self.composer.posting = false;
+            if self.composer.upload.is_none() {
+                self.composer.posting = false;
+            }
+            for draft in self.drafts.values_mut() {
+                if draft.upload.is_none() {
+                    draft.posting = false;
+                }
+            }
+            self.reset_pending_remote_thumbnails();
             self.submitting_asks.clear();
             self.slot_actions.clear();
         }
@@ -489,13 +542,14 @@ impl MissionWorkspace {
             .feed()
             .is_some_and(|feed| feed.read(cx).history_loaded);
         let mut events_changed = false;
-        if let Some((appended, events)) = self
+        if let Some((appended, metadata_events, events)) = self
             .presentation
             .feed_events(self.mission_id.as_deref(), cx)
         {
             for event in appended {
                 self.handle_feed_append(&event);
             }
+            self.prune_missing_remote_thumbnails(&metadata_events);
             self.events = events;
             events_changed = true;
         }
@@ -602,10 +656,15 @@ pub(super) fn remote_event(mission: &str, entry: &FeedEntry) -> Option<Event> {
         FeedContent::Message {
             text,
             attachment_count,
+            attachments,
         } => {
             let mut payload = serde_json::json!({"text":text});
             if *attachment_count > 0 {
                 payload["attachment_count"] = serde_json::json!(attachment_count);
+            }
+            if !attachments.is_empty() {
+                payload["remote_attachments"] =
+                    serde_json::to_value(attachments).unwrap_or_default();
             }
             (EventKind::Message, None, payload)
         }
@@ -1035,25 +1094,30 @@ impl MissionPresentation {
         &mut self,
         mission_id: Option<&str>,
         cx: &App,
-    ) -> Option<(Vec<Event>, Vec<Event>)> {
+    ) -> Option<(Vec<Event>, Vec<Event>, Vec<Event>)> {
         let remote = self.remote_mut()?;
-        let entries = remote
+        let (entries, goal, history_revision) = remote
             .feed
             .as_ref()
-            .map(|feed| feed.read(cx).entries.clone())
+            .map(|feed| {
+                let feed = feed.read(cx);
+                (
+                    feed.entries.clone(),
+                    feed.goal.clone(),
+                    feed.history_revision,
+                )
+            })
             .unwrap_or_default();
+        let reloaded = history_revision != remote.feed_history_revision;
+        if remote.feed_entries == entries && remote.feed_goal == goal && !reloaded {
+            return None;
+        }
         let ids = entries
             .iter()
             .map(|entry| entry.id.clone())
             .collect::<Vec<_>>();
-        let goal = remote
-            .feed
-            .as_ref()
-            .and_then(|feed| feed.read(cx).goal.clone());
-        if remote.feed_ids == ids && remote.feed_goal == goal {
-            return None;
-        }
         remote.feed_goal = goal;
+        remote.feed_history_revision = history_revision;
         // A host-rejected signal must stay generic even if its name matches a typed card.
         remote.generic_signals = entries
             .iter()
@@ -1075,12 +1139,30 @@ impl MissionPresentation {
                     .collect()
             })
             .unwrap_or_default();
+        let prev_entries: HashMap<&str, &FeedEntry> = remote
+            .feed_entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry))
+            .collect();
+        let metadata_events: Vec<Event> = if reloaded {
+            entries
+                .iter()
+                .filter_map(|entry| remote_event(mission_id?, entry))
+                .collect()
+        } else {
+            entries
+                .iter()
+                .filter(|entry| prev_entries.get(entry.id.as_str()) != Some(entry))
+                .filter_map(|entry| remote_event(mission_id?, entry))
+                .collect()
+        };
         remote.feed_ids = ids;
+        remote.feed_entries = entries.clone();
         let events = entries
             .iter()
             .filter_map(|entry| remote_event(mission_id?, entry))
             .collect();
-        Some((appended, events))
+        Some((appended, metadata_events, events))
     }
     pub(super) fn terminal_size(&self, tab: &MissionTab) -> Option<(u16, u16)> {
         let MissionTab::Session(id) = tab else {
@@ -1131,6 +1213,8 @@ impl MissionPresentation {
         remote.feed = None;
         remote.feed_subscription = None;
         remote.feed_ids.clear();
+        remote.feed_entries.clear();
+        remote.feed_history_revision = 0;
         remote.feed_goal = None;
         remote.generic_signals.clear();
         remote.projected_asks = None;
@@ -1451,6 +1535,8 @@ impl MissionPresentation {
             feed: None,
             feed_subscription: None,
             feed_ids: Vec::new(),
+            feed_entries: Vec::new(),
+            feed_history_revision: 0,
             feed_goal: None,
             generic_signals: HashSet::new(),
             projected_asks: None,

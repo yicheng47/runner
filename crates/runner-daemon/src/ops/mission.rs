@@ -617,6 +617,40 @@ pub async fn mission_signal_impl(
     ))?)
 }
 
+pub(crate) fn prepare_post_message_for_remote_uploads(
+    app_data_dir: &Path,
+    conn: &Connection,
+    mission_id: &str,
+    to: &[String],
+    text: &str,
+) -> Result<(std::path::PathBuf, EventDraft)> {
+    let text = text.trim().to_string();
+    let mission = get(conn, mission_id)?;
+    if !matches!(mission.status, MissionStatus::Running) {
+        return Err(Error::msg(format!(
+            "mission {} is not running (status = {:?}); cannot post messages",
+            mission.id, mission.status
+        )));
+    }
+    validate_roster_handle(conn, app_data_dir, &mission, None)?;
+    let roster = roster::load(conn, app_data_dir, &mission)?.slots;
+    let handles = roster
+        .iter()
+        .map(|member| member.slot.slot_handle.clone())
+        .collect::<Vec<_>>();
+    let resolved = runner_core::addressing::resolve(&text, to, &handles)?;
+    let mission_dir = event_log::mission_dir(app_data_dir, mission.crew_id.as_deref(), &mission.id);
+    let mut draft = EventDraft::message(
+        mission.crew_id.as_deref(),
+        mission.id,
+        "human".to_owned(),
+        None,
+        resolved.text,
+    );
+    draft.to = resolved.recipients;
+    Ok((mission_dir, draft))
+}
+
 fn prepare_post_message(
     app_data_dir: &Path,
     conn: &Connection,

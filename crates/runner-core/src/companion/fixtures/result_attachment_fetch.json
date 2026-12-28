@@ -1,0 +1,11 @@
+{
+  "type": "result",
+  "id": 31,
+  "result": {
+    "totalBytes": 12,
+    "offset": 0,
+    "data": "aGVsbG8gd29ybGQh",
+    "eof": true,
+    "mediaType": "image/jpeg"
+  }
+}

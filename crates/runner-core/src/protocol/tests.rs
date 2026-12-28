@@ -1174,6 +1174,22 @@ impl Sample for crate::remote::DirectEndpointSaveResult {
     }
 }
 
+impl Sample for crate::remote::RemoteAttachmentVariant {
+    fn sample() -> Self {
+        Self::Thumbnail
+    }
+}
+
+impl Sample for crate::remote::RemoteAttachmentFile {
+    fn sample() -> Self {
+        Self {
+            path: std::path::PathBuf::from("/tmp/cache/0-thumbnail"),
+            media_type: Some("image/jpeg".into()),
+            bytes: 1024,
+        }
+    }
+}
+
 variant!(SessionSendPayload => Self::Raw(SessionRawBytes(vec![0, 27, 255])));
 record!(SessionSendArgs {
     caller,

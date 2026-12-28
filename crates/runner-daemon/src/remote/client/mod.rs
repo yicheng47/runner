@@ -1,3 +1,4 @@
+mod attachments;
 mod directory;
 mod route;
 mod terminal;
@@ -384,6 +385,7 @@ pub(super) struct ClientTestHooks {
     pub upload_after_start_gate: StdMutex<Option<Arc<TestGate>>>,
     pub upload_between_chunks_gate: StdMutex<Option<Arc<TestGate>>>,
     pub upload_before_commit_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub save_before_commit_gate: StdMutex<Option<Arc<TestGate>>>,
     pub remote_input_gate: StdMutex<Option<Arc<TestGate>>>,
     pub route_before_commit_drain_gate: StdMutex<Option<Arc<TestGate>>>,
     pub upload_batch_timeout_override: StdMutex<Option<Duration>>,
@@ -493,6 +495,11 @@ struct Inner {
     active_pairs: StdMutex<ActivePairs>,
     next_pair_id: AtomicU64,
     pairing: Mutex<()>,
+    attachment_cache: Arc<attachments::AttachmentCache>,
+    in_flight_attachments: Arc<attachments::InFlightRegistry>,
+    active_mission_posts: StdMutex<HashMap<String, CancellationToken>>,
+    active_attachment_ops: StdMutex<HashMap<String, Arc<attachments::AttachmentOp>>>,
+    thumbnail_semaphores: StdMutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     events: crate::events::EventChannel,
     cancel: CancellationToken,
     #[cfg(test)]
@@ -552,6 +559,7 @@ impl Client {
     ) -> Self {
         let initial_local = directory::LocalDirectory::load(&root).unwrap_or_default();
         let initial_has_paired = !initial_local.is_empty();
+        let attachment_cache = Arc::new(attachments::AttachmentCache::new(&root));
         let client = Self(Arc::new(Inner {
             root,
             store,
@@ -565,6 +573,11 @@ impl Client {
             power_rx,
             wake_released_rx,
             clock,
+            attachment_cache,
+            in_flight_attachments: Arc::new(attachments::InFlightRegistry::default()),
+            active_mission_posts: StdMutex::new(HashMap::new()),
+            active_attachment_ops: StdMutex::new(HashMap::new()),
+            thumbnail_semaphores: StdMutex::new(HashMap::new()),
             events,
             cancel,
             writes: Default::default(),
@@ -3189,6 +3202,7 @@ impl Client {
             route.cancel.cancel();
         }
         self.clear_computer_diagnostics(&fingerprint);
+        self.wipe_attachment_cache(&fingerprint);
         self.update_key(fingerprint, None, &[]).await
     }
     pub async fn reset(&self) -> Result<()> {
@@ -3204,6 +3218,8 @@ impl Client {
             route.cancel.cancel();
         }
         self.clear_all_diagnostics();
+        self.0.in_flight_attachments.cancel_all();
+        self.0.attachment_cache.wipe_all();
         let mut cached = self.cached().await;
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
@@ -4184,9 +4200,15 @@ impl Client {
                 | c::ClientMessage::UploadChunk(_)
                 | c::ClientMessage::UploadCancel(_)
                 | c::ClientMessage::TerminalPasteUploads(_)
-        ) {
+        ) || matches!(&request, c::ClientMessage::Post(post) if !post.uploads.is_empty())
+        {
             return Err(ClientError::remote_unsent(
-                "Upload requests must use the dedicated remote upload path.",
+                "Upload messages must use the dedicated remote upload path.",
+            ));
+        }
+        if matches!(request, c::ClientMessage::AttachmentFetch(_)) {
+            return Err(ClientError::remote_unsent(
+                "Attachment fetch messages must use the dedicated remote attachment path.",
             ));
         }
         let route = self
@@ -4224,6 +4246,88 @@ impl Client {
         started_at: Option<Instant>,
     ) -> std::result::Result<u32, runner_core::attachments::RemoteUploadError> {
         upload::paste_terminal_files(self, computer, session, files, cancel, started_at).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remote_mission_post_attachments(
+        &self,
+        computer: String,
+        mission: String,
+        to: Vec<String>,
+        text: String,
+        files: Vec<runner_core::attachments::AttachmentSource>,
+        op_id: String,
+        cancel: CancellationToken,
+        started_at: Option<Instant>,
+    ) -> std::result::Result<(), runner_core::attachments::RemoteUploadError> {
+        upload::post_mission_attachments(
+            self, computer, mission, to, text, files, op_id, cancel, started_at,
+        )
+        .await
+    }
+    pub fn remote_mission_post_cancel(&self, op_id: &str) -> bool {
+        let token = self
+            .0
+            .active_mission_posts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(op_id)
+            .cloned();
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remote_mission_attachment_fetch(
+        &self,
+        computer: String,
+        mission: String,
+        event_id: String,
+        index: u32,
+        variant: remote::RemoteAttachmentVariant,
+        op_id: String,
+        cancel: CancellationToken,
+    ) -> std::result::Result<remote::RemoteAttachmentFile, String> {
+        attachments::fetch_attachment(
+            self, computer, mission, event_id, index, variant, op_id, cancel,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remote_mission_attachment_save(
+        &self,
+        computer: String,
+        mission: String,
+        event_id: String,
+        index: u32,
+        dest_path: PathBuf,
+        op_id: String,
+        cancel: CancellationToken,
+    ) -> std::result::Result<u64, String> {
+        attachments::save_attachment(
+            self, computer, mission, event_id, index, dest_path, op_id, cancel,
+        )
+        .await
+    }
+    pub fn remote_mission_attachment_cancel(&self, op_id: &str) -> bool {
+        let op = self
+            .0
+            .active_attachment_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(op_id)
+            .cloned();
+        op.is_some_and(|op| op.cancel())
+    }
+    pub fn wipe_attachment_cache(&self, fingerprint: &str) {
+        self.0.in_flight_attachments.cancel_computer(fingerprint);
+        self.0.attachment_cache.wipe_computer(fingerprint);
+    }
+    #[cfg(test)]
+    fn attachment_cache(&self) -> &attachments::AttachmentCache {
+        &self.0.attachment_cache
     }
     pub async fn overview_for(&self, id: String, owner: Option<u64>) -> Result<c::Overview> {
         let route = self.route(&id).await?;

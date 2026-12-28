@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use runner_core::attachments::{sanitize_upload_filename, MAX_SAFE_NAME_BYTES};
 use runner_core::attachments::{
     MAX_UPLOAD_BATCH_BYTES, MAX_UPLOAD_FILES, MAX_UPLOAD_FILE_BYTES, UPLOAD_CHUNK_SIZE,
 };
@@ -25,7 +26,6 @@ pub const TERMINAL_RETENTION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const STAGING_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub const TERMINAL_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-const MAX_SAFE_NAME_BYTES: usize = 120;
 const MAX_WIRE_NAME_BYTES: usize = 4096;
 const MAX_MEDIA_TYPE_BYTES: usize = 256;
 
@@ -106,7 +106,7 @@ struct ChannelQuota {
 #[derive(Debug)]
 struct PendingBatch {
     channel: u64,
-    session_id: String,
+    session_id: Option<String>,
     upload_ids: Vec<String>,
     cancelled: bool,
     committing: bool,
@@ -140,8 +140,10 @@ pub type AfterRenameHook = Arc<dyn Fn(usize, &Path) -> io::Result<()> + Send + S
 #[derive(Default)]
 pub struct UploadTestHooks {
     pub after_rename: Option<AfterRenameHook>,
+    pub mission_after_prepare: Option<AfterRenameHook>,
     pub before_admit: Option<Arc<dyn Fn() + Send + Sync>>,
     pub force_open_error: bool,
+    pub force_copy_error: bool,
     pub force_wsl_translation_error: bool,
     pub terminal_storage_cap: Option<u64>,
 }
@@ -157,6 +159,11 @@ pub struct ClaimedUploadItem {
 pub struct ClaimedPasteBatch {
     pub batch_id: u64,
     pub binding: TerminalBinding,
+    pub items: Vec<ClaimedUploadItem>,
+}
+
+pub struct ClaimedMissionBatch {
+    pub batch_id: u64,
     pub items: Vec<ClaimedUploadItem>,
 }
 
@@ -821,7 +828,7 @@ impl UploadStore {
             batch_id,
             PendingBatch {
                 channel,
-                session_id: session.to_owned(),
+                session_id: Some(session.to_owned()),
                 upload_ids: upload_ids.to_vec(),
                 cancelled: false,
                 committing: false,
@@ -832,6 +839,173 @@ impl UploadStore {
             binding,
             items,
         })
+    }
+
+    pub fn claim_mission_batch(
+        &self,
+        channel: u64,
+        upload_ids: &[String],
+    ) -> Result<ClaimedMissionBatch> {
+        if upload_ids.is_empty() || upload_ids.len() > MAX_UPLOAD_FILES {
+            return Err(Failure(
+                ErrorCode::BadRequest,
+                "Mission post requires between 1 and 8 uploads.",
+                None,
+            ));
+        }
+        let mut seen = HashSet::with_capacity(upload_ids.len());
+        for id in upload_ids {
+            if !seen.insert(id.as_str()) {
+                return Err(Failure(
+                    ErrorCode::BadRequest,
+                    "Upload list contains duplicate ids.",
+                    None,
+                ));
+            }
+        }
+
+        let mut state = self.state.lock().unwrap();
+        let mut total_bytes: u64 = 0;
+
+        for id in upload_ids {
+            let Some(entry) = state.entries.get(id) else {
+                return Err(Failure(ErrorCode::NotFound, "Upload not found.", None));
+            };
+            if entry.channel != channel {
+                return Err(Failure(ErrorCode::Failed, ERR_WRONG_CHANNEL, None));
+            }
+            if !matches!(entry.state, EntryState::Receiving) {
+                return Err(Failure(
+                    ErrorCode::BadRequest,
+                    "Upload is not ready to commit.",
+                    None,
+                ));
+            }
+            if entry.received != entry.size {
+                return Err(Failure(
+                    ErrorCode::BadRequest,
+                    "Upload is incomplete.",
+                    None,
+                ));
+            }
+            if entry.terminal_binding.is_some() {
+                return Err(Failure(
+                    ErrorCode::BadRequest,
+                    "Upload is bound to a terminal session.",
+                    None,
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(entry.size);
+            if total_bytes > MAX_UPLOAD_BATCH_BYTES {
+                return Err(Failure(
+                    ErrorCode::BadRequest,
+                    "Upload batch exceeds the 32 MiB limit.",
+                    None,
+                ));
+            }
+        }
+
+        state.next_batch_id = state.next_batch_id.wrapping_add(1);
+        let batch_id = state.next_batch_id;
+        let mut items = Vec::with_capacity(upload_ids.len());
+        for id in upload_ids {
+            let entry = state.entries.get_mut(id).unwrap();
+            entry.state = EntryState::Claimed { batch_id };
+            items.push(ClaimedUploadItem {
+                upload_id: id.clone(),
+                name: entry.name.clone(),
+                size: entry.size,
+                media_type: entry.media_type.clone(),
+                part_path: entry.part_path.clone(),
+            });
+        }
+        state.pending_batches.insert(
+            batch_id,
+            PendingBatch {
+                channel,
+                session_id: None,
+                upload_ids: upload_ids.to_vec(),
+                cancelled: false,
+                committing: false,
+            },
+        );
+        Ok(ClaimedMissionBatch { batch_id, items })
+    }
+
+    pub fn is_mission_batch_cancelled(&self, batch_id: u64) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        let Some(batch) = state.pending_batches.get(&batch_id) else {
+            return Err(Failure(ErrorCode::Failed, ERR_UPLOAD_CANCELLED, None));
+        };
+        if batch.cancelled {
+            return Err(Failure(ErrorCode::Failed, ERR_UPLOAD_CANCELLED, None));
+        }
+        Ok(())
+    }
+
+    pub fn begin_mission_commit(&self, batch_id: u64) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let Some(batch) = state.pending_batches.get_mut(&batch_id) else {
+            return Err(Failure(ErrorCode::Failed, ERR_UPLOAD_CANCELLED, None));
+        };
+        if batch.cancelled {
+            return Err(Failure(ErrorCode::Failed, ERR_UPLOAD_CANCELLED, None));
+        }
+        batch.committing = true;
+        Ok(())
+    }
+
+    pub fn finish_mission_commit(&self, batch_id: u64) {
+        let mut remaining_parts = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(batch) = state.pending_batches.remove(&batch_id) {
+                for id in &batch.upload_ids {
+                    if let Some(entry) = state.entries.get(id) {
+                        remaining_parts.push(entry.part_path.clone());
+                    }
+                    remove_entry_and_release_quota(&mut state, id);
+                }
+            }
+        }
+        for part in remaining_parts {
+            let _ = fs::remove_file(part);
+        }
+    }
+
+    pub fn rollback_mission_batch(&self, batch_id: u64, created_files: &[PathBuf]) {
+        let mut remaining_parts = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(batch) = state.pending_batches.remove(&batch_id) {
+                for id in &batch.upload_ids {
+                    if let Some(entry) = state.entries.get(id) {
+                        remaining_parts.push(entry.part_path.clone());
+                    }
+                    remove_entry_and_release_quota(&mut state, id);
+                }
+            }
+        }
+        for part in remaining_parts {
+            let _ = fs::remove_file(part);
+        }
+        for file in created_files {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_mission_after_prepare_hook(
+        &self,
+        index: usize,
+        dest: &Path,
+    ) -> io::Result<()> {
+        let hook = self.hooks.lock().unwrap().mission_after_prepare.clone();
+        if let Some(hook) = hook {
+            hook(index, dest)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn is_batch_cancelled_or_expired(
@@ -1259,7 +1433,7 @@ impl UploadStore {
         {
             let mut state = self.state.lock().unwrap();
             for batch in state.pending_batches.values_mut() {
-                if batch.session_id == session_id && !batch.committing {
+                if batch.session_id.as_deref() == Some(session_id) && !batch.committing {
                     batch.cancelled = true;
                 }
             }
@@ -1433,185 +1607,55 @@ fn set_private_file_permissions(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn sanitize_upload_filename(raw: &str, media_type: Option<&str>, magic_bytes: &[u8]) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+#[cfg(not(test))]
+pub(crate) fn move_or_copy_private_file(src: &Path, dst: &Path) -> io::Result<()> {
+    move_or_copy_private_file_inner(src, dst, false)
+}
 
-    let mut cleaned = String::with_capacity(base.len());
-    for ch in base.chars() {
-        if is_replaced_filename_char(ch) {
-            cleaned.push('_');
-        } else {
-            cleaned.push(ch);
+#[cfg(test)]
+pub(crate) fn move_or_copy_private_file_with_hooks(
+    uploads: &UploadStore,
+    src: &Path,
+    dst: &Path,
+) -> io::Result<()> {
+    let force_copy_error = uploads.hooks.lock().unwrap().force_copy_error;
+    move_or_copy_private_file_inner(src, dst, force_copy_error)
+}
+
+fn move_or_copy_private_file_inner(
+    src: &Path,
+    dst: &Path,
+    force_copy_error: bool,
+) -> io::Result<()> {
+    set_private_file_permissions(src)?;
+    if !force_copy_error {
+        if fs::rename(src, dst).is_ok() {
+            return Ok(());
         }
     }
-
-    let trimmed = cleaned
-        .trim_start_matches('.')
-        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
-
-    let mut candidate = if trimmed.is_empty() {
-        "file".to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-
-    let has_extension = split_stem_ext(&candidate).is_some();
-    if !has_extension {
-        if let Some(ext) = image_extension(media_type, magic_bytes) {
-            candidate.push('.');
-            candidate.push_str(ext);
+    let mut reader = File::open(src)?;
+    let mut writer = create_private_file(dst)?;
+    let copy_result = (|| -> io::Result<()> {
+        io::copy(&mut reader, &mut writer)?;
+        if force_copy_error {
+            return Err(io::Error::other("injected fallback copy failure"));
         }
+        writer.sync_all()?;
+        Ok(())
+    })();
+    drop(writer);
+    drop(reader);
+    if let Err(err) = copy_result {
+        let _ = fs::remove_file(dst);
+        return Err(err);
     }
-
-    candidate = neutralize_windows_reserved(candidate);
-    cap_utf8_filename_bytes(candidate, MAX_SAFE_NAME_BYTES)
+    let _ = fs::remove_file(src);
+    Ok(())
 }
 
-fn is_replaced_filename_char(ch: char) -> bool {
-    ch.is_control()
-        || ch.is_whitespace()
-        || matches!(
-            ch,
-            '$' | '`'
-                | '\''
-                | '"'
-                | ';'
-                | '|'
-                | '&'
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '*'
-                | '?'
-                | '~'
-                | '!'
-                | '#'
-                | '\\'
-                | '/'
-                | ':'
-                | '^'
-        )
-}
-
-fn split_stem_ext(name: &str) -> Option<(&str, &str)> {
-    let dot = name.rfind('.')?;
-    let stem = &name[..dot];
-    let ext = &name[dot + 1..];
-    if stem.is_empty()
-        || ext.is_empty()
-        || ext.len() > 16
-        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    Some((stem, ext))
-}
-
-fn image_extension(media_type: Option<&str>, magic_bytes: &[u8]) -> Option<&'static str> {
-    if let Some(mime) = media_type.map(str::trim) {
-        match mime.to_ascii_lowercase().as_str() {
-            "image/png" => return Some("png"),
-            "image/jpeg" | "image/jpg" => return Some("jpg"),
-            "image/gif" => return Some("gif"),
-            "image/webp" => return Some("webp"),
-            _ => {}
-        }
-    }
-    runner_core::attachments::sniff_image_extension(magic_bytes)
-}
-
-fn is_windows_reserved_device_name(name: &str) -> bool {
-    let first = name.split('.').next().unwrap_or(name);
-    let upper = first.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-fn neutralize_windows_reserved(name: String) -> String {
-    if is_windows_reserved_device_name(&name) {
-        format!("_{name}")
-    } else {
-        name
-    }
-}
-
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn cap_utf8_filename_bytes(name: String, max_bytes: usize) -> String {
-    if name.len() <= max_bytes {
-        return name;
-    }
-    if let Some((stem, ext)) = split_stem_ext(&name) {
-        let suffix = format!(".{ext}");
-        if suffix.len() < max_bytes {
-            let stem_budget = max_bytes - suffix.len();
-            let mut truncated = truncate_utf8_prefix(stem, stem_budget)
-                .trim_end_matches('.')
-                .to_owned();
-            if truncated.is_empty() {
-                truncated = "file".to_owned();
-            }
-            if is_windows_reserved_device_name(&truncated) {
-                let prefixed_budget = stem_budget.saturating_sub(1);
-                let inner = truncate_utf8_prefix(&truncated, prefixed_budget).trim_end_matches('.');
-                truncated = format!("_{inner}");
-            }
-            return format!("{truncated}{suffix}");
-        }
-    }
-    let mut truncated = truncate_utf8_prefix(&name, max_bytes)
-        .trim_end_matches('.')
-        .to_owned();
-    if truncated.is_empty() {
-        truncated = "file".to_owned();
-    }
-    if is_windows_reserved_device_name(&truncated) {
-        let inner =
-            truncate_utf8_prefix(&truncated, max_bytes.saturating_sub(1)).trim_end_matches('.');
-        truncated = format!("_{inner}");
-    }
-    truncated
+pub(crate) fn sync_staged_file(path: &Path) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.sync_all()
 }
 
 #[cfg(test)]

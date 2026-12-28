@@ -222,6 +222,7 @@ impl MissionWorkspace {
 
     pub(super) fn render_mission_feed(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.begin_feed_image_render_pass();
+        self.clear_visible_remote_thumbnails();
         self.feed_vertical_padding = px(48. * self.settings(cx).app_zoom);
         self.feed_was_near_bottom = self.feed_is_near_bottom();
         if self.feed_was_near_bottom {
@@ -243,7 +244,10 @@ impl MissionWorkspace {
                     if cleared_unread {
                         this.feed_has_new_messages = false;
                     }
-                    if cleared_unread || this.feed_local_images.borrow().has_prunable_evictions() {
+                    if cleared_unread
+                        || this.feed_local_images.borrow().has_prunable_evictions()
+                        || this.has_pending_remote_thumbnails()
+                    {
                         cx.notify();
                     }
                 });
@@ -362,6 +366,7 @@ impl MissionWorkspace {
                         let root = metrics_root.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = root.update(cx, |this, cx| {
+                                this.reconcile_visible_remote_thumbnails(cx);
                                 let width = this.feed_list.viewport_bounds().size.width;
                                 if this.feed_measured_width != Some(width) {
                                     this.feed_measured_width = Some(width);

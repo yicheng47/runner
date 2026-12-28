@@ -1,0 +1,36 @@
+{
+  "type": "feedAppended",
+  "mission": "01M50000000000000000000000",
+  "entries": [
+    {
+      "id": "01ME0000000000000000000010",
+      "ts": "2026-10-20T04:05:00Z",
+      "from": "qa",
+      "to": [
+        "coder"
+      ],
+      "kind": "message",
+      "text": "Captured evidence.",
+      "attachmentCount": 2,
+      "attachments": [
+        {
+          "index": 0,
+          "kind": "image",
+          "name": "dark.png",
+          "bytes": 95232,
+          "mediaType": "image/png",
+          "width": 1440,
+          "height": 900,
+          "missing": false
+        },
+        {
+          "index": 1,
+          "kind": "file",
+          "name": "trace.log",
+          "bytes": 4096,
+          "missing": false
+        }
+      ]
+    }
+  ]
+}

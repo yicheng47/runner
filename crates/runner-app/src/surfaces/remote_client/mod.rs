@@ -143,6 +143,12 @@ impl RemoteClient {
             remote.computer.lan_endpoint.is_none() && remote.computer.tailscale_endpoint.is_none()
         })
     }
+    pub(crate) fn active_computer_name(&self) -> Option<&str> {
+        self.workspace
+            .as_ref()
+            .map(|remote| remote.computer.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
     #[cfg(test)]
     pub(crate) fn workspace(&self) -> Option<&RemoteWindow> {
         self.workspace.as_ref()
@@ -335,7 +341,7 @@ pub(crate) struct RemoteSelection {
     fingerprint: String,
     active: Option<RemoteItem>,
     layouts: HashMap<String, PaneLayout>,
-    mission_state: Option<crate::surfaces::mission_workspace::RemoteMissionSnapshot>,
+    pub(crate) mission_state: Option<crate::surfaces::mission_workspace::RemoteMissionSnapshot>,
 }
 
 pub(crate) struct ClientUi {

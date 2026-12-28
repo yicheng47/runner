@@ -708,6 +708,64 @@ mod attachment_tests {
             r"C:\work\report.md"
         );
     }
+
+    #[test]
+    fn msg_read_prints_valid_host_paths_for_remote_managed_images_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = EventLog::open(tmp.path()).unwrap();
+        let env = env::MissionEnv {
+            crew_id: None,
+            mission_id: "m".into(),
+            handle: "coder".into(),
+            event_log: log.path().into(),
+        };
+        let attach_dir = tmp.path().join("attachments");
+        std::fs::create_dir_all(&attach_dir).unwrap();
+        let img_id = ulid::Ulid::new();
+        let img_rel = format!("attachments/{img_id}.png");
+        let img_path = attach_dir.join(format!("{img_id}.png"));
+        std::fs::write(&img_path, runner_core::attachments::test_png()).unwrap();
+        let file_id = ulid::Ulid::new();
+        let file_rel = format!("attachments/{file_id}-trace.log");
+        let file_path = attach_dir.join(format!("{file_id}-trace.log"));
+        std::fs::write(&file_path, b"remote log payload").unwrap();
+
+        let mut draft = EventDraft::message(None, "m", "human", Some("coder".into()), "inspect");
+        draft.payload["attachments"] = serde_json::json!([
+            {
+                "kind": "image",
+                "name": "shot.png",
+                "path": img_rel,
+                "media_type": "image/png",
+                "bytes": std::fs::metadata(&img_path).unwrap().len(),
+                "width": 3,
+                "height": 2
+            },
+            {
+                "kind": "file",
+                "name": "trace.log",
+                "path": file_rel,
+                "bytes": 18
+            }
+        ]);
+        log.append(draft).unwrap();
+
+        let mut out = Vec::new();
+        capture(&log, "coder", None, false, None, None)
+            .unwrap()
+            .print_and_ack(&log, &env, &mut out)
+            .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(
+            output.contains(&img_path.display().to_string()),
+            "expected host image path in msg read output, got:\n{output}"
+        );
+        assert!(
+            output.contains(&file_path.display().to_string()),
+            "expected host managed file path in msg read output, got:\n{output}"
+        );
+        assert!(!output.contains("[missing]"));
+    }
 }
 
 fn wsl_display_context() -> Option<(String, String)> {

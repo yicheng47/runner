@@ -15,6 +15,51 @@ impl MissionWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.name == "remote/mission-upload-progress" {
+            if self.presentation.is_remote() {
+                if let Ok(progress) = serde_json::from_value::<
+                    runner_core::remote::RemoteMissionUploadProgress,
+                >(event.payload)
+                {
+                    if self.client.target.computer_id() == Some(progress.computer.as_str()) {
+                        let apply = |draft: &mut ComposerState| {
+                            if let Some(upload) = draft.upload.as_mut() {
+                                if upload.op_id == progress.op_id {
+                                    upload.completed_items = progress.completed_items;
+                                    upload.total_items = progress.total_items;
+                                    upload.sent_bytes = progress.sent_bytes;
+                                    upload.total_bytes = progress.total_bytes;
+                                    upload.committing = progress.committing;
+                                    return true;
+                                }
+                            }
+                            false
+                        };
+                        let updated =
+                            if self.mission_id.as_deref() == Some(progress.mission.as_str()) {
+                                apply(&mut self.composer)
+                            } else {
+                                self.drafts.get_mut(&progress.mission).is_some_and(apply)
+                            };
+                        if updated {
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if event.name == "remote/attachment-download-progress" {
+            if self.presentation.is_remote() {
+                if let Ok(progress) = serde_json::from_value::<
+                    runner_core::remote::RemoteAttachmentDownloadProgress,
+                >(event.payload)
+                {
+                    self.apply_remote_download_progress(progress, cx);
+                }
+            }
+            return;
+        }
         if self.presentation.is_remote() || !self.is_active(cx) {
             return;
         }

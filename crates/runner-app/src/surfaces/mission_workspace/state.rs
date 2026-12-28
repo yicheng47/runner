@@ -250,6 +250,8 @@ impl MissionWorkspace {
                                 | "session/archived"
                                 | "session/warning"
                                 | "session/input-error"
+                                | "remote/mission-upload-progress"
+                                | "remote/attachment-download-progress"
                         ) =>
                     {
                         if mission_event_tx.unbounded_send(event).is_err() {
@@ -288,6 +290,7 @@ impl MissionWorkspace {
         .detach();
         let store_revisions = app_store.read(cx).revisions;
         cx.on_release(|this: &mut Self, cx| {
+            this.cancel_remote_attachment_work(cx);
             this.drop_feed_image_textures(cx);
         })
         .detach();

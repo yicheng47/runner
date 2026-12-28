@@ -1405,17 +1405,25 @@ impl MissionWorkspace {
                             .items_center()
                             .gap_1()
                             .text_color(theme::text())
-                            .child(crate::i18n::text(if self.client.is_remote() {
-                                "mission.attach_local"
-                            } else {
-                                "mission.attach_drop"
-                            }))
-                            .children((!self.client.is_remote()).then(|| {
-                                div()
-                                    .text_size(theme::text_meta())
-                                    .text_color(theme::muted())
-                                    .child(crate::i18n::text("mission.attach_review"))
-                            })),
+                            .child(
+                                if !self.client.is_remote()
+                                    || self.supports_remote_feed_send_attachments()
+                                {
+                                    SharedString::from(crate::i18n::text("mission.attach_drop"))
+                                } else {
+                                    SharedString::from(self.remote_attach_update_message(cx))
+                                },
+                            )
+                            .children(
+                                (!self.client.is_remote()
+                                    || self.supports_remote_feed_send_attachments())
+                                .then(|| {
+                                    div()
+                                        .text_size(theme::text_meta())
+                                        .text_color(theme::muted())
+                                        .child(crate::i18n::text("mission.attach_review"))
+                                }),
+                            ),
                     )
             }))
             .children(paused.then(|| self.render_mission_paused_overlay(cx)))

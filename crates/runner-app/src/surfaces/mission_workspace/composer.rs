@@ -7,6 +7,7 @@ use super::*;
 use crate::surfaces::mission_workspace::composer_model::{
     key_down as composer_key_down, mention_options, select_target as select_composer_target,
     ComposerPost, ComposerState, DraftEdit, RosterEntry as ComposerRosterEntry,
+    UploadProgressState,
 };
 use crate::*;
 
@@ -147,14 +148,141 @@ impl MissionWorkspace {
         let picker_open = !options.is_empty();
         let targets = self.composer.targets.clone();
         let posting = self.composer.posting;
+        let upload = self.composer.upload.clone();
         let can_send = !disabled
             && !self.composer.preparing
             && (!self.composer.draft.trim().is_empty() || !self.composer.items.is_empty());
+        let show_attach = !self.client.is_remote() || self.supports_remote_feed_send_attachments();
+        let attach_disabled = disabled || self.composer.preparing;
         let root = cx.entity();
         let anchor_root = root.clone();
         let target_root = root.clone();
         let send_root = root.clone();
+        let cancel_root = root.clone();
         let input = self.composer_input.clone();
+        let progress_hairline = upload.as_ref().map(|progress| {
+            let fraction = if progress.committing || progress.total_bytes == 0 {
+                1.0f32
+            } else {
+                (progress.sent_bytes as f64 / progress.total_bytes as f64).clamp(0.0, 1.0) as f32
+            };
+            div()
+                .debug_selector(|| "MISSION_UPLOAD_PROGRESS_BAR".into())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(2.))
+                .rounded_t_lg()
+                .overflow_hidden()
+                .bg(theme::with_alpha(theme::accent(), 0.16))
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fraction))
+                        .bg(theme::accent()),
+                )
+        });
+        let upload_status_label = upload.as_ref().map(|progress| {
+            let label = if progress.committing {
+                crate::i18n::text("ui.sending").to_owned()
+            } else {
+                let done = progress.completed_items.min(progress.total_items);
+                crate::i18n::tf(
+                    "mission.upload_progress",
+                    &[
+                        ("done", done.to_string()),
+                        ("total", progress.total_items.to_string()),
+                        (
+                            "sent",
+                            crate::surfaces::files::format_size(progress.sent_bytes),
+                        ),
+                        (
+                            "total_size",
+                            crate::surfaces::files::format_size(progress.total_bytes),
+                        ),
+                    ],
+                )
+            };
+            div()
+                .debug_selector(|| "MISSION_UPLOAD_STATUS".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(theme::text_meta())
+                .text_color(theme::muted())
+                .child(runner_app::ui::button::spinner(
+                    "mission-upload-spinner",
+                    12.,
+                    theme::accent(),
+                ))
+                .child(label)
+        });
+        let action_button = if let Some(progress) = upload.as_ref() {
+            let cancel_disabled = progress.committing;
+            div()
+                .id("mission-composer-cancel")
+                .debug_selector(|| "MISSION_COMPOSER_CANCEL".into())
+                .flex_none()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::border_strong())
+                .bg(theme::raised())
+                .px_3()
+                .py_1()
+                .opacity(if cancel_disabled { 0.5 } else { 1. })
+                .cursor(if cancel_disabled {
+                    CursorStyle::OperationNotAllowed
+                } else {
+                    CursorStyle::PointingHand
+                })
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(theme::text_ui())
+                .text_color(theme::text())
+                .when(!cancel_disabled, |el| {
+                    el.on_click(move |_, _, cx| {
+                        cancel_root.update(cx, |this, cx| {
+                            this.cancel_current_mission_upload(cx);
+                        });
+                    })
+                })
+                .child(crate::i18n::text("ui.cancel"))
+                .into_any_element()
+        } else {
+            div()
+                .id("mission-composer-send")
+                .flex_none()
+                .rounded_md()
+                .bg(theme::accent())
+                .map(|element| {
+                    #[cfg(test)]
+                    let element = crate::theme_snapshot::record_fill("MISSION_ACCENT", element);
+                    element
+                })
+                .px_3()
+                .py_1()
+                .opacity(if can_send { 1. } else { 0.5 })
+                .cursor(if can_send {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::OperationNotAllowed
+                })
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(theme::text_ui())
+                .text_color(theme::accent_ink())
+                .on_click(move |_, window, cx| {
+                    send_root.update(cx, |this, cx| {
+                        this.post_current_mission_composer(window, cx)
+                    });
+                })
+                .child(if posting {
+                    crate::i18n::text("ui.sending")
+                } else {
+                    crate::i18n::text("ui.send")
+                })
+                .into_any_element()
+        };
         let mut field = div()
             .id("mission-composer-field")
             .relative()
@@ -168,6 +296,7 @@ impl MissionWorkspace {
             .px_4()
             .py_3()
             .on_key_down(cx.listener(Self::on_attachment_tab))
+            .children(progress_hairline)
             .children(self.render_draft_tray(cx))
             .child(
                 div()
@@ -186,7 +315,11 @@ impl MissionWorkspace {
                             .bg(theme::with_alpha(theme::accent(), 0.15))
                             .px_1()
                             .py(rems(2. / 16.))
-                            .cursor_pointer()
+                            .cursor(if posting {
+                                CursorStyle::OperationNotAllowed
+                            } else {
+                                CursorStyle::PointingHand
+                            })
                             .font_family(theme::UI_MONOSPACE_FONT)
                             .text_size(theme::text_ui())
                             .font_weight(FontWeight::SEMIBOLD)
@@ -206,43 +339,9 @@ impl MissionWorkspace {
                             .capture_action(cx.listener(Self::paste_attachments))
                             .child(input),
                     )
-                    .children(
-                        (!self.client.is_remote()).then(|| self.attach_files_button(disabled, cx)),
-                    )
-                    .child(
-                        div()
-                            .id("mission-composer-send")
-                            .flex_none()
-                            .rounded_md()
-                            .bg(theme::accent())
-                            .map(|element| {
-                                #[cfg(test)]
-                                let element =
-                                    crate::theme_snapshot::record_fill("MISSION_ACCENT", element);
-                                element
-                            })
-                            .px_3()
-                            .py_1()
-                            .opacity(if can_send { 1. } else { 0.5 })
-                            .cursor(if can_send {
-                                CursorStyle::PointingHand
-                            } else {
-                                CursorStyle::OperationNotAllowed
-                            })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(theme::text_ui())
-                            .text_color(theme::accent_ink())
-                            .on_click(move |_, window, cx| {
-                                send_root.update(cx, |this, cx| {
-                                    this.post_current_mission_composer(window, cx)
-                                });
-                            })
-                            .child(if posting {
-                                crate::i18n::text("ui.sending")
-                            } else {
-                                crate::i18n::text("ui.send")
-                            }),
-                    ),
+                    .children(upload_status_label)
+                    .children(show_attach.then(|| self.attach_files_button(attach_disabled, cx)))
+                    .child(action_button),
             )
             .child(
                 canvas(
@@ -435,26 +534,160 @@ impl MissionWorkspace {
                 }
             };
         let items = self.composer.items.clone();
-        self.composer.posting = true;
-        if !self.client.is_remote() {
-            self.composer_input
-                .update(cx, |input, input_cx| input.set_disabled(true, input_cx));
+        let remote_with_attachments = self.client.is_remote() && !items.is_empty();
+        if remote_with_attachments && !self.supports_remote_feed_send_attachments() {
+            self.composer.errors = vec![self.remote_attach_update_message(cx)];
+            cx.notify();
+            return;
         }
+        self.composer.posting = true;
+        self.composer.errors.clear();
+        self.composer_input
+            .update(cx, |input, input_cx| input.set_disabled(true, input_cx));
+
+        let op_id = if remote_with_attachments {
+            let op_id = ulid::Ulid::new().to_string();
+            let total_bytes: u64 = items.iter().map(|item| item.bytes).sum();
+            self.composer.upload = Some(UploadProgressState {
+                op_id: op_id.clone(),
+                completed_items: 0,
+                total_items: items.len(),
+                sent_bytes: 0,
+                total_bytes,
+                committing: false,
+            });
+            Some(op_id)
+        } else {
+            self.composer.upload = None;
+            None
+        };
         cx.notify();
+
         let core = self.client.clone();
         let guard = core.clone();
         let submitted = mission_id.clone();
-        let task = cx.background_spawn(async move {
-            core.post(
-                submitted,
-                resolved.recipients.as_slice().to_vec(),
-                resolved.text,
-                items.iter().map(|item| item.source.clone()).collect(),
-            )
-            .map_err(|error| error.to_string())
-        });
+        let submitted_computer = self.client.target.computer_id().map(str::to_owned);
+        let submitted_op_id = op_id.clone();
+        let shell = self.shell.clone();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = task.await;
+            let result = if let Some(op_id) = op_id {
+                let sources: Vec<_> = items.iter().map(|item| item.source.clone()).collect();
+                let to = resolved.recipients.as_slice().to_vec();
+                let text = resolved.text;
+                super::attachment_view::spawn_blocking_rpc("remote-mission-post-rpc", move || {
+                    let out = core.post_remote_attachments(submitted, to, text, sources, op_id);
+                    drop(items);
+                    out
+                })
+                .await
+                .unwrap_or_else(|| {
+                    Err(runner_core::protocol::ClientError::upload(
+                        runner_core::attachments::RemoteUploadError::Failed {
+                            detail: "Upload worker exited unexpectedly.".into(),
+                        },
+                    ))
+                })
+            } else {
+                let sources: Vec<_> = items.iter().map(|item| item.source.clone()).collect();
+                cx.background_spawn(async move {
+                    let out = core.post(
+                        submitted,
+                        resolved.recipients.as_slice().to_vec(),
+                        resolved.text,
+                        sources,
+                    );
+                    drop(items);
+                    out
+                })
+                .await
+            };
+            if remote_with_attachments {
+                let Some(ref op_id) = submitted_op_id else {
+                    return;
+                };
+                enum DeliveryTarget {
+                    LiveWorkspace(Entity<MissionWorkspace>),
+                    SavedSnapshot,
+                    None,
+                }
+                let target = submitted_computer
+                    .as_deref()
+                    .and_then(|computer_id| {
+                        shell
+                            .update_in(cx, |root, _window, _cx| {
+                                if root.remote_client.computer_id() == Some(computer_id) {
+                                    if let Some(ws) = root.remote_client.mission_workspace_entity()
+                                    {
+                                        return DeliveryTarget::LiveWorkspace(ws);
+                                    }
+                                }
+                                if let Some(selection) =
+                                    root.remote_client.ui.selections.get_mut(computer_id)
+                                {
+                                    if let Some(snapshot) = selection.mission_state.as_mut() {
+                                        let host = crate::i18n::text(
+                                            "mission.attach_remote_host_fallback",
+                                        );
+                                        let formatted = result.as_ref().err().map(|error| {
+                                            if let Some(upload_err) = error.upload_error() {
+                                                (
+                                                    matches!(
+                                                        upload_err,
+                                                        runner_core::attachments::RemoteUploadError::Cancelled
+                                                    ),
+                                                    super::attachments::format_remote_upload_error_with_host(
+                                                        upload_err, host,
+                                                    ),
+                                                )
+                                            } else {
+                                                (false, error.to_string())
+                                            }
+                                        });
+                                        snapshot.apply_attachment_post_outcome(
+                                            &mission_id,
+                                            op_id,
+                                            result.is_ok(),
+                                            formatted,
+                                        );
+                                        return DeliveryTarget::SavedSnapshot;
+                                    }
+                                }
+                                DeliveryTarget::None
+                            })
+                            .ok()
+                    })
+                    .unwrap_or(DeliveryTarget::None);
+                match target {
+                    DeliveryTarget::LiveWorkspace(ws) => {
+                        let _ = ws.update_in(cx, |this, window, cx| {
+                            this.apply_remote_attachment_post_outcome(
+                                &mission_id,
+                                op_id,
+                                &result,
+                                Some(window),
+                                cx,
+                            );
+                        });
+                    }
+                    DeliveryTarget::SavedSnapshot => {}
+                    DeliveryTarget::None => {
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            if this.client.target.computer_id() != submitted_computer.as_deref() {
+                                return;
+                            }
+                            this.apply_remote_attachment_post_outcome(
+                                &mission_id,
+                                op_id,
+                                &result,
+                                Some(window),
+                                cx,
+                            );
+                        });
+                    }
+                }
+                return;
+            }
+
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !guard.valid() {
                     return;
@@ -464,21 +697,24 @@ impl MissionWorkspace {
                         Ok(()) => {
                             this.drafts.remove(&mission_id);
                         }
-                        Err(error) => {
+                        Err(_) => {
                             if let Some(draft) = this.drafts.get_mut(&mission_id) {
-                                draft.posting = false;
-                                draft.errors = vec![error];
+                                if draft.upload.is_none() {
+                                    draft.posting = false;
+                                }
                             }
                         }
                     }
                     return;
                 }
-                this.composer.posting = false;
-                if !guard.is_remote() {
-                    this.composer_input.update(cx, |input, input_cx| {
-                        input.set_disabled(this.roster.is_empty(), input_cx)
-                    });
+                if this.composer.upload.is_some() {
+                    return;
                 }
+                this.composer.posting = false;
+                let roster_empty = this.mission_composer_roster().is_empty();
+                this.composer_input.update(cx, |input, input_cx| {
+                    input.set_disabled(roster_empty, input_cx)
+                });
                 match result {
                     Ok(_) => {
                         this.composer = ComposerState::default();
@@ -487,7 +723,10 @@ impl MissionWorkspace {
                     }
                     Err(error) => {
                         this.report_error(
-                            action_failure(crate::i18n::message("action.send_message"), error),
+                            action_failure(
+                                crate::i18n::message("action.send_message"),
+                                error.to_string(),
+                            ),
                             cx,
                         );
                     }
@@ -502,6 +741,112 @@ impl MissionWorkspace {
             });
         })
         .detach();
+    }
+
+    pub(super) fn apply_remote_attachment_post_outcome(
+        &mut self,
+        mission_id: &str,
+        op_id: &str,
+        result: &runner_core::protocol::ClientResult<()>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let formatted_error = result.as_ref().err().map(|error| {
+            if let Some(upload_err) = error.upload_error() {
+                (
+                    matches!(
+                        upload_err,
+                        runner_core::attachments::RemoteUploadError::Cancelled
+                    ),
+                    self.format_remote_mission_upload_error(upload_err, cx),
+                )
+            } else {
+                (false, error.to_string())
+            }
+        });
+
+        let active_matches = self.mission_id.as_deref() == Some(mission_id)
+            && self
+                .composer
+                .upload
+                .as_ref()
+                .is_some_and(|upload| upload.op_id == op_id);
+        if active_matches {
+            self.composer.posting = false;
+            self.composer.upload = None;
+            let roster_empty = self.mission_composer_roster().is_empty();
+            self.composer_input.update(cx, |input, input_cx| {
+                input.set_disabled(roster_empty, input_cx)
+            });
+            match result {
+                Ok(()) => {
+                    self.composer = ComposerState::default();
+                    self.composer_input
+                        .update(cx, |input, input_cx| input.reset("", input_cx));
+                }
+                Err(_) => {
+                    if let Some((cancelled, msg)) = formatted_error {
+                        if cancelled {
+                            self.composer.errors.clear();
+                        } else {
+                            self.composer.errors = vec![msg];
+                        }
+                    }
+                }
+            }
+            if self.active {
+                if let Some(window) = window {
+                    self.composer_input
+                        .read(cx)
+                        .focus_handle()
+                        .focus(window, cx);
+                }
+            }
+            cx.notify();
+            return true;
+        }
+
+        if let Some(draft) = self.drafts.get_mut(mission_id) {
+            if draft
+                .upload
+                .as_ref()
+                .is_some_and(|upload| upload.op_id == op_id)
+            {
+                match result {
+                    Ok(()) => {
+                        self.drafts.remove(mission_id);
+                    }
+                    Err(_) => {
+                        draft.posting = false;
+                        draft.upload = None;
+                        if let Some((cancelled, msg)) = formatted_error {
+                            if cancelled {
+                                draft.errors.clear();
+                            } else {
+                                draft.errors = vec![msg];
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn cancel_current_mission_upload(&mut self, _cx: &mut Context<Self>) {
+        let Some(upload) = self.composer.upload.as_ref() else {
+            return;
+        };
+        if upload.committing {
+            return;
+        }
+        let op_id = upload.op_id.clone();
+        let client = self.client.clone();
+        super::attachment_view::spawn_detached_rpc("remote-mission-cancel-rpc", move || {
+            let _ = client.cancel_remote_mission_post(op_id);
+        });
     }
 }
 
