@@ -2210,6 +2210,8 @@ fn write_admission_races_recheck_controller_process_paste_mode_composition_and_d
 
     // 4. Conflicting delivery reservation refuses immediately without waiting.
     let chat = fx.start_live_chat("role-coder", None);
+    // Without output, the forwarder can prune the empty session state during the stop in step 6.
+    fx.feed_and_wait(&chat, b"OLD_GENERATION");
     fx.make_agent_idle(&chat);
     let chat_target = session_resolve_live(&fx.core, operator(None), &chat)
         .unwrap()
@@ -2327,6 +2329,10 @@ fn write_admission_races_recheck_controller_process_paste_mode_composition_and_d
             session::session_stop(&fx.core, &chat).unwrap();
             session::session_resume(&fx.core, &chat, Some(40), Some(6), false).unwrap();
             fx.make_agent_idle(&chat);
+            let fresh = session_resolve_live(&fx.core, operator(None), &chat)
+                .unwrap()
+                .unwrap();
+            assert_ne!(fresh.started_at, chat_target.started_at);
         },
     )
     .unwrap()
@@ -2350,7 +2356,10 @@ fn write_admission_races_recheck_controller_process_paste_mode_composition_and_d
     )
     .unwrap()
     .unwrap_err();
-    assert!(matches!(key_replaced, SessionOpError::Refused(_)));
+    assert!(
+        matches!(key_replaced, SessionOpError::Refused(ref msg) if msg.contains("restarted")),
+        "{key_replaced:?}"
+    );
     assert!(fx.runtime.take_writes(&chat).is_empty());
 }
 
