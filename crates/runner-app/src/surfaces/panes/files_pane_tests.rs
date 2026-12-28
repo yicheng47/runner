@@ -5665,6 +5665,118 @@ fn peer_files_split_launcher_click_search_syncs_focus_and_cmd_t_fills_inherited_
 }
 
 #[test]
+fn peer_files_search_preserves_tree_visibility_on_escape_and_selection() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("checkout");
+    std::fs::create_dir(&repo).unwrap();
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(repo.join(name), name).unwrap();
+    }
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let layout = PaneLayout::single_app(PaneApp::Files(FilesPaneState {
+        root: repo,
+        tree_filter: None,
+        navigator: FilesPaneNavigator::Files,
+    }));
+    let tab = store.update(&mut cx, |store, cx| {
+        let tab = runner_daemon::repo::node::create_tab(
+            &store.test_core.db.get().unwrap(),
+            None,
+            "Find files",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        store.onboarding.completed = true;
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        tab
+    });
+    cx.run_until_parked();
+    let host = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "files-finder".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.tabs.activate(&tab.id);
+        root.set_sidebar_collapsed(true, false, cx);
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1100.), px(720.)));
+    wait_until(&mut visual, "file tree", |v| {
+        v.debug_bounds("FILES_ROW one.txt").is_some()
+    });
+    click(&mut visual, "FILES_ROW one.txt");
+    wait_until(&mut visual, "first document", |v| {
+        v.debug_bounds("FILE_CODE").is_some()
+    });
+
+    let viewer = host
+        .read_with(&visual, |root, _| {
+            root.peer_files
+                .viewer(&tab.id, &layout.focused_pane_id)
+                .unwrap()
+        })
+        .unwrap();
+    let search = |v: &mut VisualTestContext, current: &str, target: &str, tree_visible: bool| {
+        let layout_matches = |v: &mut VisualTestContext| {
+            v.debug_bounds("FILE_CODE").is_some()
+                && v.debug_bounds("FILES_TREE_COLUMN").is_some() == tree_visible
+        };
+        for (key, expected) in [("escape", current), ("enter", target)] {
+            v.dispatch_action(crate::SearchFiles);
+            wait_until(v, "finder results", |v| {
+                v.debug_bounds("FILES_FINDER_ITEM 0").is_some()
+            });
+            assert!(layout_matches(v), "opening the finder changed the layout");
+            v.simulate_input(target);
+            wait_until(v, "one match", |v| {
+                v.debug_bounds("FILES_FINDER_ITEM 0").is_some()
+                    && v.debug_bounds("FILES_FINDER_ITEM 1").is_none()
+            });
+            v.simulate_keystrokes(key);
+            wait_until(
+                v,
+                &format!("{key} leaves {expected} active with tree_visible={tree_visible}"),
+                |v| {
+                    v.debug_bounds("FILES_FINDER").is_none()
+                        && layout_matches(v)
+                        && viewer
+                            .read_with(v, |viewer, _| viewer.active_tab())
+                            .as_deref()
+                            == Some(expected)
+                },
+            );
+        }
+    };
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait_until(&mut visual, "hidden tree", |v| {
+        v.debug_bounds("FILES_TREE_COLUMN").is_none()
+    });
+    search(&mut visual, "one.txt", "two.txt", false);
+    visual.dispatch_action(crate::ShowFiles);
+    wait_until(&mut visual, "Show Files reveals the tree", |v| {
+        v.debug_bounds("FILES_TREE_COLUMN").is_some()
+    });
+    search(&mut visual, "two.txt", "one.txt", true);
+    visual.simulate_resize(size(px(400.), px(720.)));
+    wait_until(&mut visual, "narrow viewer", |v| {
+        v.debug_bounds("FILE_CODE").is_some() && v.debug_bounds("FILES_TREE_COLUMN").is_none()
+    });
+    search(&mut visual, "one.txt", "two.txt", false);
+}
+
+#[test]
 fn peer_files_two_sessions_stopped_b_finder_escape_targets_b_and_skips_missing_session() {
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();

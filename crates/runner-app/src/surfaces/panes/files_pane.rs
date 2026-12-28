@@ -2105,7 +2105,7 @@ impl NativeRoot {
                         source_pane_id,
                         navigator,
                         force_uncommitted,
-                        true,
+                        !open_finder || focused_navigator.is_some(),
                         window,
                         cx,
                     );
@@ -3344,7 +3344,7 @@ impl NativeRoot {
         pane_id: &str,
         navigator: FilesPaneNavigator,
         force_uncommitted: bool,
-        focus: bool,
+        reveal_and_focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3387,7 +3387,7 @@ impl NativeRoot {
                 cx,
             );
         }
-        if focus {
+        if reveal_and_focus {
             if let Some(sid) = self
                 .tabs
                 .active()
@@ -3421,17 +3421,19 @@ impl NativeRoot {
         {
             bundle.assert_no_foreground_fs = assert_no_fs;
         }
-        bundle.narrow_show_navigator = true;
-        bundle.viewer.update(cx, |v, cx| {
-            if v.tree_hidden {
-                v.tree_hidden = false;
-                cx.notify();
-            }
-        });
+        if reveal_and_focus {
+            bundle.narrow_show_navigator = true;
+            bundle.viewer.update(cx, |v, cx| {
+                if v.tree_hidden {
+                    v.tree_hidden = false;
+                    cx.notify();
+                }
+            });
+        }
         match navigator {
             FilesPaneNavigator::Files => {
                 let files = bundle.ensure_files(&context, cx);
-                if focus {
+                if reveal_and_focus {
                     files.update(cx, |v, cx| v.focus_tree(window, cx));
                 }
             }
@@ -3441,7 +3443,7 @@ impl NativeRoot {
                     if force_uncommitted {
                         v.select_uncommitted_target(cx);
                     }
-                    if focus {
+                    if reveal_and_focus {
                         v.focus_default(window, cx);
                     }
                 });
