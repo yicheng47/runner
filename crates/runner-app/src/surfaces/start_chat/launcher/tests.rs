@@ -5472,9 +5472,9 @@ fn locked_plus_on_unbound_project_seeds_cwd_from_most_recent_tab_then_default_di
     });
 }
 
-#[test]
-fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_default() {
-    type RecordedStartCalls = std::sync::Arc<std::sync::Mutex<Vec<(ProjectScope, Option<String>)>>>;
+type RecordedStartCalls = std::sync::Arc<std::sync::Mutex<Vec<(ProjectScope, Option<String>)>>>;
+
+fn record_start_cwds(store: &mut AppStore, calls: RecordedStartCalls) {
     struct RecordStartCwd {
         inner: runner_daemon::daemon::InProcessTransport,
         calls: RecordedStartCalls,
@@ -5515,7 +5515,68 @@ fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_defa
             self.inner.subscribe()
         }
     }
+    store.client = runner_core::protocol::DaemonClient::new(std::sync::Arc::new(RecordStartCwd {
+        inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+        calls,
+    }));
+}
 
+#[test]
+fn role_chat_honors_explicit_project_directory() {
+    for (locked, pick) in [(false, true), (true, false), (false, false)] {
+        let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+        let projects = project_fixture(&mut harness);
+        let project = &projects[0];
+        let scope = ProjectScope::Project(project.id.clone());
+        let recorded = RecordedStartCalls::default();
+        let mut role = crate::surfaces::start_chat::tests::test_role("coder", "codex");
+        role.working_dir = projects[1].cwd.clone();
+
+        harness.act(|root, window, cx| {
+            root.start_chat_modal = None;
+            root.app_store.update(cx, |store, cx| {
+                record_start_cwds(store, recorded.clone());
+                store.replace_roles(vec![role.clone()], cx);
+            });
+            if pick {
+                root.open_role_chat_launcher(Some(RolePreselect::Id(role.id.clone())), window, cx);
+            } else {
+                root.open_launcher_page(scope.clone(), Step::Start, locked, window, cx);
+            }
+            let launcher = root.render_launcher(None, true, window, cx);
+            launcher.update(cx, |view, cx| {
+                if pick {
+                    view.choose_project(&project.id, cx);
+                }
+                assert_eq!(view.cwd.read(cx).text(), project.cwd.as_deref().unwrap());
+                view.runtimes = vec![agent()];
+                view.start(
+                    Choice::Chat(EntryKey::Role(role.id.clone())),
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        });
+        harness.wait(
+            |_| !recorded.lock().unwrap().is_empty(),
+            "role launch recorded",
+        );
+        let expected = if locked || pick {
+            project.cwd.clone()
+        } else {
+            role.working_dir
+        };
+        assert_eq!(
+            recorded.lock().unwrap().pop(),
+            Some((scope, expected)),
+            "locked={locked}, pick={pick}"
+        );
+    }
+}
+
+#[test]
+fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_default() {
     let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
     let tab_dir = tempfile::tempdir().unwrap();
     let role_dir = tempfile::tempdir().unwrap();
@@ -5534,11 +5595,7 @@ fn locked_plus_on_unbound_project_launches_role_in_seeded_tab_cwd_over_role_defa
         root.app_store.update(cx, |store, cx| {
             store.settings.default_working_dir = default_path.clone();
             store.revisions.settings += 1;
-            store.client =
-                runner_core::protocol::DaemonClient::new(std::sync::Arc::new(RecordStartCwd {
-                    inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
-                    calls: recorded.clone(),
-                }));
+            record_start_cwds(store, recorded.clone());
             store.replace_roles(vec![configured_role.clone()], cx);
         });
         research_id = root
