@@ -264,6 +264,22 @@ impl NativeRoot {
         );
     }
 
+    pub(crate) fn show_saved_file_toast(
+        &mut self,
+        message: impl Into<runner_app::i18n::Text>,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast_inner(
+            message,
+            ToastTone::Success,
+            Some(ToastTone::Success.default_duration_ms()),
+            Some(crate::toast::ToastAction::reveal_file(path)),
+            None,
+            cx,
+        );
+    }
+
     pub(crate) fn show_pin_lock_warning_toast(
         &mut self,
         message: impl Into<runner_app::i18n::Text>,
@@ -678,6 +694,7 @@ impl NativeRoot {
                 computer_id,
                 session_id,
             } => self.can_retry_remote_control(computer_id, session_id, cx),
+            crate::toast::ToastActionKind::RevealFile { .. } => true,
         }
     }
 
@@ -802,6 +819,17 @@ impl NativeRoot {
                     self.remote_client.take_remote_control(&session_id, cx);
                 }
             }
+            crate::toast::ToastActionKind::RevealFile { path } => {
+                if path.is_file() {
+                    #[cfg(windows)]
+                    crate::surfaces::files::reveal_in_explorer(&path, cx);
+                    #[cfg(not(windows))]
+                    cx.background_spawn(async move {
+                        let _ = crate::surfaces::files::reveal(path);
+                    })
+                    .detach();
+                }
+            }
         }
         cx.notify();
     }
@@ -877,6 +905,9 @@ pub(crate) fn remote_upload_error_message(
         RemoteUploadError::Cancelled => crate::i18n::message("client.upload_cancelled"),
         RemoteUploadError::PasteUnconfirmed => {
             crate::i18n::message("client.upload_paste_unconfirmed")
+        }
+        RemoteUploadError::PostUnconfirmed => {
+            crate::i18n::message("mission.upload_post_unconfirmed")
         }
         RemoteUploadError::UploadInProgress => crate::i18n::message("client.upload_wait"),
         RemoteUploadError::Failed { .. } => crate::i18n::message("client.upload_failed"),

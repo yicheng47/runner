@@ -484,6 +484,26 @@ pub(super) enum Command {
         commit_state: Arc<AtomicU8>,
         reply: oneshot::Sender<CommitReply>,
     },
+    CommitMissionPost {
+        generation: u64,
+        mission: String,
+        to: Vec<String>,
+        text: String,
+        uploads: Vec<String>,
+        request_id: u64,
+        deadline: Instant,
+        cancel: CancellationToken,
+        commit_state: Arc<AtomicU8>,
+        reply: oneshot::Sender<CommitReply>,
+    },
+    AttachmentFetch {
+        generation: u64,
+        request: c::AttachmentFetchRequest,
+        deadline: Instant,
+        cancel: CancellationToken,
+        headroom_bytes: Option<usize>,
+        reply: oneshot::Sender<UploadAdmit>,
+    },
     CancelUpload {
         generation: u64,
         upload_id: String,
@@ -1214,6 +1234,60 @@ pub(super) fn request_error(error: &c::ErrorMessage) -> &'static str {
         }
         crate::companion::uploads::ERR_WRONG_CHANNEL => {
             crate::companion::uploads::ERR_WRONG_CHANNEL
+        }
+        crate::companion::attachments::ERR_ATTACHMENT_NOT_FOUND => {
+            crate::companion::attachments::ERR_ATTACHMENT_NOT_FOUND
+        }
+        crate::companion::attachments::ERR_ATTACHMENT_MISSING => {
+            crate::companion::attachments::ERR_ATTACHMENT_MISSING
+        }
+        crate::companion::attachments::ERR_ATTACHMENT_TOO_LARGE => {
+            crate::companion::attachments::ERR_ATTACHMENT_TOO_LARGE
+        }
+        crate::companion::attachments::ERR_THUMBNAIL_IMAGE_ONLY => {
+            crate::companion::attachments::ERR_THUMBNAIL_IMAGE_ONLY
+        }
+        "Mission not found." => "Mission not found.",
+        "Mission feed not found." => "Mission feed not found.",
+        "maxBytes must be at least 1." => "maxBytes must be at least 1.",
+        "Attachment fetch offset exceeds file size." => {
+            "Attachment fetch offset exceeds file size."
+        }
+        "The host could not decode the image thumbnail." => {
+            "The host could not decode the image thumbnail."
+        }
+        "The host could not read the image." => "The host could not read the image.",
+        "The host could not read the attachment." => "The host could not read the attachment.",
+        "The attachment changed while reading on the host." => {
+            "The attachment changed while reading on the host."
+        }
+        "Mission post requires between 1 and 8 uploads." => {
+            "Mission post requires between 1 and 8 uploads."
+        }
+        "Upload list contains duplicate ids." => "Upload list contains duplicate ids.",
+        "Upload not found." => "Upload not found.",
+        "Upload is not ready to commit." => "Upload is not ready to commit.",
+        "Upload is incomplete." => "Upload is incomplete.",
+        "Upload is bound to a terminal session." => "Upload is bound to a terminal session.",
+        "Upload batch exceeds the 32 MiB limit." => "Upload batch exceeds the 32 MiB limit.",
+        "The host could not post to that mission." => "The host could not post to that mission.",
+        "The host could not prepare mission attachment storage." => {
+            "The host could not prepare mission attachment storage."
+        }
+        "The host mission attachment directory is invalid." => {
+            "The host mission attachment directory is invalid."
+        }
+        "The host could not finalize the uploaded file." => {
+            "The host could not finalize the uploaded file."
+        }
+        "Image dimensions are too large." => "Image dimensions are too large.",
+        "Upload exceeds the 10 MiB file limit." => "Upload exceeds the 10 MiB file limit.",
+        "Corrupt or unsupported image." => "Corrupt or unsupported image.",
+        "The host could not validate the uploaded file." => {
+            "The host could not validate the uploaded file."
+        }
+        "The host could not store the uploaded attachment." => {
+            "The host could not store the uploaded attachment."
         }
         _ => "The remote computer refused the request.",
     }
@@ -2532,7 +2606,7 @@ struct ShareableOverview {
     id: u64,
     owners: HashSet<u64>,
 }
-fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
+pub(super) fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
     match message {
         c::ClientMessage::Answer(_)
         | c::ClientMessage::Post(_)
@@ -2566,6 +2640,7 @@ fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
         | c::ClientMessage::Viewport(_)
         | c::ClientMessage::Detach(_)
         | c::ClientMessage::StreamPriority(_)
+        | c::ClientMessage::AttachmentFetch(_)
         | c::ClientMessage::Ping(_) => false,
     }
 }
@@ -2674,6 +2749,16 @@ fn required_feature_error(
                 || !features.contains(c::TERMINAL_PASTE_UPLOADS_FEATURE) =>
         {
             return Some(UPLOAD_UNSUPPORTED_ERROR);
+        }
+        c::ClientMessage::Post(post)
+            if !post.uploads.is_empty()
+                && (!features.contains(c::UPLOAD_FEATURE)
+                    || !features.contains(c::POST_ATTACHMENTS_FEATURE)) =>
+        {
+            return Some(runner_core::remote::POST_ATTACHMENTS_UNSUPPORTED_ERROR);
+        }
+        c::ClientMessage::AttachmentFetch(_) if !features.contains(c::POST_ATTACHMENTS_FEATURE) => {
+            return Some(runner_core::remote::POST_ATTACHMENTS_UNSUPPORTED_ERROR);
         }
         _ => {}
     }
@@ -3182,6 +3267,18 @@ impl Session {
         headroom_bytes: Option<usize>,
         reply: oneshot::Sender<UploadAdmit>,
     ) -> bool {
+        self.upload_request_inner(message, deadline, cancel, headroom_bytes, true, reply)
+    }
+
+    fn upload_request_inner(
+        &mut self,
+        message: c::ClientMessage,
+        deadline: Instant,
+        cancel: CancellationToken,
+        headroom_bytes: Option<usize>,
+        delays_upgrade: bool,
+        reply: oneshot::Sender<UploadAdmit>,
+    ) -> bool {
         if cancel.is_cancelled() {
             let _ = reply.send(UploadAdmit::Rejected(
                 runner_core::protocol::ClientError::upload(
@@ -3202,12 +3299,15 @@ impl Session {
             let _ = reply.send(UploadAdmit::Rejected("Unsupported remote request".into()));
             return false;
         };
-        if required_feature_error(&message, &self.features).is_some() {
-            let _ = reply.send(UploadAdmit::Rejected(
+        if let Some(error) = required_feature_error(&message, &self.features) {
+            let err = if delays_upgrade {
                 runner_core::protocol::ClientError::upload(
                     runner_core::attachments::RemoteUploadError::HostUpdateRequired,
-                ),
-            ));
+                )
+            } else {
+                runner_core::protocol::ClientError::msg(error)
+            };
+            let _ = reply.send(UploadAdmit::Rejected(err));
             return false;
         }
         let Ok(bytes) = serde_json::to_vec(&message) else {
@@ -3246,10 +3346,89 @@ impl Session {
                 subscription: None,
                 reply: inner_tx,
                 deadline,
-                delays_upgrade: true,
+                delays_upgrade,
             },
         );
         let _ = reply.send(UploadAdmit::Admitted(inner_rx));
+        delays_upgrade
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_mission_post(
+        &mut self,
+        mission: String,
+        to: Vec<String>,
+        text: String,
+        uploads: Vec<String>,
+        request_id: u64,
+        deadline: Instant,
+        cancel: CancellationToken,
+        commit_state: Arc<AtomicU8>,
+        reply: oneshot::Sender<CommitReply>,
+    ) -> bool {
+        if cancel.is_cancelled() || commit_state.load(Ordering::Acquire) == COMMIT_ABORTED {
+            let _ = reply.send(CommitReply::PreDispatch(
+                runner_core::attachments::RemoteUploadError::Cancelled,
+            ));
+            return false;
+        }
+        if Instant::now() >= deadline {
+            let _ = reply.send(CommitReply::PreDispatch(
+                runner_core::attachments::RemoteUploadError::TimedOut,
+            ));
+            return false;
+        }
+        let message = c::ClientMessage::Post(c::PostRequest {
+            id: request_id,
+            mission,
+            to,
+            text,
+            uploads,
+        });
+        if required_feature_error(&message, &self.features).is_some() {
+            let _ = reply.send(CommitReply::PreDispatch(
+                runner_core::attachments::RemoteUploadError::HostUpdateRequired,
+            ));
+            return false;
+        }
+        let Ok(bytes) = serde_json::to_vec(&message) else {
+            let _ = reply.send(CommitReply::PreDispatch(
+                runner_core::attachments::RemoteUploadError::Failed {
+                    detail: "Could not encode remote post request.".into(),
+                },
+            ));
+            return false;
+        };
+        self.purge_cancelled_outgoing();
+        if self.queued + self.records.queued_bytes() + bytes.len() > c::MAX_MESSAGE_SIZE {
+            let _ = reply.send(CommitReply::PreDispatch(
+                runner_core::attachments::RemoteUploadError::Failed {
+                    detail: "Remote request queue is full.".into(),
+                },
+            ));
+            return false;
+        }
+        self.shareable_overview = None;
+        self.queued += bytes.len();
+        self.outgoing.push_back(Outgoing {
+            bytes,
+            input: None,
+            guard: Some(OutgoingGuard::Commit(CommitDispatchGuard {
+                request_id,
+                deadline,
+                cancel,
+                commit_state: Arc::clone(&commit_state),
+            })),
+        });
+        self.publish_outgoing_bytes();
+        self.pending_commits.insert(
+            request_id,
+            PendingCommit {
+                reply,
+                deadline,
+                commit_state,
+            },
+        );
         true
     }
 
@@ -3844,14 +4023,18 @@ impl QueuedCommand {
                     runner_core::attachments::RemoteUploadError::Disconnected,
                 ));
             }
-            (Command::UploadRequest { reply, .. }, _) => {
+            (Command::UploadRequest { reply, .. } | Command::AttachmentFetch { reply, .. }, _) => {
                 let _ = reply.send(UploadAdmit::Rejected(
                     runner_core::protocol::ClientError::upload(
                         runner_core::attachments::RemoteUploadError::Disconnected,
                     ),
                 ));
             }
-            (Command::CommitTerminalPaste { reply, .. }, _) => {
+            (
+                Command::CommitTerminalPaste { reply, .. }
+                | Command::CommitMissionPost { reply, .. },
+                _,
+            ) => {
                 let _ = reply.send(CommitReply::PreDispatch(
                     runner_core::attachments::RemoteUploadError::Disconnected,
                 ));
@@ -4737,6 +4920,9 @@ async fn run(
                     );
                     *handle.failure.lock().unwrap() = Some(error.message.clone());
                     if error.fatal {
+                        if error.message.contains("unknownDevice") {
+                            client.wipe_attachment_cache(&computer.fingerprint);
+                        }
                         client.0.events.emit(
                             "remote/connection",
                             &serde_json::json!({"computer":computer.id,"state":"disconnected","error":error.message}),
@@ -5890,6 +6076,62 @@ async fn run(
                                     deadline,
                                     cancel,
                                     headroom_bytes,
+                                    reply,
+                                ) && probe_guard.cancel_and_reset(&handle.cancel)
+                                {
+                                    next_higher_probe = Some(Instant::now());
+                                }
+                            }
+                            Command::AttachmentFetch {
+                                generation,
+                                request,
+                                deadline,
+                                cancel,
+                                headroom_bytes,
+                                reply,
+                            } => {
+                                if stale_sleep || generation != handle.generation() {
+                                    let _ = reply.send(UploadAdmit::Rejected(
+                                        runner_core::protocol::ClientError::msg(
+                                            "Remote connection dropped during download.",
+                                        ),
+                                    ));
+                                } else {
+                                    session.upload_request_inner(
+                                        c::ClientMessage::AttachmentFetch(request),
+                                        deadline,
+                                        cancel,
+                                        headroom_bytes,
+                                        false,
+                                        reply,
+                                    );
+                                }
+                            }
+                            Command::CommitMissionPost {
+                                generation,
+                                mission,
+                                to,
+                                text,
+                                uploads,
+                                request_id,
+                                deadline,
+                                cancel,
+                                commit_state,
+                                reply,
+                            } => {
+                                if stale_sleep || generation != handle.generation() {
+                                    let _ = reply.send(CommitReply::PreDispatch(
+                                        runner_core::attachments::RemoteUploadError::Disconnected,
+                                    ));
+                                } else if session.commit_mission_post(
+                                    mission,
+                                    to,
+                                    text,
+                                    uploads,
+                                    request_id,
+                                    deadline,
+                                    cancel,
+                                    commit_state,
                                     reply,
                                 ) && probe_guard.cancel_and_reset(&handle.cancel)
                                 {
@@ -8889,6 +9131,7 @@ mod tests {
                 mission: "m1".into(),
                 to: vec![],
                 text: "hi".into(),
+                uploads: vec![],
             }),
             c::ClientMessage::Unknown(c::UnknownRequest {
                 request_type: "futureMutation".into(),
@@ -9133,6 +9376,7 @@ mod tests {
                 mission: "m1".into(),
                 to: vec![],
                 text: "x".repeat(c::MAX_MESSAGE_SIZE + 1),
+                uploads: vec![],
             }),
             reply,
         ));

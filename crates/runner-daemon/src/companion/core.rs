@@ -68,11 +68,23 @@ pub trait Core: Send + Sync {
             None,
         ))
     }
-    fn post(&self, _: PostRequest) -> Result<()> {
+    fn post(&self, _channel: u64, _: PostRequest) -> Result<()> {
         Err(Failure(
             ErrorCode::UnknownRequest,
             "The host does not serve that request.",
             None,
+        ))
+    }
+    fn attachment_fetch(&self, _: AttachmentFetchRequest) -> Result<AttachmentFetchResult> {
+        Err(Failure(
+            ErrorCode::UnknownRequest,
+            "The host does not serve that request.",
+            None,
+        ))
+    }
+    fn attachment_fetch_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(
+            super::MAX_ATTACHMENT_FETCH_WORKERS,
         ))
     }
     fn overview(&self) -> Result<Overview>;
@@ -167,17 +179,27 @@ pub enum Control {
 pub struct DaemonCore {
     core: Weak<AppCore>,
     mission_logs: Arc<crate::ops::mission::feed::MissionLogCache>,
+    thumbnails: Arc<super::attachments::ThumbnailCache>,
+    attachment_fetch_slots: Arc<tokio::sync::Semaphore>,
 }
 impl DaemonCore {
     pub fn new(core: Weak<AppCore>) -> Self {
         Self {
             core,
             mission_logs: Arc::new(crate::ops::mission::feed::MissionLogCache::default()),
+            thumbnails: Arc::new(super::attachments::ThumbnailCache::default()),
+            attachment_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
+                super::MAX_ATTACHMENT_FETCH_WORKERS,
+            )),
         }
     }
     #[cfg(test)]
     pub(crate) fn mission_logs(&self) -> &crate::ops::mission::feed::MissionLogCache {
         &self.mission_logs
+    }
+    #[cfg(test)]
+    pub(crate) fn thumbnails(&self) -> &super::attachments::ThumbnailCache {
+        &self.thumbnails
     }
     pub(super) fn core(&self) -> Result<std::sync::Arc<AppCore>> {
         self.core
@@ -250,8 +272,15 @@ impl Core for DaemonCore {
     fn answer(&self, request: AnswerRequest) -> Result<()> {
         self.answer_question(request)
     }
-    fn post(&self, request: PostRequest) -> Result<()> {
-        self.post_message(request)
+    fn post(&self, channel: u64, request: PostRequest) -> Result<()> {
+        self.post_message(channel, request)
+    }
+    fn attachment_fetch(&self, request: AttachmentFetchRequest) -> Result<AttachmentFetchResult> {
+        let core = self.core()?;
+        super::attachments::fetch_attachment(&core, &self.thumbnails, request)
+    }
+    fn attachment_fetch_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.attachment_fetch_slots)
     }
     fn overview(&self) -> Result<Overview> {
         overview_with_cache(self.core()?.as_ref(), Some(&self.mission_logs)).map_err(failed)

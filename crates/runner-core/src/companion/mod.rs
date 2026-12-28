@@ -21,6 +21,7 @@ pub const CREATE_TAB_FEATURE: &str = "createTab";
 pub const ARCHIVE_WITH_MISSIONS_FEATURE: &str = "archiveWithMissions";
 pub const UPLOAD_FEATURE: &str = "upload";
 pub const TERMINAL_PASTE_UPLOADS_FEATURE: &str = "terminalPasteUploads";
+pub const POST_ATTACHMENTS_FEATURE: &str = "postAttachments";
 pub const TERMINAL_PRIORITY_FEATURE: &str = "terminalPriority";
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 pub const TERMINAL_CHUNK_SIZE: usize = 32 * 1024;

@@ -4563,7 +4563,7 @@ fn mission_attachment_remote_count_and_local_input_rejection() {
             assert!(workspace.composer.items.is_empty());
             assert_eq!(
                 workspace.composer.errors,
-                [crate::i18n::text("mission.attach_local")]
+                [workspace.remote_attach_update_message(cx)]
             );
         });
     };
@@ -4934,6 +4934,1952 @@ fn remote_mission_feed_never_reads_local_disk_or_fetches_remote_images() {
         0,
         "remote mission must perform zero remote HTTPS fetches"
     );
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+fn setup_with_attachments() -> (
+    tempfile::TempDir,
+    TestAppContext,
+    gpui::WindowHandle<NativeRoot>,
+    Entity<AppStore>,
+    Arc<Fake>,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
+    remote_test::enable_mission_attachments(&fake);
+    fake.set_overview(overview());
+    let window = remote_test::add_window(&mut cx, &store, temp.path(), "remote-mission-tests");
+    window
+        .update(&mut cx, |root, window, cx| {
+            remote_test::choose_host(root, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Mission("remote-mission".into()), cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    (temp, cx, window, store, fake)
+}
+
+#[test]
+fn remote_mission_composer_attachments_limits_upload_progress_cancel_and_retry() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, cx, window, _, fake) = setup_with_attachments();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(cx, &Default::default(), Default::default(), false)
+    });
+    let ws = workspace(window, &cx);
+
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(900.)));
+    visual.run_until_parked();
+
+    ws.read_with(&visual, |ws, _| {
+        assert!(ws.supports_remote_feed_send_attachments());
+        assert!(ws.supports_remote_feed_view_attachments());
+    });
+
+    // 1. Native paste PNG screenshot + drag-drop file -> tray has image + "Copied to host" file chip.
+    let log_path = temp.path().join("trace.log");
+    std::fs::write(&log_path, b"log line 1\nlog line 2\n").unwrap();
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.composer_input.read(cx).focus_handle().focus(window, cx);
+        });
+    });
+    visual.run_until_parked();
+    visual.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        runner_core::attachments::test_png_rgba(16, 12, [40, 120, 220, 255]),
+    )));
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    let wait_items = |visual: &mut VisualTestContext, expected: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.read_with(visual, |ws, _| ws.composer.items.len()) != expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} composer items"
+            );
+            visual.run_until_parked();
+            std::thread::yield_now();
+        }
+    };
+    wait_items(&mut visual, 1);
+
+    // File list takes precedence over text when pasting copied files.
+    let mut clipboard = gpui::ClipboardItem::new_string("should-not-paste-as-text".into());
+    clipboard
+        .entries
+        .push(gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+            [log_path.clone()].into_iter().collect(),
+        )));
+    visual.write_to_clipboard(clipboard);
+    visual.dispatch_action(Paste);
+    wait_items(&mut visual, 2);
+
+    let pasted_temp_path = ws.read_with(&visual, |ws, cx| {
+        assert_eq!(ws.composer_input.read(cx).text(), "");
+        assert!(ws.composer.errors.is_empty());
+        assert!(ws.composer.items[0].source.require_image);
+        assert_eq!(ws.composer.items[1].source.name, "trace.log");
+        assert_eq!(ws.composer.items[1].bytes, 22);
+        ws.composer.items[0].source.path.clone()
+    });
+    assert!(pasted_temp_path.is_file());
+    assert!(visual.debug_bounds("MISSION_FILE_SUFFIX").is_some());
+
+    // 2. Preflight rejections: directory, corrupt PNG, > 10 MiB file, 9 items -> named inline errors, 0 upload calls.
+    let bad_png = temp.path().join("corrupt.png");
+    std::fs::write(&bad_png, b"not png bytes").unwrap();
+    let big_file = temp.path().join("oversize.bin");
+    std::fs::File::create(&big_file)
+        .unwrap()
+        .set_len(runner_core::attachments::MAX_UPLOAD_FILE_BYTES + 1)
+        .unwrap();
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.drop_attachments(
+                &gpui::ExternalPaths(
+                    [temp.path().to_path_buf(), bad_png.clone(), big_file.clone()]
+                        .into_iter()
+                        .collect(),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.errors.len()) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected 3 preflight rejection errors"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    ws.read_with(&visual, |ws, _| {
+        assert_eq!(ws.composer.items.len(), 2);
+        assert_eq!(ws.composer.errors.len(), 3);
+    });
+    assert!(fake.mission_upload_calls().is_empty());
+
+    // 3. Inline upload progress hairline, Cancel replacing Send, and calm draft restore on cancel.
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.composer.errors.clear();
+            ws.composer.targets = vec!["coder".into()];
+            ws.composer_input
+                .update(cx, |input, cx| input.reset("check logs", cx));
+            let _ = window;
+            cx.notify();
+        });
+    });
+    let (entered_rx, release_tx) = fake.gate_mission_upload();
+    fake.queue_mission_upload_result(Err(runner_core::protocol::ClientError::upload(
+        runner_core::attachments::RemoteUploadError::Cancelled,
+    )));
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.post_mission_composer(
+                ComposerPost {
+                    text: "check logs".into(),
+                    to: runner_core::Recipients::new(vec!["coder".into()]),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while entered_rx.try_recv().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote_mission_post_attachments must enter fake transport"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let call0 = fake.mission_upload_calls()[0].clone();
+    assert_eq!(call0.computer, "host");
+    assert_eq!(call0.mission, "remote-mission");
+    assert_eq!(call0.to, ["coder"]);
+    assert_eq!(call0.text, "check logs");
+    assert_eq!(call0.files.len(), 2);
+    assert!(call0.files.iter().all(|(_, _, exists)| *exists));
+    let op_id = call0.op_id;
+    ws.read_with(&visual, |ws, _| {
+        let upload = ws.composer.upload.as_ref().expect("active upload state");
+        assert_eq!(upload.sent_bytes, 0);
+        assert_eq!(upload.completed_items, 0);
+        assert!(!upload.committing);
+    });
+
+    fake.emit(
+        "remote/mission-upload-progress",
+        serde_json::to_value(runner_core::remote::RemoteMissionUploadProgress {
+            op_id: op_id.clone(),
+            computer: "host".into(),
+            mission: "remote-mission".into(),
+            completed_items: 1,
+            total_items: 2,
+            sent_bytes: 512,
+            total_bytes: 1024,
+            committing: false,
+        })
+        .unwrap(),
+    );
+    visual.run_until_parked();
+
+    ws.read_with(&visual, |ws, _| {
+        let upload = ws.composer.upload.as_ref().expect("active upload state");
+        assert_eq!(upload.sent_bytes, 512);
+        assert_eq!(upload.total_bytes, 1024);
+        assert_eq!(upload.completed_items, 1);
+        assert_eq!(upload.total_items, 2);
+        assert!(!upload.committing);
+    });
+    assert!(visual.debug_bounds("MISSION_UPLOAD_PROGRESS_BAR").is_some());
+    assert!(visual.debug_bounds("MISSION_UPLOAD_STATUS").is_some());
+    let cancel_bounds = visual
+        .debug_bounds("MISSION_COMPOSER_CANCEL")
+        .expect("Cancel button must replace Send while uploading");
+    assert!(
+        visual.debug_bounds("MISSION_FILE_REMOVE").is_none(),
+        "tray remove buttons must be hidden/locked while uploading"
+    );
+
+    // Clicking Cancel requests remote_mission_post_cancel(op_id).
+    visual.simulate_click(cancel_bounds.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fake.mission_upload_cancels().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "cancel RPC must fire");
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert_eq!(fake.mission_upload_cancels()[0], op_id);
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.posting) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled upload must finish"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    ws.read_with(&visual, |ws, cx| {
+        assert!(ws.composer.upload.is_none());
+        assert_eq!(ws.composer_input.read(cx).text(), "check logs");
+        assert_eq!(ws.composer.targets, ["coder"]);
+        assert_eq!(ws.composer.items.len(), 2);
+        assert!(
+            ws.composer.errors.is_empty(),
+            "user cancel must restore editable draft calmly without error"
+        );
+    });
+    assert!(
+        pasted_temp_path.is_file(),
+        "cancelled upload must retain pasted PNG for retry"
+    );
+
+    // 4. Failure (PostUnconfirmed) preserves full draft + shows inline error; 1-click retry succeeds and cleans temp PNG.
+    fake.queue_mission_upload_result(Err(runner_core::protocol::ClientError::upload(
+        runner_core::attachments::RemoteUploadError::PostUnconfirmed,
+    )));
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.post_mission_composer(
+                ComposerPost {
+                    text: "check logs".into(),
+                    to: runner_core::Recipients::new(vec!["coder".into()]),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.posting) {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    ws.read_with(&visual, |ws, cx| {
+        assert_eq!(ws.composer_input.read(cx).text(), "check logs");
+        assert_eq!(ws.composer.targets, ["coder"]);
+        assert_eq!(ws.composer.items.len(), 2);
+        assert_eq!(
+            ws.composer.errors,
+            [crate::i18n::text("mission.upload_post_unconfirmed")]
+        );
+    });
+
+    // Draft survives switching away to remote tab and back (RemoteMissionSnapshot isolation).
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Tab("remote-tab".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Mission("remote-mission".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let ws = workspace(window, &visual);
+    ws.read_with(&visual, |ws, cx| {
+        assert_eq!(ws.composer_input.read(cx).text(), "check logs");
+        assert_eq!(ws.composer.targets, ["coder"]);
+        assert_eq!(ws.composer.items.len(), 2);
+    });
+
+    // 1-click retry transitions to committing: true (which disables Cancel), then succeeds and cleans temp PNG.
+    let (commit_in, commit_rel) = fake.gate_mission_upload();
+    fake.queue_mission_upload_result(Ok(()));
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.post_mission_composer(
+                ComposerPost {
+                    text: "check logs".into(),
+                    to: runner_core::Recipients::new(vec!["coder".into()]),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while commit_in.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let commit_op_id = fake.mission_upload_calls().last().unwrap().op_id.clone();
+    fake.emit(
+        "remote/mission-upload-progress",
+        serde_json::to_value(runner_core::remote::RemoteMissionUploadProgress {
+            op_id: commit_op_id,
+            computer: "host".into(),
+            mission: "remote-mission".into(),
+            completed_items: 2,
+            total_items: 2,
+            sent_bytes: 1024,
+            total_bytes: 1024,
+            committing: true,
+        })
+        .unwrap(),
+    );
+    visual.run_until_parked();
+    ws.read_with(&visual, |ws, _| {
+        let upload = ws
+            .composer
+            .upload
+            .as_ref()
+            .expect("committing upload state");
+        assert!(upload.committing);
+        assert_eq!(upload.completed_items, 2);
+        assert_eq!(upload.sent_bytes, 1024);
+    });
+    let cancel_count_before = fake.mission_upload_cancels().len();
+    let disabled_cancel = visual
+        .debug_bounds("MISSION_COMPOSER_CANCEL")
+        .expect("Cancel control stays visible but disabled during commit");
+    visual.simulate_click(disabled_cancel.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        fake.mission_upload_cancels().len(),
+        cancel_count_before,
+        "clicking disabled Cancel while committing must not dispatch remote_mission_post_cancel"
+    );
+    commit_rel.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.posting) {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    ws.read_with(&visual, |ws, cx| {
+        assert_eq!(ws.composer_input.read(cx).text(), "");
+        assert!(ws.composer.items.is_empty());
+        assert!(ws.composer.targets.is_empty());
+        assert!(ws.composer.errors.is_empty());
+    });
+    assert!(
+        !pasted_temp_path.exists(),
+        "confirmed send must clean up private pasted PNG temp file"
+    );
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_mission_feed_thumbnails_viewer_save_missing_and_themes() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, cx, window, _, fake) = setup_with_attachments();
+    cx.update(|cx| {
+        crate::keymap::install_bindings(cx, &Default::default(), Default::default(), false)
+    });
+
+    let ws = workspace(window, &cx);
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1400.), px(960.)));
+    visual.run_until_parked();
+
+    // Prepare fake cached thumbnail and full-resolution original files on disk.
+    let thumb_path = temp.path().join("thumb-0.png");
+    let orig_path = temp.path().join("orig-0.png");
+    let orig_bytes = runner_core::attachments::test_png_rgba(800, 400, [30, 180, 90, 255]);
+    std::fs::write(
+        &thumb_path,
+        runner_core::attachments::test_png_rgba(240, 120, [30, 180, 90, 255]),
+    )
+    .unwrap();
+    std::fs::write(&orig_path, &orig_bytes).unwrap();
+
+    // Gate thumbnail 0 so we can observe reserved aspect ratio while loading; fail thumbnail 1 first.
+    let (thumb0_in, thumb0_rel) =
+        fake.gate_attachment_fetch(0, runner_core::remote::RemoteAttachmentVariant::Thumbnail);
+    fake.queue_attachment_fetch_result(
+        0,
+        runner_core::remote::RemoteAttachmentVariant::Thumbnail,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: thumb_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: std::fs::metadata(&thumb_path).unwrap().len(),
+        }),
+    );
+    fake.queue_attachment_fetch_result(
+        1,
+        runner_core::remote::RemoteAttachmentVariant::Thumbnail,
+        Err(runner_core::protocol::ClientError::msg(
+            "Transient thumbnail failure",
+        )),
+    );
+
+    // Emit Feed entry with 2 visible images, 1 regular file, and 1 missing host file (no host paths!).
+    let feed_msg = entry(
+        "att-msg",
+        serde_json::json!({
+            "kind": "message",
+            "text": "Review evidence",
+            "attachmentCount": 4,
+            "attachments": [
+                {
+                    "index": 0,
+                    "kind": "image",
+                    "name": "wide.png",
+                    "bytes": orig_bytes.len(),
+                    "mediaType": "image/png",
+                    "width": 800,
+                    "height": 400,
+                    "missing": false
+                },
+                {
+                    "index": 1,
+                    "kind": "image",
+                    "name": "square.png",
+                    "bytes": 1200,
+                    "mediaType": "image/png",
+                    "width": 400,
+                    "height": 400,
+                    "missing": false
+                },
+                {
+                    "index": 2,
+                    "kind": "file",
+                    "name": "report.log",
+                    "bytes": 4096,
+                    "missing": false
+                },
+                {
+                    "index": 3,
+                    "kind": "file",
+                    "name": "deleted.log",
+                    "bytes": 128,
+                    "missing": true
+                }
+            ]
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [feed_msg] }
+        }),
+    );
+    visual.run_until_parked();
+
+    // 1. Thumbnail 0 is loading with reserved aspect ratio 240x120; thumbnail 1 failed -> retry tile.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while thumb0_in.try_recv().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "thumbnail 0 auto-fetch must start"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let loading_bounds = visual
+        .debug_bounds("MISSION_REMOTE_THUMB_LOADING 0")
+        .expect("loading thumbnail 0 tile must render");
+    assert!((loading_bounds.size.width - px(240.)).abs() < px(2.));
+    assert!((loading_bounds.size.height - px(120.)).abs() < px(2.));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual
+        .debug_bounds("MISSION_REMOTE_THUMB_RETRY 1")
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "failed thumbnail 1 must show retry tile"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // Release thumbnail 0 -> ready tile appears; click retry on thumbnail 1 -> succeeds.
+    thumb0_rel.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "thumbnail 0 must transition to ready"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    fake.queue_attachment_fetch_result(
+        1,
+        runner_core::remote::RemoteAttachmentVariant::Thumbnail,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: thumb_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: std::fs::metadata(&thumb_path).unwrap().len(),
+        }),
+    );
+    let retry_bounds = visual.debug_bounds("MISSION_REMOTE_THUMB_RETRY 1").unwrap();
+    visual.simulate_click(retry_bounds.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 1").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "retry must load thumbnail 1"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // 2. Click thumbnail 0 -> opens full-size viewer with thumbnail first, loading indicator while original fetches,
+    //    then upgrades seamlessly with Save image… (not Show in Finder) and saves atomically.
+    let (orig_in, orig_rel) =
+        fake.gate_attachment_fetch(0, runner_core::remote::RemoteAttachmentVariant::Original);
+    fake.queue_attachment_fetch_result(
+        0,
+        runner_core::remote::RemoteAttachmentVariant::Original,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: orig_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: orig_bytes.len() as u64,
+        }),
+    );
+    let img0_bounds = visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").unwrap();
+    visual.simulate_click(img0_bounds.center(), gpui::Modifiers::default());
+    visual.run_until_parked();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while orig_in.try_recv().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "viewer must fetch Original variant"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let fetch_calls = fake.attachment_fetch_calls();
+    assert!(fetch_calls.iter().any(|c| {
+        c.computer == "host"
+            && c.mission == "remote-mission"
+            && c.event_id == "att-msg"
+            && c.index == 0
+            && c.variant == runner_core::remote::RemoteAttachmentVariant::Original
+            && !c.op_id.is_empty()
+    }));
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_VIEWER 0").is_some());
+    assert!(visual
+        .debug_bounds("MISSION_VIEWER_LOADING_ORIGINAL")
+        .is_some());
+    assert!(visual.debug_bounds("MISSION_IMAGE_SAVE").is_some());
+
+    orig_rel.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual
+        .debug_bounds("MISSION_VIEWER_LOADING_ORIGINAL")
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "viewer must finish upgrading to original"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // Save image… copies cached original via native save dialog and shows RevealFile toast.
+    let saved_img_dest = temp.path().join("saved-wide.png");
+    let saved_img_select = saved_img_dest.clone();
+    let save_img_btn = visual.debug_bounds("MISSION_IMAGE_SAVE").unwrap();
+    visual.simulate_click(save_img_btn.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !visual.did_prompt_for_new_path() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Save image… must prompt for path"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    visual.simulate_new_path_selection(move |_| Some(saved_img_select.clone()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !saved_img_dest.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "saved image must be written to disk"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert_eq!(std::fs::read(&saved_img_dest).unwrap(), orig_bytes);
+    window
+        .read_with(&visual, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("save image must show completion toast");
+            assert_eq!(
+                toast.action,
+                Some(crate::toast::ToastAction::reveal_file(
+                    saved_img_dest.clone()
+                ))
+            );
+        })
+        .unwrap();
+
+    // Escape closes viewer cleanly.
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_VIEWER 0").is_none());
+
+    // 3. Remote file Save chip -> native save dialog -> inline progress + cancel -> retry succeeds.
+    let (save_in, save_rel) = fake.gate_attachment_save();
+    fake.queue_attachment_save_result(Err(runner_core::protocol::ClientError::msg("Cancelled")));
+    let file_save_bounds = visual
+        .debug_bounds("MISSION_REMOTE_FILE_SAVE 2")
+        .expect("remote file Save chip must render");
+    visual.simulate_click(file_save_bounds.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !visual.did_prompt_for_new_path() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Save chip must prompt for path"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let save_dest = temp.path().join("saved-report.log");
+    let save_dest_select = save_dest.clone();
+    visual.simulate_new_path_selection(move |_| Some(save_dest_select.clone()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while save_in.try_recv().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote_mission_attachment_save must start"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let save_call = fake.attachment_save_calls()[0].clone();
+    assert_eq!(save_call.computer, "host");
+    assert_eq!(save_call.mission, "remote-mission");
+    assert_eq!(save_call.event_id, "att-msg");
+    assert_eq!(save_call.index, 2);
+    assert_eq!(save_call.dest_path, save_dest);
+    let dl_op_id = save_call.op_id;
+    let dl_key = super::attachment_view::RemoteAttachmentKey {
+        computer: "host".into(),
+        mission: "remote-mission".into(),
+        event_id: "att-msg".into(),
+        index: 2,
+    };
+    ws.read_with(&visual, |ws, _| {
+        assert_eq!(
+            ws.feed_attachments
+                .remote_download_progress_for_test(&dl_key),
+            Some((0, 4096))
+        );
+    });
+    fake.emit(
+        "remote/attachment-download-progress",
+        serde_json::to_value(runner_core::remote::RemoteAttachmentDownloadProgress {
+            op_id: dl_op_id.clone(),
+            computer: "host".into(),
+            mission: "remote-mission".into(),
+            event_id: "att-msg".into(),
+            index: 2,
+            received_bytes: 2048,
+            total_bytes: 4096,
+        })
+        .unwrap(),
+    );
+    visual.run_until_parked();
+    ws.read_with(&visual, |ws, _| {
+        assert_eq!(
+            ws.feed_attachments
+                .remote_download_progress_for_test(&dl_key),
+            Some((2048, 4096))
+        );
+    });
+    assert!(visual
+        .debug_bounds("MISSION_REMOTE_FILE_DOWNLOADING 2")
+        .is_some());
+    let dl_cancel = visual
+        .debug_bounds("MISSION_REMOTE_FILE_CANCEL")
+        .expect("downloading file chip must render cancel ×");
+    visual.simulate_click(dl_cancel.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fake.attachment_cancels().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "download cancel RPC must fire"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert_eq!(fake.attachment_cancels()[0], dl_op_id);
+    save_rel.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual.debug_bounds("MISSION_REMOTE_FILE_SAVE 2").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled download must restore Save chip"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // 4. Verify both Dark and Runner Light themes render remote attachments cleanly.
+    for variant in [
+        runner_app::theme::ThemeVariant::Carbon,
+        runner_app::theme::ThemeVariant::RunnerLight,
+    ] {
+        visual.update(|_, cx| {
+            runner_app::theme::set_active_variant(variant);
+            ws.update(cx, |_, cx| cx.notify());
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").is_some());
+        assert!(visual.debug_bounds("MISSION_REMOTE_FILE_SAVE 2").is_some());
+    }
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_mission_attachment_post_survives_reconnect_parked_draft_and_host_switch() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, cx, window, store, fake) = setup_with_attachments();
+    let mut two_missions = overview();
+    let mut second = two_missions.missions[0].clone();
+    second.id = "remote-mission-2".into();
+    second.title = "Second mission".into();
+    two_missions.missions.push(second);
+    fake.set_overview(two_missions.clone());
+    cx.run_until_parked();
+
+    let ws = workspace(window, &cx);
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1280.), px(900.)));
+    visual.run_until_parked();
+
+    let note_path = temp.path().join("notes.txt");
+    std::fs::write(&note_path, b"important trace").unwrap();
+
+    // Case A: Connection invalidation / same-host reconnect during active attachment upload
+    // keeps composer locked, rejects duplicate sends, and delivers PostUnconfirmed preserving draft.
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.drop_attachments(
+                &gpui::ExternalPaths([note_path.clone()].into_iter().collect()),
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.items.len()) != 1 {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    visual.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.composer.targets = vec!["coder".into()];
+            ws.composer_input
+                .update(cx, |input, cx| input.reset("hold across reconnect", cx));
+            cx.notify();
+        });
+    });
+
+    let (in_a, rel_a) = fake.gate_mission_upload();
+    fake.queue_mission_upload_result(Err(runner_core::protocol::ClientError::upload(
+        runner_core::attachments::RemoteUploadError::PostUnconfirmed,
+    )));
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.post_mission_composer(
+                ComposerPost {
+                    text: "hold across reconnect".into(),
+                    to: runner_core::Recipients::new(vec!["coder".into()]),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while in_a.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // Invalidate capabilities and push overview (triggers same-host target_changed).
+    visual.update(|_, cx| {
+        let clients = store.read(cx).remote_clients.clone();
+        clients.update(cx, |clients, cx| {
+            clients.invalidate_capabilities("host");
+            cx.notify();
+        });
+    });
+    fake.set_overview(two_missions.clone());
+    visual.run_until_parked();
+
+    ws.read_with(&visual, |ws, _| {
+        assert!(
+            ws.composer.posting && ws.composer.upload.is_some(),
+            "same-host reconnect must keep active attachment upload locked"
+        );
+    });
+    // Duplicate submission while locked must be ignored.
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.post_mission_composer(
+                ComposerPost {
+                    text: "hold across reconnect".into(),
+                    to: runner_core::Recipients::new(vec!["coder".into()]),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(fake.mission_upload_calls().len(), 1);
+
+    rel_a.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.posting) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "upload completion after reconnect must not be dropped"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    ws.read_with(&visual, |ws, cx| {
+        assert!(ws.composer.upload.is_none());
+        assert_eq!(ws.composer_input.read(cx).text(), "hold across reconnect");
+        assert_eq!(ws.composer.targets, ["coder"]);
+        assert_eq!(ws.composer.items.len(), 1);
+        assert_eq!(
+            ws.composer.errors,
+            [crate::i18n::text("mission.upload_post_unconfirmed")]
+        );
+    });
+
+    // Case B: Parked mission draft + connection invalidation resolves cleanly on Ok(()).
+    let (in_b, rel_b) = fake.gate_mission_upload();
+    fake.queue_mission_upload_result(Ok(()));
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.post_mission_composer(
+                ComposerPost {
+                    text: "hold across reconnect".into(),
+                    to: runner_core::Recipients::new(vec!["coder".into()]),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while in_b.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Mission("remote-mission-2".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let clients = store.read(cx).remote_clients.clone();
+        clients.update(cx, |clients, cx| {
+            clients.invalidate_capabilities("host");
+            cx.notify();
+        });
+    });
+    fake.set_overview(two_missions.clone());
+    visual.run_until_parked();
+    rel_b.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.drafts.contains_key("remote-mission")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "confirmed upload on parked draft must clear draft even after connection invalidation"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Mission("remote-mission".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    ws.read_with(&visual, |ws, cx| {
+        assert!(!ws.composer.posting);
+        assert!(ws.composer.items.is_empty());
+        assert_eq!(ws.composer_input.read(cx).text(), "");
+    });
+
+    // Case C: snapshot_remote_state / restore_remote_state across switching to local workspace and back:
+    // (1) preparing = true is sanitized to false; (2) in-flight upload completing while on local workspace
+    // updates the saved snapshot and restores cleanly with PostUnconfirmed and preserved draft.
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.drop_attachments(
+                &gpui::ExternalPaths([note_path.clone()].into_iter().collect()),
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.items.len()) != 1 {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    visual.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.composer.preparing = true;
+            ws.composer_input
+                .update(cx, |input, cx| input.reset("switch host draft", cx));
+            cx.notify();
+        });
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.return_to_this_computer(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            remote_test::choose_host(root, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let ws = workspace(window, &visual);
+    ws.read_with(&visual, |ws, cx| {
+        assert!(
+            !ws.composer.preparing,
+            "restored snapshot must clear transient preparing flag"
+        );
+        assert_eq!(ws.composer_input.read(cx).text(), "switch host draft");
+        assert_eq!(ws.composer.items.len(), 1);
+    });
+
+    let (in_c, rel_c) = fake.gate_mission_upload();
+    fake.queue_mission_upload_result(Err(runner_core::protocol::ClientError::upload(
+        runner_core::attachments::RemoteUploadError::PostUnconfirmed,
+    )));
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.post_mission_composer(
+                ComposerPost {
+                    text: "switch host draft".into(),
+                    to: Default::default(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while in_c.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // Leave host completely so MissionWorkspace is destroyed and state lives only in RemoteSelection.mission_state.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.return_to_this_computer(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    rel_c.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while window
+        .read_with(&visual, |root, _| {
+            root.remote_client
+                .ui
+                .selections
+                .get("host")
+                .and_then(|sel| sel.mission_state.as_ref())
+                .and_then(|snap| snap.drafts.get("remote-mission"))
+                .is_some_and(|draft| draft.posting)
+        })
+        .unwrap()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "saved RemoteMissionSnapshot must receive upload outcome while user is on another host"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            remote_test::choose_host(root, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let ws = workspace(window, &visual);
+    ws.read_with(&visual, |ws, cx| {
+        assert!(!ws.composer.posting);
+        assert!(ws.composer.upload.is_none());
+        assert_eq!(ws.composer_input.read(cx).text(), "switch host draft");
+        assert_eq!(ws.composer.items.len(), 1);
+        assert_eq!(
+            ws.composer.errors,
+            [crate::i18n::text("mission.upload_post_unconfirmed")]
+        );
+    });
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_mission_thumbnails_bounded_reconnect_and_viewer_original_error() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, cx, window, store, fake) = setup_with_attachments();
+    let ws = workspace(window, &cx);
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1400.), px(960.)));
+    visual.run_until_parked();
+
+    let thumb_path = temp.path().join("thumb-bounded.png");
+    let orig_a_path = temp.path().join("orig-a.png");
+    let orig_b_path = temp.path().join("orig-b.png");
+    std::fs::write(
+        &thumb_path,
+        runner_core::attachments::test_png_rgba(120, 120, [20, 140, 220, 255]),
+    )
+    .unwrap();
+    std::fs::write(
+        &orig_a_path,
+        runner_core::attachments::test_png_rgba(400, 400, [220, 40, 40, 255]),
+    )
+    .unwrap();
+    std::fs::write(
+        &orig_b_path,
+        runner_core::attachments::test_png_rgba(400, 400, [40, 220, 80, 255]),
+    )
+    .unwrap();
+    let thumb_len = std::fs::metadata(&thumb_path).unwrap().len();
+    let orig_a_len = std::fs::metadata(&orig_a_path).unwrap().len();
+    let orig_b_len = std::fs::metadata(&orig_b_path).unwrap().len();
+
+    // Case A: 4 visible thumbnails dispatch at most 3 concurrent RPCs until a slot frees.
+    let mut gates = Vec::new();
+    for idx in 0..4u32 {
+        gates.push(
+            fake.gate_attachment_fetch(
+                idx,
+                runner_core::remote::RemoteAttachmentVariant::Thumbnail,
+            ),
+        );
+        fake.queue_attachment_fetch_result(
+            idx,
+            runner_core::remote::RemoteAttachmentVariant::Thumbnail,
+            Ok(runner_core::remote::RemoteAttachmentFile {
+                path: thumb_path.clone(),
+                media_type: Some("image/png".into()),
+                bytes: thumb_len,
+            }),
+        );
+    }
+
+    let items: Vec<serde_json::Value> = (0..4)
+        .map(|idx| {
+            serde_json::json!({
+                "index": idx,
+                "kind": "image",
+                "name": format!("img-{idx}.png"),
+                "bytes": 1000,
+                "mediaType": "image/png",
+                "width": 200,
+                "height": 200,
+                "missing": false
+            })
+        })
+        .collect();
+    let msg = entry(
+        "four-imgs",
+        serde_json::json!({
+            "kind": "message",
+            "text": "gallery",
+            "attachmentCount": 4,
+            "attachments": items
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [msg] }
+        }),
+    );
+    visual.run_until_parked();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fake.attachment_fetch_calls().len() < 3 {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    visual.run_until_parked();
+    assert_eq!(
+        fake.attachment_fetch_calls().len(),
+        3,
+        "client thumbnail dispatch must stay bounded at 3 concurrent fetches"
+    );
+
+    // Release thumbnail 0 -> slot frees -> 4th thumbnail starts automatically.
+    gates[0].1.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").is_none()
+        || fake.attachment_fetch_calls().len() < 4
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "completing one thumbnail must render it and dispatch the 4th queued thumbnail"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // Case B: Same-mission reconnect cancels stale pending thumbnails (preserving ready thumbnail 0)
+    // and re-fetches remaining visible thumbnails cleanly instead of stranding them in Loading.
+    let pending_thumb_ops: Vec<String> = fake
+        .attachment_fetch_calls()
+        .into_iter()
+        .filter(|call| {
+            call.variant == runner_core::remote::RemoteAttachmentVariant::Thumbnail
+                && call.index != 0
+        })
+        .map(|call| call.op_id)
+        .collect();
+    assert_eq!(pending_thumb_ops.len(), 3);
+    for idx in 1..4u32 {
+        fake.queue_attachment_fetch_result(
+            idx,
+            runner_core::remote::RemoteAttachmentVariant::Thumbnail,
+            Ok(runner_core::remote::RemoteAttachmentFile {
+                path: thumb_path.clone(),
+                media_type: Some("image/png".into()),
+                bytes: thumb_len,
+            }),
+        );
+    }
+    visual.update(|_, cx| {
+        let clients = store.read(cx).remote_clients.clone();
+        clients.update(cx, |clients, cx| {
+            clients.invalidate_capabilities("host");
+            cx.notify();
+        });
+    });
+    fake.set_overview(overview());
+    visual.run_until_parked();
+
+    // Release old parked gates so old worker threads exit cleanly.
+    for (_, rel) in gates.into_iter().skip(1) {
+        let _ = rel.send(());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 1").is_none()
+        || visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 3").is_none()
+        || !pending_thumb_ops
+            .iter()
+            .all(|op| fake.attachment_cancels().contains(op))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reconnect must cancel obsolete thumbnail op_ids and finish fetching visible thumbnails"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(
+        visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").is_some(),
+        "ready thumbnail 0 must survive reconnect"
+    );
+
+    // Case C: Viewer A -> B -> A ignores stale op_id from first A (deterministically ordered),
+    // displays MISSION_VIEWER_ORIGINAL_ERROR + Retry alongside the thumbnail canvas, and Retry upgrades.
+    let (orig0_first_in, orig0_first_rel) =
+        fake.gate_attachment_fetch(0, runner_core::remote::RemoteAttachmentVariant::Original);
+    fake.queue_attachment_fetch_result(
+        0,
+        runner_core::remote::RemoteAttachmentVariant::Original,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: orig_a_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: orig_a_len,
+        }),
+    );
+    fake.queue_attachment_fetch_result(
+        1,
+        runner_core::remote::RemoteAttachmentVariant::Original,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: orig_b_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: orig_b_len,
+        }),
+    );
+    let (orig0_second_in, orig0_second_rel) =
+        fake.gate_attachment_fetch(0, runner_core::remote::RemoteAttachmentVariant::Original);
+    fake.queue_attachment_fetch_result(
+        0,
+        runner_core::remote::RemoteAttachmentVariant::Original,
+        Err(runner_core::protocol::ClientError::msg(
+            "Transient host read error",
+        )),
+    );
+
+    let img0 = visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").unwrap();
+    visual.simulate_click(img0.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while orig0_first_in.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // Navigate viewer A (0) -> B (1) -> A (0) via right/left arrows.
+    visual.simulate_keystrokes("right");
+    visual.run_until_parked();
+    visual.simulate_keystrokes("left");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while orig0_second_in.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    // Wait for B's callback (if not already completed) and ensure thumbnail canvas is installed for A
+    // before testing stale A completion and active A error.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| {
+        ws.feed_attachments.viewer_canvas_for_test().is_none()
+            || ws.feed_attachments.viewer_original_callbacks_for_test() < 1
+    }) {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // Release STALE first A fetch (returns Ok(orig_a_path)) and wait deterministically for its GPUI callback.
+    let callbacks_before_stale = ws.read_with(&visual, |ws, _| {
+        ws.feed_attachments.viewer_original_callbacks_for_test()
+    });
+    orig0_first_rel.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| {
+        ws.feed_attachments.viewer_original_callbacks_for_test() <= callbacks_before_stale
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stale first A callback must run before asserting op_id rejection"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    ws.read_with(&visual, |ws, _| {
+        assert!(
+            ws.feed_attachments
+                .viewer_original_path_for_test()
+                .is_none(),
+            "stale A -> B -> A original completion must be ignored by op_id check"
+        );
+    });
+    assert!(visual
+        .debug_bounds("MISSION_VIEWER_LOADING_ORIGINAL")
+        .is_some());
+
+    // Release active second A fetch (returns Err) -> shows MISSION_VIEWER_ORIGINAL_ERROR + Retry alongside thumbnail canvas.
+    orig0_second_rel.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual
+        .debug_bounds("MISSION_VIEWER_ORIGINAL_ERROR")
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original fetch failure must surface visible error even when thumbnail canvas is present"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    ws.read_with(&visual, |ws, _| {
+        assert!(ws.feed_attachments.viewer_canvas_for_test().is_some());
+        assert!(ws
+            .feed_attachments
+            .viewer_original_path_for_test()
+            .is_none());
+    });
+
+    // Click Retry -> succeeds and upgrades to full original.
+    fake.queue_attachment_fetch_result(
+        0,
+        runner_core::remote::RemoteAttachmentVariant::Original,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: orig_a_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: orig_a_len,
+        }),
+    );
+    let retry_btn = visual
+        .debug_bounds("MISSION_VIEWER_ORIGINAL_RETRY")
+        .expect("viewer original error must include inline Retry control");
+    visual.simulate_click(retry_btn.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| {
+        ws.feed_attachments.viewer_original_path_for_test() != Some(orig_a_path.clone())
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "viewer Retry must fetch and upgrade to full original"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(visual
+        .debug_bounds("MISSION_VIEWER_ORIGINAL_ERROR")
+        .is_none());
+
+    // Case D: Reconnect while a full-size original fetch is in flight cancels it, surfaces
+    // MISSION_VIEWER_ORIGINAL_ERROR + Retry (never stuck silently in Loading), and Retry upgrades cleanly.
+    let (orig1_in, orig1_rel) =
+        fake.gate_attachment_fetch(1, runner_core::remote::RemoteAttachmentVariant::Original);
+    fake.queue_attachment_fetch_result(
+        1,
+        runner_core::remote::RemoteAttachmentVariant::Original,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: orig_b_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: orig_b_len,
+        }),
+    );
+    visual.simulate_keystrokes("right");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while orig1_in.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let reconnect_orig_op = fake
+        .attachment_fetch_calls()
+        .into_iter()
+        .rev()
+        .find(|call| {
+            call.variant == runner_core::remote::RemoteAttachmentVariant::Original
+                && call.index == 1
+        })
+        .expect("in-flight original fetch op_id")
+        .op_id;
+    visual.update(|_, cx| {
+        let clients = store.read(cx).remote_clients.clone();
+        clients.update(cx, |clients, cx| {
+            clients.invalidate_capabilities("host");
+            cx.notify();
+        });
+    });
+    fake.set_overview(overview());
+    visual.run_until_parked();
+    orig1_rel.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual
+        .debug_bounds("MISSION_VIEWER_ORIGINAL_ERROR")
+        .is_none()
+        || !fake.attachment_cancels().contains(&reconnect_orig_op)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reconnect during full-size fetch must cancel the op and surface localized error + Retry"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(
+        visual
+            .debug_bounds("MISSION_VIEWER_LOADING_ORIGINAL")
+            .is_none(),
+        "viewer must not remain in Loading state after reconnect reset"
+    );
+    fake.queue_attachment_fetch_result(
+        1,
+        runner_core::remote::RemoteAttachmentVariant::Original,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: orig_b_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: orig_b_len,
+        }),
+    );
+    let reconnect_retry = visual
+        .debug_bounds("MISSION_VIEWER_ORIGINAL_RETRY")
+        .expect("reconnect error must expose Retry control");
+    visual.simulate_click(reconnect_retry.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| {
+        ws.feed_attachments.viewer_original_path_for_test() != Some(orig_b_path.clone())
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Retry after reconnect must fetch and upgrade to full original"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(visual
+        .debug_bounds("MISSION_VIEWER_ORIGINAL_ERROR")
+        .is_none());
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_mission_missing_state_refresh_and_localized_errors() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, cx, window, _, fake) = setup_with_attachments();
+    let ws = workspace(window, &cx);
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1400.), px(960.)));
+    visual.run_until_parked();
+
+    let thumb_path = temp.path().join("thumb-live.png");
+    std::fs::write(
+        &thumb_path,
+        runner_core::attachments::test_png_rgba(120, 120, [80, 160, 200, 255]),
+    )
+    .unwrap();
+    fake.queue_attachment_fetch_result(
+        0,
+        runner_core::remote::RemoteAttachmentVariant::Thumbnail,
+        Ok(runner_core::remote::RemoteAttachmentFile {
+            path: thumb_path.clone(),
+            media_type: Some("image/png".into()),
+            bytes: std::fs::metadata(&thumb_path).unwrap().len(),
+        }),
+    );
+
+    let feed = ws.read_with(&visual, |ws, _| {
+        ws.presentation
+            .remote_for_test()
+            .unwrap()
+            .feed
+            .clone()
+            .unwrap()
+    });
+    let initial = entry(
+        "att-live",
+        serde_json::json!({
+            "kind": "message",
+            "text": "will disappear",
+            "attachmentCount": 2,
+            "attachments": [
+                {
+                    "index": 0,
+                    "kind": "image",
+                    "name": "shot.png",
+                    "bytes": 512,
+                    "mediaType": "image/png",
+                    "width": 120,
+                    "height": 120,
+                    "missing": false
+                },
+                {
+                    "index": 1,
+                    "kind": "file",
+                    "name": "artifact.log",
+                    "bytes": 256,
+                    "missing": false
+                }
+            ]
+        }),
+    );
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({ "entries": [initial], "before": null })),
+    );
+    feed.update(&mut visual, |feed, cx| feed.refresh(cx));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(visual.debug_bounds("MISSION_REMOTE_FILE_SAVE 1").is_some());
+
+    // Refresh with SAME event ID now missing: true -> flips tiles to missing, prunes thumb cache, no unread bump!
+    ws.update(&mut visual, |ws, _| {
+        ws.feed_has_new_messages = false;
+    });
+    let refreshed_missing = entry(
+        "att-live",
+        serde_json::json!({
+            "kind": "message",
+            "text": "will disappear",
+            "attachmentCount": 2,
+            "attachments": [
+                {
+                    "index": 0,
+                    "kind": "image",
+                    "name": "shot.png",
+                    "bytes": 512,
+                    "mediaType": "image/png",
+                    "width": 120,
+                    "height": 120,
+                    "missing": true
+                },
+                {
+                    "index": 1,
+                    "kind": "file",
+                    "name": "artifact.log",
+                    "bytes": 256,
+                    "missing": true
+                }
+            ]
+        }),
+    );
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({ "entries": [refreshed_missing], "before": null })),
+    );
+    feed.update(&mut visual, |feed, cx| feed.refresh(cx));
+    visual.run_until_parked();
+
+    assert!(visual
+        .debug_bounds("MISSION_REMOTE_IMAGE_MISSING 0")
+        .is_some());
+    assert!(visual
+        .debug_bounds("MISSION_REMOTE_FILE_MISSING 1")
+        .is_some());
+    assert!(visual.debug_bounds("MISSION_ATTACHMENT_IMAGE 0").is_none());
+    assert!(visual.debug_bounds("MISSION_REMOTE_FILE_SAVE 1").is_none());
+    let thumb_key = super::attachment_view::RemoteAttachmentKey {
+        computer: "host".into(),
+        mission: "remote-mission".into(),
+        event_id: "att-live".into(),
+        index: 0,
+    };
+    ws.read_with(&visual, |ws, _| {
+        assert!(
+            !ws.feed_attachments
+                .remote_thumbnail_present_for_test(&thumb_key),
+            "pruned missing image must drop stale cached thumbnail state"
+        );
+        assert!(
+            !ws.feed_has_new_messages,
+            "in-place metadata refresh must not bump unread state"
+        );
+    });
+
+    // Save returning confirmed missing host error flips the file chip immediately to missing.
+    let save_missing_msg = entry(
+        "att-save-missing",
+        serde_json::json!({
+            "kind": "message",
+            "text": "deleted before save",
+            "attachmentCount": 1,
+            "attachments": [
+                {
+                    "index": 0,
+                    "kind": "file",
+                    "name": "vanished.log",
+                    "bytes": 128,
+                    "missing": false
+                }
+            ]
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [save_missing_msg] }
+        }),
+    );
+    visual.run_until_parked();
+    fake.queue_attachment_save_result(Err(runner_core::protocol::ClientError::msg(
+        "Attachment file is missing on the host.",
+    )));
+    let save_btn = visual
+        .debug_bounds("MISSION_REMOTE_FILE_SAVE 0")
+        .expect("initial Save chip must render");
+    visual.simulate_click(save_btn.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !visual.did_prompt_for_new_path() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let save_dest = temp.path().join("vanished.log");
+    visual.simulate_new_path_selection(move |_| Some(save_dest.clone()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while visual
+        .debug_bounds("MISSION_REMOTE_FILE_MISSING 0")
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "confirmed host-missing error on Save must flip chip to missing state"
+        );
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    // An unrelated Feed append must NOT clear the confirmed missing state back to Save.
+    let unrelated_msg = entry(
+        "unrelated-followup",
+        serde_json::json!({
+            "kind": "message",
+            "text": "unrelated follow-up message"
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [unrelated_msg] }
+        }),
+    );
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("MISSION_REMOTE_FILE_MISSING 0")
+            .is_some(),
+        "unrelated Feed append must preserve confirmed host-missing state"
+    );
+    assert!(
+        visual.debug_bounds("MISSION_REMOTE_FILE_SAVE 0").is_none(),
+        "unrelated Feed append must not restore Save for a confirmed missing attachment"
+    );
+
+    // An actual history reload with fresh host metadata missing: false restores Save.
+    let restored_msg = entry(
+        "att-save-missing",
+        serde_json::json!({
+            "kind": "message",
+            "text": "deleted before save",
+            "attachmentCount": 1,
+            "attachments": [
+                {
+                    "index": 0,
+                    "kind": "file",
+                    "name": "vanished.log",
+                    "bytes": 128,
+                    "missing": false
+                }
+            ]
+        }),
+    );
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({
+            "entries": [restored_msg, refreshed_missing],
+            "before": null
+        })),
+    );
+    feed.update(&mut visual, |feed, cx| feed.refresh(cx));
+    visual.run_until_parked();
+    assert!(
+        visual.debug_bounds("MISSION_REMOTE_FILE_SAVE 0").is_some(),
+        "actual history reload reporting missing: false must restore Save"
+    );
+
+    // Verify host error strings localize cleanly in both English and Simplified Chinese without leaking raw English.
+    crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        for raw in [
+            "Upload exceeds the 10 MiB file limit.",
+            "Corrupt or unsupported image.",
+            "Image dimensions are too large.",
+            "Upload batch exceeds the 32 MiB limit.",
+            "The host could not post to that mission.",
+        ] {
+            let formatted = super::attachments::format_remote_upload_error_with_host(
+                &runner_core::attachments::RemoteUploadError::Failed {
+                    detail: raw.to_owned(),
+                },
+                "Mac Studio",
+            );
+            assert_ne!(formatted, raw, "upload error must be localized in zh-hans");
+            assert!(
+                !formatted.starts_with("mission.") && !formatted.starts_with("client."),
+                "missing translation key: {formatted}"
+            );
+        }
+        for raw in [
+            "File exceeds the 10 MiB remote transfer limit.",
+            "Attachment file is missing on the host.",
+            "Remote computer is disconnected.",
+            "Attachment download timed out.",
+        ] {
+            let localized = super::attachment_view::localize_remote_attachment_error(raw);
+            assert_ne!(
+                localized, raw,
+                "attachment transfer error must be localized in zh-hans"
+            );
+            assert!(
+                !localized.starts_with("mission."),
+                "missing translation key: {localized}"
+            );
+        }
+    });
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_mission_file_chips_fit_subtitles_untruncated_in_both_themes_and_zooms() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, cx, window, _, fake) = setup_with_attachments();
+    let ws = workspace(window, &cx);
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1400.), px(960.)));
+    visual.run_until_parked();
+
+    let shaped_meta_width = |visual: &mut VisualTestContext, label: &str| -> Pixels {
+        visual.update(|window, _| {
+            let style = window.text_style();
+            let font_size = theme::text_meta().to_pixels(window.rem_size());
+            window
+                .text_system()
+                .shape_line(
+                    label.to_owned().into(),
+                    font_size,
+                    &[style.to_run(label.len())],
+                    None,
+                )
+                .width
+                .ceil()
+        })
+    };
+
+    // 1. Composer tray chip ("7.0 MB · Copied to host" / "10.0 MB · Copied to host") with trailing remove ×.
+    let big_log = temp.path().join("remote.log");
+    std::fs::File::create(&big_log)
+        .unwrap()
+        .set_len(7 * 1024 * 1024)
+        .unwrap();
+    visual.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.drop_attachments(
+                &gpui::ExternalPaths([big_log.clone()].into_iter().collect()),
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.read_with(&visual, |ws, _| ws.composer.items.len()) != 1 {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    for variant in [
+        runner_app::theme::ThemeVariant::Carbon,
+        runner_app::theme::ThemeVariant::RunnerLight,
+    ] {
+        for zoom in [1.0f32, 1.3f32] {
+            window
+                .update(&mut visual, |root, window, cx| {
+                    runner_app::theme::set_active_variant(variant);
+                    root.set_zoom(zoom, window, cx);
+                    ws.update(cx, |_, cx| cx.notify());
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let subtitle_bounds = visual
+                .debug_bounds("MISSION_FILE_SUBTITLE")
+                .expect("composer remote file chip subtitle must render");
+            let remove_bounds = visual
+                .debug_bounds("MISSION_FILE_REMOVE")
+                .expect("composer remote file chip remove button must render");
+            assert!(subtitle_bounds.right() <= remove_bounds.left());
+            for expected in ["7.0 MB · Copied to host", "10.0 MB · Copied to host"] {
+                let needed = shaped_meta_width(&mut visual, expected);
+                assert!(
+                    subtitle_bounds.size.width >= needed,
+                    "composer chip subtitle ({:?}) too narrow for {expected:?} ({needed:?}) at variant={variant:?} zoom={zoom}",
+                    subtitle_bounds.size.width
+                );
+            }
+        }
+    }
+
+    // Clear composer item so MISSION_FILE_SUBTITLE uniquely targets the Feed downloading chip below.
+    visual.update(|_, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.composer.items.clear();
+            cx.notify();
+        });
+    });
+    visual.run_until_parked();
+
+    // 2. Feed downloading chip ("Downloading… 11% (784 KB)" / "Downloading… 100% (10.0 MB)") with cancel ×.
+    let feed_msg = entry(
+        "dl-width-msg",
+        serde_json::json!({
+            "kind": "message",
+            "text": "download width check",
+            "attachmentCount": 1,
+            "attachments": [
+                {
+                    "index": 0,
+                    "kind": "file",
+                    "name": "remote.log",
+                    "bytes": 7 * 1024 * 1024,
+                    "missing": false
+                }
+            ]
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [feed_msg] }
+        }),
+    );
+    visual.run_until_parked();
+
+    let (save_in, save_rel) = fake.gate_attachment_save();
+    fake.queue_attachment_save_result(Err(runner_core::protocol::ClientError::msg("Cancelled")));
+    let save_btn = visual
+        .debug_bounds("MISSION_REMOTE_FILE_SAVE 0")
+        .expect("Save chip must render");
+    visual.simulate_click(save_btn.center(), gpui::Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !visual.did_prompt_for_new_path() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let dest = temp.path().join("dl-width.log");
+    visual.simulate_new_path_selection(move |_| Some(dest.clone()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while save_in.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        visual.run_until_parked();
+        std::thread::yield_now();
+    }
+    let dl_op_id = fake.attachment_save_calls().last().unwrap().op_id.clone();
+    fake.emit(
+        "remote/attachment-download-progress",
+        serde_json::to_value(runner_core::remote::RemoteAttachmentDownloadProgress {
+            op_id: dl_op_id,
+            computer: "host".into(),
+            mission: "remote-mission".into(),
+            event_id: "dl-width-msg".into(),
+            index: 0,
+            received_bytes: 784 * 1024,
+            total_bytes: 7 * 1024 * 1024,
+        })
+        .unwrap(),
+    );
+    visual.run_until_parked();
+
+    for variant in [
+        runner_app::theme::ThemeVariant::Carbon,
+        runner_app::theme::ThemeVariant::RunnerLight,
+    ] {
+        for zoom in [1.0f32, 1.3f32] {
+            window
+                .update(&mut visual, |root, window, cx| {
+                    runner_app::theme::set_active_variant(variant);
+                    root.set_zoom(zoom, window, cx);
+                    ws.update(cx, |_, cx| cx.notify());
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let subtitle_bounds = visual
+                .debug_bounds("MISSION_FILE_SUBTITLE")
+                .expect("Feed downloading file chip subtitle must render");
+            let cancel_bounds = visual
+                .debug_bounds("MISSION_REMOTE_FILE_CANCEL")
+                .expect("Feed downloading file chip cancel button must render");
+            assert!(subtitle_bounds.right() <= cancel_bounds.left());
+            for expected in ["Downloading… 11% (784 KB)", "Downloading… 100% (10.0 MB)"] {
+                let needed = shaped_meta_width(&mut visual, expected);
+                assert!(
+                    subtitle_bounds.size.width >= needed,
+                    "downloading chip subtitle ({:?}) too narrow for {expected:?} ({needed:?}) at variant={variant:?} zoom={zoom}",
+                    subtitle_bounds.size.width
+                );
+            }
+        }
+    }
+    let _ = save_rel.send(());
+
     window
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();

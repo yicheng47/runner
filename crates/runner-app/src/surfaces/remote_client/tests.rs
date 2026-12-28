@@ -117,9 +117,55 @@ pub(crate) struct Fake {
     upload_calls: Mutex<Vec<RecordedUploadCall>>,
     upload_gates: Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     upload_results: Mutex<std::collections::VecDeque<Result<u32, ClientError>>>,
+    mission_upload_calls: Mutex<Vec<RecordedMissionUploadCall>>,
+    mission_upload_gates: Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    mission_upload_results: Mutex<std::collections::VecDeque<Result<(), ClientError>>>,
+    mission_upload_cancels: Mutex<Vec<String>>,
+    attachment_fetch_calls: Mutex<Vec<RecordedAttachmentFetchCall>>,
+    attachment_fetch_gates: Mutex<AttachmentFetchGateMap>,
+    attachment_fetch_results: Mutex<AttachmentFetchResultMap>,
+    attachment_save_calls: Mutex<Vec<RecordedAttachmentSaveCall>>,
+    attachment_save_gates:
+        Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    attachment_save_results: Mutex<std::collections::VecDeque<Result<u64, ClientError>>>,
+    attachment_cancels: Mutex<Vec<String>>,
     visibility_reports: Mutex<Vec<RecordedVisibilityReport>>,
 }
+type AttachmentFetchKey = (u32, runner_core::remote::RemoteAttachmentVariant);
+type AttachmentFetchGateMap =
+    HashMap<AttachmentFetchKey, std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>;
+type AttachmentFetchResultMap = HashMap<
+    AttachmentFetchKey,
+    std::collections::VecDeque<Result<runner_core::remote::RemoteAttachmentFile, ClientError>>,
+>;
 type RecordedUploadCall = (String, String, Vec<(String, std::path::PathBuf, bool)>);
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedMissionUploadCall {
+    pub(crate) computer: String,
+    pub(crate) mission: String,
+    pub(crate) to: Vec<String>,
+    pub(crate) text: String,
+    pub(crate) files: Vec<(String, std::path::PathBuf, bool)>,
+    pub(crate) op_id: String,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedAttachmentFetchCall {
+    pub(crate) computer: String,
+    pub(crate) mission: String,
+    pub(crate) event_id: String,
+    pub(crate) index: u32,
+    pub(crate) variant: runner_core::remote::RemoteAttachmentVariant,
+    pub(crate) op_id: String,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedAttachmentSaveCall {
+    pub(crate) computer: String,
+    pub(crate) mission: String,
+    pub(crate) event_id: String,
+    pub(crate) index: u32,
+    pub(crate) dest_path: std::path::PathBuf,
+    pub(crate) op_id: String,
+}
 type RecordedVisibilityReport = (String, Option<String>, Option<String>, Vec<String>);
 
 impl Fake {
@@ -221,6 +267,79 @@ impl Fake {
             .entry(kind.into())
             .or_default()
             .push_back(result);
+    }
+    pub(crate) fn queue_mission_upload_result(&self, result: Result<(), ClientError>) {
+        self.mission_upload_results
+            .lock()
+            .unwrap()
+            .push_back(result);
+    }
+    pub(crate) fn gate_mission_upload(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        self.mission_upload_gates
+            .lock()
+            .unwrap()
+            .push_back((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+    pub(crate) fn mission_upload_calls(&self) -> Vec<RecordedMissionUploadCall> {
+        self.mission_upload_calls.lock().unwrap().clone()
+    }
+    pub(crate) fn mission_upload_cancels(&self) -> Vec<String> {
+        self.mission_upload_cancels.lock().unwrap().clone()
+    }
+    pub(crate) fn queue_attachment_fetch_result(
+        &self,
+        index: u32,
+        variant: runner_core::remote::RemoteAttachmentVariant,
+        result: Result<runner_core::remote::RemoteAttachmentFile, ClientError>,
+    ) {
+        self.attachment_fetch_results
+            .lock()
+            .unwrap()
+            .entry((index, variant))
+            .or_default()
+            .push_back(result);
+    }
+    pub(crate) fn gate_attachment_fetch(
+        &self,
+        index: u32,
+        variant: runner_core::remote::RemoteAttachmentVariant,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        self.attachment_fetch_gates
+            .lock()
+            .unwrap()
+            .entry((index, variant))
+            .or_default()
+            .push_back((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+    pub(crate) fn attachment_fetch_calls(&self) -> Vec<RecordedAttachmentFetchCall> {
+        self.attachment_fetch_calls.lock().unwrap().clone()
+    }
+    pub(crate) fn queue_attachment_save_result(&self, result: Result<u64, ClientError>) {
+        self.attachment_save_results
+            .lock()
+            .unwrap()
+            .push_back(result);
+    }
+    pub(crate) fn gate_attachment_save(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        self.attachment_save_gates
+            .lock()
+            .unwrap()
+            .push_back((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+    pub(crate) fn attachment_save_calls(&self) -> Vec<RecordedAttachmentSaveCall> {
+        self.attachment_save_calls.lock().unwrap().clone()
+    }
+    pub(crate) fn attachment_cancels(&self) -> Vec<String> {
+        self.attachment_cancels.lock().unwrap().clone()
     }
     pub(crate) fn request_count(&self, kind: &str) -> usize {
         action_trace(self, kind).len()
@@ -632,6 +751,120 @@ impl Transport for Fake {
                 }
                 Response::remote_terminal_paste_files(result)
             }
+            Request::remote_mission_post_attachments {
+                computer,
+                mission,
+                to,
+                text,
+                files,
+                op_id,
+            } => {
+                let recorded: Vec<_> = files
+                    .iter()
+                    .map(|f| (f.name.clone(), f.path.clone(), f.path.exists()))
+                    .collect();
+                self.mission_upload_calls
+                    .lock()
+                    .unwrap()
+                    .push(RecordedMissionUploadCall {
+                        computer,
+                        mission,
+                        to,
+                        text,
+                        files: recorded,
+                        op_id,
+                    });
+                let gate = self.mission_upload_gates.lock().unwrap().pop_front();
+                let result = self
+                    .mission_upload_results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Ok(()));
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                Response::remote_mission_post_attachments(result)
+            }
+            Request::remote_mission_post_cancel { op_id } => {
+                self.mission_upload_cancels.lock().unwrap().push(op_id);
+                Response::remote_mission_post_cancel(Ok(true))
+            }
+            Request::remote_mission_attachment_fetch {
+                computer,
+                mission,
+                event_id,
+                index,
+                variant,
+                op_id,
+            } => {
+                self.attachment_fetch_calls
+                    .lock()
+                    .unwrap()
+                    .push(RecordedAttachmentFetchCall {
+                        computer,
+                        mission,
+                        event_id,
+                        index,
+                        variant,
+                        op_id,
+                    });
+                let gate = self
+                    .attachment_fetch_gates
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(index, variant))
+                    .and_then(|q| q.pop_front());
+                let result = self
+                    .attachment_fetch_results
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(index, variant))
+                    .and_then(|q| q.pop_front())
+                    .unwrap_or_else(|| Err(ClientError::msg("No fake attachment queued.")));
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                Response::remote_mission_attachment_fetch(result)
+            }
+            Request::remote_mission_attachment_save {
+                computer,
+                mission,
+                event_id,
+                index,
+                dest_path,
+                op_id,
+            } => {
+                self.attachment_save_calls
+                    .lock()
+                    .unwrap()
+                    .push(RecordedAttachmentSaveCall {
+                        computer,
+                        mission,
+                        event_id,
+                        index,
+                        dest_path,
+                        op_id,
+                    });
+                let gate = self.attachment_save_gates.lock().unwrap().pop_front();
+                let result = self
+                    .attachment_save_results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Ok(0));
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                Response::remote_mission_attachment_save(result)
+            }
+            Request::remote_mission_attachment_cancel { op_id } => {
+                self.attachment_cancels.lock().unwrap().push(op_id);
+                Response::remote_mission_attachment_cancel(Ok(true))
+            }
             Request::remote_report_visibility {
                 label,
                 computer,
@@ -924,6 +1157,17 @@ pub(crate) fn fixture(
         upload_calls: Mutex::new(Vec::new()),
         upload_gates: Mutex::new(std::collections::VecDeque::new()),
         upload_results: Mutex::new(std::collections::VecDeque::new()),
+        mission_upload_calls: Mutex::new(Vec::new()),
+        mission_upload_gates: Mutex::new(std::collections::VecDeque::new()),
+        mission_upload_results: Mutex::new(std::collections::VecDeque::new()),
+        mission_upload_cancels: Mutex::new(Vec::new()),
+        attachment_fetch_calls: Mutex::new(Vec::new()),
+        attachment_fetch_gates: Mutex::new(HashMap::new()),
+        attachment_fetch_results: Mutex::new(HashMap::new()),
+        attachment_save_calls: Mutex::new(Vec::new()),
+        attachment_save_gates: Mutex::new(std::collections::VecDeque::new()),
+        attachment_save_results: Mutex::new(std::collections::VecDeque::new()),
+        attachment_cancels: Mutex::new(Vec::new()),
         visibility_reports: Mutex::new(Vec::new()),
     });
     let clients = cx.new(|cx| model::ClientState::new(fake.client(), store.downgrade(), cx));
@@ -9535,6 +9779,17 @@ pub(crate) fn enable_missions(fake: &Fake) {
             "startMission",
             "addMissionRole",
             "removeMissionRole",
+        ]
+        .map(str::to_owned),
+    );
+}
+
+pub(crate) fn enable_mission_attachments(fake: &Fake) {
+    enable_missions(fake);
+    fake.features.lock().unwrap().extend(
+        [
+            runner_core::companion::UPLOAD_FEATURE,
+            runner_core::companion::POST_ATTACHMENTS_FEATURE,
         ]
         .map(str::to_owned),
     );

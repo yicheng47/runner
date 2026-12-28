@@ -97,6 +97,8 @@ pub const CREATE_TAB_UNSUPPORTED_ERROR: &str =
     "The remote computer requires a newer Runner version to create a tab for a remote session launch. Update Runner on that computer.";
 pub const OUTGOING_TURNED_OFF_ERROR: &str =
     "Outgoing connections to this computer are turned off. Turn on a route in Remote access settings to reconnect.";
+pub const POST_ATTACHMENTS_UNSUPPORTED_ERROR: &str =
+    "Update Runner on the remote computer to send or view Mission Feed attachments.";
 
 pub fn normalize_direct_host(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
@@ -575,4 +577,55 @@ impl std::fmt::Debug for RemoteResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RemoteResult([redacted])")
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteAttachmentVariant {
+    Thumbnail,
+    Original,
+}
+
+impl From<RemoteAttachmentVariant> for crate::companion::AttachmentFetchVariant {
+    fn from(value: RemoteAttachmentVariant) -> Self {
+        match value {
+            RemoteAttachmentVariant::Thumbnail => Self::Thumbnail,
+            RemoteAttachmentVariant::Original => Self::Original,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAttachmentFile {
+    pub path: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteMissionUploadProgress {
+    pub op_id: String,
+    pub computer: String,
+    pub mission: String,
+    pub completed_items: usize,
+    pub total_items: usize,
+    pub sent_bytes: u64,
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub committing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAttachmentDownloadProgress {
+    pub op_id: String,
+    pub computer: String,
+    pub mission: String,
+    pub event_id: String,
+    pub index: u32,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
 }

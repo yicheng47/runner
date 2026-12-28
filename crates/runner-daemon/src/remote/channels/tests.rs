@@ -2169,7 +2169,11 @@ impl crate::companion::core::Core for GatedCore {
             .push(format!("answer:{}", request.id));
         Ok(())
     }
-    fn post(&self, request: companion::PostRequest) -> crate::companion::core::Result<()> {
+    fn post(
+        &self,
+        _channel: u64,
+        request: companion::PostRequest,
+    ) -> crate::companion::core::Result<()> {
         self.post_gate.enter();
         self.calls
             .lock()

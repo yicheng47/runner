@@ -27,6 +27,7 @@ pub enum ClientMessage {
     UploadChunk(UploadChunkRequest),
     UploadCancel(UploadCancelRequest),
     TerminalPasteUploads(TerminalPasteUploadsRequest),
+    AttachmentFetch(AttachmentFetchRequest),
     #[serde(untagged)]
     Unknown(UnknownRequest),
     #[serde(untagged)]
@@ -59,6 +60,7 @@ impl ClientMessage {
             Self::UploadChunk(r) => r.id,
             Self::UploadCancel(r) => r.id,
             Self::TerminalPasteUploads(r) => r.id,
+            Self::AttachmentFetch(r) => r.id,
             Self::Unknown(r) => r.id,
             Self::Action(r) => r.id(),
         })
@@ -81,6 +83,7 @@ impl ClientMessage {
             Self::UploadChunk(r) => r.id = value,
             Self::UploadCancel(r) => r.id = value,
             Self::TerminalPasteUploads(r) => r.id = value,
+            Self::AttachmentFetch(r) => r.id = value,
             Self::Unknown(r) => r.id = value,
             Self::Action(r) => r.set_id(value),
         }
@@ -153,8 +156,18 @@ impl ClientMessage {
             "unfollow" => decode!(Unfollow, mission: String => "a string"),
             "answer" => decode!(Answer, mission: String => "a string",
                 question: String => "a string", text: String => "a string"),
-            "post" => decode!(Post, mission: String => "a string",
-                to: Vec<String> => "an array of strings", text: String => "a string"),
+            "post" => {
+                if let Some(uploads) = value.get("uploads") {
+                    if serde_json::from_value::<Vec<String>>(uploads.clone()).is_err() {
+                        return Err(Self::bad_request(
+                            id,
+                            "post: field uploads must be an array of strings.",
+                        ));
+                    }
+                }
+                decode!(Post, mission: String => "a string",
+                    to: Vec<String> => "an array of strings", text: String => "a string")
+            }
             "attach" => decode!(Attach, session: String => "a string",
                 cols: u16 => "an unsigned 16-bit integer", rows: u16 => "an unsigned 16-bit integer",
                 cellWidth: Option<u16> => "an unsigned 16-bit integer or null",
@@ -204,6 +217,13 @@ impl ClientMessage {
             "terminalPasteUploads" => decode!(TerminalPasteUploads,
                 session: String => "a string",
                 uploads: Vec<String> => "an array of strings"),
+            "attachmentFetch" => decode!(AttachmentFetch,
+                mission: String => "a string",
+                eventId: String => "a string",
+                index: u32 => "an unsigned 32-bit integer",
+                variant: AttachmentFetchVariant => "thumbnail or original",
+                offset: u64 => "an unsigned 64-bit integer",
+                maxBytes: Option<u32> => "an unsigned 32-bit integer or null"),
             name if super::ActionRequest::NAMES.contains(&name) => {
                 serde_json::from_value(value.clone())
                     .map(Self::Action)
@@ -374,6 +394,8 @@ pub struct PostRequest {
     pub mission: String,
     pub to: Vec<String>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploads: Vec<String>,
 }
 
 wire_enum!(ControlMode, IfFree, { Take => "take", IfFree => "ifFree", Observe => "observe" });
@@ -529,6 +551,74 @@ pub struct TerminalPasteUploadsResult {
     pub count: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachmentFetchVariant {
+    Thumbnail,
+    Original,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentFetchRequest {
+    pub id: u64,
+    pub mission: String,
+    pub event_id: String,
+    pub index: u32,
+    pub variant: AttachmentFetchVariant,
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentFetchResult {
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub data: TerminalBytes,
+    pub eof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
+impl std::fmt::Debug for AttachmentFetchResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentFetchResult")
+            .field("total_bytes", &self.total_bytes)
+            .field("offset", &self.offset)
+            .field("bytes", &self.data.0.len())
+            .field("eof", &self.eof)
+            .field("media_type", &self.media_type)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FeedAttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedAttachment {
+    pub index: u32,
+    pub kind: FeedAttachmentKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub missing: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pong {
@@ -630,6 +720,8 @@ pub enum FeedContent {
         text: String,
         #[serde(rename = "attachmentCount", default, skip_serializing_if = "is_zero")]
         attachment_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<FeedAttachment>,
     },
     Ask {
         question: String,

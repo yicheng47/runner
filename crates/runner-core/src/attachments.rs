@@ -35,6 +35,7 @@ pub enum RemoteUploadError {
     TimedOut,
     Cancelled,
     PasteUnconfirmed,
+    PostUnconfirmed,
     UploadInProgress,
     Failed { detail: String },
 }
@@ -76,6 +77,9 @@ impl std::fmt::Display for RemoteUploadError {
             Self::PasteUnconfirmed => {
                 f.write_str("Paste unconfirmed. Check the terminal before trying again.")
             }
+            Self::PostUnconfirmed => {
+                f.write_str("Post unconfirmed. Check the Feed before trying again.")
+            }
             Self::UploadInProgress => f.write_str("Wait for the upload to finish."),
             Self::Failed { detail } => f.write_str(detail),
         }
@@ -91,6 +95,344 @@ pub fn sniff_image_extension(bytes: &[u8]) -> Option<&'static str> {
         ImageFormat::Gif => Some("gif"),
         ImageFormat::WebP => Some("webp"),
         _ => None,
+    }
+}
+
+pub fn supported_image_format(format: ImageFormat) -> Option<ImageFormat> {
+    image_format(format)
+}
+
+pub fn is_supported_image_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+    )
+}
+
+pub const FEED_THUMBNAIL_MAX_WIDTH: u32 = 480;
+pub const FEED_THUMBNAIL_MAX_HEIGHT: u32 = 240;
+pub const FEED_THUMBNAIL_JPEG_QUALITY: u8 = 82;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedUploadImage {
+    pub media_type: String,
+    pub extension: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedThumbnail {
+    pub bytes: Vec<u8>,
+    pub media_type: &'static str,
+}
+
+pub fn sniff_image_media_type(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut header = Vec::new();
+    (&mut file).take(32).read_to_end(&mut header).ok()?;
+    let format = image::guess_format(&header).ok().and_then(image_format)?;
+    Some(format.to_mime_type().to_owned())
+}
+
+pub fn inspect_staged_upload(
+    path: &Path,
+    name: &str,
+    media_type: Option<&str>,
+    expected_size: u64,
+) -> std::result::Result<(Option<DecodedUploadImage>, Vec<u8>), AttachmentError> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(AttachmentError::NotFile);
+    }
+    if meta.len() > MAX_UPLOAD_FILE_BYTES || expected_size > MAX_UPLOAD_FILE_BYTES {
+        return Err(AttachmentError::Size);
+    }
+    if meta.len() != expected_size {
+        return Err(AttachmentError::Invalid);
+    }
+    let mut file = File::open(path)?;
+    let mut header = Vec::new();
+    (&mut file).take(32).read_to_end(&mut header)?;
+    let detected = image::guess_format(&header).ok().and_then(image_format);
+    let claims_image = media_type.is_some_and(is_supported_image_media_type)
+        || ImageFormat::from_path(name)
+            .ok()
+            .and_then(image_format)
+            .is_some();
+
+    if let Some(format) = detected {
+        if expected_size == 0 || expected_size > MAX_IMAGE_BYTES {
+            return Err(AttachmentError::Size);
+        }
+        let mut data = header.clone();
+        (&mut file)
+            .take(MAX_IMAGE_BYTES + 1 - data.len() as u64)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(AttachmentError::Size);
+        }
+        if data.len() as u64 != expected_size {
+            return Err(AttachmentError::Invalid);
+        }
+        let pixels = decode(&data, format)?;
+        return Ok((
+            Some(DecodedUploadImage {
+                media_type: format.to_mime_type().to_owned(),
+                extension: format.extensions_str()[0],
+                width: pixels.width(),
+                height: pixels.height(),
+            }),
+            header,
+        ));
+    }
+
+    if claims_image {
+        return Err(AttachmentError::Invalid);
+    }
+
+    Ok((None, header))
+}
+
+pub fn render_thumbnail_from_file(
+    path: &Path,
+) -> std::result::Result<EncodedThumbnail, AttachmentError> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(AttachmentError::NotFile);
+    }
+    if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+        return Err(AttachmentError::Size);
+    }
+    let mut file = File::open(path)?;
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    (&mut file)
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(AttachmentError::Size);
+    }
+    let format = image::guess_format(&data)
+        .ok()
+        .and_then(image_format)
+        .ok_or(AttachmentError::Invalid)?;
+    let pixels = decode(&data, format)?;
+    encode_thumbnail(&pixels)
+}
+
+pub fn encode_thumbnail(
+    pixels: &DynamicImage,
+) -> std::result::Result<EncodedThumbnail, AttachmentError> {
+    let resized = pixels.thumbnail(FEED_THUMBNAIL_MAX_WIDTH, FEED_THUMBNAIL_MAX_HEIGHT);
+    let has_transparency =
+        resized.color().has_alpha() && resized.to_rgba8().pixels().any(|pixel| pixel.0[3] < 255);
+    if has_transparency {
+        let mut buf = Cursor::new(Vec::new());
+        resized
+            .write_to(&mut buf, ImageFormat::Png)
+            .map_err(|_| AttachmentError::Invalid)?;
+        Ok(EncodedThumbnail {
+            bytes: buf.into_inner(),
+            media_type: "image/png",
+        })
+    } else {
+        let rgb = resized.to_rgb8();
+        let mut buf = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut buf,
+            FEED_THUMBNAIL_JPEG_QUALITY,
+        );
+        encoder
+            .encode_image(&DynamicImage::ImageRgb8(rgb))
+            .map_err(|_| AttachmentError::Invalid)?;
+        Ok(EncodedThumbnail {
+            bytes: buf,
+            media_type: "image/jpeg",
+        })
+    }
+}
+
+pub const MAX_SAFE_NAME_BYTES: usize = 120;
+
+pub fn sanitize_upload_filename(raw: &str, media_type: Option<&str>, magic_bytes: &[u8]) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if is_replaced_filename_char(ch) {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    let trimmed = cleaned
+        .trim_start_matches('.')
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+
+    let mut candidate = if trimmed.is_empty() {
+        "file".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+
+    let has_extension = split_stem_ext(&candidate).is_some();
+    if !has_extension {
+        if let Some(ext) = image_extension(media_type, magic_bytes) {
+            candidate.push('.');
+            candidate.push_str(ext);
+        }
+    }
+
+    candidate = neutralize_windows_reserved(candidate);
+    cap_utf8_filename_bytes(candidate, MAX_SAFE_NAME_BYTES)
+}
+
+fn is_replaced_filename_char(ch: char) -> bool {
+    ch.is_control()
+        || ch.is_whitespace()
+        || matches!(
+            ch,
+            '$' | '`'
+                | '\''
+                | '"'
+                | ';'
+                | '|'
+                | '&'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '*'
+                | '?'
+                | '~'
+                | '!'
+                | '#'
+                | '\\'
+                | '/'
+                | ':'
+                | '^'
+        )
+}
+
+fn split_stem_ext(name: &str) -> Option<(&str, &str)> {
+    let dot = name.rfind('.')?;
+    let stem = &name[..dot];
+    let ext = &name[dot + 1..];
+    if stem.is_empty()
+        || ext.is_empty()
+        || ext.len() > 16
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some((stem, ext))
+}
+
+fn image_extension(media_type: Option<&str>, magic_bytes: &[u8]) -> Option<&'static str> {
+    if let Some(mime) = media_type.map(str::trim) {
+        match mime.to_ascii_lowercase().as_str() {
+            "image/png" => return Some("png"),
+            "image/jpeg" | "image/jpg" => return Some("jpg"),
+            "image/gif" => return Some("gif"),
+            "image/webp" => return Some("webp"),
+            _ => {}
+        }
+    }
+    sniff_image_extension(magic_bytes)
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or(name);
+    let upper = first.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn neutralize_windows_reserved(name: String) -> String {
+    if is_windows_reserved_device_name(&name) {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn cap_utf8_filename_bytes(name: String, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name;
+    }
+    if let Some((stem, ext)) = split_stem_ext(&name) {
+        let suffix = format!(".{ext}");
+        if suffix.len() < max_bytes {
+            let stem_budget = max_bytes - suffix.len();
+            let mut truncated = truncate_utf8_prefix(stem, stem_budget)
+                .trim_end_matches('.')
+                .to_owned();
+            if truncated.is_empty() {
+                truncated = "file".to_owned();
+            }
+            if is_windows_reserved_device_name(&truncated) {
+                let prefixed_budget = stem_budget.saturating_sub(1);
+                let inner = truncate_utf8_prefix(&truncated, prefixed_budget).trim_end_matches('.');
+                truncated = format!("_{inner}");
+            }
+            return format!("{truncated}{suffix}");
+        }
+    }
+    let mut truncated = truncate_utf8_prefix(&name, max_bytes)
+        .trim_end_matches('.')
+        .to_owned();
+    if truncated.is_empty() {
+        "file".to_owned()
+    } else {
+        if is_windows_reserved_device_name(&truncated) {
+            let inner =
+                truncate_utf8_prefix(&truncated, max_bytes.saturating_sub(1)).trim_end_matches('.');
+            truncated = format!("_{inner}");
+        }
+        truncated
     }
 }
 
@@ -244,6 +586,8 @@ pub enum Attachment {
     File {
         name: String,
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
     },
     Image {
         name: String,
@@ -270,7 +614,7 @@ fn valid_size(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_PIXELS
 }
 
-fn managed_dir(mission: &Path) -> Option<PathBuf> {
+pub fn managed_dir(mission: &Path) -> Option<PathBuf> {
     let dir = mission.join("attachments");
     let meta = match dir.symlink_metadata() {
         Ok(meta) => meta,
@@ -279,6 +623,36 @@ fn managed_dir(mission: &Path) -> Option<PathBuf> {
     };
     (meta.is_dir() && dir.canonicalize().ok()? == mission.canonicalize().ok()?.join("attachments"))
         .then_some(dir)
+}
+
+fn valid_managed_filename(file: &str) -> bool {
+    if file.is_empty()
+        || file == "."
+        || file == ".."
+        || file.starts_with('.')
+        || file.ends_with('.')
+        || file.contains(['/', '\\', '\0', ':'])
+        || file.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    let Some((ulid_part, safe_part)) = file.split_once('-') else {
+        return false;
+    };
+    if ulid::Ulid::from_string(ulid_part).is_err()
+        || safe_part.is_empty()
+        || safe_part == "."
+        || safe_part == ".."
+        || safe_part.starts_with('.')
+        || is_windows_reserved_device_name(safe_part)
+    {
+        return false;
+    }
+    let mut components = Path::new(file).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 impl Attachment {
@@ -290,7 +664,33 @@ impl Attachment {
 
     pub fn path(&self, mission: &Path) -> Option<PathBuf> {
         match self {
-            Self::File { path, .. } => path.is_absolute().then(|| path.clone()),
+            Self::File { path, bytes, .. } => {
+                if path.is_absolute() {
+                    return Some(path.clone());
+                }
+                let raw = path.to_str()?;
+                let file = raw.strip_prefix("attachments/")?;
+                if !valid_managed_filename(file)
+                    || bytes.is_some_and(|len| len > MAX_UPLOAD_FILE_BYTES)
+                {
+                    return None;
+                }
+                let dir = managed_dir(mission)?;
+                let target = dir.join(file);
+                match target.symlink_metadata() {
+                    Ok(meta)
+                        if meta.file_type().is_file()
+                            && bytes.is_none_or(|expected| meta.len() == expected) =>
+                    {
+                        if target.canonicalize().ok()? != dir.canonicalize().ok()?.join(file) {
+                            return None;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return None,
+                }
+                Some(target)
+            }
             Self::Image {
                 path,
                 bytes,
@@ -310,9 +710,14 @@ impl Attachment {
                 {
                     return None;
                 }
-                let target = managed_dir(mission)?.join(file);
+                let dir = managed_dir(mission)?;
+                let target = dir.join(file);
                 match target.symlink_metadata() {
-                    Ok(meta) if meta.is_file() && meta.len() == *bytes => {}
+                    Ok(meta) if meta.file_type().is_file() && meta.len() == *bytes => {
+                        if target.canonicalize().ok()? != dir.canonicalize().ok()?.join(file) {
+                            return None;
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     _ => return None,
                 }
@@ -446,6 +851,7 @@ impl Copies {
             return Ok(Attachment::File {
                 name,
                 path: source.path.clone(),
+                bytes: None,
             });
         };
         fs::create_dir_all(mission.join("attachments"))?;
@@ -508,6 +914,16 @@ pub fn append(
 pub fn test_png() -> Vec<u8> {
     let mut data = Cursor::new(Vec::new());
     DynamicImage::new_rgba8(3, 2)
+        .write_to(&mut data, ImageFormat::Png)
+        .unwrap();
+    data.into_inner()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_png_rgba(width: u32, height: u32, pixel: [u8; 4]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba(pixel));
+    let mut data = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(img)
         .write_to(&mut data, ImageFormat::Png)
         .unwrap();
     data.into_inner()
@@ -723,5 +1139,151 @@ mod tests {
         ));
         let ok_batch = validate_upload_batch(&[AttachmentSource::new(small_png, false)]).unwrap();
         assert!(ok_batch[0].is_image);
+    }
+
+    #[test]
+    fn managed_file_attachment_validates_safe_relative_paths_bytes_and_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("attachments");
+        fs::create_dir_all(&dir).unwrap();
+
+        let id = ulid::Ulid::new();
+        let rel = format!("attachments/{id}-report.log");
+        let file_path = dir.join(format!("{id}-report.log"));
+        fs::write(&file_path, b"hello log").unwrap();
+
+        let managed = Attachment::File {
+            name: "report.log".into(),
+            path: PathBuf::from(&rel),
+            bytes: Some(9),
+        };
+        assert_eq!(managed.path(root), Some(file_path.clone()));
+        let json = serde_json::to_value(&managed).unwrap();
+        assert_eq!(json["bytes"], 9);
+
+        // Legacy linked file omits `bytes` when None and keeps absolute path resolution.
+        let linked = Attachment::File {
+            name: "linked.txt".into(),
+            path: root.join("linked.txt"),
+            bytes: None,
+        };
+        let linked_json = serde_json::to_value(&linked).unwrap();
+        assert!(linked_json.get("bytes").is_none());
+        assert_eq!(linked.path(root), Some(root.join("linked.txt")));
+
+        // Wrong recorded byte size fails verification.
+        let mismatched = Attachment::File {
+            name: "report.log".into(),
+            path: PathBuf::from(&rel),
+            bytes: Some(10),
+        };
+        assert_eq!(mismatched.path(root), None);
+
+        // Traversal, non-ULID prefix, hidden names, and Windows device names are rejected.
+        for bad in [
+            "../secret.txt",
+            "attachments/../secret.txt",
+            "attachments/a/b.txt",
+            "attachments/not-a-ulid-file.txt",
+            &format!("attachments/{id}-.hidden"),
+            &format!("attachments/{id}-CON.txt"),
+            &format!("attachments/{id}-a:b.txt"),
+            "relative.txt",
+        ] {
+            let item = Attachment::File {
+                name: "x".into(),
+                path: PathBuf::from(bad),
+                bytes: None,
+            };
+            assert!(item.path(root).is_none(), "expected rejection for {bad}");
+        }
+
+        // Symlink inside managed attachments dir is rejected.
+        #[cfg(unix)]
+        {
+            let link_id = ulid::Ulid::new();
+            let link_path = dir.join(format!("{link_id}-link.log"));
+            std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+            let sym = Attachment::File {
+                name: "link.log".into(),
+                path: PathBuf::from(format!("attachments/{link_id}-link.log")),
+                bytes: Some(9),
+            };
+            assert!(sym.path(root).is_none());
+        }
+    }
+
+    #[test]
+    fn inspect_staged_upload_and_thumbnail_encoding_handle_images_alpha_and_corrupt_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // 1. Opaque RGBA PNG (like macOS screenshot) -> JPEG thumbnail within 480x240 preserving ratio.
+        let mut opaque_img =
+            image::RgbaImage::from_pixel(1200, 600, image::Rgba([20, 120, 220, 255]));
+        opaque_img.put_pixel(10, 10, image::Rgba([255, 0, 0, 255]));
+        let opaque_path = root.join("screen.png");
+        DynamicImage::ImageRgba8(opaque_img)
+            .save_with_format(&opaque_path, ImageFormat::Png)
+            .unwrap();
+        let opaque_len = fs::metadata(&opaque_path).unwrap().len();
+        let (decoded, _) =
+            inspect_staged_upload(&opaque_path, "screen.png", Some("image/png"), opaque_len)
+                .unwrap();
+        let decoded = decoded.expect("valid PNG must classify as image");
+        assert_eq!((decoded.width, decoded.height), (1200, 600));
+        assert_eq!(decoded.media_type, "image/png");
+        let opaque_thumb = render_thumbnail_from_file(&opaque_path).unwrap();
+        assert_eq!(opaque_thumb.media_type, "image/jpeg");
+        let opaque_thumb_img = image::load_from_memory(&opaque_thumb.bytes).unwrap();
+        assert_eq!(
+            (opaque_thumb_img.width(), opaque_thumb_img.height()),
+            (480, 240)
+        );
+
+        // 2. Transparent RGBA PNG -> PNG thumbnail within 480x240 preserving alpha.
+        let mut alpha_img = image::RgbaImage::from_pixel(400, 400, image::Rgba([0, 0, 0, 0]));
+        alpha_img.put_pixel(200, 200, image::Rgba([10, 200, 30, 128]));
+        let alpha_path = root.join("alpha.png");
+        DynamicImage::ImageRgba8(alpha_img)
+            .save_with_format(&alpha_path, ImageFormat::Png)
+            .unwrap();
+        let alpha_thumb = render_thumbnail_from_file(&alpha_path).unwrap();
+        assert_eq!(alpha_thumb.media_type, "image/png");
+        let alpha_thumb_img = image::load_from_memory(&alpha_thumb.bytes).unwrap();
+        assert_eq!(
+            (alpha_thumb_img.width(), alpha_thumb_img.height()),
+            (240, 240)
+        );
+        assert!(alpha_thumb_img.color().has_alpha());
+
+        // 3. Corrupt PNG claiming .png or image/png is rejected without downgrading to a regular file.
+        let corrupt = root.join("corrupt.png");
+        fs::write(&corrupt, b"not really a png").unwrap();
+        assert!(matches!(
+            inspect_staged_upload(&corrupt, "corrupt.png", None, 16),
+            Err(AttachmentError::Invalid)
+        ));
+        assert!(matches!(
+            inspect_staged_upload(&corrupt, "blob.bin", Some("image/png"), 16),
+            Err(AttachmentError::Invalid)
+        ));
+
+        // 4. Non-image regular file is accepted as non-image without decoding.
+        let log_file = root.join("trace.log");
+        fs::write(&log_file, b"line 1\nline 2\n").unwrap();
+        let (log_img, magic) =
+            inspect_staged_upload(&log_file, "trace.log", Some("text/plain"), 14).unwrap();
+        assert!(log_img.is_none());
+        assert_eq!(&magic[..6], b"line 1");
+
+        // 5. PNG bytes with a generic .bin filename still sniff as an image.
+        let disguised = root.join("disguised.bin");
+        fs::write(&disguised, test_png()).unwrap();
+        let disguised_len = fs::metadata(&disguised).unwrap().len();
+        let (disguised_img, _) =
+            inspect_staged_upload(&disguised, "disguised.bin", None, disguised_len).unwrap();
+        assert!(disguised_img.is_some());
     }
 }

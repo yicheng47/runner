@@ -1,10 +1,15 @@
 use super::core::{failed, DaemonCore, Failure, Result};
+#[cfg(not(test))]
+use super::uploads::move_or_copy_private_file;
+use super::uploads::{sanitize_upload_filename, sync_staged_file};
 use runner_core::{
+    attachments::{self, Attachment, AttachmentError},
     companion::*,
     model::{Event, EventKind, Questions, SignalKind},
     protocol as p,
 };
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 pub const MAX_BATCH_BYTES: usize = 64 * 1024;
 // Leave room for the result/push envelope and cursor.
@@ -40,7 +45,94 @@ fn valid_asks(
     FeedQuestions { questions, valid }
 }
 
-fn entry(event: Event, asks: &FeedQuestions, budget: usize) -> Result<Option<(FeedEntry, usize)>> {
+const MAX_FEED_ATTACHMENT_NAME_BYTES: usize = 240;
+
+fn cap_feed_attachment_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let name = if trimmed.is_empty() { "file" } else { trimmed };
+    if name.len() <= MAX_FEED_ATTACHMENT_NAME_BYTES {
+        return name.to_owned();
+    }
+    if let Some(dot) = name.rfind('.') {
+        let stem = &name[..dot];
+        let ext = &name[dot + 1..];
+        if !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 16
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            let suffix = format!(".{ext}");
+            let budget = MAX_FEED_ATTACHMENT_NAME_BYTES.saturating_sub(suffix.len());
+            let mut end = budget.min(stem.len());
+            while end > 0 && !stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                return format!("{}{suffix}", &stem[..end]);
+            }
+        }
+    }
+    let mut end = MAX_FEED_ATTACHMENT_NAME_BYTES.min(name.len());
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
+}
+
+fn project_feed_attachments(
+    payload: &serde_json::Value,
+    mission_dir: Option<&Path>,
+) -> Vec<FeedAttachment> {
+    attachments::items(payload)
+        .enumerate()
+        .map(|(index, item)| {
+            let resolved = mission_dir.and_then(|dir| item.path(dir));
+            let meta = resolved
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .filter(|m| m.is_file());
+            let missing = meta.is_none();
+            match item {
+                Attachment::Image {
+                    name,
+                    media_type,
+                    bytes,
+                    width,
+                    height,
+                    ..
+                } => FeedAttachment {
+                    index: index as u32,
+                    kind: FeedAttachmentKind::Image,
+                    name: cap_feed_attachment_name(&name),
+                    bytes: Some(bytes),
+                    media_type: Some(media_type),
+                    width: Some(width),
+                    height: Some(height),
+                    missing,
+                },
+                Attachment::File { name, bytes, .. } => FeedAttachment {
+                    index: index as u32,
+                    kind: FeedAttachmentKind::File,
+                    name: cap_feed_attachment_name(&name),
+                    bytes: bytes.or_else(|| meta.as_ref().map(|m| m.len())),
+                    media_type: None,
+                    width: None,
+                    height: None,
+                    missing,
+                },
+            }
+        })
+        .collect()
+}
+
+fn entry(
+    event: Event,
+    mission_dir: Option<&Path>,
+    asks: &FeedQuestions,
+    budget: usize,
+) -> Result<Option<(FeedEntry, usize)>> {
     if matches!(
         event.signal_kind(),
         Some(SignalKind::SessionStatus | SignalKind::InboxRead)
@@ -58,6 +150,7 @@ fn entry(event: Event, asks: &FeedQuestions, budget: usize) -> Result<Option<(Fe
     let content = match event.kind {
         EventKind::Message => FeedContent::Message {
             attachment_count: event.payload["attachments"].as_array().map_or(0, Vec::len),
+            attachments: project_feed_attachments(&event.payload, mission_dir),
             text: event
                 .payload
                 .get("text")
@@ -156,12 +249,28 @@ impl DaemonCore {
         )
         .map_err(failed)?;
         let more = page.events.len() == 500;
+        let mission_dir = if page.events.iter().any(|row| {
+            row.event.kind == EventKind::Message
+                && row.event.payload["attachments"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty())
+        }) {
+            let conn = core.db.get().map_err(failed)?;
+            let mission = crate::ops::mission::get(&conn, mission).map_err(failed)?;
+            Some(runner_core::event_log::mission_dir(
+                &core.app_data_dir,
+                mission.crew_id.as_deref(),
+                &mission.id,
+            ))
+        } else {
+            None
+        };
         let asks = if page
             .events
             .iter()
             .any(|row| row.event.signal_kind().is_some_and(SignalKind::is_question))
         {
-            let (_, rows, roster) = feed_history(&core, mission)?;
+            let (_, _, rows, roster) = feed_history(&core, mission)?;
             valid_asks(&rows, roster)
         } else {
             Default::default()
@@ -169,7 +278,9 @@ impl DaemonCore {
         let mut entries = vec![];
         let mut bytes = 0;
         for row in page.events {
-            if let Some((entry, size)) = entry(row.event, &asks, ENTRY_BUDGET)? {
+            if let Some((entry, size)) =
+                entry(row.event, mission_dir.as_deref(), &asks, ENTRY_BUDGET)?
+            {
                 if bytes + size > ENTRY_BUDGET {
                     return Ok(Updates {
                         entries,
@@ -190,12 +301,18 @@ impl DaemonCore {
     }
     pub(super) fn feed_page(&self, request: FeedRequest) -> Result<FeedPage> {
         let core = self.core()?;
-        let (mission, rows, roster) = feed_history(&core, &request.mission)?;
+        let (mission, mission_dir, rows, roster) = feed_history(&core, &request.mission)?;
         let asks = valid_asks(&rows, roster);
         let goal = mission
             .goal_override
             .filter(|goal| request.before.is_none() && !goal.trim().is_empty());
-        select_page(request, rows.into_iter().map(|row| row.event), &asks, goal)
+        select_page(
+            request,
+            rows.into_iter().map(|row| row.event),
+            Some(&mission_dir),
+            &asks,
+            goal,
+        )
     }
 }
 
@@ -204,6 +321,7 @@ fn feed_history(
     id: &str,
 ) -> Result<(
     p::Mission,
+    PathBuf,
     Vec<runner_core::event_log::LogEntry>,
     Vec<crate::model::SlotWithRole>,
 )> {
@@ -218,12 +336,13 @@ fn feed_history(
         runner_core::event_log::mission_dir(&core.app_data_dir, mission.crew_id.as_deref(), id);
     let log = runner_core::event_log::EventLog::open(&path).map_err(failed)?;
     let (rows, _) = log.read_from_lossy(0).map_err(failed)?;
-    Ok((mission, rows, roster))
+    Ok((mission, path, rows, roster))
 }
 
 fn select_page(
     request: FeedRequest,
     events: impl IntoIterator<Item = Event>,
+    mission_dir: Option<&Path>,
     asks: &FeedQuestions,
     goal: Option<String>,
 ) -> Result<FeedPage> {
@@ -242,7 +361,7 @@ fn select_page(
     let mut older = false;
     let mut found = request.before.is_none();
     for event in events {
-        if let Some((entry, size)) = entry(event, asks, page_entry_budget)? {
+        if let Some((entry, size)) = entry(event, mission_dir, asks, page_entry_budget)? {
             if request.before.as_deref() == Some(&entry.id) {
                 found = true;
                 break;
@@ -286,20 +405,180 @@ impl DaemonCore {
         .map_err(failed)?;
         Ok(())
     }
-    pub(super) fn post_message(&self, request: PostRequest) -> Result<()> {
+    pub(super) fn post_message(&self, channel: u64, request: PostRequest) -> Result<()> {
         let core = self.core()?;
-        crate::daemon::block_on(crate::ops::mission::mission_post_impl(
-            &core,
-            p::PostMessageInput {
-                attachments: vec![],
-                mission_id: request.mission,
-                from: None,
-                text: request.text,
-                to: serde_json::from_value(serde_json::json!(request.to)).map_err(failed)?,
-            },
-        ))
-        .map_err(failed)?;
-        Ok(())
+        if request.uploads.is_empty() {
+            crate::daemon::block_on(crate::ops::mission::mission_post_impl(
+                &core,
+                p::PostMessageInput {
+                    attachments: vec![],
+                    mission_id: request.mission,
+                    from: None,
+                    text: request.text,
+                    to: serde_json::from_value(serde_json::json!(request.to)).map_err(failed)?,
+                },
+            ))
+            .map_err(failed)?;
+            return Ok(());
+        }
+
+        let claimed = core
+            .uploads
+            .claim_mission_batch(channel, &request.uploads)?;
+        let mut created_files = Vec::new();
+        let mut committed = false;
+
+        let outcome: Result<()> = (|| {
+            core.uploads.is_mission_batch_cancelled(claimed.batch_id)?;
+            let (mission_dir, mut draft) = {
+                let conn = core.db.get().map_err(failed)?;
+                crate::ops::mission::prepare_post_message_for_remote_uploads(
+                    &core.app_data_dir,
+                    &conn,
+                    &request.mission,
+                    &request.to,
+                    &request.text,
+                )
+                .map_err(|_| {
+                    Failure(
+                        ErrorCode::Failed,
+                        "The host could not post to that mission.",
+                        None,
+                    )
+                })?
+            };
+
+            let attachments_dir = mission_dir.join("attachments");
+            std::fs::create_dir_all(&attachments_dir).map_err(|_| {
+                Failure(
+                    ErrorCode::Failed,
+                    "The host could not prepare mission attachment storage.",
+                    None,
+                )
+            })?;
+            let managed = attachments::managed_dir(&mission_dir).ok_or(Failure(
+                ErrorCode::Failed,
+                "The host mission attachment directory is invalid.",
+                None,
+            ))?;
+
+            let mut prepared_attachments = Vec::with_capacity(claimed.items.len());
+            for (index, item) in claimed.items.iter().enumerate() {
+                core.uploads.is_mission_batch_cancelled(claimed.batch_id)?;
+                sync_staged_file(&item.part_path).map_err(|_| {
+                    Failure(
+                        ErrorCode::Failed,
+                        "The host could not finalize the uploaded file.",
+                        None,
+                    )
+                })?;
+                let (decoded_image, magic) = attachments::inspect_staged_upload(
+                    &item.part_path,
+                    &item.name,
+                    item.media_type.as_deref(),
+                    item.size,
+                )
+                .map_err(|err| match err {
+                    AttachmentError::Dimensions => Failure(
+                        ErrorCode::BadRequest,
+                        "Image dimensions are too large.",
+                        None,
+                    ),
+                    AttachmentError::Size => Failure(
+                        ErrorCode::BadRequest,
+                        "Upload exceeds the 10 MiB file limit.",
+                        None,
+                    ),
+                    AttachmentError::Invalid | AttachmentError::NotFile => {
+                        Failure(ErrorCode::BadRequest, "Corrupt or unsupported image.", None)
+                    }
+                    AttachmentError::Relative | AttachmentError::Io(_) => Failure(
+                        ErrorCode::Failed,
+                        "The host could not validate the uploaded file.",
+                        None,
+                    ),
+                })?;
+
+                let file_id = ulid::Ulid::new();
+                let (file_name, attachment) = if let Some(img) = decoded_image {
+                    let file_name = format!("{file_id}.{}", img.extension);
+                    let attachment = Attachment::Image {
+                        name: item.name.clone(),
+                        path: format!("attachments/{file_name}"),
+                        media_type: img.media_type,
+                        bytes: item.size,
+                        width: img.width,
+                        height: img.height,
+                    };
+                    (file_name, attachment)
+                } else {
+                    let safe_name =
+                        sanitize_upload_filename(&item.name, item.media_type.as_deref(), &magic);
+                    let file_name = format!("{file_id}-{safe_name}");
+                    let attachment = Attachment::File {
+                        name: item.name.clone(),
+                        path: PathBuf::from(format!("attachments/{file_name}")),
+                        bytes: Some(item.size),
+                    };
+                    (file_name, attachment)
+                };
+
+                let dest_path = managed.join(&file_name);
+                #[cfg(test)]
+                let move_res = crate::companion::uploads::move_or_copy_private_file_with_hooks(
+                    &core.uploads,
+                    &item.part_path,
+                    &dest_path,
+                );
+                #[cfg(not(test))]
+                let move_res = move_or_copy_private_file(&item.part_path, &dest_path);
+                move_res.map_err(|_| {
+                    Failure(
+                        ErrorCode::Failed,
+                        "The host could not store the uploaded attachment.",
+                        None,
+                    )
+                })?;
+                created_files.push(dest_path.clone());
+
+                #[cfg(test)]
+                if core
+                    .uploads
+                    .run_mission_after_prepare_hook(index, &dest_path)
+                    .is_err()
+                {
+                    return Err(Failure(
+                        ErrorCode::Failed,
+                        "The host could not store the uploaded attachment.",
+                        None,
+                    ));
+                }
+                #[cfg(not(test))]
+                let _ = index;
+
+                prepared_attachments.push(attachment);
+            }
+
+            draft.payload["attachments"] =
+                serde_json::to_value(&prepared_attachments).map_err(failed)?;
+            core.uploads.begin_mission_commit(claimed.batch_id)?;
+            let log = runner_core::event_log::EventLog::open(&mission_dir).map_err(failed)?;
+            log.append_with_retention(draft, || {
+                // Only mark committed inside the EventLog append lock; release staging
+                // reservations and unlink remaining staging files outside the lock below.
+                committed = true;
+            })
+            .map_err(failed)?;
+            Ok(())
+        })();
+
+        if committed {
+            core.uploads.finish_mission_commit(claimed.batch_id);
+        } else {
+            core.uploads
+                .rollback_mission_batch(claimed.batch_id, &created_files);
+        }
+        outcome
     }
 }
 
@@ -319,7 +598,7 @@ mod tests {
             signal_type: None,
             payload: serde_json::json!({"text":""}),
         };
-        let old = entry(event.clone(), &Default::default(), ENTRY_BUDGET)
+        let old = entry(event.clone(), None, &Default::default(), ENTRY_BUDGET)
             .unwrap()
             .unwrap()
             .0
@@ -330,7 +609,7 @@ mod tests {
         event.payload["attachments"] =
             serde_json::json!([{"path":"/host/foo","name":"foo"},{"path":"attachments/a.png"}]);
         let wire = serde_json::to_value(
-            entry(event, &Default::default(), ENTRY_BUDGET)
+            entry(event, None, &Default::default(), ENTRY_BUDGET)
                 .unwrap()
                 .unwrap()
                 .0
@@ -373,6 +652,7 @@ mod tests {
                 limit: 50,
             },
             events(),
+            None,
             &Default::default(),
             None,
         )
@@ -393,6 +673,7 @@ mod tests {
                 limit: 50,
             },
             events(),
+            None,
             &Default::default(),
             None,
         )

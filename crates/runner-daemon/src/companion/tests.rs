@@ -36,6 +36,16 @@ pub struct Fake {
     frames: Mutex<Option<Box<dyn TerminalSubscription>>>,
     closed_reason: Mutex<ClosedReason>,
     reject_reattach: AtomicBool,
+    attachment_fetch_slots: Arc<tokio::sync::Semaphore>,
+    attachment_fetch_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    attachment_fetch_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    attachment_fetch_gates: Mutex<
+        VecDeque<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+    attachment_fetch_calls: AtomicU64,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -78,6 +88,13 @@ impl Default for Fake {
             frames: Default::default(),
             closed_reason: Mutex::new(ClosedReason::Exited),
             reject_reattach: AtomicBool::new(false),
+            attachment_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_ATTACHMENT_FETCH_WORKERS,
+            )),
+            attachment_fetch_gate: Default::default(),
+            attachment_fetch_started: Default::default(),
+            attachment_fetch_gates: Default::default(),
+            attachment_fetch_calls: AtomicU64::new(0),
         }
     }
 }
@@ -308,6 +325,35 @@ impl Core for Fake {
         self.released.lock().unwrap().push(channel);
         self.released_notify.notify_waiters();
     }
+    fn attachment_fetch_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.attachment_fetch_slots)
+    }
+    fn attachment_fetch(
+        &self,
+        request: AttachmentFetchRequest,
+    ) -> core::Result<AttachmentFetchResult> {
+        self.attachment_fetch_calls.fetch_add(1, Ordering::Relaxed);
+        let queued = self.attachment_fetch_gates.lock().unwrap().pop_front();
+        if let Some((started, gate)) = queued {
+            let _ = started.send(());
+            let _ = gate.recv();
+        } else {
+            let gate = self.attachment_fetch_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                if let Some(started) = self.attachment_fetch_started.lock().unwrap().take() {
+                    let _ = started.send(());
+                }
+                let _ = gate.recv();
+            }
+        }
+        Ok(AttachmentFetchResult {
+            total_bytes: 4,
+            offset: request.offset,
+            data: TerminalBytes(b"data".to_vec()),
+            eof: true,
+            media_type: Some("image/jpeg".into()),
+        })
+    }
 }
 fn request(value: serde_json::Value) -> ClientMessage {
     ClientMessage::decode(&serde_json::to_vec(&value).unwrap()).unwrap()
@@ -327,6 +373,7 @@ async fn next(adapter: &mut Adapter) -> serde_json::Value {
                 || adapter.overview_due.is_some()
                 || adapter.action_work.is_some()
                 || adapter.mission_write_work.is_some()
+                || !adapter.attachment_fetch_work.is_empty()
                 || !adapter.terminal_work.is_empty()
                 || !adapter.forks.is_empty(),
             "no pending message"
@@ -1111,6 +1158,7 @@ async fn follow_catches_an_append_during_cursor_work_without_another_event() {
         to: vec![],
         content: FeedContent::Message {
             attachment_count: 0,
+            attachments: vec![],
             text: "during Follow".into(),
         },
     };
@@ -1545,6 +1593,7 @@ async fn a_held_stream_does_not_hold_back_other_streams_or_feeds() {
         to: vec![],
         content: FeedContent::Message {
             attachment_count: 0,
+            attachments: vec![],
             text: "during a hold".into(),
         },
     });
@@ -2070,6 +2119,7 @@ fn feed_entry(id: &str) -> FeedEntry {
         to: vec![],
         content: FeedContent::Message {
             attachment_count: 0,
+            attachments: vec![],
             text: id.into(),
         },
     }
@@ -8964,5 +9014,203 @@ async fn hidden_linger_store_resumes_clean_tail_and_falls_back_to_snapshot_after
         assert_eq!(recv_message(&mut c2).await["type"], "snapshot");
         assert_eq!(recv_message(&mut c2).await["type"], "resized");
         assert_eq!(fake_fb.snapshots.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[tokio::test]
+async fn attachment_fetch_worker_is_isolated_from_actions_and_terminals() {
+    let fake = Arc::new(Fake::default());
+    fake.requests_enabled.store(true, Ordering::Relaxed);
+    let mut adapter = Adapter::new(fake.clone(), 42, "mac".into()).unwrap();
+    attach(&mut adapter, "s1").await;
+    // Drain snapshot + closing resized from attach.
+    assert_eq!(next_non_overview(&mut adapter).await["type"], "snapshot");
+    assert_eq!(next_non_overview(&mut adapter).await["type"], "resized");
+
+    // 1. Block ActionRequest on the action worker; attachmentFetch must still reply immediately.
+    let (action_tx, action_rx) = std::sync::mpsc::channel();
+    let (action_started_tx, action_started_rx) = tokio::sync::oneshot::channel();
+    *fake.request_gate.lock().unwrap() = Some(action_rx);
+    *fake.request_started.lock().unwrap() = Some(action_started_tx);
+
+    adapter
+        .request(request(serde_json::json!({"type":"catalog","id":100})))
+        .await
+        .unwrap();
+    action_started_rx.await.unwrap();
+
+    adapter
+        .request(request(serde_json::json!({
+            "type": "attachmentFetch",
+            "id": 101,
+            "mission": "m1",
+            "eventId": "e1",
+            "index": 0,
+            "variant": "thumbnail",
+            "offset": 0
+        })))
+        .await
+        .unwrap();
+    let fetch_reply = next_non_overview(&mut adapter).await;
+    assert_eq!(fetch_reply["type"], "result");
+    assert_eq!(fetch_reply["id"], 101);
+    assert_eq!(fetch_reply["result"]["totalBytes"], 4);
+
+    action_tx.send(()).unwrap();
+    let action_reply = next_non_overview(&mut adapter).await;
+    assert_eq!(action_reply["type"], "result");
+    assert_eq!(action_reply["id"], 100);
+
+    // 2. Block attachmentFetch on its worker; Ping, ActionRequest, and terminal Input must reply immediately.
+    let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
+    let (fetch_started_tx, fetch_started_rx) = tokio::sync::oneshot::channel();
+    *fake.attachment_fetch_gate.lock().unwrap() = Some(fetch_rx);
+    *fake.attachment_fetch_started.lock().unwrap() = Some(fetch_started_tx);
+
+    adapter
+        .request(request(serde_json::json!({
+            "type": "attachmentFetch",
+            "id": 200,
+            "mission": "m1",
+            "eventId": "e1",
+            "index": 0,
+            "variant": "original",
+            "offset": 0
+        })))
+        .await
+        .unwrap();
+    fetch_started_rx.await.unwrap();
+
+    adapter
+        .request(request(serde_json::json!({"type":"ping","id":201})))
+        .await
+        .unwrap();
+    let pong = next_non_overview(&mut adapter).await;
+    assert_eq!(pong["type"], "pong");
+    assert_eq!(pong["id"], 201);
+
+    adapter
+        .request(request(serde_json::json!({"type":"catalog","id":202})))
+        .await
+        .unwrap();
+    let cat = next_non_overview(&mut adapter).await;
+    assert_eq!(cat["type"], "result");
+    assert_eq!(cat["id"], 202);
+
+    adapter
+        .request(request(serde_json::json!({
+            "type": "input",
+            "id": 203,
+            "session": "s1",
+            "data": base64::engine::general_purpose::STANDARD.encode(b"hi")
+        })))
+        .await
+        .unwrap();
+    let input_reply = next_non_overview(&mut adapter).await;
+    assert_eq!(input_reply["type"], "result");
+    assert_eq!(input_reply["id"], 203);
+
+    fetch_tx.send(()).unwrap();
+    let unblocked = next_non_overview(&mut adapter).await;
+    assert_eq!(unblocked["type"], "result");
+    assert_eq!(unblocked["id"], 200);
+}
+
+#[tokio::test]
+async fn attachment_fetch_host_limit_is_shared_across_channels_without_blocking_actions() {
+    let fake = Arc::new(Fake::default());
+    fake.requests_enabled.store(true, Ordering::Relaxed);
+    let mut a1 = Adapter::new(fake.clone(), 42, "mac".into()).unwrap();
+    let mut a2 = Adapter::new(fake.clone(), 43, "mac".into()).unwrap();
+
+    // Fill all 3 host-wide attachmentFetch slots via channel 42.
+    let mut started_rxs = Vec::new();
+    let mut release_txs = Vec::new();
+    for _ in 0..MAX_ATTACHMENT_FETCH_WORKERS {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        fake.attachment_fetch_gates
+            .lock()
+            .unwrap()
+            .push_back((started_tx, release_rx));
+        started_rxs.push(started_rx);
+        release_txs.push(release_tx);
+    }
+    for i in 0..MAX_ATTACHMENT_FETCH_WORKERS {
+        a1.request(request(serde_json::json!({
+            "type": "attachmentFetch",
+            "id": 100 + i as u64,
+            "mission": "m1",
+            "eventId": "e1",
+            "index": i as u32,
+            "variant": "original",
+            "offset": 0
+        })))
+        .await
+        .unwrap();
+    }
+    for rx in started_rxs {
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("slot must enter attachment_fetch")
+            .unwrap();
+    }
+    assert_eq!(
+        fake.attachment_fetch_calls.load(Ordering::SeqCst),
+        MAX_ATTACHMENT_FETCH_WORKERS as u64
+    );
+
+    // A 4th attachmentFetch on a second channel must queue on the shared host semaphore
+    // without consuming a worker or blocking Ping / ActionRequest on channel 43.
+    a2.request(request(serde_json::json!({
+        "type": "attachmentFetch",
+        "id": 200,
+        "mission": "m1",
+        "eventId": "e1",
+        "index": 3,
+        "variant": "original",
+        "offset": 0
+    })))
+    .await
+    .unwrap();
+    a2.request(request(serde_json::json!({"type":"ping","id":201})))
+        .await
+        .unwrap();
+    a2.request(request(serde_json::json!({"type":"catalog","id":202})))
+        .await
+        .unwrap();
+
+    let mut seen_a2 = Vec::new();
+    for _ in 0..2 {
+        let msg = next_non_overview(&mut a2).await;
+        seen_a2.push((
+            msg["type"].as_str().unwrap().to_owned(),
+            msg["id"].as_u64().unwrap(),
+        ));
+    }
+    assert!(seen_a2.contains(&("pong".into(), 201)));
+    assert!(seen_a2.contains(&("result".into(), 202)));
+    assert_eq!(
+        fake.attachment_fetch_calls.load(Ordering::SeqCst),
+        MAX_ATTACHMENT_FETCH_WORKERS as u64,
+        "second channel must wait while all host-wide attachmentFetch slots are occupied"
+    );
+
+    // Releasing one slot on channel 42 wakes channel 43's queued fetch immediately.
+    release_txs.remove(0).send(()).unwrap();
+    let a1_done = next_non_overview(&mut a1).await;
+    assert_eq!(a1_done["type"], "result");
+    let a2_done = next_non_overview(&mut a2).await;
+    assert_eq!(a2_done["type"], "result");
+    assert_eq!(a2_done["id"], 200);
+    assert_eq!(
+        fake.attachment_fetch_calls.load(Ordering::SeqCst),
+        MAX_ATTACHMENT_FETCH_WORKERS as u64 + 1
+    );
+
+    for tx in release_txs {
+        tx.send(()).unwrap();
+        let done = next_non_overview(&mut a1).await;
+        assert_eq!(done["type"], "result");
     }
 }

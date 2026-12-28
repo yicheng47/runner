@@ -685,6 +685,72 @@ impl RemoteHandle {
             .remote_terminal_paste_files(computer, session, files, cancel, started_at)
             .await
     }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remote_mission_post_attachments(
+        &self,
+        computer: String,
+        mission: String,
+        to: Vec<String>,
+        text: String,
+        files: Vec<runner_core::attachments::AttachmentSource>,
+        op_id: String,
+        cancel: CancellationToken,
+        started_at: Option<tokio::time::Instant>,
+    ) -> Result<(), runner_core::attachments::RemoteUploadError> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(runner_core::attachments::RemoteUploadError::Disconnected)?;
+        client
+            .remote_mission_post_attachments(
+                computer, mission, to, text, files, op_id, cancel, started_at,
+            )
+            .await
+    }
+    pub fn remote_mission_post_cancel(&self, op_id: &str) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.remote_mission_post_cancel(op_id))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remote_mission_attachment_fetch(
+        &self,
+        computer: String,
+        mission: String,
+        event_id: String,
+        index: u32,
+        variant: remote::RemoteAttachmentVariant,
+        op_id: String,
+        cancel: CancellationToken,
+    ) -> Result<remote::RemoteAttachmentFile, String> {
+        self.client()?
+            .remote_mission_attachment_fetch(
+                computer, mission, event_id, index, variant, op_id, cancel,
+            )
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remote_mission_attachment_save(
+        &self,
+        computer: String,
+        mission: String,
+        event_id: String,
+        index: u32,
+        dest_path: PathBuf,
+        op_id: String,
+        cancel: CancellationToken,
+    ) -> Result<u64, String> {
+        self.client()?
+            .remote_mission_attachment_save(
+                computer, mission, event_id, index, dest_path, op_id, cancel,
+            )
+            .await
+    }
+    pub fn remote_mission_attachment_cancel(&self, op_id: &str) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.remote_mission_attachment_cancel(op_id))
+    }
     pub fn set_companion_core(&self, core: Arc<dyn crate::companion::core::Core>) {
         let _ = self.companion.set(core);
     }
@@ -796,6 +862,9 @@ impl RemoteHandle {
         self.status_command(Command::ClosePairingWindow).await
     }
     pub async fn revoke_device(&self, fingerprint: String) -> Result<RemoteTrust, String> {
+        if let Some(client) = &self.client {
+            client.wipe_attachment_cache(&fingerprint);
+        }
         self.trust_command(Command::RevokeDevice(fingerprint)).await
     }
     pub async fn record_paired(

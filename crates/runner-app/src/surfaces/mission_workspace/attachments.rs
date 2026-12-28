@@ -120,6 +120,7 @@ pub(crate) fn stage_remote_upload_batch(
 #[derive(Clone, Debug)]
 pub(super) struct DraftItem {
     pub source: AttachmentSource,
+    pub bytes: u64,
     preview: Option<Arc<Image>>,
     _temporary: Option<Arc<tempfile::TempPath>>,
 }
@@ -189,22 +190,62 @@ fn rejection(error: attachments::AttachmentError) -> &'static str {
     }
 }
 
-fn stage(item: Incoming, name: String) -> Result<DraftItem, &'static str> {
+fn stage(item: Incoming, name: String, remote: bool) -> Result<DraftItem, &'static str> {
     let unreadable = "mission.attach_unreadable";
     let invalid = "mission.attach_invalid";
     match item {
         Incoming::File(path) => {
-            let mut source = AttachmentSource::new(path, false);
-            let image = source.inspect().map_err(rejection)?;
-            source.require_image = image.is_some();
-            let preview = image
-                .map(|image| thumbnail(&image.pixels).ok_or(invalid))
-                .transpose()?;
-            Ok(DraftItem {
-                source,
-                preview,
-                _temporary: None,
-            })
+            if remote {
+                let source = AttachmentSource::new(path, false);
+                let validated =
+                    attachments::inspect_upload_source(&source).map_err(|err| match err {
+                        RemoteUploadError::NotRegularFile { .. } => "mission.attach_regular",
+                        RemoteUploadError::FileTooLarge { .. } => {
+                            if source.require_image {
+                                "mission.attach_size"
+                            } else {
+                                "mission.attach_file_size"
+                            }
+                        }
+                        RemoteUploadError::ImageDimensions { .. } => "mission.attach_dimensions",
+                        RemoteUploadError::InvalidImage { .. } => "mission.attach_invalid",
+                        _ => "mission.attach_unreadable",
+                    })?;
+                let bytes = validated.size;
+                let source = AttachmentSource {
+                    path: source.path,
+                    name: validated.name,
+                    require_image: validated.is_image,
+                };
+                let preview = if validated.is_image {
+                    let image = source.inspect().map_err(rejection)?;
+                    image
+                        .map(|image| thumbnail(&image.pixels).ok_or(invalid))
+                        .transpose()?
+                } else {
+                    None
+                };
+                Ok(DraftItem {
+                    source,
+                    bytes,
+                    preview,
+                    _temporary: None,
+                })
+            } else {
+                let mut source = AttachmentSource::new(path, false);
+                let image = source.inspect().map_err(rejection)?;
+                source.require_image = image.is_some();
+                let bytes = source.path.metadata().map_or(0, |meta| meta.len());
+                let preview = image
+                    .map(|image| thumbnail(&image.pixels).ok_or(invalid))
+                    .transpose()?;
+                Ok(DraftItem {
+                    source,
+                    bytes,
+                    preview,
+                    _temporary: None,
+                })
+            }
         }
         Incoming::Pixels(image) => {
             let format = image::guess_format(&image.bytes).map_err(|_| invalid)?;
@@ -217,7 +258,8 @@ fn stage(item: Incoming, name: String) -> Result<DraftItem, &'static str> {
             pixels
                 .write_to(&mut file, image::ImageFormat::Png)
                 .map_err(|_| unreadable)?;
-            if file.as_file().metadata().map_err(|_| unreadable)?.len() > MAX_IMAGE_BYTES {
+            let bytes = file.as_file().metadata().map_err(|_| unreadable)?.len();
+            if bytes > MAX_IMAGE_BYTES {
                 return Err("mission.attach_size");
             }
             let source = AttachmentSource {
@@ -227,6 +269,7 @@ fn stage(item: Incoming, name: String) -> Result<DraftItem, &'static str> {
             };
             Ok(DraftItem {
                 source,
+                bytes,
                 preview: Some(thumbnail(&pixels).ok_or(invalid)?),
                 _temporary: Some(Arc::new(file.into_temp_path())),
             })
@@ -234,9 +277,15 @@ fn stage(item: Incoming, name: String) -> Result<DraftItem, &'static str> {
     }
 }
 
-fn prepare(incoming: Vec<Incoming>, count: usize) -> (Vec<DraftItem>, Vec<String>) {
+fn prepare(
+    incoming: Vec<Incoming>,
+    count: usize,
+    remote: bool,
+    existing_bytes: u64,
+) -> (Vec<DraftItem>, Vec<String>) {
     let mut ready = vec![];
     let mut errors = vec![];
+    let mut total_bytes = existing_bytes;
     for item in incoming {
         let name = match &item {
             Incoming::File(path) => path
@@ -249,7 +298,14 @@ fn prepare(incoming: Vec<Incoming>, count: usize) -> (Vec<DraftItem>, Vec<String
         let result = if count + ready.len() >= MAX_ATTACHMENTS {
             Err("mission.attach_limit")
         } else {
-            stage(item, name.clone())
+            stage(item, name.clone(), remote).and_then(|staged| {
+                if remote && total_bytes.saturating_add(staged.bytes) > MAX_UPLOAD_BATCH_BYTES {
+                    Err("mission.attach_batch_size")
+                } else {
+                    total_bytes = total_bytes.saturating_add(staged.bytes);
+                    Ok(staged)
+                }
+            })
         };
         match result {
             Ok(item) => ready.push(item),
@@ -268,9 +324,35 @@ fn file_name_parts(name: &str) -> (&str, &str) {
 }
 
 pub(super) fn file_chip(name: &str, label: &'static str, missing: bool) -> gpui::Div {
+    file_chip_styled(
+        name,
+        label,
+        (!missing).then_some("link-2.svg"),
+        missing,
+        px(204.).into(),
+    )
+}
+
+pub(super) fn remote_file_chip(
+    name: &str,
+    label: impl Into<SharedString>,
+    subtitle_icon: Option<&'static str>,
+    missing: bool,
+) -> gpui::Div {
+    file_chip_styled(name, label, subtitle_icon, missing, rems(296. / 16.).into())
+}
+
+fn file_chip_styled(
+    name: &str,
+    label: impl Into<SharedString>,
+    subtitle_icon: Option<&'static str>,
+    missing: bool,
+    width: gpui::Length,
+) -> gpui::Div {
     let (start, end) = file_name_parts(name);
+    let label = label.into();
     div()
-        .w(px(204.))
+        .w(width)
         .max_w_full()
         .h(px(64.))
         .flex()
@@ -332,19 +414,128 @@ pub(super) fn file_chip(name: &str, label: &'static str, missing: bool) -> gpui:
                         .gap(px(4.))
                         .text_size(theme::text_meta())
                         .text_color(theme::muted())
-                        .when(!missing, |line| {
-                            let link = svg()
-                                .path("link-2.svg")
+                        .when_some(subtitle_icon, |line, icon_path| {
+                            let icon = svg()
+                                .path(icon_path)
                                 .size(px(12.))
+                                .flex_none()
                                 .text_color(theme::faint());
                             #[cfg(test)]
-                            let link =
-                                crate::theme_snapshot::record_text("MISSION_FILE_LINK", link);
-                            line.child(link)
+                            let icon = if icon_path == "link-2.svg" {
+                                crate::theme_snapshot::record_text("MISSION_FILE_LINK", icon)
+                            } else {
+                                icon
+                            };
+                            line.child(icon)
                         })
-                        .child(label),
+                        .child(
+                            div()
+                                .debug_selector(|| "MISSION_FILE_SUBTITLE".into())
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .child(label),
+                        ),
                 ),
         )
+}
+
+impl MissionWorkspace {
+    pub(super) fn supports_remote_feed_send_attachments(&self) -> bool {
+        !self.client.is_remote()
+            || self.remote_supports(&[
+                runner_core::companion::UPLOAD_FEATURE,
+                runner_core::companion::POST_ATTACHMENTS_FEATURE,
+            ])
+    }
+
+    pub(super) fn supports_remote_feed_view_attachments(&self) -> bool {
+        !self.client.is_remote()
+            || self.remote_supports(&[runner_core::companion::POST_ATTACHMENTS_FEATURE])
+    }
+
+    pub(super) fn remote_host_display_name(&self, cx: &App) -> String {
+        if let Some(prefix) = self.remote_host_prefix.as_deref().filter(|s| !s.is_empty()) {
+            return prefix.to_owned();
+        }
+        if let Some(shell) = self.shell.upgrade() {
+            if let Some(name) = shell.read(cx).remote_client.active_computer_name() {
+                return name.to_owned();
+            }
+        }
+        text("mission.attach_remote_host_fallback").to_owned()
+    }
+
+    pub(super) fn remote_attach_update_message(&self, cx: &App) -> String {
+        tf(
+            "mission.attach_update_host",
+            &[("host", self.remote_host_display_name(cx))],
+        )
+    }
+
+    pub(super) fn format_remote_mission_upload_error(
+        &self,
+        error: &RemoteUploadError,
+        cx: &App,
+    ) -> String {
+        let host = self.remote_host_display_name(cx);
+        format_remote_upload_error_with_host(error, &host)
+    }
+}
+
+pub(super) fn format_remote_upload_error_with_host(
+    error: &RemoteUploadError,
+    host: &str,
+) -> String {
+    match error {
+        RemoteUploadError::TooManyFiles { max } => {
+            tf("client.upload_too_many_files", &[("max", max.to_string())])
+        }
+        RemoteUploadError::FileTooLarge { name, max_bytes } => tf(
+            "client.upload_file_too_large",
+            &[
+                ("name", name.clone()),
+                ("limit", (max_bytes / (1024 * 1024)).to_string()),
+            ],
+        ),
+        RemoteUploadError::BatchTooLarge { max_bytes } => tf(
+            "client.upload_batch_too_large",
+            &[("limit", (max_bytes / (1024 * 1024)).to_string())],
+        ),
+        RemoteUploadError::NotRegularFile { name } => {
+            tf("client.upload_not_regular_file", &[("name", name.clone())])
+        }
+        RemoteUploadError::InvalidImage { name } => {
+            tf("client.upload_invalid_image", &[("name", name.clone())])
+        }
+        RemoteUploadError::ImageDimensions { name } => {
+            tf("client.upload_image_dimensions", &[("name", name.clone())])
+        }
+        RemoteUploadError::UnreadableFile { name } => {
+            tf("client.upload_unreadable_file", &[("name", name.clone())])
+        }
+        RemoteUploadError::HostUpdateRequired => {
+            tf("mission.attach_update_host", &[("host", host.to_owned())])
+        }
+        RemoteUploadError::HostBusy => text("client.upload_host_busy").into(),
+        RemoteUploadError::Disconnected => text("mission.upload_disconnected").into(),
+        RemoteUploadError::TimedOut => text("client.upload_timed_out").into(),
+        RemoteUploadError::Cancelled => text("client.upload_cancelled").into(),
+        RemoteUploadError::PostUnconfirmed => text("mission.upload_post_unconfirmed").into(),
+        RemoteUploadError::Failed { detail } => match detail.as_str() {
+            "Corrupt or unsupported image." => text("mission.upload_corrupt_image").into(),
+            "Image dimensions are too large." => text("mission.upload_dimensions_too_large").into(),
+            "Upload exceeds the 10 MiB file limit." => text("mission.attachment_too_large").into(),
+            "Upload batch exceeds the 32 MiB limit." => {
+                tf("client.upload_batch_too_large", &[("limit", "32".into())])
+            }
+            "The host could not post to that mission." => {
+                text("mission.upload_host_post_failed").into()
+            }
+            _ => text("mission.upload_failed").into(),
+        },
+        _ => text("mission.upload_failed").into(),
+    }
 }
 
 impl MissionWorkspace {
@@ -428,8 +619,9 @@ impl MissionWorkspace {
             .read(cx)
             .focus_handle()
             .focus(window, cx);
-        if self.client.is_remote() {
-            self.composer.errors = vec![text("mission.attach_local").into()];
+        let remote = self.client.is_remote();
+        if remote && !self.supports_remote_feed_send_attachments() {
+            self.composer.errors = vec![self.remote_attach_update_message(cx)];
             cx.notify();
             return;
         }
@@ -441,12 +633,13 @@ impl MissionWorkspace {
         self.composer.preparing = true;
         cx.notify();
         let mut count = self.composer.items.len();
+        let mut existing_bytes: u64 = self.composer.items.iter().map(|i| i.bytes).sum();
         let mut batch = items;
         cx.spawn(async move |weak, cx| loop {
             let (ready, errors) = cx
-                .background_spawn(async move { prepare(batch, count) })
+                .background_spawn(async move { prepare(batch, count, remote, existing_bytes) })
                 .await;
-            let Ok(Some((next, total))) = weak.update(cx, |this, cx| {
+            let Ok(Some((next, total, next_bytes))) = weak.update(cx, |this, cx| {
                 let draft = if this.mission_id.as_ref() == Some(&id) {
                     &mut this.composer
                 } else {
@@ -455,9 +648,13 @@ impl MissionWorkspace {
                 draft.items.extend(ready);
                 draft.errors.extend(errors);
                 draft.preparing = !draft.pending.is_empty();
-                let more = draft
-                    .preparing
-                    .then(|| (std::mem::take(&mut draft.pending), draft.items.len()));
+                let more = draft.preparing.then(|| {
+                    (
+                        std::mem::take(&mut draft.pending),
+                        draft.items.len(),
+                        draft.items.iter().map(|i| i.bytes).sum::<u64>(),
+                    )
+                });
                 cx.notify();
                 more
             }) else {
@@ -465,6 +662,7 @@ impl MissionWorkspace {
             };
             batch = next;
             count = total;
+            existing_bytes = next_bytes;
         })
         .detach();
     }
@@ -610,6 +808,8 @@ impl MissionWorkspace {
                                 }
                             })
                         });
+                    let remote = self.client.is_remote();
+                    let locked = self.composer.posting;
                     let tile = if let Some(image) = &item.preview {
                         div()
                             .relative()
@@ -618,26 +818,50 @@ impl MissionWorkspace {
                             .rounded_md()
                             .bg(theme::raised())
                             .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(3.))
-                                    .top(px(3.))
-                                    .bg(theme::panel())
-                                    .rounded_full()
-                                    .child(button.size(IconButtonSize::Xs)),
-                            )
-                    } else {
-                        file_chip(&name, text("mission.local_file"), false).child(
-                            div()
-                                .flex_none()
-                                .debug_selector(|| "MISSION_FILE_REMOVE".into())
-                                .child(
-                                    button
-                                        .size(IconButtonSize::Compact)
-                                        .icon_color(theme::muted()),
-                                ),
+                            .when(!locked, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(3.))
+                                        .top(px(3.))
+                                        .bg(theme::panel())
+                                        .rounded_full()
+                                        .child(button.size(IconButtonSize::Xs)),
+                                )
+                            })
+                    } else if remote {
+                        let subtitle = tf(
+                            "mission.copied_to_host",
+                            &[("size", crate::surfaces::files::format_size(item.bytes))],
+                        );
+                        remote_file_chip(&name, subtitle, Some("upload.svg"), false).when(
+                            !locked,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .debug_selector(|| "MISSION_FILE_REMOVE".into())
+                                        .child(
+                                            button
+                                                .size(IconButtonSize::Compact)
+                                                .icon_color(theme::muted()),
+                                        ),
+                                )
+                            },
                         )
+                    } else {
+                        file_chip(&name, text("mission.local_file"), false).when(!locked, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .debug_selector(|| "MISSION_FILE_REMOVE".into())
+                                    .child(
+                                        button
+                                            .size(IconButtonSize::Compact)
+                                            .icon_color(theme::muted()),
+                                    ),
+                            )
+                        })
                     };
                     tile.id(("mission-draft-item", index))
                         .flex_none()
@@ -717,6 +941,8 @@ mod tests {
                 Incoming::File(file.clone()),
             ],
             6,
+            false,
+            0,
         );
         assert_eq!(errors.len(), 2);
         assert!(errors[0].contains("gone"));

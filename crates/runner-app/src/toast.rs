@@ -102,6 +102,9 @@ pub enum ToastActionKind {
         computer_id: String,
         session_id: String,
     },
+    RevealFile {
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +164,20 @@ impl ToastAction {
                 computer_id,
                 session_id,
             },
+        )
+    }
+
+    pub fn reveal_file(path: std::path::PathBuf) -> Self {
+        let key = if cfg!(target_os = "macos") {
+            "ui.reveal_in_finder"
+        } else if cfg!(windows) {
+            "ui.show_in_explorer"
+        } else {
+            "ui.open_containing_folder"
+        };
+        Self::new(
+            runner_app::i18n::message(key),
+            ToastActionKind::RevealFile { path },
         )
     }
 

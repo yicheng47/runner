@@ -61,6 +61,7 @@ const CLIENT_FIXTURES: &[&str] = &[
     "answer",
     "post",
     "post_everyone",
+    "post_uploads",
     "attach",
     "attach_if_free",
     "attach_resume",
@@ -75,6 +76,7 @@ const CLIENT_FIXTURES: &[&str] = &[
     "upload_chunk",
     "upload_cancel",
     "terminal_paste_uploads",
+    "attachment_fetch",
     "v1_without_later_fields",
     "unknown_request",
     "unknown_control",
@@ -97,6 +99,7 @@ const HOST_FIXTURES: &[&str] = &[
     "result_attach_resumed",
     "result_upload_start",
     "result_terminal_paste_uploads",
+    "result_attachment_fetch",
     "result_overview",
     "result_feed",
     "result_feed_start",
@@ -113,6 +116,7 @@ const HOST_FIXTURES: &[&str] = &[
     "unknown_sidebar_kind",
     "status",
     "feed_appended",
+    "feed_appended_attachments",
     "feed_entry_too_large",
     "snapshot",
     "snapshot_final",
@@ -2880,4 +2884,94 @@ fn remote_session_launch_fields_round_trip_omit_defaults_and_diagnose_invalid_ty
     assert_eq!(current_val["supports_remote_session_launch"], true);
     let decoded_current: crate::remote::RemoteResult = serde_json::from_value(current_val).unwrap();
     assert!(decoded_current.supports_remote_session_launch);
+}
+
+#[test]
+fn post_uploads_and_attachment_fetch_decode_and_reject_malformed_fields() {
+    let ClientMessage::Post(post) = decode("post_uploads") else {
+        panic!("expected post");
+    };
+    assert_eq!(post.uploads.len(), 2);
+    assert!(post.text.is_empty());
+
+    let ClientMessage::Post(plain) = decode("post") else {
+        panic!("expected plain post");
+    };
+    assert!(plain.uploads.is_empty());
+    let plain_json = serde_json::to_value(ClientMessage::Post(plain)).unwrap();
+    assert!(plain_json.get("uploads").is_none());
+
+    let ClientMessage::AttachmentFetch(fetch) = decode("attachment_fetch") else {
+        panic!("expected attachmentFetch");
+    };
+    assert_eq!(fetch.variant, AttachmentFetchVariant::Thumbnail);
+    assert_eq!(fetch.max_bytes, Some(65536));
+
+    let HostMessage::Result(res) = decode("result_attachment_fetch") else {
+        panic!("expected result");
+    };
+    let parsed: AttachmentFetchResult = serde_json::from_value(res.result).unwrap();
+    assert_eq!(parsed.total_bytes, 12);
+    assert_eq!(parsed.data.0, b"hello world!");
+    assert!(parsed.eof);
+    assert_eq!(parsed.media_type.as_deref(), Some("image/jpeg"));
+    assert!(!format!("{parsed:?}").contains("hello world!"));
+
+    let HostMessage::FeedAppended(appended) = decode("feed_appended_attachments") else {
+        panic!("expected feedAppended");
+    };
+    let FeedContent::Message {
+        attachment_count,
+        attachments,
+        ..
+    } = &appended.entries[0].content
+    else {
+        panic!("expected message");
+    };
+    assert_eq!(*attachment_count, 2);
+    assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0].kind, FeedAttachmentKind::Image);
+    assert_eq!(attachments[1].kind, FeedAttachmentKind::File);
+
+    for (bad, expected_id) in [
+        (
+            json!({
+                "type": "post",
+                "id": 101,
+                "mission": "m1",
+                "to": [],
+                "text": "",
+                "uploads": "not-an-array"
+            }),
+            Some(101),
+        ),
+        (
+            json!({
+                "type": "attachmentFetch",
+                "id": 102,
+                "mission": "m1",
+                "eventId": "e1",
+                "index": 0,
+                "variant": "invalid",
+                "offset": 0
+            }),
+            Some(102),
+        ),
+        (
+            json!({
+                "type": "attachmentFetch",
+                "id": 103,
+                "mission": "m1",
+                "eventId": "e1",
+                "index": -1,
+                "variant": "original",
+                "offset": 0
+            }),
+            Some(103),
+        ),
+    ] {
+        let err = ClientMessage::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert_eq!(err.id, expected_id);
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
 }

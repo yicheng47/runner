@@ -126,11 +126,7 @@ impl EventLog {
         self.append_with_retention(draft, || {})
     }
 
-    pub(crate) fn append_with_retention(
-        &self,
-        draft: EventDraft,
-        retain: impl FnOnce(),
-    ) -> Result<Event> {
+    pub fn append_with_retention(&self, draft: EventDraft, retain: impl FnOnce()) -> Result<Event> {
         let file = OpenOptions::new()
             .create(true)
             .read(true)

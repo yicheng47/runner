@@ -1,0 +1,10 @@
+{
+  "type": "attachmentFetch",
+  "id": 31,
+  "mission": "01M50000000000000000000000",
+  "eventId": "01ME0000000000000000000000",
+  "index": 0,
+  "variant": "thumbnail",
+  "offset": 0,
+  "maxBytes": 65536
+}

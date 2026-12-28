@@ -40,6 +40,7 @@ pub(crate) struct MissionFeed {
     follow_owner: u64,
     refresh_again: bool,
     pub(crate) history_loaded: bool,
+    pub(crate) history_revision: u64,
     retry_older: bool,
     catch_up_ids: Option<HashSet<String>>,
     _events: Vec<gpui::Task<()>>,
@@ -177,6 +178,7 @@ impl MissionFeed {
             follow_owner,
             refresh_again: false,
             history_loaded: false,
+            history_revision: 0,
             retry_older: false,
             catch_up_ids: None,
             _events: vec![receive, apply],
@@ -294,6 +296,7 @@ impl MissionFeed {
                         let initial = !feed.history_loaded || feed.entries.is_empty();
                         feed.catch_up_ids = None;
                         feed.history_loaded = true;
+                        feed.history_revision = feed.history_revision.wrapping_add(1);
                         feed.goal = page.goal;
                         merge_history(&mut feed.entries, page.entries, false);
                         if initial || !overlaps {
@@ -371,15 +374,13 @@ impl Drop for MissionFeed {
 }
 
 fn merge_append(entries: &mut Vec<FeedEntry>, batch: Vec<FeedEntry>) {
-    let mut ids = entries
-        .iter()
-        .map(|entry| entry.id.clone())
-        .collect::<HashSet<_>>();
-    entries.extend(
-        batch
-            .into_iter()
-            .filter(|entry| ids.insert(entry.id.clone())),
-    );
+    for entry in batch {
+        if let Some(existing) = entries.iter_mut().find(|cur| cur.id == entry.id) {
+            *existing = entry;
+        } else {
+            entries.push(entry);
+        }
+    }
 }
 
 fn merge_history(entries: &mut Vec<FeedEntry>, mut newest_first: Vec<FeedEntry>, older: bool) {
@@ -390,6 +391,7 @@ fn merge_history(entries: &mut Vec<FeedEntry>, mut newest_first: Vec<FeedEntry>,
         .unwrap_or(if older { 0 } else { entries.len() });
     for entry in newest_first {
         if let Some(index) = entries.iter().position(|existing| existing.id == entry.id) {
+            entries[index] = entry;
             position = index + 1;
         } else {
             entries.insert(position, entry);
