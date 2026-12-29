@@ -1,0 +1,12 @@
+{
+  "type": "graphics",
+  "session": "01M60000000000000000000000",
+  "seq": 15,
+  "screen": "primary",
+  "op": "place",
+  "imageId": 49408,
+  "placement": {
+    "columns": 6,
+    "rows": 3
+  }
+}

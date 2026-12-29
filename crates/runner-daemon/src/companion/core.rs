@@ -91,6 +91,16 @@ pub trait Core: Send + Sync {
     fn statuses(&self) -> Result<BTreeMap<String, SessionStatus>>;
     fn subscribe(&self) -> Result<broadcast::Receiver<AppEvent>>;
     fn attach(self: Arc<Self>, session: &str, history: usize, channel: u64) -> Result<Attachment>;
+    fn attach_with_graphics(
+        self: Arc<Self>,
+        session: &str,
+        history: usize,
+        channel: u64,
+        graphics: bool,
+    ) -> Result<Attachment> {
+        let _ = graphics;
+        self.attach(session, history, channel)
+    }
     fn resize(
         &self,
         session: &str,
@@ -289,10 +299,19 @@ impl Core for DaemonCore {
         Ok(self.core()?.events.subscribe())
     }
     fn attach(self: Arc<Self>, session: &str, history: usize, channel: u64) -> Result<Attachment> {
+        self.attach_with_graphics(session, history, channel, false)
+    }
+    fn attach_with_graphics(
+        self: Arc<Self>,
+        session: &str,
+        history: usize,
+        channel: u64,
+        graphics: bool,
+    ) -> Result<Attachment> {
         let core = self.terminal(session)?;
         let (terminal, source) = core
             .sessions
-            .attach_companion_terminal(session, history)
+            .attach_companion_terminal_with_graphics(session, history, graphics)
             .map_err(failed)?;
         core.sessions
             .browser_attached(session, terminal.subscriber_id, channel, &core.db)

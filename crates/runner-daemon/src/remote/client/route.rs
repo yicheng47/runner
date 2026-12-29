@@ -7253,6 +7253,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut old,
                 &handle,
@@ -7354,6 +7355,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut old,
                 &handle,
@@ -7430,6 +7432,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut s3,
                 &handle,
@@ -7464,6 +7467,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut s4,
                 &handle,
@@ -9219,6 +9223,7 @@ mod tests {
                 control: c::ControlMode::Take,
                 history: None,
                 resume: None,
+                graphics: None,
             }),
             c::ClientMessage::Input(c::InputRequest {
                 id: 15,
@@ -9771,6 +9776,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 session,
                 handle,
@@ -9872,6 +9878,7 @@ mod tests {
                         more: true,
                         preceding_char: None,
                         unfinished_len: 0,
+                        graphics: false,
                     }),
                     &mut session,
                     &handle,
@@ -9934,6 +9941,7 @@ mod tests {
                         more: false,
                         preceding_char: None,
                         unfinished_len: 0,
+                        graphics: false,
                     }),
                     &mut session,
                     &handle,
@@ -13426,6 +13434,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut session,
                 &handle,
@@ -13468,6 +13477,7 @@ mod tests {
                     more: true,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut session,
                 &handle,
@@ -13491,6 +13501,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut session,
                 &handle,
@@ -13528,6 +13539,7 @@ mod tests {
                     more: false,
                     preceding_char: None,
                     unfinished_len: 0,
+                    graphics: false,
                 }),
                 &mut session,
                 &handle,
@@ -14078,5 +14090,328 @@ mod tests {
             let raw = self.session.outgoing.pop_front().unwrap().bytes;
             c::ClientMessage::decode(&raw).unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn client_terminal_graphics_rejects_unnegotiated_corrupt_oversized_mismatched_interrupted_and_stale(
+    ) {
+        use runner_core::protocol::terminal::TerminalFrame;
+        let mut decoder = TestClientDecoder::new().await;
+        decoder
+            .session
+            .features
+            .insert(c::TERMINAL_GRAPHICS_FEATURE.into());
+
+        // 1. Unnegotiated (`snapshot.graphics == false`): HostMessage::Graphics is dropped cleanly.
+        let (attach_msg, rx) = decoder.attach("s-plain");
+        assert!(matches!(
+            attach_msg,
+            c::ClientMessage::Attach(c::AttachRequest {
+                graphics: Some(c::TerminalGraphicsMode::Static),
+                ..
+            })
+        ));
+        decoder
+            .receive(c::HostMessage::Snapshot(c::Snapshot {
+                session: "s-plain".into(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                cell_width: 10,
+                cell_height: 20,
+                data: c::TerminalBytes(Vec::new()),
+                more: false,
+                preceding_char: None,
+                unfinished_len: 0,
+                graphics: false,
+            }))
+            .unwrap();
+        decoder
+            .receive(c::HostMessage::Resized(c::Resized {
+                session: "s-plain".into(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                cell_width: 10,
+                cell_height: 20,
+                controller: c::Controller::You,
+            }))
+            .unwrap();
+        let mut plain_att = rx.await.unwrap().unwrap();
+        assert!(!plain_att.snapshot.remote_graphics);
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-plain".into(),
+                seq: 2,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Delete {
+                    selector: c::TerminalGraphicsDelete::All,
+                    free_data: true,
+                },
+            }))
+            .unwrap();
+        decoder
+            .receive(c::HostMessage::Output(c::Output {
+                session: "s-plain".into(),
+                seq: 3,
+                data: c::TerminalBytes(b"ok".to_vec()),
+            }))
+            .unwrap();
+        match plain_att.frames.recv().unwrap() {
+            TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"ok"),
+            other => panic!("unnegotiated Graphics must be dropped, got {other:?}"),
+        }
+
+        // 2. Negotiated (`snapshot.graphics == true`): corrupt PNG, dimension mismatch,
+        //    oversized total_bytes, and mid-image interruption by Output are all dropped safely
+        //    without losing the session, and stale delivery after detach is ignored cleanly.
+        let (_, rx2) = decoder.attach("s-gfx");
+        decoder
+            .receive(c::HostMessage::Snapshot(c::Snapshot {
+                session: "s-gfx".into(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                cell_width: 10,
+                cell_height: 20,
+                data: c::TerminalBytes(Vec::new()),
+                more: false,
+                preceding_char: None,
+                unfinished_len: 0,
+                graphics: true,
+            }))
+            .unwrap();
+        decoder
+            .receive(c::HostMessage::Resized(c::Resized {
+                session: "s-gfx".into(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                cell_width: 10,
+                cell_height: 20,
+                controller: c::Controller::You,
+            }))
+            .unwrap();
+        let mut gfx_att = rx2.await.unwrap().unwrap();
+        assert!(gfx_att.snapshot.remote_graphics);
+
+        let valid_png = match runner_terminal::kitty::validate_and_encode_static_graphics(
+            runner_core::protocol::terminal::RawStaticGraphicsFrame {
+                screen: c::TerminalScreen::Primary,
+                op: runner_core::protocol::terminal::RawStaticGraphicsOp::Image {
+                    image_id: 1,
+                    image_number: 0,
+                    format: runner_core::protocol::terminal::RawStaticImageFormat::Rgba,
+                    width: 2,
+                    height: 2,
+                    compression: runner_core::protocol::terminal::RawStaticCompression::None,
+                    data: vec![255u8; 16].into(),
+                    placement: None,
+                },
+            },
+        )
+        .unwrap()
+        .op
+        {
+            runner_core::protocol::terminal::StaticGraphicsOp::PutImage { png, .. } => png.to_vec(),
+            _ => unreachable!(),
+        };
+
+        // seq 2: corrupt PNG
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-gfx".into(),
+                seq: 2,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Image {
+                    transfer_id: 1,
+                    image_id: 1,
+                    image_number: 0,
+                    format: c::TerminalImageFormat::Png,
+                    width: 2,
+                    height: 2,
+                    offset: 0,
+                    total_bytes: 11,
+                    more: false,
+                    data: c::TerminalBytes(b"not-png-bad".to_vec()),
+                    placement: None,
+                },
+            }))
+            .unwrap();
+        // seq 3: valid PNG with wrong claimed dimensions (99x99 instead of 2x2)
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-gfx".into(),
+                seq: 3,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Image {
+                    transfer_id: 2,
+                    image_id: 2,
+                    image_number: 0,
+                    format: c::TerminalImageFormat::Png,
+                    width: 99,
+                    height: 99,
+                    offset: 0,
+                    total_bytes: valid_png.len() as u32,
+                    more: false,
+                    data: c::TerminalBytes(valid_png.clone()),
+                    placement: None,
+                },
+            }))
+            .unwrap();
+        // seq 4: oversized total_bytes (> REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES)
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-gfx".into(),
+                seq: 4,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Image {
+                    transfer_id: 3,
+                    image_id: 3,
+                    image_number: 0,
+                    format: c::TerminalImageFormat::Png,
+                    width: 2,
+                    height: 2,
+                    offset: 0,
+                    total_bytes: (c::REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES + 1) as u32,
+                    more: true,
+                    data: c::TerminalBytes(valid_png[..16].to_vec()),
+                    placement: None,
+                },
+            }))
+            .unwrap();
+        // seq 5: start of chunked upload, then interrupted by seq 6 Output, then stale seq 7 continuation
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-gfx".into(),
+                seq: 5,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Image {
+                    transfer_id: 4,
+                    image_id: 4,
+                    image_number: 0,
+                    format: c::TerminalImageFormat::Png,
+                    width: 2,
+                    height: 2,
+                    offset: 0,
+                    total_bytes: valid_png.len() as u32,
+                    more: true,
+                    data: c::TerminalBytes(valid_png[..16].to_vec()),
+                    placement: None,
+                },
+            }))
+            .unwrap();
+        decoder
+            .receive(c::HostMessage::Output(c::Output {
+                session: "s-gfx".into(),
+                seq: 6,
+                data: c::TerminalBytes(b"survived".to_vec()),
+            }))
+            .unwrap();
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-gfx".into(),
+                seq: 7,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Image {
+                    transfer_id: 4,
+                    image_id: 4,
+                    image_number: 0,
+                    format: c::TerminalImageFormat::Png,
+                    width: 2,
+                    height: 2,
+                    offset: 16,
+                    total_bytes: valid_png.len() as u32,
+                    more: false,
+                    data: c::TerminalBytes(valid_png[16..].to_vec()),
+                    placement: None,
+                },
+            }))
+            .unwrap();
+        decoder
+            .receive(c::HostMessage::Output(c::Output {
+                session: "s-gfx".into(),
+                seq: 8,
+                data: c::TerminalBytes(b"after-stale-chunk".to_vec()),
+            }))
+            .unwrap();
+
+        match gfx_att.frames.recv().unwrap() {
+            TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"survived"),
+            other => panic!("expected Output after dropped bad graphics, got {other:?}"),
+        }
+        match gfx_att.frames.recv().unwrap() {
+            TerminalFrame::Output { bytes, .. } => {
+                assert_eq!(bytes.as_slice(), b"after-stale-chunk")
+            }
+            other => panic!("interrupted chunk tail must be dropped, got {other:?}"),
+        }
+
+        // Disconnect mid-image disables in-place resume (`resume: None` on reconnect).
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-gfx".into(),
+                seq: 9,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Image {
+                    transfer_id: 5,
+                    image_id: 5,
+                    image_number: 0,
+                    format: c::TerminalImageFormat::Png,
+                    width: 2,
+                    height: 2,
+                    offset: 0,
+                    total_bytes: valid_png.len() as u32,
+                    more: true,
+                    data: c::TerminalBytes(valid_png[..16].to_vec()),
+                    placement: None,
+                },
+            }))
+            .unwrap();
+        let reattach_msg = decoder.disconnect_and_reattach().await;
+        match reattach_msg {
+            c::ClientMessage::Attach(req) if req.session == "s-gfx" => {
+                assert!(
+                    req.resume.is_none(),
+                    "disconnecting mid-image must request a fresh snapshot, not in-place resume"
+                );
+            }
+            other => {
+                // `s-plain` may reattach first in BTreeMap order; check the second queued message.
+                let raw2 = decoder.session.outgoing.pop_front().unwrap().bytes;
+                let msg2 = c::ClientMessage::decode(&raw2).unwrap();
+                match msg2 {
+                    c::ClientMessage::Attach(req) if req.session == "s-gfx" => {
+                        assert!(
+                            req.resume.is_none(),
+                            "disconnecting mid-image must request a fresh snapshot (first was {other:?})"
+                        );
+                    }
+                    _ => panic!("expected s-gfx reattach, got {other:?} and {msg2:?}"),
+                }
+            }
+        }
+
+        // Stale delivery after detach is ignored cleanly without error.
+        decoder
+            .terminals
+            .detach(
+                "s-gfx",
+                gfx_att.subscriber_id,
+                &mut decoder.session,
+                &decoder.handle,
+            )
+            .unwrap();
+        decoder
+            .receive(c::HostMessage::Graphics(c::TerminalGraphics {
+                session: "s-gfx".into(),
+                seq: 10,
+                screen: c::TerminalScreen::Primary,
+                op: c::TerminalGraphicsOp::Delete {
+                    selector: c::TerminalGraphicsDelete::All,
+                    free_data: true,
+                },
+            }))
+            .unwrap();
     }
 }

@@ -1,0 +1,18 @@
+{
+  "type": "graphics",
+  "session": "01M60000000000000000000000",
+  "seq": 12,
+  "screen": "primary",
+  "op": "image",
+  "transferId": 1,
+  "imageId": 49408,
+  "format": "png",
+  "width": 1,
+  "height": 1,
+  "totalBytes": 70,
+  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+  "placement": {
+    "columns": 6,
+    "rows": 3
+  }
+}

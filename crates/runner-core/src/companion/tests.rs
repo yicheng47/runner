@@ -67,6 +67,8 @@ const CLIENT_FIXTURES: &[&str] = &[
     "attach",
     "attach_if_free",
     "attach_resume",
+    "attach_graphics",
+    "attach_graphics_none",
     "input",
     "take_control",
     "viewport",
@@ -125,7 +127,13 @@ const HOST_FIXTURES: &[&str] = &[
     "snapshot_final",
     "snapshot_rep",
     "snapshot_rep_unfinished",
+    "snapshot_graphics",
     "output",
+    "graphics_image",
+    "graphics_image_chunk_start",
+    "graphics_image_chunk_end",
+    "graphics_place",
+    "graphics_delete",
     "resized",
     "resized_desktop",
     "resized_browser",
@@ -909,6 +917,7 @@ fn browser_sizes_clamp_both_axes_to_the_approved_bounds() {
             control: ControlMode::Take,
             history: None,
             resume: None,
+            graphics: None,
         };
         let viewport = ViewportRequest {
             id: 2,
@@ -3157,4 +3166,150 @@ fn post_uploads_and_attachment_fetch_decode_and_reject_malformed_fields() {
         assert_eq!(err.id, expected_id);
         assert_eq!(err.code, ErrorCode::BadRequest);
     }
+}
+
+#[test]
+fn terminal_graphics_fixtures_negotiation_validation_and_redaction() {
+    let ClientMessage::Attach(opt_in) = decode("attach_graphics") else {
+        panic!("expected attach_graphics");
+    };
+    assert!(opt_in.wants_static_graphics());
+
+    let ClientMessage::Attach(declined) = decode("attach_graphics_none") else {
+        panic!("expected attach_graphics_none");
+    };
+    assert!(!declined.wants_static_graphics());
+
+    let ClientMessage::Attach(legacy) = decode("attach") else {
+        panic!("expected attach");
+    };
+    assert!(!legacy.wants_static_graphics());
+    assert!(legacy.graphics.is_none());
+
+    // Unknown future graphics mode string falls back safely to None on v1 hosts.
+    let future_mode = json!({
+        "type": "attach",
+        "id": 41,
+        "session": "s",
+        "cols": 80,
+        "rows": 24,
+        "control": "ifFree",
+        "history": null,
+        "graphics": "futureAnimated"
+    });
+    let ClientMessage::Attach(future_attach) =
+        ClientMessage::decode(&serde_json::to_vec(&future_mode).unwrap()).unwrap()
+    else {
+        panic!("expected attach");
+    };
+    assert!(!future_attach.wants_static_graphics());
+
+    // Non-string graphics value returns badRequest preserving request id.
+    let bad_graphics = json!({
+        "type": "attach",
+        "id": 42,
+        "session": "s",
+        "cols": 80,
+        "rows": 24,
+        "control": "ifFree",
+        "history": null,
+        "graphics": true
+    });
+    let err = ClientMessage::decode(&serde_json::to_vec(&bad_graphics).unwrap()).unwrap_err();
+    assert_eq!(err.id, Some(42));
+    assert_eq!(err.code, ErrorCode::BadRequest);
+
+    // Snapshot without graphics omits the field for legacy parity; snapshot_graphics enables it.
+    let HostMessage::Snapshot(plain_snap) = decode("snapshot") else {
+        panic!("expected snapshot");
+    };
+    assert!(!plain_snap.graphics);
+    assert!(serde_json::to_value(HostMessage::Snapshot(plain_snap))
+        .unwrap()
+        .get("graphics")
+        .is_none());
+
+    let HostMessage::Snapshot(gfx_snap) = decode("snapshot_graphics") else {
+        panic!("expected snapshot_graphics");
+    };
+    assert!(gfx_snap.graphics);
+
+    // Graphics image, chunked pair, place and delete fixtures round-trip and redact payload in Debug.
+    let HostMessage::Graphics(image_msg) = decode("graphics_image") else {
+        panic!("expected graphics_image");
+    };
+    assert_eq!(image_msg.screen, TerminalScreen::Primary);
+    assert!(!format!("{image_msg:?}").contains("iVBORw0KGgo"));
+    let TerminalGraphicsOp::Image {
+        image_id,
+        width,
+        height,
+        total_bytes,
+        data,
+        placement,
+        more,
+        ..
+    } = &image_msg.op
+    else {
+        panic!("expected image op");
+    };
+    assert_eq!(
+        (*image_id, *width, *height, *total_bytes, *more),
+        (49408, 1, 1, 70, false)
+    );
+    assert_eq!(data.0.len(), 70);
+    assert_eq!(
+        placement.as_ref().map(|p| (p.columns, p.rows)),
+        Some((6, 3))
+    );
+
+    let HostMessage::Graphics(part1) = decode("graphics_image_chunk_start") else {
+        panic!("expected chunk start");
+    };
+    let HostMessage::Graphics(part2) = decode("graphics_image_chunk_end") else {
+        panic!("expected chunk end");
+    };
+    let (
+        TerminalGraphicsOp::Image {
+            data: d1, more: m1, ..
+        },
+        TerminalGraphicsOp::Image {
+            data: d2,
+            more: m2,
+            offset: o2,
+            ..
+        },
+    ) = (&part1.op, &part2.op)
+    else {
+        panic!("expected chunked image ops");
+    };
+    assert!(*m1 && !*m2 && *o2 == 32);
+    let mut joined = d1.0.clone();
+    joined.extend_from_slice(&d2.0);
+    assert_eq!(joined, data.0);
+
+    let HostMessage::Graphics(place_msg) = decode("graphics_place") else {
+        panic!("expected graphics_place");
+    };
+    assert!(matches!(
+        place_msg.op,
+        TerminalGraphicsOp::Place {
+            image_id: 49408,
+            ..
+        }
+    ));
+
+    let HostMessage::Graphics(delete_msg) = decode("graphics_delete") else {
+        panic!("expected graphics_delete");
+    };
+    assert!(matches!(
+        delete_msg.op,
+        TerminalGraphicsOp::Delete {
+            selector: TerminalGraphicsDelete::ById {
+                image_id: 49408,
+                placement_id: 0,
+            },
+            free_data: true,
+        }
+    ));
 }

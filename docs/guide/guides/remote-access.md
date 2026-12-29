@@ -45,7 +45,7 @@ Terminal control applies to an entire tab—including all panes in a split tab�
 - While a remote connection is reconnecting, paused, or offline, cached panes remain visible at full opacity with an **Offline** control bar and **Take control** disabled until the connection recovers.
 - When multiple remote panes or tabs are active over a slow link, Runner automatically prioritizes the focused terminal pane ahead of other visible splits and pauses live terminal output on hidden background tabs (while keeping controller leases, exit status, and shell titles up to date), catching up seamlessly when you switch back—no setting is required.
 
-Terminal images stay on the host computer; remote terminals display text only.
+Between a compatible host and desktop viewer, remote terminals automatically display static inline image previews—such as pasted photo previews in Codex and direct Kitty graphics—in the cells the program chooses, with no extra setting required. Animations and host-local file, temporary-file, or shared-memory graphics remain on the host; mobile apps and older hosts or clients stay text-only; and images are transient across fresh snapshots, disconnects past the resume window, or quitting the host.
 
 ## Paste images and files into remote terminals
 

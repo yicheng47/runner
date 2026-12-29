@@ -2596,6 +2596,10 @@ fn forward_terminal(
                 send_chunks(tx, wire::OUTPUT, id, Some(seq), &bytes)?;
                 continue;
             }
+            Ok(TerminalFrame::Graphics { seq, graphics }) => {
+                wire::terminal_graphics(id, seq, &graphics)?
+            }
+            Ok(TerminalFrame::RawStaticGraphics { .. }) => continue,
             Ok(TerminalFrame::Resized {
                 seq,
                 cols,

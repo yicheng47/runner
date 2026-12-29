@@ -127,23 +127,181 @@ impl ResizeControl {
 fn frame_byte_cost(frame: &TerminalFrame) -> usize {
     match frame {
         TerminalFrame::Output { bytes, .. } => bytes.len(),
+        TerminalFrame::Graphics { graphics, .. } => graphics.byte_len().saturating_add(64),
+        TerminalFrame::RawStaticGraphics { raw, .. } => raw.byte_len().saturating_add(64),
         TerminalFrame::Resized { .. }
         | TerminalFrame::Resync
         | TerminalFrame::GraphicsSync { .. } => 64,
     }
 }
 
+const REMOTE_GRAPHICS_MAX_QUEUED_FRAMES: usize = 64;
+
+fn graphics_screen_index(screen: runner_core::companion::TerminalScreen) -> usize {
+    match screen {
+        runner_core::companion::TerminalScreen::Primary => 0,
+        runner_core::companion::TerminalScreen::Alternate => 1,
+    }
+}
+
+fn is_full_screen_graphics_clear(
+    selector: &runner_core::companion::TerminalGraphicsDelete,
+    free_data: bool,
+) -> bool {
+    free_data
+        && matches!(
+            selector,
+            runner_core::companion::TerminalGraphicsDelete::IdRange {
+                first: 0..=1,
+                last: u32::MAX
+            }
+        )
+}
+
 #[derive(Default)]
 struct QueueState {
     frames: VecDeque<TerminalFrame>,
+    non_graphics_frames: usize,
+    graphics_frames: usize,
     bytes: usize,
+    graphics_bytes: usize,
+    screen_cleared: [bool; 2],
     closed: bool,
     sink: Option<Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>>,
+}
+
+impl QueueState {
+    fn coalesce_raw_graphics(
+        &mut self,
+        incoming: &runner_core::protocol::terminal::RawStaticGraphicsFrame,
+    ) {
+        use runner_core::companion::TerminalGraphicsDelete;
+        use runner_core::protocol::terminal::RawStaticGraphicsOp;
+
+        let mut removed_frames = 0usize;
+        let mut removed_bytes = 0usize;
+        match &incoming.op {
+            RawStaticGraphicsOp::Image { image_id, .. } if *image_id > 0 => {
+                self.frames.retain(|frame| {
+                    let drop_it = matches!(
+                        frame,
+                        TerminalFrame::RawStaticGraphics { raw, .. }
+                            if raw.screen == incoming.screen
+                                && matches!(
+                                    raw.op,
+                                    RawStaticGraphicsOp::Image { image_id: old, .. }
+                                    | RawStaticGraphicsOp::Place { image_id: old, .. }
+                                        if old == *image_id
+                                )
+                    );
+                    if drop_it {
+                        removed_frames += 1;
+                        removed_bytes += frame_byte_cost(frame);
+                    }
+                    !drop_it
+                });
+            }
+            RawStaticGraphicsOp::Delete {
+                selector:
+                    TerminalGraphicsDelete::ById {
+                        image_id,
+                        placement_id: 0,
+                    },
+                free_data: true,
+            } if *image_id > 0 => {
+                // Only uppercase `d=I` unconditionally frees the image regardless of
+                // intervening `d=A`; lowercase `d=i` stays ordered.
+                self.frames.retain(|frame| {
+                    let drop_it = matches!(
+                        frame,
+                        TerminalFrame::RawStaticGraphics { raw, .. }
+                            if raw.screen == incoming.screen
+                                && matches!(
+                                    raw.op,
+                                    RawStaticGraphicsOp::Place { image_id: old, .. }
+                                    | RawStaticGraphicsOp::Image { image_id: old, .. }
+                                        if old == *image_id
+                                )
+                    );
+                    if drop_it {
+                        removed_frames += 1;
+                        removed_bytes += frame_byte_cost(frame);
+                    }
+                    !drop_it
+                });
+            }
+            _ => {}
+        }
+        self.graphics_frames = self.graphics_frames.saturating_sub(removed_frames);
+        self.graphics_bytes = self.graphics_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn collapse_raw_graphics_screen_to_clear(
+        &mut self,
+        screen: runner_core::companion::TerminalScreen,
+        seq: u64,
+    ) -> bool {
+        use runner_core::companion::TerminalGraphicsDelete;
+        use runner_core::protocol::terminal::{RawStaticGraphicsFrame, RawStaticGraphicsOp};
+
+        let idx = graphics_screen_index(screen);
+        let already_cleared = self.screen_cleared[idx];
+        let mut removed_frames = 0usize;
+        let mut removed_bytes = 0usize;
+        self.frames.retain(|frame| {
+            let drop_it = match frame {
+                TerminalFrame::RawStaticGraphics { raw, .. } if raw.screen == screen => {
+                    if already_cleared {
+                        !matches!(
+                            &raw.op,
+                            RawStaticGraphicsOp::Delete {
+                                selector,
+                                free_data,
+                            } if is_full_screen_graphics_clear(selector, *free_data)
+                        )
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if drop_it {
+                removed_frames += 1;
+                removed_bytes += frame_byte_cost(frame);
+            }
+            !drop_it
+        });
+        self.graphics_frames = self.graphics_frames.saturating_sub(removed_frames);
+        self.graphics_bytes = self.graphics_bytes.saturating_sub(removed_bytes);
+
+        if already_cleared {
+            return false;
+        }
+        let clear = TerminalFrame::RawStaticGraphics {
+            seq,
+            raw: RawStaticGraphicsFrame {
+                screen,
+                op: RawStaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::IdRange {
+                        first: 1,
+                        last: u32::MAX,
+                    },
+                    free_data: true,
+                },
+            },
+        };
+        self.graphics_frames += 1;
+        self.graphics_bytes += frame_byte_cost(&clear);
+        self.frames.push_back(clear);
+        self.screen_cleared[idx] = true;
+        true
+    }
 }
 #[derive(Default)]
 pub(super) struct FrameQueue {
     companion: bool,
     graphics_owner: bool,
+    remote_graphics: bool,
     state: Mutex<QueueState>,
     ready: Condvar,
 }
@@ -164,25 +322,111 @@ impl FrameQueue {
                 Some(sink)
             } else {
                 let cost = frame_byte_cost(&frame);
-                let overflow = matches!(frame, TerminalFrame::Resync)
-                    || state.frames.len()
-                        >= if self.companion {
-                            runner_core::protocol::terminal::REMOTE_TERMINAL_QUEUE_CAPACITY
-                        } else {
-                            FRAME_CAPACITY
+                let capacity = if self.companion {
+                    runner_core::protocol::terminal::REMOTE_TERMINAL_QUEUE_CAPACITY
+                } else {
+                    FRAME_CAPACITY
+                };
+                if let TerminalFrame::RawStaticGraphics { seq, raw } = frame {
+                    use runner_core::companion::{
+                        TerminalGraphicsDelete, REMOTE_GRAPHICS_QUEUE_MAX_BYTES,
+                    };
+                    use runner_core::protocol::terminal::{
+                        RawStaticGraphicsFrame, RawStaticGraphicsOp,
+                    };
+
+                    let screen = raw.screen;
+                    let idx = graphics_screen_index(screen);
+                    if matches!(
+                        &raw.op,
+                        RawStaticGraphicsOp::Delete { selector, free_data }
+                            if is_full_screen_graphics_clear(selector, *free_data)
+                    ) {
+                        if state.collapse_raw_graphics_screen_to_clear(screen, seq) {
+                            self.ready.notify_one();
                         }
+                        return true;
+                    }
+                    if state.graphics_frames >= REMOTE_GRAPHICS_MAX_QUEUED_FRAMES
+                        || state.graphics_bytes.saturating_add(cost)
+                            > REMOTE_GRAPHICS_QUEUE_MAX_BYTES
+                    {
+                        state.coalesce_raw_graphics(&raw);
+                    }
+                    if state.graphics_frames < REMOTE_GRAPHICS_MAX_QUEUED_FRAMES
+                        && state.graphics_bytes.saturating_add(cost)
+                            <= REMOTE_GRAPHICS_QUEUE_MAX_BYTES
+                    {
+                        if matches!(raw.op, RawStaticGraphicsOp::Image { .. }) {
+                            state.screen_cleared[idx] = false;
+                        }
+                        state.graphics_frames += 1;
+                        state.graphics_bytes += cost;
+                        state
+                            .frames
+                            .push_back(TerminalFrame::RawStaticGraphics { seq, raw });
+                        self.ready.notify_one();
+                        return true;
+                    }
+                    // Graphics pressure: try per-ID invalidation for an explicit `i=` image if
+                    // room permits; otherwise collapse this screen's queued graphics into one
+                    // ordered full-screen clear without ever dropping delete state or eating
+                    // into reserved text capacity.
+                    if let RawStaticGraphicsOp::Image { image_id, .. } = raw.op {
+                        if image_id > 0 {
+                            if state.screen_cleared[idx] {
+                                return true;
+                            }
+                            let del = TerminalFrame::RawStaticGraphics {
+                                seq,
+                                raw: RawStaticGraphicsFrame {
+                                    screen,
+                                    op: RawStaticGraphicsOp::Delete {
+                                        selector: TerminalGraphicsDelete::ById {
+                                            image_id,
+                                            placement_id: 0,
+                                        },
+                                        free_data: true,
+                                    },
+                                },
+                            };
+                            let del_cost = frame_byte_cost(&del);
+                            if state.graphics_frames < REMOTE_GRAPHICS_MAX_QUEUED_FRAMES
+                                && state.graphics_bytes.saturating_add(del_cost)
+                                    <= REMOTE_GRAPHICS_QUEUE_MAX_BYTES
+                            {
+                                state.graphics_frames += 1;
+                                state.graphics_bytes += del_cost;
+                                state.frames.push_back(del);
+                                self.ready.notify_one();
+                                return true;
+                            }
+                        }
+                    }
+                    if state.collapse_raw_graphics_screen_to_clear(screen, seq) {
+                        self.ready.notify_one();
+                    }
+                    return true;
+                }
+                let overflow = matches!(frame, TerminalFrame::Resync)
+                    || state.non_graphics_frames >= capacity
                     || state.bytes.saturating_add(cost) > TERMINAL_QUEUE_MAX_BYTES;
                 if overflow {
                     state.frames.clear();
+                    state.non_graphics_frames = 1;
+                    state.graphics_frames = 0;
                     state.bytes = 0;
+                    state.graphics_bytes = 0;
+                    state.screen_cleared = [false, false];
                     state.frames.push_back(TerminalFrame::Resync);
                     state.closed = true;
                 } else {
                     #[cfg(all(unix, feature = "test-support"))]
                     runner_core::protocol::terminal::graphics_bench::mark(
                         "daemon_queue",
-                        state.frames.len() as u64 + 1,
+                        state.non_graphics_frames as u64 + 1,
                     );
+                    state.non_graphics_frames += 1;
                     state.bytes += cost;
                     state.frames.push_back(frame);
                 }
@@ -205,7 +449,10 @@ impl FrameQueue {
     #[cfg(test)]
     pub(super) fn drain(&self) -> Vec<TerminalFrame> {
         let mut state = self.state.lock().unwrap();
+        state.non_graphics_frames = 0;
+        state.graphics_frames = 0;
         state.bytes = 0;
+        state.graphics_bytes = 0;
         state.frames.drain(..).collect()
     }
     pub(super) fn close(&self) {
@@ -243,7 +490,14 @@ impl TerminalSubscription for Frames {
         let mut state = self.0.state.lock().unwrap();
         loop {
             if let Some(frame) = state.frames.pop_front() {
-                state.bytes = state.bytes.saturating_sub(frame_byte_cost(&frame));
+                if matches!(frame, TerminalFrame::RawStaticGraphics { .. }) {
+                    state.graphics_frames = state.graphics_frames.saturating_sub(1);
+                    state.graphics_bytes =
+                        state.graphics_bytes.saturating_sub(frame_byte_cost(&frame));
+                } else {
+                    state.non_graphics_frames = state.non_graphics_frames.saturating_sub(1);
+                    state.bytes = state.bytes.saturating_sub(frame_byte_cost(&frame));
+                }
                 return Ok(frame);
             }
             if state.closed {
@@ -256,7 +510,13 @@ impl TerminalSubscription for Frames {
         let sink: Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync> = Arc::from(sink);
         let mut state = self.0.state.lock().unwrap();
         while let Some(frame) = state.frames.pop_front() {
-            state.bytes = state.bytes.saturating_sub(frame_byte_cost(&frame));
+            if matches!(frame, TerminalFrame::RawStaticGraphics { .. }) {
+                state.graphics_frames = state.graphics_frames.saturating_sub(1);
+                state.graphics_bytes = state.graphics_bytes.saturating_sub(frame_byte_cost(&frame));
+            } else {
+                state.non_graphics_frames = state.non_graphics_frames.saturating_sub(1);
+                state.bytes = state.bytes.saturating_sub(frame_byte_cost(&frame));
+            }
             if !sink(Some(frame)) {
                 state.closed = true;
                 return true;
@@ -323,6 +583,7 @@ struct CompanionFinalState {
 pub struct CompanionTerminal {
     state: Weak<Mutex<SessionState>>,
     history: usize,
+    remote_graphics: bool,
     final_state: Mutex<CompanionFinalState>,
 }
 impl CompanionTerminal {
@@ -366,6 +627,7 @@ impl CompanionTerminal {
                             &mut guard,
                             Some(self.history),
                             false,
+                            self.remote_graphics,
                             0,
                         )?;
                     AttachPlan::Live {
@@ -415,6 +677,10 @@ impl SessionState {
         self.graphics_generation = self.graphics_generation.wrapping_add(1);
     }
 
+    pub(super) fn has_remote_graphics_subscribers(&self) -> bool {
+        self.subscribers.iter().any(|sub| sub.queue.remote_graphics)
+    }
+
     pub(super) fn route_frame(&mut self, frame: TerminalFrame, owner: Option<bool>) {
         let current = self.graphics_owner;
         self.subscribers.retain(|sub| {
@@ -433,13 +699,25 @@ impl SessionState {
         });
     }
 
+    fn route_non_owner_frame(&mut self, frame: TerminalFrame, remote_graphics: bool) {
+        let current = self.graphics_owner;
+        self.subscribers.retain(|sub| {
+            if current == Some(sub.id) || sub.queue.remote_graphics != remote_graphics {
+                return true;
+            }
+            sub.queue.push(frame.clone())
+        });
+    }
+
     pub(super) fn route_graphics_output(
         &mut self,
         first_seq: u64,
         owner: Vec<Vec<u8>>,
         text: Vec<u8>,
+        remote: Vec<runner_terminal::kitty::RemoteBatchItem>,
     ) {
-        self.output_seq = first_seq + owner.len().saturating_sub(1) as u64;
+        let frame_count = owner.len().max(remote.len()).max(1);
+        self.output_seq = first_seq + (frame_count - 1) as u64;
         #[cfg(all(unix, feature = "test-support"))]
         runner_core::protocol::terminal::graphics_bench::mark("route", first_seq);
         for (idx, bytes) in owner.into_iter().enumerate() {
@@ -452,13 +730,31 @@ impl SessionState {
             );
         }
         if !text.is_empty() {
-            self.route_frame(
+            self.route_non_owner_frame(
                 TerminalFrame::Output {
                     seq: self.output_seq,
                     bytes: text.into(),
                 },
-                Some(false),
+                false,
             );
+        }
+        for (idx, item) in remote.into_iter().enumerate() {
+            let seq = first_seq + idx as u64;
+            let frame = match item {
+                runner_terminal::kitty::RemoteBatchItem::Text(bytes) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    TerminalFrame::Output {
+                        seq,
+                        bytes: bytes.into(),
+                    }
+                }
+                runner_terminal::kitty::RemoteBatchItem::Graphics(raw) => {
+                    TerminalFrame::RawStaticGraphics { seq, raw }
+                }
+            };
+            self.route_non_owner_frame(frame, true);
         }
     }
 
@@ -855,6 +1151,7 @@ impl SessionManager {
                 .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), terminal))
             {
                 state.route_frame(TerminalFrame::Resync, Some(true));
+                state.route_non_owner_frame(TerminalFrame::Resync, true);
                 state.invalidate_graphics();
             }
         }
@@ -913,17 +1210,32 @@ impl SessionManager {
         id: &str,
         history: usize,
     ) -> Result<(TerminalAttachment, Arc<CompanionTerminal>)> {
+        self.attach_companion_terminal_with_graphics(id, history, false)
+    }
+    pub fn attach_companion_terminal_with_graphics(
+        &self,
+        id: &str,
+        history: usize,
+        remote_graphics: bool,
+    ) -> Result<(TerminalAttachment, Arc<CompanionTerminal>)> {
         let state = self
             .session_state(id)
             .ok_or_else(|| Error::msg("terminal not found"))?;
         let source = Arc::new(CompanionTerminal {
             state: Arc::downgrade(&state),
             history: history.min(5000),
+            remote_graphics,
             final_state: Mutex::default(),
         });
         let (rx, controller, subscriber_id, queue) = {
             let mut guard = state.lock().unwrap();
-            let attached = Self::enqueue_attach_locked(&mut guard, Some(source.history), false, 0)?;
+            let attached = Self::enqueue_attach_locked(
+                &mut guard,
+                Some(source.history),
+                false,
+                remote_graphics,
+                0,
+            )?;
             guard
                 .companion_terminals
                 .retain(|source| source.strong_count() != 0);
@@ -945,6 +1257,7 @@ impl SessionManager {
                 &mut guard,
                 vt_history,
                 claim_graphics,
+                false,
                 replaces_subscriber,
             )?
         };
@@ -957,6 +1270,7 @@ impl SessionManager {
         state: &mut SessionState,
         vt_history: Option<usize>,
         claim_graphics: bool,
+        remote_graphics: bool,
         replaces_subscriber: u64,
     ) -> Result<(
         mpsc::Receiver<runner_core::protocol::terminal::TerminalSnapshot>,
@@ -986,6 +1300,7 @@ impl SessionManager {
         let queue = Arc::new(FrameQueue {
             companion: vt_history.is_some(),
             graphics_owner,
+            remote_graphics: vt_history.is_some() && remote_graphics,
             ..Default::default()
         });
         state.subscribers.push(Subscriber {
@@ -1007,6 +1322,7 @@ impl SessionManager {
             .map_err(|_| Error::msg("terminal actor stopped during snapshot"))?;
         snapshot.controller = controller;
         snapshot.graphics_owner = frames.0.graphics_owner;
+        snapshot.remote_graphics = frames.0.remote_graphics;
         Ok(TerminalAttachment {
             subscriber_id,
             snapshot,

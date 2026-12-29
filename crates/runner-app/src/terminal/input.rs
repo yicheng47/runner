@@ -190,6 +190,7 @@ mod tests {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 0,
                     activity: None,
                     format: Default::default(),

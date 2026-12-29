@@ -1,8 +1,8 @@
 use super::*;
 use runner_core::protocol::{
     terminal::{
-        TerminalController, TerminalFrame, TerminalSnapshot, TerminalSubscription,
-        REMOTE_TERMINAL_QUEUE_CAPACITY,
+        StaticGraphicsFrame, StaticGraphicsOp, TerminalController, TerminalFrame, TerminalSnapshot,
+        TerminalSubscription, REMOTE_TERMINAL_QUEUE_CAPACITY,
     },
     ClientError,
 };
@@ -15,15 +15,28 @@ use std::{
 struct QueueState {
     frames: VecDeque<TerminalFrame>,
     bytes: usize,
+    graphics_bytes: usize,
     closed: bool,
     sink: Option<Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync>>,
 }
-#[derive(Default)]
 struct Queue {
+    max_graphics_bytes: usize,
     state: StdMutex<QueueState>,
     ready: Condvar,
 }
+impl Default for Queue {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
 impl Queue {
+    fn new(max_graphics_bytes: usize) -> Self {
+        Self {
+            max_graphics_bytes,
+            state: StdMutex::new(QueueState::default()),
+            ready: Condvar::new(),
+        }
+    }
     fn is_closed(&self) -> bool {
         self.state.lock().unwrap().closed
     }
@@ -37,15 +50,25 @@ impl Queue {
                 Some(sink)
             } else {
                 let size = frame_size(&frame);
-                if state.bytes + size > c::MAX_MESSAGE_SIZE
-                    || matches!(frame, TerminalFrame::Resync)
-                {
+                let is_graphics = matches!(frame, TerminalFrame::Graphics { .. });
+                let overflow = matches!(frame, TerminalFrame::Resync)
+                    || if is_graphics {
+                        state.graphics_bytes + size > self.max_graphics_bytes
+                    } else {
+                        state.bytes + size > c::MAX_MESSAGE_SIZE
+                    };
+                if overflow {
                     state.frames.clear();
                     state.bytes = 0;
+                    state.graphics_bytes = 0;
                     state.frames.push_back(TerminalFrame::Resync);
                     state.closed = true;
                 } else {
-                    state.bytes += size;
+                    if is_graphics {
+                        state.graphics_bytes += size;
+                    } else {
+                        state.bytes += size;
+                    }
                     state.frames.push_back(frame);
                 }
                 self.ready.notify_all();
@@ -53,7 +76,12 @@ impl Queue {
             }
         };
         if let Some(sink) = sink {
-            let frame = if frame_size(&frame) > c::MAX_MESSAGE_SIZE {
+            let limit = if matches!(frame, TerminalFrame::Graphics { .. }) {
+                self.max_graphics_bytes
+            } else {
+                c::MAX_MESSAGE_SIZE
+            };
+            let frame = if frame_size(&frame) > limit {
                 TerminalFrame::Resync
             } else {
                 frame
@@ -89,7 +117,11 @@ impl TerminalSubscription for Frames {
         let mut state = self.queue.state.lock().unwrap();
         loop {
             if let Some(frame) = state.frames.pop_front() {
-                state.bytes = state.bytes.saturating_sub(frame_size(&frame));
+                if matches!(frame, TerminalFrame::Graphics { .. }) {
+                    state.graphics_bytes = state.graphics_bytes.saturating_sub(frame_size(&frame));
+                } else {
+                    state.bytes = state.bytes.saturating_sub(frame_size(&frame));
+                }
                 return Ok(frame);
             }
             if state.closed {
@@ -105,7 +137,11 @@ impl TerminalSubscription for Frames {
         let sink: Arc<dyn Fn(Option<TerminalFrame>) -> bool + Send + Sync> = Arc::from(sink);
         let mut state = self.queue.state.lock().unwrap();
         while let Some(frame) = state.frames.pop_front() {
-            state.bytes = state.bytes.saturating_sub(frame_size(&frame));
+            if matches!(frame, TerminalFrame::Graphics { .. }) {
+                state.graphics_bytes = state.graphics_bytes.saturating_sub(frame_size(&frame));
+            } else {
+                state.bytes = state.bytes.saturating_sub(frame_size(&frame));
+            }
             if !sink(Some(frame)) {
                 state.closed = true;
                 return true;
@@ -147,6 +183,12 @@ fn geometry_differs(desired: Geometry, current: Geometry) -> bool {
         || (desired.3.is_some() && desired.3 != current.3)
 }
 
+fn requested_graphics_mode(session: &route::Session) -> Option<c::TerminalGraphicsMode> {
+    session
+        .supports(c::TERMINAL_GRAPHICS_FEATURE)
+        .then_some(c::TerminalGraphicsMode::Static)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_claim_attach(
     stream: &mut Stream,
@@ -160,8 +202,10 @@ fn start_claim_attach(
     handle: &route::Handle,
 ) {
     let id = handle.next_id();
+    let graphics = requested_graphics_mode(session);
     stream.requested = true;
     stream.observe_attach = false;
+    stream.graphics_requested = graphics.is_some();
     stream.resuming = false;
     stream.reattaching = false;
     stream.request = id;
@@ -169,6 +213,7 @@ fn start_claim_attach(
     stream.requested_geometry = Some((cols, rows, cell_width, cell_height));
     stream.resumed_geometry = None;
     stream.assembling = None;
+    stream.assembling_chunk_graphics = false;
     stream.complete = false;
     session.request_claim(
         c::ClientMessage::Attach(c::AttachRequest {
@@ -181,6 +226,7 @@ fn start_claim_attach(
             control: c::ControlMode::IfFree,
             history: None,
             resume: None,
+            graphics,
         }),
         reply,
     );
@@ -192,6 +238,17 @@ fn start_claim_attach(
         stream.claim_request = None;
         stream.requested_geometry = None;
     }
+}
+
+struct PendingRemoteImage {
+    transfer_id: u64,
+    screen: c::TerminalScreen,
+    image_id: u32,
+    image_number: u32,
+    width: u32,
+    height: u32,
+    total_bytes: usize,
+    data: Vec<u8>,
 }
 
 struct Listener {
@@ -214,11 +271,16 @@ struct Stream {
     controller: TerminalController,
     replay: VecDeque<TerminalFrame>,
     replay_bytes: usize,
+    replay_graphics_bytes: usize,
     replay_valid: bool,
     assembling: Option<TerminalSnapshot>,
+    assembling_chunk_graphics: bool,
     complete: bool,
     requested: bool,
     observe_attach: bool,
+    graphics_requested: bool,
+    graphics_enabled: bool,
+    graphics_assembler: Option<PendingRemoteImage>,
     resume_eligible: bool,
     resuming: bool,
     reattaching: bool,
@@ -337,11 +399,16 @@ impl Terminals {
                 controller: TerminalController::None,
                 replay: VecDeque::new(),
                 replay_bytes: 0,
+                replay_graphics_bytes: 0,
                 replay_valid: false,
                 assembling: None,
+                assembling_chunk_graphics: false,
                 complete: false,
                 requested: false,
                 observe_attach: false,
+                graphics_requested: false,
+                graphics_enabled: false,
+                graphics_assembler: None,
                 resume_eligible: false,
                 resuming: false,
                 reattaching: false,
@@ -458,8 +525,10 @@ impl Terminals {
         }
         // Only attach can claim a free terminal without stealing its controller;
         // passive attachments use `Observe` so they neither claim nor resize.
+        let graphics = requested_graphics_mode(session);
         stream.requested = true;
         stream.observe_attach = passive;
+        stream.graphics_requested = graphics.is_some();
         stream.resume_eligible = false;
         stream.resuming = false;
         stream.reattaching = false;
@@ -467,6 +536,7 @@ impl Terminals {
         stream.resumed_geometry = None;
         stream.request = handle.next_id();
         stream.assembling = None;
+        stream.assembling_chunk_graphics = false;
         stream.complete = false;
         stream.resync_pending = 0;
         let (cell_width, cell_height) =
@@ -487,6 +557,7 @@ impl Terminals {
             },
             history: None,
             resume: None,
+            graphics,
         };
         let (clamped_cols, clamped_rows) = attach.clamped_size();
         stream.requested_geometry =
@@ -608,21 +679,29 @@ impl Terminals {
                 unsupported_passive.push(target.clone());
                 continue;
             }
-            let resume = (can_resume && stream.resume_eligible).then_some(stream.seq);
+            let graphics = requested_graphics_mode(session);
+            let resume = (can_resume
+                && stream.resume_eligible
+                && (!stream.graphics_enabled || graphics.is_some()))
+            .then_some(stream.seq);
             stream.resume_eligible = false;
             if resume.is_none() {
                 stream.replay_valid = false;
+                stream.graphics_enabled = false;
+                stream.graphics_assembler = None;
                 stream.scanner.reset();
                 stream.boundary.reset();
             }
             stream.requested = true;
             stream.observe_attach = passive_only;
+            stream.graphics_requested = graphics.is_some();
             stream.resuming = resume.is_some();
             stream.reattaching = true;
             stream.claim_request = None;
             stream.resumed_geometry = None;
             stream.request = handle.next_id();
             stream.assembling = None;
+            stream.assembling_chunk_graphics = false;
             stream.complete = false;
             stream.resync_pending = 0;
             let (cell_width, cell_height) =
@@ -641,6 +720,7 @@ impl Terminals {
                 },
                 history: None,
                 resume,
+                graphics,
             };
             let (clamped_cols, clamped_rows) = attach.clamped_size();
             stream.requested_geometry =
@@ -696,6 +776,8 @@ impl Terminals {
                 } else {
                     let target = target.clone();
                     let id = handle.next_id();
+                    let graphics = requested_graphics_mode(session);
+                    let graphics_requested = graphics.is_some();
                     let (cell_width, cell_height) =
                         super::wire_cell_size(stream.config.cell_width, stream.config.cell_height);
                     let attach = c::AttachRequest {
@@ -714,12 +796,14 @@ impl Terminals {
                         },
                         history: None,
                         resume: None,
+                        graphics,
                     };
                     let (clamped_cols, clamped_rows) = attach.clamped_size();
                     match session.queue(c::ClientMessage::Attach(attach)) {
                         Ok(()) => {
                             stream.requested = true;
                             stream.observe_attach = passive_waiters_only;
+                            stream.graphics_requested = graphics_requested;
                             stream.resume_eligible = passive_waiters_only;
                             stream.request = id;
                             stream.requested_geometry = (!passive_waiters_only).then_some((
@@ -731,6 +815,7 @@ impl Terminals {
                             stream.resumed_geometry =
                                 passive_waiters_only.then_some(sent_geometry).flatten();
                             stream.assembling = None;
+                            stream.assembling_chunk_graphics = false;
                             stream.complete = false;
                             stream.resync_pending = 0;
                             return Ok(());
@@ -901,6 +986,7 @@ impl Terminals {
             stream.claim_request = None;
             stream.requested_geometry = None;
             stream.assembling = None;
+            stream.assembling_chunk_graphics = false;
             stream.complete = false;
             if let Some(pending) = stream.pending_claim.take() {
                 let _ = pending.reply.send(Err(error.into()));
@@ -931,6 +1017,7 @@ impl Terminals {
         for stream in self.streams.values_mut() {
             stream.upload_control_token = None;
             stream.assembling = None;
+            stream.assembling_chunk_graphics = false;
             stream.complete = false;
             stream.requested = false;
             stream.observe_attach = false;
@@ -941,6 +1028,9 @@ impl Terminals {
             stream.resuming = false;
             stream.reattaching = false;
             stream.resync_pending = 0;
+            if stream.graphics_assembler.take().is_some() {
+                stream.resume_eligible = false;
+            }
             if let Some(pending) = stream.pending_claim.take() {
                 let _ = pending.reply.send(Err(error.into()));
             }
@@ -959,6 +1049,7 @@ impl Terminals {
     pub fn close(&mut self) {
         for stream in self.streams.values_mut() {
             stream.cancel_upload_watches();
+            stream.graphics_assembler = None;
             stream.claim_request = None;
             stream.requested_geometry = None;
             stream.resumed_geometry = None;
@@ -987,8 +1078,11 @@ impl Terminals {
                 };
                 if stream.assembling.is_none() {
                     stream.resume_eligible = false;
+                    stream.graphics_assembler = None;
+                    stream.assembling_chunk_graphics = chunk.graphics;
                     stream.assembling = Some(TerminalSnapshot {
                         graphics_owner: false,
+                        remote_graphics: chunk.graphics && stream.graphics_requested,
                         seq: chunk.seq,
                         activity: None,
                         format: Default::default(),
@@ -1013,6 +1107,7 @@ impl Terminals {
                     || snapshot.cell_height != chunk.cell_height
                     || snapshot.preceding_char != chunk.preceding_char
                     || snapshot.unfinished_len != chunk.unfinished_len
+                    || stream.assembling_chunk_graphics != chunk.graphics
                     || snapshot.bytes.len() + chunk.data.0.len() > 32 * 1024 * 1024
                 {
                     return Err("Invalid remote snapshot continuation".into());
@@ -1087,7 +1182,8 @@ impl Terminals {
                     let preserve_live = stream.observe_attach
                         && !stream.reattaching
                         && stream.snapshot.is_some()
-                        && snapshot.seq == stream.seq;
+                        && snapshot.seq == stream.seq
+                        && stream.graphics_enabled == snapshot.remote_graphics;
                     let mut newly_resynced = 0usize;
                     if !preserve_live {
                         for listener in stream.listeners.values() {
@@ -1112,6 +1208,9 @@ impl Terminals {
                         (snapshot.cols, snapshot.rows, cw, ch)
                     };
                     stream.seq = snapshot.seq;
+                    stream.graphics_enabled = snapshot.remote_graphics;
+                    stream.graphics_assembler = None;
+                    stream.assembling_chunk_graphics = false;
                     stream.controller = controller;
                     if stream.controller != TerminalController::Desktop {
                         stream.cancel_upload_watches();
@@ -1119,6 +1218,7 @@ impl Terminals {
                     stream.snapshot = Some(snapshot);
                     stream.replay.clear();
                     stream.replay_bytes = 0;
+                    stream.replay_graphics_bytes = 0;
                     stream.replay_valid = true;
                     stream.complete = false;
                     stream.requested = false;
@@ -1184,6 +1284,7 @@ impl Terminals {
                         )
                         .unwrap_or((0, 0));
                     stream.seq = resized.seq;
+                    stream.graphics_assembler = None;
                     stream.controller = controller.clone();
                     if stream.controller != TerminalController::Desktop {
                         stream.cancel_upload_watches();
@@ -1211,6 +1312,7 @@ impl Terminals {
                     return Err("Remote terminal output sequence changed".into());
                 }
                 stream.seq = output.seq;
+                stream.graphics_assembler = None;
                 let bytes =
                     strip_remote_bytes(&mut stream.scanner, &mut stream.boundary, output.data.0);
                 if !bytes.is_empty() {
@@ -1220,11 +1322,179 @@ impl Terminals {
                     });
                 }
             }
+            c::HostMessage::Graphics(graphics) => {
+                let Some(stream) = self.streams.get_mut(&graphics.session) else {
+                    return Ok(());
+                };
+                if stream.snapshot.is_none() {
+                    return Err("Graphics arrived before a remote snapshot".into());
+                }
+                if stream.reattaching
+                    || stream.assembling.is_some()
+                    || graphics.seq != stream.seq + 1
+                {
+                    return Err("Remote terminal graphics sequence changed".into());
+                }
+                stream.seq = graphics.seq;
+                if !stream.graphics_enabled {
+                    stream.graphics_assembler = None;
+                    return Ok(());
+                }
+                match graphics.op {
+                    c::TerminalGraphicsOp::Image {
+                        transfer_id,
+                        image_id,
+                        image_number,
+                        format,
+                        width,
+                        height,
+                        offset,
+                        total_bytes,
+                        more,
+                        data,
+                        placement,
+                    } => {
+                        let valid_meta = format == c::TerminalImageFormat::Png
+                            && transfer_id > 0
+                            && !(image_id > 0 && image_number > 0)
+                            && width > 0
+                            && height > 0
+                            && width <= c::REMOTE_GRAPHICS_MAX_DIMENSION
+                            && height <= c::REMOTE_GRAPHICS_MAX_DIMENSION
+                            && u64::from(width)
+                                .saturating_mul(u64::from(height))
+                                .saturating_mul(4)
+                                <= c::REMOTE_GRAPHICS_MAX_DECODED_IMAGE_BYTES as u64
+                            && total_bytes > 0
+                            && total_bytes as usize <= c::REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES
+                            && !(more && placement.is_some())
+                            && !data.0.is_empty();
+                        if !valid_meta {
+                            stream.graphics_assembler = None;
+                            return Ok(());
+                        }
+                        let total = total_bytes as usize;
+                        let finished = if offset == 0 {
+                            stream.graphics_assembler = None;
+                            if data.0.len() > total || (data.0.len() == total) == more {
+                                return Ok(());
+                            }
+                            if more {
+                                let mut buf = Vec::with_capacity(total);
+                                buf.extend_from_slice(&data.0);
+                                stream.graphics_assembler = Some(PendingRemoteImage {
+                                    transfer_id,
+                                    screen: graphics.screen,
+                                    image_id,
+                                    image_number,
+                                    width,
+                                    height,
+                                    total_bytes: total,
+                                    data: buf,
+                                });
+                                None
+                            } else {
+                                Some(data.0)
+                            }
+                        } else {
+                            let Some(mut pending) = stream.graphics_assembler.take() else {
+                                return Ok(());
+                            };
+                            let matches_header = pending.transfer_id == transfer_id
+                                && pending.screen == graphics.screen
+                                && pending.image_id == image_id
+                                && pending.image_number == image_number
+                                && pending.width == width
+                                && pending.height == height
+                                && pending.total_bytes == total
+                                && pending.data.len() == offset as usize;
+                            if !matches_header
+                                || pending.data.len().saturating_add(data.0.len()) > total
+                                || (pending.data.len() + data.0.len() == total) == more
+                            {
+                                return Ok(());
+                            }
+                            pending.data.extend_from_slice(&data.0);
+                            if more {
+                                stream.graphics_assembler = Some(pending);
+                                None
+                            } else {
+                                Some(pending.data)
+                            }
+                        };
+                        if let Some(png_bytes) = finished {
+                            if runner_terminal::kitty::validate_remote_png(&png_bytes)
+                                == Some((width, height))
+                            {
+                                stream.push(TerminalFrame::Graphics {
+                                    seq: graphics.seq,
+                                    graphics: StaticGraphicsFrame {
+                                        screen: graphics.screen,
+                                        op: StaticGraphicsOp::PutImage {
+                                            image_id,
+                                            image_number,
+                                            width,
+                                            height,
+                                            png: png_bytes.into(),
+                                            placement,
+                                        },
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    c::TerminalGraphicsOp::Place {
+                        image_id,
+                        image_number,
+                        placement,
+                    } => {
+                        stream.graphics_assembler = None;
+                        if (image_id > 0 && image_number > 0)
+                            || (image_id == 0 && image_number == 0)
+                        {
+                            return Ok(());
+                        }
+                        stream.push(TerminalFrame::Graphics {
+                            seq: graphics.seq,
+                            graphics: StaticGraphicsFrame {
+                                screen: graphics.screen,
+                                op: StaticGraphicsOp::Place {
+                                    image_id,
+                                    image_number,
+                                    placement,
+                                },
+                            },
+                        });
+                    }
+                    c::TerminalGraphicsOp::Delete {
+                        selector,
+                        free_data,
+                    } => {
+                        stream.graphics_assembler = None;
+                        if !runner_terminal::kitty::valid_delete_selector(&selector) {
+                            return Ok(());
+                        }
+                        stream.push(TerminalFrame::Graphics {
+                            seq: graphics.seq,
+                            graphics: StaticGraphicsFrame {
+                                screen: graphics.screen,
+                                op: StaticGraphicsOp::Delete {
+                                    selector,
+                                    free_data,
+                                },
+                            },
+                        });
+                    }
+                }
+            }
             c::HostMessage::Closed(closed) => {
                 if let Some(stream) = self.streams.get_mut(&closed.session) {
                     stream.cancel_upload_watches();
                     stream.closed = true;
                     stream.resume_eligible = false;
+                    stream.graphics_enabled = false;
+                    stream.graphics_assembler = None;
+                    stream.assembling_chunk_graphics = false;
                     stream.requested = false;
                     stream.observe_attach = false;
                     stream.request = 0;
@@ -1257,6 +1527,7 @@ impl Terminals {
 fn frame_size(frame: &TerminalFrame) -> usize {
     match frame {
         TerminalFrame::Output { bytes, .. } => bytes.len() + 64,
+        TerminalFrame::Graphics { graphics, .. } => graphics.byte_len().saturating_add(64),
         _ => 64,
     }
 }
@@ -1266,12 +1537,19 @@ impl Stream {
             listener.queue.push(frame.clone());
         }
         if self.replay_valid {
-            self.replay_bytes += frame_size(&frame);
+            if matches!(frame, TerminalFrame::Graphics { .. }) {
+                self.replay_graphics_bytes += frame_size(&frame);
+            } else {
+                self.replay_bytes += frame_size(&frame);
+            }
             if self.replay_bytes > c::MAX_MESSAGE_SIZE
+                || self.replay_bytes.saturating_add(self.replay_graphics_bytes)
+                    > c::REMOTE_GRAPHICS_QUEUE_MAX_BYTES
                 || self.replay.len() == REMOTE_TERMINAL_QUEUE_CAPACITY
             {
                 self.replay.clear();
                 self.replay_bytes = 0;
+                self.replay_graphics_bytes = 0;
                 self.replay_valid = false;
             } else {
                 self.replay.push_back(frame);
@@ -1280,12 +1558,17 @@ impl Stream {
     }
     fn deliver(&mut self, handle: &route::Handle) {
         let snapshot = self.snapshot.as_ref().unwrap();
+        let max_graphics_bytes = if snapshot.remote_graphics {
+            c::REMOTE_GRAPHICS_QUEUE_MAX_BYTES
+        } else {
+            0
+        };
         for waiter in self.waiting.drain(..) {
             if waiter.reply.is_closed() {
                 continue;
             }
             let subscriber = handle.next_id();
-            let queue = Arc::new(Queue::default());
+            let queue = Arc::new(Queue::new(max_graphics_bytes));
             for frame in &self.replay {
                 queue.push(frame.clone());
             }
@@ -1467,4 +1750,96 @@ fn strip_remote_bytes(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    fn test_stream() -> Stream {
+        Stream {
+            config: RemoteTerminal {
+                computer: "host".into(),
+                session: "s1".into(),
+                cols: 80,
+                rows: 24,
+                cell_width: 10,
+                cell_height: 20,
+                take_control: true,
+                passive: false,
+            },
+            has_active_config: true,
+            promoted_active: false,
+            request: 0,
+            snapshot: None,
+            seq: 1,
+            controller: TerminalController::Desktop,
+            replay: VecDeque::new(),
+            replay_bytes: 0,
+            replay_graphics_bytes: 0,
+            replay_valid: true,
+            assembling: None,
+            assembling_chunk_graphics: false,
+            complete: false,
+            requested: false,
+            observe_attach: false,
+            graphics_requested: true,
+            graphics_enabled: true,
+            graphics_assembler: None,
+            resume_eligible: true,
+            resuming: false,
+            reattaching: false,
+            resync_pending: 0,
+            closed: false,
+            pending_claim: None,
+            requested_geometry: None,
+            resumed_geometry: None,
+            claim_request: None,
+            scanner: runner_terminal::kitty::Scanner::with_max_bytes(0),
+            boundary: VtBoundaryState::default(),
+            listeners: BTreeMap::new(),
+            waiting: Vec::new(),
+            upload_control_token: None,
+        }
+    }
+
+    #[test]
+    fn mixed_text_and_graphics_replay_invalidates_past_combined_budget() {
+        let mut stream = test_stream();
+        let img = |seq: u64, image_id: u32, size: usize| TerminalFrame::Graphics {
+            seq,
+            graphics: StaticGraphicsFrame {
+                screen: c::TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id,
+                    image_number: 0,
+                    width: 16,
+                    height: 16,
+                    png: vec![0u8; size].into(),
+                    placement: None,
+                },
+            },
+        };
+
+        // 1.8 MiB image + 600 KiB text = 2.4 MiB combined: stays valid.
+        stream.push(img(2, 1, 1800 * 1024));
+        stream.push(TerminalFrame::Output {
+            seq: 3,
+            bytes: vec![b'a'; 600 * 1024].into(),
+        });
+        assert!(stream.replay_valid);
+        assert_eq!(stream.replay.len(), 2);
+
+        // Adding a second 1.8 MiB image takes combined replay to 4.2 MiB (> 4 MiB) even
+        // though text (600 KiB <= 1 MiB), graphics (3.6 MiB <= 4 MiB), and frame count
+        // (3 < 64) are each below their individual caps: replay must invalidate cleanly.
+        stream.push(img(4, 2, 1800 * 1024));
+        assert!(
+            !stream.replay_valid,
+            "mixed text+graphics replay exceeding 4 MiB combined must invalidate"
+        );
+        assert!(stream.replay.is_empty());
+        assert_eq!(stream.replay_bytes, 0);
+        assert_eq!(stream.replay_graphics_bytes, 0);
+    }
 }

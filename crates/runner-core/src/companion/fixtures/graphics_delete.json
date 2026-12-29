@@ -1,0 +1,12 @@
+{
+  "type": "graphics",
+  "session": "01M60000000000000000000000",
+  "seq": 16,
+  "screen": "primary",
+  "op": "delete",
+  "selector": {
+    "kind": "byId",
+    "imageId": 49408
+  },
+  "freeData": true
+}

@@ -24,8 +24,8 @@ pub(super) struct LingeringStream {
 }
 
 impl LingeringStream {
-    pub(super) fn can_resume(&self, resume_seq: u64) -> bool {
-        self.stream.can_resume(resume_seq)
+    pub(super) fn can_resume(&self, resume_seq: u64, graphics: bool) -> bool {
+        self.stream.can_resume(resume_seq, graphics)
     }
 }
 

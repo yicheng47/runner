@@ -2238,10 +2238,20 @@ impl SessionManager {
                         while remaining.len() != 0 {
                             let first_seq = state.output_seq + 1;
                             let owner = state.graphics_owner;
-                            let (observation, batch) =
-                                model.feed_graphics_items(first_seq, remaining, owner);
+                            let has_remote_graphics = state.has_remote_graphics_subscribers();
+                            let (observation, batch) = model.feed_graphics_items_with_remote(
+                                first_seq,
+                                remaining,
+                                owner,
+                                has_remote_graphics,
+                            );
                             latest = observation.or(latest);
-                            state.route_graphics_output(first_seq, batch.owner, batch.text);
+                            state.route_graphics_output(
+                                first_seq,
+                                batch.owner,
+                                batch.text,
+                                batch.remote,
+                            );
                             remaining = batch.remaining;
                             let Some(report) = batch.fence else { break };
                             let Some(rx) = state.arm_graphics_fence(report) else {

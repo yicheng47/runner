@@ -1,6 +1,9 @@
 use super::*;
 
-use crate::kitty::{CellSize, GraphicsBatch, GraphicsRouting, ScanItem, ScanOutput, Scanner};
+use crate::kitty::{
+    CellSize, GraphicsBatch, GraphicsRouting, RemoteGraphicsExtractor, ScanItem, ScanOutput,
+    Scanner,
+};
 use crate::screen::ScreenData;
 use crate::vt::{
     self, ClipboardLocation, ColorScheme, RenderState, TerminalConfig, TerminalEffect,
@@ -168,6 +171,7 @@ enum ModelCommand {
         first_seq: u64,
         items: std::vec::IntoIter<ScanItem>,
         owner: Option<u64>,
+        has_remote_graphics: bool,
         reply: Sender<(Option<InputObservation>, GraphicsBatch)>,
     },
     Resize {
@@ -594,6 +598,7 @@ impl TerminalModel {
                         u32::from(initial_cell.height),
                     ),
                     enable_host_callbacks: true,
+                    enable_graphics_replies: false,
                     enable_title_events: false,
                     enable_render_hold: true,
                 };
@@ -625,6 +630,7 @@ impl TerminalModel {
                         default_cursor_hidden: false,
                         resync_pending_available: false,
                         routing: GraphicsRouting::default(),
+                        remote_graphics: RemoteGraphicsExtractor::default(),
                     })
                 })();
                 let mut actor = match init_result {
@@ -693,6 +699,16 @@ impl TerminalModel {
         items: std::vec::IntoIter<ScanItem>,
         owner: Option<u64>,
     ) -> (Option<InputObservation>, GraphicsBatch) {
+        self.feed_graphics_items_with_remote(first_seq, items, owner, false)
+    }
+
+    pub fn feed_graphics_items_with_remote(
+        &self,
+        first_seq: u64,
+        items: std::vec::IntoIter<ScanItem>,
+        owner: Option<u64>,
+        has_remote_graphics: bool,
+    ) -> (Option<InputObservation>, GraphicsBatch) {
         let (tx, rx) = mpsc::channel();
         if self.shared.stopped.load(Ordering::Acquire)
             || self
@@ -701,6 +717,7 @@ impl TerminalModel {
                     first_seq,
                     items,
                     owner,
+                    has_remote_graphics,
                     reply: tx,
                 })
                 .is_err()
@@ -819,6 +836,7 @@ impl TerminalModel {
         let cell = self.cell_size();
         TerminalSnapshot {
             graphics_owner: false,
+            remote_graphics: false,
             seq,
             format,
             unavailable: true,
@@ -1121,6 +1139,7 @@ struct ModelActor {
     default_cursor_hidden: bool,
     resync_pending_available: bool,
     routing: GraphicsRouting,
+    remote_graphics: RemoteGraphicsExtractor,
 }
 
 impl ModelActor {
@@ -1251,6 +1270,7 @@ impl ModelActor {
                 }
                 TerminalEffect::Reset => {
                     self.routing = GraphicsRouting::default();
+                    self.remote_graphics.reset();
                     if let Some(update) = self.program_status.apply_reset() {
                         self.shared
                             .pending_program_status
@@ -1389,6 +1409,9 @@ impl ModelActor {
                 let was_tui_ready =
                     term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
                 let wrote_printable = self.visible_scanner.feed(&bytes);
+                if self.remote_graphics.has_pending() && bytes.windows(2).any(|w| w == b"\x1bc") {
+                    self.remote_graphics.reset();
+                }
                 self.feed_vt_and_dispatch(seq, now, &bytes);
                 let data = self.active_screen_data();
                 let view = data.view();
@@ -1422,6 +1445,7 @@ impl ModelActor {
             ModelCommand::FeedGraphics {
                 first_seq,
                 owner,
+                has_remote_graphics,
                 items,
                 reply,
             } => {
@@ -1429,6 +1453,9 @@ impl ModelActor {
                 if first_seq <= self.sequence.last {
                     let _ = reply.send(Default::default());
                     return true;
+                }
+                if !has_remote_graphics {
+                    self.remote_graphics.reset();
                 }
                 let was_tui_ready =
                     term_indicates_tui_ready_vt(&self.term, self.render_hold_deadline.is_some());
@@ -1448,9 +1475,18 @@ impl ModelActor {
                                 tui_ready = true;
                             }
                             wrote_printable |= self.visible_scanner.feed(&text);
+                            if has_remote_graphics
+                                && self.remote_graphics.has_pending()
+                                && text.windows(2).any(|w| w == b"\x1bc")
+                            {
+                                self.remote_graphics.reset();
+                            }
                             self.feed_vt_and_dispatch(first_seq, now, &text);
                             if owner.is_some() {
                                 batch.append(&text);
+                            }
+                            if has_remote_graphics {
+                                batch.append_remote_text(&text);
                             }
                             batch.text.extend(text);
                         }
@@ -1459,6 +1495,9 @@ impl ModelActor {
                             if cancel {
                                 self.feed_vt_and_dispatch(first_seq, now, b"\x1b\\");
                                 batch.text.extend_from_slice(b"\x1b\\");
+                                if has_remote_graphics {
+                                    batch.append_remote_text(b"\x1b\\");
+                                }
                             }
                             if let ScanItem::Command(cmd) = command {
                                 let screen = usize::from(
@@ -1470,6 +1509,11 @@ impl ModelActor {
                                     batch.append(&cmd);
                                     batch.append(b"\x1b\\");
                                 }
+                                if has_remote_graphics {
+                                    if let Some(raw) = self.remote_graphics.command(screen, &cmd) {
+                                        batch.append_remote_graphics(raw);
+                                    }
+                                }
                                 if batch.fence.is_some() {
                                     break;
                                 }
@@ -1479,7 +1523,8 @@ impl ModelActor {
                         }
                     }
                 }
-                let last_seq = first_seq + batch.owner.len().saturating_sub(1) as u64;
+                let frame_count = batch.owner.len().max(batch.remote.len()).max(1);
+                let last_seq = first_seq + (frame_count - 1) as u64;
                 self.sequence.last = last_seq;
                 self.sequence.last_output_seq = last_seq;
                 self.sequence.last_output_at = Some(now);
@@ -1604,6 +1649,7 @@ impl ModelActor {
                 // directly in its TERMINAL record; skip a redundant encode.
                 let snapshot = TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq,
                     format: SnapshotFormat::GhosttyBinary,
                     unavailable,
@@ -1667,6 +1713,7 @@ impl ModelActor {
                 let cell = *self.shared.cell_size.lock().unwrap();
                 let snapshot = TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq,
                     format: SnapshotFormat::Vt,
                     unavailable,
@@ -1730,6 +1777,7 @@ impl ModelActor {
                     let _ = self.term.take_effects();
                 }
                 self.routing = GraphicsRouting::default();
+                self.remote_graphics.reset();
                 let _ = self.effects_tx.send(HostEffect::SyncSessionTitle {
                     initial_title,
                     apply,

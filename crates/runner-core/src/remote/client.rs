@@ -428,6 +428,7 @@ fn client_debug_keeps_snapshot_output_and_overview_bodies_private() {
     };
     let snapshot = TerminalSnapshot {
         graphics_owner: false,
+        remote_graphics: false,
         seq: 1,
         activity: None,
         format: Default::default(),

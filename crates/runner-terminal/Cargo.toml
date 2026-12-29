@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+flate2 = "1"
 ghostty-vt-sys = { path = "../ghostty-vt-sys" }
 log = "0.4"
 png = "0.18"

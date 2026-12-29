@@ -12,12 +12,12 @@ use core::{Control, Core, Failure};
 use runner_core::{
     companion::*,
     protocol::terminal::{
-        InputEvent, InputKind, TerminalAttachment, TerminalController, TerminalFrame,
-        TerminalSnapshot,
+        InputEvent, InputKind, StaticGraphicsFrame, StaticGraphicsOp, TerminalAttachment,
+        TerminalController, TerminalFrame, TerminalSnapshot,
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -143,6 +143,7 @@ pub const FEATURES: &[&str] = &[
     TERMINAL_PASTE_UPLOADS_FEATURE,
     POST_ATTACHMENTS_FEATURE,
     TERMINAL_PRIORITY_FEATURE,
+    TERMINAL_GRAPHICS_FEATURE,
 ];
 
 pub fn classify_input(bytes: &[u8]) -> InputEvent {
@@ -268,26 +269,122 @@ enum BufferedMessage {
         cell_height: u16,
         controller: Controller,
     },
+    Graphics(TerminalGraphics),
 }
 
 impl BufferedMessage {
     fn seq(&self) -> u64 {
         match self {
             Self::Output { seq, .. } | Self::Resized { seq, .. } => *seq,
+            Self::Graphics(graphics) => graphics.seq,
         }
     }
     fn cost(&self) -> usize {
         match self {
             Self::Output { data, .. } => data.len() + 64,
             Self::Resized { .. } => 64,
+            Self::Graphics(graphics) => match &graphics.op {
+                TerminalGraphicsOp::Image { data, .. } => data.0.len() + 128,
+                TerminalGraphicsOp::Place { .. } | TerminalGraphicsOp::Delete { .. } => 128,
+            },
         }
     }
+    fn is_continuation_image_chunk(&self) -> bool {
+        matches!(
+            self,
+            Self::Graphics(TerminalGraphics {
+                op: TerminalGraphicsOp::Image { offset, .. },
+                ..
+            }) if *offset > 0
+        )
+    }
+}
+
+const MAX_TRACKED_DROPPED_IDS: usize = 256;
+const REMOTE_GRAPHICS_MAX_QUEUED_FRAMES: usize = 64;
+const REMOTE_GRAPHICS_RATE_OPS_PER_SEC: f64 = 256.0;
+const REMOTE_GRAPHICS_RATE_OP_BURST: f64 = 256.0;
+
+fn graphics_screen_index(screen: TerminalScreen) -> usize {
+    match screen {
+        TerminalScreen::Primary => 0,
+        TerminalScreen::Alternate => 1,
+    }
+}
+
+fn is_full_screen_graphics_clear(selector: &TerminalGraphicsDelete, free_data: bool) -> bool {
+    free_data
+        && matches!(
+            selector,
+            TerminalGraphicsDelete::IdRange {
+                first: 0..=1,
+                last: u32::MAX
+            }
+        )
+}
+
+struct GraphicsRateLimiter {
+    byte_tokens: f64,
+    op_tokens: f64,
+    last: Instant,
+}
+
+impl Default for GraphicsRateLimiter {
+    fn default() -> Self {
+        Self {
+            byte_tokens: REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES as f64,
+            op_tokens: REMOTE_GRAPHICS_RATE_OP_BURST,
+            last: Instant::now(),
+        }
+    }
+}
+
+impl GraphicsRateLimiter {
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        let byte_cap = REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES as f64;
+        self.byte_tokens =
+            (self.byte_tokens + elapsed * REMOTE_GRAPHICS_RATE_BYTES_PER_SEC as f64).min(byte_cap);
+        self.op_tokens = (self.op_tokens + elapsed * REMOTE_GRAPHICS_RATE_OPS_PER_SEC)
+            .min(REMOTE_GRAPHICS_RATE_OP_BURST);
+    }
+
+    fn allow(&mut self, bytes: usize, now: Instant) -> bool {
+        self.refill(now);
+        let cost = bytes as f64;
+        if self.byte_tokens >= cost && self.op_tokens >= 1.0 {
+            self.byte_tokens -= cost;
+            self.op_tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct PendingGraphicsOut {
+    transfer_id: u64,
+    screen: TerminalScreen,
+    image_id: u32,
+    image_number: u32,
+    width: u32,
+    height: u32,
+    png: runner_core::protocol::terminal::SharedBytes,
+    offset: usize,
+    placement: Option<TerminalImagePlacement>,
 }
 
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<TerminalFrame>,
     bytes: usize,
+    graphics: bool,
+    graphics_frames: usize,
+    graphics_bytes: usize,
+    graphics_rate: GraphicsRateLimiter,
+    dropped_image_ids: HashSet<(TerminalScreen, u32)>,
+    screen_cleared: [bool; 2],
     hidden: bool,
     hidden_tail_dropped: bool,
     subscription_lost: bool,
@@ -304,8 +401,32 @@ impl Queue {
     fn cost(frame: &TerminalFrame) -> usize {
         match frame {
             TerminalFrame::Output { bytes, .. } => bytes.len() + 64,
+            TerminalFrame::Graphics { .. } => 0,
             _ => 64,
         }
+    }
+    fn graphics_cost(frame: &TerminalFrame) -> usize {
+        match frame {
+            TerminalFrame::Graphics { graphics, .. } => graphics.byte_len().saturating_add(64),
+            _ => 0,
+        }
+    }
+    fn graphics_rate_bytes(frame: &TerminalFrame) -> usize {
+        match frame {
+            TerminalFrame::Graphics { graphics, .. } => graphics.byte_len(),
+            _ => 0,
+        }
+    }
+    fn total_queued_bytes(&self) -> usize {
+        self.bytes.saturating_add(self.graphics_bytes)
+    }
+    fn clear_frames(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
+        self.graphics_frames = 0;
+        self.graphics_bytes = 0;
+        self.dropped_image_ids.clear();
+        self.screen_cleared = [false, false];
     }
     fn trim_history(&mut self, limit: usize) {
         while self.history_bytes > limit {
@@ -328,15 +449,322 @@ impl Queue {
         self.frames
             .retain(|frame| matches!(frame, TerminalFrame::Resized { .. }));
         self.bytes = self.frames.iter().map(Self::cost).sum();
+        self.graphics_frames = 0;
+        self.graphics_bytes = 0;
+        self.dropped_image_ids.clear();
+        self.screen_cleared = [false, false];
         self.hidden_tail_dropped = true;
         self.history.clear();
         self.history_bytes = 0;
         self.resumable = false;
     }
+    fn record_dropped_id(&mut self, screen: TerminalScreen, image_id: u32) {
+        if image_id > 0 {
+            if self.dropped_image_ids.len() >= MAX_TRACKED_DROPPED_IDS {
+                self.dropped_image_ids.clear();
+            }
+            self.dropped_image_ids.insert((screen, image_id));
+        }
+    }
+    fn coalesce_queued_graphics(&mut self, incoming: &StaticGraphicsFrame) {
+        let mut removed_frames = 0usize;
+        let mut removed_bytes = 0usize;
+        match &incoming.op {
+            StaticGraphicsOp::PutImage { image_id, .. } if *image_id > 0 => {
+                // Only explicit `i=` IDs replace an image in Ghostty; `I=` numbers
+                // allocate distinct IDs and must stay ordered.
+                self.frames.retain(|frame| {
+                    let drop_it = matches!(
+                        frame,
+                        TerminalFrame::Graphics { graphics, .. }
+                            if graphics.screen == incoming.screen
+                                && matches!(
+                                    &graphics.op,
+                                    StaticGraphicsOp::PutImage { image_id: old_id, .. }
+                                    | StaticGraphicsOp::Place { image_id: old_id, .. }
+                                        if *old_id == *image_id
+                                )
+                    );
+                    if drop_it {
+                        removed_frames += 1;
+                        removed_bytes += Self::graphics_cost(frame);
+                    }
+                    !drop_it
+                });
+            }
+            StaticGraphicsOp::Delete {
+                selector:
+                    TerminalGraphicsDelete::ById {
+                        image_id,
+                        placement_id: 0,
+                    },
+                free_data: true,
+            } if *image_id > 0 => {
+                // Only uppercase `d=I` unconditionally frees the image regardless of
+                // intervening `d=A`; lowercase `d=i` stays ordered.
+                self.dropped_image_ids.remove(&(incoming.screen, *image_id));
+                self.frames.retain(|frame| {
+                    let drop_it = matches!(
+                        frame,
+                        TerminalFrame::Graphics { graphics, .. }
+                            if graphics.screen == incoming.screen
+                                && matches!(
+                                    &graphics.op,
+                                    StaticGraphicsOp::Place { image_id: old_id, .. }
+                                    | StaticGraphicsOp::PutImage { image_id: old_id, .. }
+                                        if *old_id == *image_id
+                                )
+                    );
+                    if drop_it {
+                        removed_frames += 1;
+                        removed_bytes += Self::graphics_cost(frame);
+                    }
+                    !drop_it
+                });
+            }
+            _ => {}
+        }
+        self.graphics_frames = self.graphics_frames.saturating_sub(removed_frames);
+        self.graphics_bytes = self.graphics_bytes.saturating_sub(removed_bytes);
+    }
+    fn collapse_screen_graphics_to_clear(&mut self, screen: TerminalScreen, seq: u64) -> bool {
+        let idx = graphics_screen_index(screen);
+        let already_cleared = self.screen_cleared[idx];
+        let mut removed_frames = 0usize;
+        let mut removed_bytes = 0usize;
+        self.frames.retain(|frame| {
+            let drop_it = match frame {
+                TerminalFrame::Graphics { graphics, .. } if graphics.screen == screen => {
+                    if already_cleared {
+                        !matches!(
+                            &graphics.op,
+                            StaticGraphicsOp::Delete {
+                                selector,
+                                free_data,
+                            } if is_full_screen_graphics_clear(selector, *free_data)
+                        )
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if drop_it {
+                removed_frames += 1;
+                removed_bytes += Self::graphics_cost(frame);
+            }
+            !drop_it
+        });
+        self.graphics_frames = self.graphics_frames.saturating_sub(removed_frames);
+        self.graphics_bytes = self.graphics_bytes.saturating_sub(removed_bytes);
+        self.dropped_image_ids.retain(|(s, _)| *s != screen);
+
+        if already_cleared {
+            return false;
+        }
+        let clear = TerminalFrame::Graphics {
+            seq,
+            graphics: StaticGraphicsFrame {
+                screen,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::IdRange {
+                        first: 1,
+                        last: u32::MAX,
+                    },
+                    free_data: true,
+                },
+            },
+        };
+        self.graphics_frames += 1;
+        self.graphics_bytes += Self::graphics_cost(&clear);
+        self.frames.push_back(clear);
+        self.screen_cleared[idx] = true;
+        true
+    }
+    fn lose_linger_subscription(&mut self) -> PushOutcome {
+        self.clear_frames();
+        self.subscription_lost = true;
+        self.hidden_tail_dropped = false;
+        self.history.clear();
+        self.history_bytes = 0;
+        self.resumable = false;
+        PushOutcome {
+            keep_reading: false,
+            notify_ready: true,
+        }
+    }
+    fn push_graphics_frame(
+        &mut self,
+        seq: u64,
+        graphics: StaticGraphicsFrame,
+        now: Instant,
+    ) -> PushOutcome {
+        if !self.graphics {
+            return PushOutcome {
+                keep_reading: true,
+                notify_ready: false,
+            };
+        }
+        let hidden = self.hidden && !self.lingering;
+        if hidden && self.hidden_tail_dropped {
+            return PushOutcome {
+                keep_reading: true,
+                notify_ready: false,
+            };
+        }
+        let screen = graphics.screen;
+        let idx = graphics_screen_index(screen);
+        let is_put_image = matches!(graphics.op, StaticGraphicsOp::PutImage { .. });
+        let is_full_clear = matches!(
+            &graphics.op,
+            StaticGraphicsOp::Delete { selector, free_data }
+                if is_full_screen_graphics_clear(selector, *free_data)
+        );
+        if is_full_clear {
+            let emitted = self.collapse_screen_graphics_to_clear(screen, seq);
+            if hidden {
+                if self.total_queued_bytes() > HIDDEN_BUFFER_LIMIT {
+                    self.drop_hidden_output_frames();
+                }
+                return PushOutcome {
+                    keep_reading: true,
+                    notify_ready: false,
+                };
+            }
+            if self.lingering {
+                if self.total_queued_bytes() > RESUME_BUFFER_SIZE {
+                    return self.lose_linger_subscription();
+                }
+                self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.total_queued_bytes()));
+            }
+            return PushOutcome {
+                keep_reading: true,
+                notify_ready: emitted,
+            };
+        }
+        if let StaticGraphicsOp::Place { image_id, .. } = &graphics.op {
+            if *image_id > 0 && self.dropped_image_ids.contains(&(screen, *image_id)) {
+                return PushOutcome {
+                    keep_reading: true,
+                    notify_ready: false,
+                };
+            }
+        }
+        self.coalesce_queued_graphics(&graphics);
+        let explicit_image_id = match &graphics.op {
+            StaticGraphicsOp::PutImage { image_id, .. } if *image_id > 0 => Some(*image_id),
+            _ => None,
+        };
+        let frame = TerminalFrame::Graphics { seq, graphics };
+        let cost = Self::graphics_cost(&frame);
+        let rate_bytes = Self::graphics_rate_bytes(&frame);
+        if hidden && self.total_queued_bytes().saturating_add(cost) > HIDDEN_BUFFER_LIMIT {
+            self.drop_hidden_output_frames();
+            return PushOutcome {
+                keep_reading: true,
+                notify_ready: false,
+            };
+        }
+        if self.lingering && self.total_queued_bytes().saturating_add(cost) > RESUME_BUFFER_SIZE {
+            return self.lose_linger_subscription();
+        }
+        let fits_queue = self.graphics_frames < REMOTE_GRAPHICS_MAX_QUEUED_FRAMES
+            && self.graphics_bytes.saturating_add(cost) <= REMOTE_GRAPHICS_QUEUE_MAX_BYTES;
+        if fits_queue && self.graphics_rate.allow(rate_bytes, now) {
+            if let Some(image_id) = explicit_image_id {
+                self.dropped_image_ids.remove(&(screen, image_id));
+            }
+            if is_put_image {
+                self.screen_cleared[idx] = false;
+            }
+            self.graphics_frames += 1;
+            self.graphics_bytes += cost;
+            self.frames.push_back(frame);
+            if self.lingering {
+                self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.total_queued_bytes()));
+            }
+            return PushOutcome {
+                keep_reading: true,
+                notify_ready: !hidden,
+            };
+        }
+        if let Some(image_id) = explicit_image_id {
+            self.record_dropped_id(screen, image_id);
+            if self.screen_cleared[idx] {
+                return PushOutcome {
+                    keep_reading: true,
+                    notify_ready: false,
+                };
+            }
+            let inv = TerminalFrame::Graphics {
+                seq,
+                graphics: StaticGraphicsFrame {
+                    screen,
+                    op: StaticGraphicsOp::Delete {
+                        selector: TerminalGraphicsDelete::ById {
+                            image_id,
+                            placement_id: 0,
+                        },
+                        free_data: true,
+                    },
+                },
+            };
+            let inv_cost = Self::graphics_cost(&inv);
+            let inv_rate_bytes = Self::graphics_rate_bytes(&inv);
+            let inv_fits_state = if hidden {
+                self.total_queued_bytes().saturating_add(inv_cost) <= HIDDEN_BUFFER_LIMIT
+            } else if self.lingering {
+                self.total_queued_bytes().saturating_add(inv_cost) <= RESUME_BUFFER_SIZE
+            } else {
+                true
+            };
+            let inv_fits = inv_fits_state
+                && self.graphics_frames < REMOTE_GRAPHICS_MAX_QUEUED_FRAMES
+                && self.graphics_bytes.saturating_add(inv_cost) <= REMOTE_GRAPHICS_QUEUE_MAX_BYTES;
+            if inv_fits && self.graphics_rate.allow(inv_rate_bytes, now) {
+                self.graphics_frames += 1;
+                self.graphics_bytes += inv_cost;
+                self.frames.push_back(inv);
+                if self.lingering {
+                    self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.total_queued_bytes()));
+                }
+                return PushOutcome {
+                    keep_reading: true,
+                    notify_ready: !hidden,
+                };
+            }
+        }
+        // Any graphics op (PutImage invalidation, non-ID PutImage, Place, or Delete)
+        // that cannot fit under queue or rate budgets collapses this screen's queued
+        // graphics into a single ordered full-screen clear so delete/invalidation state
+        // is never silently lost while keeping text and input uninterrupted.
+        let emitted = self.collapse_screen_graphics_to_clear(screen, seq);
+        if hidden {
+            if self.total_queued_bytes() > HIDDEN_BUFFER_LIMIT {
+                self.drop_hidden_output_frames();
+            }
+            return PushOutcome {
+                keep_reading: true,
+                notify_ready: false,
+            };
+        }
+        if self.lingering {
+            if self.total_queued_bytes() > RESUME_BUFFER_SIZE {
+                return self.lose_linger_subscription();
+            }
+            self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.total_queued_bytes()));
+        }
+        PushOutcome {
+            keep_reading: true,
+            notify_ready: emitted,
+        }
+    }
     fn push_frame(&mut self, frame: TerminalFrame) -> PushOutcome {
+        self.push_frame_at(frame, Instant::now())
+    }
+    fn push_frame_at(&mut self, frame: TerminalFrame, now: Instant) -> PushOutcome {
         if matches!(frame, TerminalFrame::Resync) {
-            self.frames.clear();
-            self.bytes = 0;
+            self.clear_frames();
             self.subscription_lost = true;
             self.hidden_tail_dropped = false;
             self.history.clear();
@@ -347,12 +775,20 @@ impl Queue {
                 notify_ready: true,
             };
         }
-        if self.hidden && !self.lingering {
-            return match frame {
-                TerminalFrame::GraphicsSync { .. } => PushOutcome {
+        match frame {
+            TerminalFrame::Graphics { seq, graphics } => {
+                return self.push_graphics_frame(seq, graphics, now);
+            }
+            TerminalFrame::GraphicsSync { .. } | TerminalFrame::RawStaticGraphics { .. } => {
+                return PushOutcome {
                     keep_reading: true,
                     notify_ready: false,
-                },
+                };
+            }
+            _ => {}
+        }
+        if self.hidden && !self.lingering {
+            return match frame {
                 TerminalFrame::Output { .. } => {
                     if self.hidden_tail_dropped {
                         return PushOutcome {
@@ -361,7 +797,7 @@ impl Queue {
                         };
                     }
                     let bytes = Self::cost(&frame);
-                    if self.bytes + bytes > HIDDEN_BUFFER_LIMIT {
+                    if self.total_queued_bytes() + bytes > HIDDEN_BUFFER_LIMIT {
                         self.drop_hidden_output_frames();
                     } else {
                         self.bytes += bytes;
@@ -374,7 +810,7 @@ impl Queue {
                 }
                 TerminalFrame::Resized { .. } => {
                     let bytes = Self::cost(&frame);
-                    if self.bytes + bytes > HIDDEN_BUFFER_LIMIT {
+                    if self.total_queued_bytes() + bytes > HIDDEN_BUFFER_LIMIT {
                         self.drop_hidden_output_frames();
                         while self.bytes + bytes > HIDDEN_BUFFER_LIMIT {
                             let Some(evicted) = self.frames.pop_front() else {
@@ -390,7 +826,10 @@ impl Queue {
                         notify_ready: true,
                     }
                 }
-                TerminalFrame::Resync => unreachable!(),
+                TerminalFrame::Resync
+                | TerminalFrame::Graphics { .. }
+                | TerminalFrame::GraphicsSync { .. }
+                | TerminalFrame::RawStaticGraphics { .. } => unreachable!(),
             };
         }
         let bytes = Self::cost(&frame);
@@ -399,9 +838,13 @@ impl Queue {
         } else {
             MAX_MESSAGE_SIZE
         };
-        if self.bytes + bytes > limit {
-            self.frames.clear();
-            self.bytes = 0;
+        let used = if self.lingering {
+            self.total_queued_bytes()
+        } else {
+            self.bytes
+        };
+        if used + bytes > limit {
+            self.clear_frames();
             self.subscription_lost = true;
             self.hidden_tail_dropped = false;
             self.history.clear();
@@ -415,7 +858,7 @@ impl Queue {
             self.bytes += bytes;
             self.frames.push_back(frame);
             if self.lingering {
-                self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.bytes));
+                self.trim_history(RESUME_BUFFER_SIZE.saturating_sub(self.total_queued_bytes()));
             }
             PushOutcome {
                 keep_reading: true,
@@ -430,6 +873,12 @@ impl Queue {
     fn pop(&mut self) -> Option<TerminalFrame> {
         let frame = self.frames.pop_front()?;
         self.bytes -= Self::cost(&frame);
+        if matches!(frame, TerminalFrame::Graphics { .. }) {
+            self.graphics_frames = self.graphics_frames.saturating_sub(1);
+            self.graphics_bytes = self
+                .graphics_bytes
+                .saturating_sub(Self::graphics_cost(&frame));
+        }
         Some(frame)
     }
     fn pop_merged(&mut self) -> Option<TerminalFrame> {
@@ -490,6 +939,9 @@ struct Stream {
     retry_at: Option<Instant>,
     retry_attempts: u8,
     output: Option<(runner_core::protocol::terminal::SharedBytes, usize)>,
+    graphics: bool,
+    next_transfer_id: u64,
+    graphics_upload: Option<PendingGraphicsOut>,
     last_output: Option<Instant>,
     clipboard: VecDeque<(String, String, usize)>,
     seq: u64,
@@ -543,9 +995,13 @@ impl Stream {
         session: String,
         attachment: core::Attachment,
         ready: Arc<Notify>,
+        graphics: bool,
     ) -> Self {
-        Self::new_with_hidden(core, lease, channel, session, attachment, ready, false)
+        Self::new_with_hidden(
+            core, lease, channel, session, attachment, ready, false, graphics,
+        )
     }
+    #[allow(clippy::too_many_arguments)]
     fn new_with_hidden(
         core: Arc<dyn Core>,
         lease: Arc<Lease>,
@@ -554,12 +1010,14 @@ impl Stream {
         attachment: core::Attachment,
         ready: Arc<Notify>,
         hidden: bool,
+        graphics: bool,
     ) -> Self {
         let core::Attachment {
             mut terminal,
             resync,
         } = attachment;
         let queue = Arc::new(Mutex::new(Queue {
+            graphics,
             hidden,
             ready: Some(ready),
             ..Queue::default()
@@ -567,7 +1025,51 @@ impl Stream {
         let producer = queue.clone();
         let cancel = terminal.frames.cancellation();
         std::thread::spawn(move || loop {
-            let received = terminal.frames.recv();
+            let received = match terminal.frames.recv() {
+                Ok(TerminalFrame::RawStaticGraphics { seq, raw }) => {
+                    if !graphics {
+                        continue;
+                    }
+                    let skip = {
+                        let q = producer.lock().unwrap();
+                        q.subscription_lost || (q.hidden && !q.lingering && q.hidden_tail_dropped)
+                    };
+                    if skip {
+                        continue;
+                    }
+                    let fallback_invalidation = match &raw.op {
+                        runner_core::protocol::terminal::RawStaticGraphicsOp::Image {
+                            image_id,
+                            ..
+                        } if *image_id > 0 => Some((raw.screen, *image_id)),
+                        _ => None,
+                    };
+                    let validated =
+                        match runner_terminal::kitty::validate_and_encode_static_graphics(raw) {
+                            Some(validated) => validated,
+                            None => {
+                                let Some((screen, image_id)) = fallback_invalidation else {
+                                    continue;
+                                };
+                                StaticGraphicsFrame {
+                                    screen,
+                                    op: StaticGraphicsOp::Delete {
+                                        selector: TerminalGraphicsDelete::ById {
+                                            image_id,
+                                            placement_id: 0,
+                                        },
+                                        free_data: true,
+                                    },
+                                }
+                            }
+                        };
+                    Ok(TerminalFrame::Graphics {
+                        seq,
+                        graphics: validated,
+                    })
+                }
+                other => other,
+            };
             let (keep, ready, linger_wake) = {
                 let mut q = producer.lock().unwrap();
                 let outcome = match received {
@@ -631,6 +1133,9 @@ impl Stream {
             retry_at: awaiting_snapshot.then(|| Instant::now() + Duration::from_millis(50)),
             retry_attempts: 0,
             output: None,
+            graphics,
+            next_transfer_id: 0,
+            graphics_upload: None,
             last_output: None,
             clipboard: VecDeque::new(),
             core,
@@ -647,6 +1152,7 @@ impl Stream {
     fn sync_hidden(&mut self, hidden: bool, ready: &Arc<Notify>) {
         if hidden {
             self.clipboard.clear();
+            let interrupted_graphics = self.graphics_upload.take().is_some();
             let remainder = self.output.take().and_then(|(bytes, offset)| {
                 (offset < bytes.len()).then(|| TerminalFrame::Output {
                     seq: 0,
@@ -657,15 +1163,19 @@ impl Stream {
                 let mut q = self.queue.lock().unwrap();
                 q.hidden = true;
                 if !q.subscription_lost {
-                    if let Some(frame) = remainder {
+                    if interrupted_graphics {
+                        q.drop_hidden_output_frames();
+                    } else if let Some(frame) = remainder {
                         let cost = Queue::cost(&frame);
-                        if q.hidden_tail_dropped || q.bytes + cost > HIDDEN_BUFFER_LIMIT {
+                        if q.hidden_tail_dropped
+                            || q.total_queued_bytes() + cost > HIDDEN_BUFFER_LIMIT
+                        {
                             q.drop_hidden_output_frames();
                         } else {
                             q.bytes += cost;
                             q.frames.push_front(frame);
                         }
-                    } else if q.bytes > HIDDEN_BUFFER_LIMIT {
+                    } else if q.total_queued_bytes() > HIDDEN_BUFFER_LIMIT {
                         q.drop_hidden_output_frames();
                     }
                     while q.bytes > HIDDEN_BUFFER_LIMIT {
@@ -673,6 +1183,7 @@ impl Stream {
                             break;
                         };
                         q.bytes -= Queue::cost(&evicted);
+                        q.graphics_bytes -= Queue::graphics_cost(&evicted);
                     }
                 }
                 q.subscription_lost
@@ -703,8 +1214,7 @@ impl Stream {
                 q.hidden_tail_dropped = false;
                 if !q.subscription_lost {
                     q.subscription_lost = true;
-                    q.frames.clear();
-                    q.bytes = 0;
+                    q.clear_frames();
                     q.history.clear();
                     q.history_bytes = 0;
                     q.resumable = false;
@@ -717,12 +1227,14 @@ impl Stream {
                     || q.ended
                     || !q.frames.is_empty()
                     || self.output.is_some()
+                    || self.graphics_upload.is_some()
                     || self.replay_next_seq <= self.seq;
                 (false, has_work)
             }
         };
         if cancel_reader {
             self.output = None;
+            self.graphics_upload = None;
             (self.cancel)();
         } else {
             self.last_output = None;
@@ -733,10 +1245,10 @@ impl Stream {
     }
     fn discard_for_hidden_close(&mut self) {
         self.output = None;
+        self.graphics_upload = None;
         self.clipboard.clear();
         let mut q = self.queue.lock().unwrap();
-        q.frames.clear();
-        q.bytes = 0;
+        q.clear_frames();
         q.hidden_tail_dropped = false;
         q.history.clear();
         q.history_bytes = 0;
@@ -768,7 +1280,7 @@ impl Stream {
         let mut suppressed_indices = Vec::new();
         for (idx, frame) in q.frames.iter().enumerate() {
             match frame {
-                TerminalFrame::Output { .. } => {
+                TerminalFrame::Output { .. } | TerminalFrame::Graphics { .. } => {
                     has_queued_output = true;
                 }
                 TerminalFrame::Resized {
@@ -807,7 +1319,7 @@ impl Stream {
                     }
                     latest_resized = Some(entry);
                 }
-                TerminalFrame::GraphicsSync { .. } => {
+                TerminalFrame::GraphicsSync { .. } | TerminalFrame::RawStaticGraphics { .. } => {
                     suppressed_indices.push(idx);
                 }
                 TerminalFrame::Resync => unreachable!(),
@@ -817,6 +1329,7 @@ impl Stream {
             for idx in suppressed_indices.into_iter().rev() {
                 if let Some(removed) = q.frames.remove(idx) {
                     q.bytes -= Queue::cost(&removed);
+                    q.graphics_bytes -= Queue::graphics_cost(&removed);
                 }
             }
             self.suppress_none_before_seq = effective_cutoff;
@@ -824,6 +1337,7 @@ impl Stream {
         };
         let clean = self.replay_next_seq > self.seq
             && self.output.is_none()
+            && self.graphics_upload.is_none()
             && !has_queued_output
             && !q.hidden_tail_dropped;
         if clean {
@@ -831,6 +1345,7 @@ impl Stream {
             for _ in 0..=first.idx {
                 let removed = q.frames.pop_front().unwrap();
                 q.bytes -= Queue::cost(&removed);
+                q.graphics_bytes -= Queue::graphics_cost(&removed);
             }
             self.suppress_none_before_seq = first.cutoff;
             self.seq += 1;
@@ -857,9 +1372,9 @@ impl Stream {
             }));
         }
         self.suppress_none_before_seq = effective_cutoff;
-        q.frames.clear();
-        q.bytes = 0;
+        q.clear_frames();
         self.output = None;
+        self.graphics_upload = None;
         q.hidden_tail_dropped = true;
         q.history.clear();
         q.history_bytes = 0;
@@ -893,6 +1408,7 @@ impl Stream {
             || self.awaiting_snapshot
             || self.snapshot.is_some()
             || self.initial_size.is_some()
+            || self.graphics_upload.is_some()
         {
             return None;
         }
@@ -908,9 +1424,8 @@ impl Stream {
         }
         if let Some(frame) = remainder {
             let cost = Queue::cost(&frame);
-            if q.bytes + cost > RESUME_BUFFER_SIZE {
-                q.frames.clear();
-                q.bytes = 0;
+            if q.total_queued_bytes() + cost > RESUME_BUFFER_SIZE {
+                q.clear_frames();
                 q.subscription_lost = true;
                 q.history.clear();
                 q.history_bytes = 0;
@@ -919,16 +1434,15 @@ impl Stream {
             }
             q.bytes += cost;
             q.frames.push_front(frame);
-        } else if q.bytes > RESUME_BUFFER_SIZE {
-            q.frames.clear();
-            q.bytes = 0;
+        } else if q.total_queued_bytes() > RESUME_BUFFER_SIZE {
+            q.clear_frames();
             q.subscription_lost = true;
             q.history.clear();
             q.history_bytes = 0;
             q.resumable = false;
             return None;
         }
-        let budget = RESUME_BUFFER_SIZE.saturating_sub(q.bytes);
+        let budget = RESUME_BUFFER_SIZE.saturating_sub(q.total_queued_bytes());
         q.trim_history(budget);
         q.ready = None;
         q.hidden = false;
@@ -945,24 +1459,10 @@ impl Stream {
         let q = self.queue.lock().unwrap();
         q.subscription_lost || q.hidden_tail_dropped || q.ended
     }
-    fn can_resume(&self, resume_seq: u64) -> bool {
-        let q = self.queue.lock().unwrap();
-        q.resumable
-            && !q.subscription_lost
-            && !q.hidden_tail_dropped
-            && !q.ended
-            && q.history_base_seq <= resume_seq
-            && resume_seq <= self.seq
-    }
-    fn activate_resume(
-        &mut self,
-        resume_seq: u64,
-        lease: Arc<Lease>,
-        channel: u64,
-        ready: Arc<Notify>,
-        cutoff_seq: Option<u64>,
-    ) -> bool {
-        let mut q = self.queue.lock().unwrap();
+    fn can_resume_locked(&self, q: &Queue, resume_seq: u64, graphics: bool) -> bool {
+        if self.graphics != graphics || self.graphics_upload.is_some() {
+            return false;
+        }
         if !(q.resumable
             && !q.subscription_lost
             && !q.hidden_tail_dropped
@@ -970,6 +1470,34 @@ impl Stream {
             && q.history_base_seq <= resume_seq
             && resume_seq <= self.seq)
         {
+            return false;
+        }
+        if resume_seq < self.seq {
+            let next_seq = resume_seq.saturating_add(1);
+            let Some(next) = q.history.iter().find(|msg| msg.seq() == next_seq) else {
+                return false;
+            };
+            if next.is_continuation_image_chunk() {
+                return false;
+            }
+        }
+        true
+    }
+    fn can_resume(&self, resume_seq: u64, graphics: bool) -> bool {
+        let q = self.queue.lock().unwrap();
+        self.can_resume_locked(&q, resume_seq, graphics)
+    }
+    fn activate_resume(
+        &mut self,
+        resume_seq: u64,
+        graphics: bool,
+        lease: Arc<Lease>,
+        channel: u64,
+        ready: Arc<Notify>,
+        cutoff_seq: Option<u64>,
+    ) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        if !self.can_resume_locked(&q, resume_seq, graphics) {
             return false;
         }
         q.lingering = false;
@@ -996,7 +1524,7 @@ impl Stream {
         }
     }
     fn output_due(&self, window: Duration) -> Option<Instant> {
-        let output = (self.replay_next_seq > self.seq)
+        let output = (self.replay_next_seq > self.seq && self.graphics_upload.is_none())
             .then_some(self.last_output)
             .flatten()
             .and_then(|last| {
@@ -1012,8 +1540,7 @@ impl Stream {
     fn chunk(&mut self, window: Duration) -> Option<HostMessage> {
         if self.awaiting_snapshot {
             let mut queue = self.queue.lock().unwrap();
-            queue.frames.clear();
-            queue.bytes = 0;
+            queue.clear_frames();
             return None;
         }
         if let Some((snapshot, offset)) = &mut self.snapshot {
@@ -1029,6 +1556,7 @@ impl Stream {
                 more: end < snapshot.bytes.len(),
                 preceding_char: snapshot.preceding_char,
                 unfinished_len: snapshot.unfinished_len,
+                graphics: self.graphics,
             });
             *offset = end;
             if end == snapshot.bytes.len() {
@@ -1106,6 +1634,7 @@ impl Stream {
                             controller,
                         })
                     }
+                    BufferedMessage::Graphics(graphics) => HostMessage::Graphics(graphics),
                 });
             }
             self.replay_next_seq = self.seq.saturating_add(1);
@@ -1135,6 +1664,40 @@ impl Stream {
                 }
                 return Some(message);
             }
+            if let Some(pending) = &mut self.graphics_upload {
+                let end = (pending.offset + TERMINAL_CHUNK_SIZE).min(pending.png.len());
+                let more = end < pending.png.len();
+                let placement = (!more).then(|| pending.placement.take()).flatten();
+                self.seq += 1;
+                self.replay_next_seq = self.seq.saturating_add(1);
+                let graphics = TerminalGraphics {
+                    session: self.session.clone(),
+                    seq: self.seq,
+                    screen: pending.screen,
+                    op: TerminalGraphicsOp::Image {
+                        transfer_id: pending.transfer_id,
+                        image_id: pending.image_id,
+                        image_number: pending.image_number,
+                        format: TerminalImageFormat::Png,
+                        width: pending.width,
+                        height: pending.height,
+                        offset: pending.offset as u32,
+                        total_bytes: pending.png.len() as u32,
+                        more,
+                        data: TerminalBytes(pending.png[pending.offset..end].to_vec()),
+                        placement,
+                    },
+                };
+                self.queue
+                    .lock()
+                    .unwrap()
+                    .record_sent(BufferedMessage::Graphics(graphics.clone()));
+                pending.offset = end;
+                if !more {
+                    self.graphics_upload = None;
+                }
+                return Some(HostMessage::Graphics(graphics));
+            }
             if self
                 .output_due(window)
                 .is_some_and(|due| due > Instant::now())
@@ -1146,6 +1709,81 @@ impl Stream {
                 TerminalFrame::Output { bytes, .. } => {
                     if !bytes.is_empty() {
                         self.output = Some((bytes, 0));
+                    }
+                }
+                TerminalFrame::Graphics { graphics, .. } => {
+                    if !self.graphics {
+                        continue;
+                    }
+                    match graphics.op {
+                        StaticGraphicsOp::PutImage {
+                            image_id,
+                            image_number,
+                            width,
+                            height,
+                            png,
+                            placement,
+                        } => {
+                            if png.is_empty() {
+                                continue;
+                            }
+                            self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+                            self.graphics_upload = Some(PendingGraphicsOut {
+                                transfer_id: self.next_transfer_id,
+                                screen: graphics.screen,
+                                image_id,
+                                image_number,
+                                width,
+                                height,
+                                png,
+                                offset: 0,
+                                placement,
+                            });
+                        }
+                        StaticGraphicsOp::Place {
+                            image_id,
+                            image_number,
+                            placement,
+                        } => {
+                            self.seq += 1;
+                            self.replay_next_seq = self.seq.saturating_add(1);
+                            let msg = TerminalGraphics {
+                                session: self.session.clone(),
+                                seq: self.seq,
+                                screen: graphics.screen,
+                                op: TerminalGraphicsOp::Place {
+                                    image_id,
+                                    image_number,
+                                    placement,
+                                },
+                            };
+                            self.queue
+                                .lock()
+                                .unwrap()
+                                .record_sent(BufferedMessage::Graphics(msg.clone()));
+                            return Some(HostMessage::Graphics(msg));
+                        }
+                        StaticGraphicsOp::Delete {
+                            selector,
+                            free_data,
+                        } => {
+                            self.seq += 1;
+                            self.replay_next_seq = self.seq.saturating_add(1);
+                            let msg = TerminalGraphics {
+                                session: self.session.clone(),
+                                seq: self.seq,
+                                screen: graphics.screen,
+                                op: TerminalGraphicsOp::Delete {
+                                    selector,
+                                    free_data,
+                                },
+                            };
+                            self.queue
+                                .lock()
+                                .unwrap()
+                                .record_sent(BufferedMessage::Graphics(msg.clone()));
+                            return Some(HostMessage::Graphics(msg));
+                        }
                     }
                 }
                 TerminalFrame::Resized {
@@ -1195,7 +1833,9 @@ impl Stream {
                         controller,
                     }));
                 }
-                TerminalFrame::Resync | TerminalFrame::GraphicsSync { .. } => unreachable!(),
+                TerminalFrame::Resync
+                | TerminalFrame::GraphicsSync { .. }
+                | TerminalFrame::RawStaticGraphics { .. } => unreachable!(),
             }
         }
     }
@@ -2110,6 +2750,7 @@ impl Adapter {
                                 let history = request.history_lines() as usize;
                                 let size = request.clamped_size();
                                 let cell_size = request.clamped_cell_size();
+                                let graphics = request.wants_static_graphics();
                                 let control = if request.control.effective() == ControlMode::Observe {
                                     Control::Observe
                                 } else if request.resume.is_some() {
@@ -2133,7 +2774,7 @@ impl Adapter {
                                     };
                                     if let Some(resume_seq) = request.resume {
                                         if let Some(mut lingering) = lingering {
-                                            if lingering.can_resume(resume_seq) {
+                                            if lingering.can_resume(resume_seq, graphics) {
                                                 core.release_channel(lingering.old_channel);
                                                 if control != Control::Observe {
                                                     core.resize(
@@ -2162,6 +2803,7 @@ impl Adapter {
                                                 if reattached {
                                                     if lingering.stream.activate_resume(
                                                         resume_seq,
+                                                        graphics,
                                                         lease.clone(),
                                                         channel,
                                                         ready.clone(),
@@ -2185,11 +2827,14 @@ impl Adapter {
                                                     );
                                                 }
                                                 drop(lingering);
-                                                let attachment = match core.clone().attach(
-                                                    &work_session,
-                                                    history,
-                                                    channel,
-                                                ) {
+                                                let attachment = match core
+                                                    .clone()
+                                                    .attach_with_graphics(
+                                                        &work_session,
+                                                        history,
+                                                        channel,
+                                                        graphics,
+                                                    ) {
                                                     Ok(attachment) => attachment,
                                                     Err(error) => {
                                                         core.detach(&work_session, 0, channel, true);
@@ -2203,6 +2848,7 @@ impl Adapter {
                                                     work_session,
                                                     attachment,
                                                     ready,
+                                                    graphics,
                                                 );
                                                 stream.claim = claim.take();
                                                 return Ok((Box::new(stream), false));
@@ -2222,10 +2868,11 @@ impl Adapter {
                                             control,
                                         )?;
                                     }
-                                    let attachment = match core.clone().attach(
+                                    let attachment = match core.clone().attach_with_graphics(
                                         &work_session,
                                         history,
                                         channel,
+                                        graphics,
                                     ) {
                                         Ok(attachment) => attachment,
                                         Err(error) => {
@@ -2240,6 +2887,7 @@ impl Adapter {
                                         work_session,
                                         attachment,
                                         ready,
+                                        graphics,
                                     );
                                     stream.claim = claim.take();
                                     Ok((Box::new(stream), false))
@@ -2815,6 +3463,7 @@ impl Adapter {
                             },
                             self.ready.clone(),
                             fresh_hidden,
+                            stream.graphics,
                         );
                         fresh.seq = seq;
                         fresh.replay_next_seq = seq.saturating_add(1);

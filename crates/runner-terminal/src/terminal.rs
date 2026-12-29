@@ -7,11 +7,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use runner_core::companion::MAX_MESSAGE_SIZE as REMOTE_QUEUE_MAX_BYTES;
+use runner_core::companion::{
+    REMOTE_GRAPHICS_MAX_IMAGES, REMOTE_GRAPHICS_MAX_PLACEMENTS, REMOTE_GRAPHICS_MAX_RETAINED_BYTES,
+    REMOTE_GRAPHICS_QUEUE_MAX_BYTES,
+};
 use runner_core::protocol::terminal::{
-    DeliveryHold, GraphicsAck, SnapshotFormat, TerminalAttachment, TerminalController,
-    TerminalFrame, TerminalMetadata, TerminalPalette, TerminalSnapshot, TerminalSnapshotActivity,
-    TerminalSubscription, REMOTE_TERMINAL_QUEUE_CAPACITY, TERMINAL_QUEUE_CAPACITY,
+    DeliveryHold, GraphicsAck, SnapshotFormat, StaticGraphicsFrame, StaticGraphicsOp,
+    TerminalAttachment, TerminalController, TerminalFrame, TerminalMetadata, TerminalPalette,
+    TerminalSnapshot, TerminalSnapshotActivity, TerminalSubscription,
+    REMOTE_TERMINAL_QUEUE_CAPACITY, TERMINAL_QUEUE_CAPACITY,
 };
 use runner_core::protocol::{ClientError, ClientEvent, DaemonClient};
 
@@ -466,6 +470,8 @@ impl DecodeRetry {
 fn frame_byte_cost(frame: &TerminalFrame) -> usize {
     match frame {
         TerminalFrame::Output { bytes, .. } => bytes.len(),
+        TerminalFrame::Graphics { graphics, .. } => graphics.byte_len().saturating_add(64),
+        TerminalFrame::RawStaticGraphics { raw, .. } => raw.byte_len().saturating_add(64),
         TerminalFrame::Resized { .. }
         | TerminalFrame::Resync
         | TerminalFrame::GraphicsSync { .. } => 64,
@@ -612,6 +618,11 @@ enum MirrorCommand {
     FeedOutput {
         seq: u64,
         bytes: Vec<u8>,
+        reply: Sender<bool>,
+    },
+    FeedGraphicsFrame {
+        seq: u64,
+        graphics: StaticGraphicsFrame,
         reply: Sender<bool>,
     },
     GraphicsSync {
@@ -1540,6 +1551,7 @@ struct MirrorActor {
     graphics_sync_seq: u64,
     last_notified_graphics: Option<(u64, u64, Option<u64>, bool)>,
     graphics_owner: bool,
+    remote_graphics: bool,
     graphics_reply: Vec<u8>,
     cursor_moves: u64,
 }
@@ -1549,25 +1561,43 @@ fn mirror_vt_config(
     rows: u16,
     cell_size: CellSize,
     scrollback: usize,
-    enable_graphics: bool,
+    local_graphics_owner: bool,
+    remote_graphics: bool,
     enable_title_events: bool,
 ) -> TerminalConfig {
     let cell = CellSize::normalized(cell_size.width, cell_size.height);
+    let cell_size_px = if cell.is_known() {
+        (u32::from(cell.width), u32::from(cell.height))
+    } else if remote_graphics {
+        // libghostty-vt drops render-state image placements when cell size is
+        // (0, 0); use a non-zero fallback until the host reports real cell pixels
+        // so passive viewers of headless sessions still render cell-sized previews.
+        (10, 20)
+    } else {
+        (0, 0)
+    };
+    let kitty_image_storage_limit = if local_graphics_owner {
+        KITTY_PER_SCREEN_LIMIT
+    } else if remote_graphics {
+        REMOTE_GRAPHICS_MAX_RETAINED_BYTES
+    } else {
+        0
+    };
     TerminalConfig {
         cols: cols.max(1),
         rows: rows.max(1),
-        cell_size_px: (u32::from(cell.width), u32::from(cell.height)),
+        cell_size_px,
         scrollback_lines: scrollback,
         continuation_max_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
-        kitty_image_storage_limit: if enable_graphics {
-            KITTY_PER_SCREEN_LIMIT
-        } else {
-            0
-        },
-        kitty_image_medium_file: enable_graphics,
-        kitty_image_medium_temp_dir: enable_graphics.then(std::env::temp_dir),
-        kitty_image_medium_shared_mem: enable_graphics && cfg!(unix),
+        kitty_image_storage_limit,
+        // Host media (files, temp files, shared memory) and Kitty replies stay
+        // strictly restricted to local graphics owners; remote mirrors only
+        // accept validated inline PNG static graphics synthesized internally.
+        kitty_image_medium_file: local_graphics_owner,
+        kitty_image_medium_temp_dir: local_graphics_owner.then(std::env::temp_dir),
+        kitty_image_medium_shared_mem: local_graphics_owner && cfg!(unix),
         enable_host_callbacks: false,
+        enable_graphics_replies: local_graphics_owner,
         enable_title_events,
         enable_render_hold: true,
         ..TerminalConfig::default()
@@ -1580,7 +1610,8 @@ fn new_mirror_terminal(
     rows: u16,
     cell_size: CellSize,
     scrollback: usize,
-    enable_graphics: bool,
+    local_graphics_owner: bool,
+    remote_graphics: bool,
     enable_title_events: bool,
     palette: palette::TerminalPalette,
     cursor_shape: CursorShape,
@@ -1591,7 +1622,8 @@ fn new_mirror_terminal(
         rows,
         cell_size,
         scrollback,
-        enable_graphics,
+        local_graphics_owner,
+        remote_graphics,
         enable_title_events,
     );
     let mut term = vt::Terminal::new(&config)?;
@@ -1666,7 +1698,7 @@ impl MirrorActor {
     }
 
     fn prepare_graphics_for_publish(&mut self, placements: &[RenderImagePlacement], force: bool) {
-        if self.coalesce_bursts
+        if (self.coalesce_bursts && !self.remote_graphics)
             || placements.is_empty()
             || self.shared.viewers.load(Ordering::Acquire) == 0
         {
@@ -1698,7 +1730,7 @@ impl MirrorActor {
     fn commit_graphics_after_publish(&mut self, force: bool) {
         let render_held = self.render_hold_deadline.is_some() || self.hold_state.is_some();
         self.shared.sync_open.store(render_held, Ordering::Release);
-        if self.coalesce_bursts {
+        if self.coalesce_bursts && !self.remote_graphics && !force {
             return;
         }
         let lineage = self.active_screen_lineage();
@@ -1797,7 +1829,7 @@ impl MirrorActor {
     ) -> ViewportSnapshot {
         let placements_gen = self.render_state.image_placements_generation();
         if self.cached_placements_gen != Some(placements_gen) {
-            self.cached_placements = if self.coalesce_bursts {
+            self.cached_placements = if self.coalesce_bursts && !self.remote_graphics {
                 Arc::from([])
             } else {
                 Arc::from(
@@ -2598,6 +2630,7 @@ impl MirrorActor {
         if bytes.is_empty() {
             return;
         }
+        let ignore_remote_apc = self.coalesce_bursts && self.remote_graphics;
         let previous_mode = TerminalModeFlags::from_vt(&self.term);
         let was_held = self.render_hold_deadline.is_some();
         let prior_deadline = self.render_hold_deadline;
@@ -2619,7 +2652,11 @@ impl MirrorActor {
         let moved = self
             .scroll_tracker
             .write_and_track(&mut self.term, bytes, |term, slice| {
-                term.vt_write(slice);
+                if ignore_remote_apc {
+                    term.vt_write_ignoring_apc(slice);
+                } else {
+                    term.vt_write(slice);
+                }
                 effects.extend(term.take_effects());
             });
         self.term.clamp_kitty_keyboard_flags();
@@ -2931,7 +2968,10 @@ impl MirrorActor {
         let cols = snapshot.cols.max(1);
         let rows = snapshot.rows.max(1);
         let cell_size = CellSize::normalized(snapshot.cell_width, snapshot.cell_height);
-        let enable_graphics = snapshot.graphics_owner && !self.coalesce_bursts;
+        let local_graphics_owner = snapshot.graphics_owner && !self.coalesce_bursts;
+        let remote_graphics = snapshot.remote_graphics
+            && self.coalesce_bursts
+            && matches!(snapshot.format, SnapshotFormat::Vt);
         let snapshot_non_empty = snapshot.stream.is_some() || !snapshot.bytes.is_empty();
 
         let config = mirror_vt_config(
@@ -2939,18 +2979,15 @@ impl MirrorActor {
             rows,
             cell_size,
             self.scrollback,
-            enable_graphics,
+            local_graphics_owner,
+            remote_graphics,
             self.coalesce_bursts,
         );
         let decode_opts = SnapshotDecodeOptions {
             max_continuation_bytes: DEFAULT_CONTINUATION_MAX_BYTES,
             retain_continuation: true,
             compress_history: true,
-            kitty_image_storage_limit: if enable_graphics {
-                KITTY_PER_SCREEN_LIMIT
-            } else {
-                0
-            },
+            kitty_image_storage_limit: config.kitty_image_storage_limit,
         };
         let mut unfinished_buf: Vec<u8> = Vec::new();
         let mut restored_term = match snapshot.format {
@@ -2992,13 +3029,18 @@ impl MirrorActor {
                     rows,
                     cell_size,
                     self.scrollback,
-                    enable_graphics,
+                    local_graphics_owner,
+                    remote_graphics,
                     self.coalesce_bursts,
                     self.palette.theme,
                     self.cursor_shape,
                     self.cursor_blinking,
                 )?;
-                term.vt_write(&vt_bytes[..split]);
+                if remote_graphics {
+                    term.vt_write_ignoring_apc(&vt_bytes[..split]);
+                } else {
+                    term.vt_write(&vt_bytes[..split]);
+                }
                 let _ = term.take_effects();
                 if let Some(ch) = snapshot.preceding_char {
                     if term.previous_char() != Some(ch) {
@@ -3018,7 +3060,11 @@ impl MirrorActor {
                     }
                 }
                 if !unfinished.is_empty() {
-                    term.vt_write(unfinished);
+                    if remote_graphics {
+                        term.vt_write_ignoring_apc(unfinished);
+                    } else {
+                        term.vt_write(unfinished);
+                    }
                     let _ = term.take_effects();
                 }
                 term
@@ -3061,7 +3107,8 @@ impl MirrorActor {
         self.sync_wrote_visible = false;
         self.hold_state = None;
         self.graphics_reply.clear();
-        self.graphics_owner = enable_graphics;
+        self.graphics_owner = local_graphics_owner;
+        self.remote_graphics = remote_graphics;
         self.cursor_moves = 0;
         self.next_anim_deadline = None;
         self.deferred_scrolls.clear();
@@ -3319,6 +3366,114 @@ impl MirrorActor {
         }
     }
 
+    fn enforce_remote_graphics_caps(&mut self, op: &StaticGraphicsOp) {
+        let (adding_image, target_id, adding_placement) = match op {
+            StaticGraphicsOp::PutImage {
+                image_id,
+                placement,
+                ..
+            } => (true, *image_id, placement.is_some()),
+            StaticGraphicsOp::Place { image_id, .. } => (false, *image_id, true),
+            StaticGraphicsOp::Delete { .. } => return,
+        };
+        let mut existing = self.term.kitty_graphics_images();
+        if existing.is_empty() {
+            return;
+        }
+        existing.sort_by_key(|img| img.generation);
+        let replacing = target_id > 0 && existing.iter().any(|img| img.id == target_id);
+        let mut removed_ids = HashSet::new();
+        if adding_image && !replacing && existing.len() >= REMOTE_GRAPHICS_MAX_IMAGES {
+            let need = existing.len() + 1 - REMOTE_GRAPHICS_MAX_IMAGES;
+            for img in existing.iter().take(need) {
+                let cmd = format!("\x1b_Ga=d,d=I,i={},q=2\x1b\\", img.id);
+                self.term.vt_write(cmd.as_bytes());
+                let _ = self.term.take_effects();
+                removed_ids.insert(img.id);
+            }
+        }
+        if adding_placement {
+            let mut total_placements: usize = existing
+                .iter()
+                .filter(|img| !removed_ids.contains(&img.id))
+                .map(|img| img.placement_count as usize)
+                .sum();
+            if total_placements >= REMOTE_GRAPHICS_MAX_PLACEMENTS {
+                for img in &existing {
+                    if total_placements < REMOTE_GRAPHICS_MAX_PLACEMENTS {
+                        break;
+                    }
+                    if removed_ids.contains(&img.id)
+                        || img.placement_count == 0
+                        || (target_id > 0 && img.id == target_id)
+                    {
+                        continue;
+                    }
+                    let cmd = format!("\x1b_Ga=d,d=i,i={},q=2\x1b\\", img.id);
+                    self.term.vt_write(cmd.as_bytes());
+                    let _ = self.term.take_effects();
+                    total_placements =
+                        total_placements.saturating_sub(img.placement_count as usize);
+                }
+                if total_placements >= REMOTE_GRAPHICS_MAX_PLACEMENTS && target_id > 0 {
+                    // If the target image itself holds all >= REMOTE_GRAPHICS_MAX_PLACEMENTS
+                    // placements, clear its old placements with lowercase `d=i` so its image
+                    // data stays intact for the incoming `a=p` or `a=T`.
+                    let cmd = format!("\x1b_Ga=d,d=i,i={},q=2\x1b\\", target_id);
+                    self.term.vt_write(cmd.as_bytes());
+                    let _ = self.term.take_effects();
+                }
+            }
+        }
+    }
+
+    fn apply_graphics_frame(&mut self, seq: u64, graphics: StaticGraphicsFrame) -> bool {
+        if self.awaiting_resync
+            || !self.remote_graphics
+            || self.graphics_owner
+            || seq <= self.sequence.last
+        {
+            return false;
+        }
+        let now = Instant::now();
+        self.release_burst(now);
+        self.sequence.last = seq;
+        self.sequence.last_output_seq = seq;
+        self.sequence.last_output_at = Some(now);
+        let current_screen = match self.term.active_screen() {
+            ActiveScreen::Primary => runner_core::companion::TerminalScreen::Primary,
+            ActiveScreen::Alternate => runner_core::companion::TerminalScreen::Alternate,
+        };
+        if graphics.screen != current_screen {
+            self.sync_shared_metadata();
+            return false;
+        }
+        let Some(cmd) = crate::kitty::encode_safe_static_kitty(&graphics.op) else {
+            self.sync_shared_metadata();
+            return false;
+        };
+        self.enforce_remote_graphics_caps(&graphics.op);
+        self.term.vt_write(&cmd);
+        let _ = self.term.take_effects();
+        self.cached_placements_gen = None;
+        if self.render_hold_deadline.is_some() {
+            self.sync_wrote_visible = true;
+            self.sync_shared_metadata();
+            self.commit_graphics_after_publish(false);
+            return false;
+        }
+        let has_viewers = self.shared.viewers.load(Ordering::Acquire) > 0;
+        if has_viewers {
+            self.publish_live_viewport(false);
+            true
+        } else {
+            self.shared.viewport_dirty.store(true, Ordering::Release);
+            self.sync_shared_metadata();
+            self.commit_graphics_after_publish(false);
+            false
+        }
+    }
+
     fn graphics_sync(&mut self, fence_id: u64, report_cursor: bool) {
         if self.awaiting_resync || !self.graphics_owner {
             return;
@@ -3356,6 +3511,12 @@ impl MirrorActor {
                         changed = true;
                     }
                 }
+                TerminalFrame::Graphics { seq, graphics } => {
+                    if self.apply_graphics_frame(seq, graphics) {
+                        changed = true;
+                    }
+                }
+                TerminalFrame::RawStaticGraphics { .. } => {}
                 TerminalFrame::GraphicsSync {
                     fence_id,
                     report_cursor,
@@ -4434,6 +4595,14 @@ impl MirrorActor {
                 let parsed = self.feed_output(seq, &bytes);
                 let _ = reply.send(parsed);
             }
+            MirrorCommand::FeedGraphicsFrame {
+                seq,
+                graphics,
+                reply,
+            } => {
+                let applied = self.apply_graphics_frame(seq, graphics);
+                let _ = reply.send(applied);
+            }
             MirrorCommand::GraphicsSync {
                 fence_id,
                 report_cursor,
@@ -5367,6 +5536,15 @@ impl TerminalMirror {
                                 }
                                 mirror.wake_viewers();
                             }
+                            TerminalFrame::Graphics { seq, graphics } => {
+                                if !mirror.feed_graphics(seq, graphics) {
+                                    continue;
+                                }
+                                mirror.wake_viewers();
+                            }
+                            TerminalFrame::RawStaticGraphics { .. } => {
+                                continue;
+                            }
                             TerminalFrame::GraphicsSync {fence_id, report_cursor} => {
                                 let _ = mirror.cmd_tx.send(MirrorCommand::GraphicsSync {fence_id,report_cursor});
                             }
@@ -5562,7 +5740,8 @@ impl TerminalMirror {
             attachment.snapshot.cell_width,
             attachment.snapshot.cell_height,
         );
-        let enable_graphics = attachment.snapshot.graphics_owner && !coalesce_bursts;
+        let local_graphics_owner = attachment.snapshot.graphics_owner && !coalesce_bursts;
+        let remote_graphics = attachment.snapshot.remote_graphics && coalesce_bursts;
         let mirror_id = NEXT_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
         let viewers = Arc::new(AtomicUsize::new(0));
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -5622,7 +5801,7 @@ impl TerminalMirror {
                 TERMINAL_QUEUE_CAPACITY
             },
             if coalesce_bursts {
-                REMOTE_QUEUE_MAX_BYTES
+                REMOTE_GRAPHICS_QUEUE_MAX_BYTES + 1024 * 1024
             } else {
                 LOCAL_PUSH_MAILBOX_MAX_BYTES
             },
@@ -5639,7 +5818,8 @@ impl TerminalMirror {
                         rows,
                         initial_cell_size,
                         DEFAULT_SCROLLBACK_LINES,
-                        enable_graphics,
+                        local_graphics_owner,
+                        remote_graphics,
                         coalesce_bursts,
                         palette::RUNNER,
                         CursorShape::Block,
@@ -5703,7 +5883,8 @@ impl TerminalMirror {
                         next_lineage: 3,
                         graphics_sync_seq: 0,
                         last_notified_graphics: None,
-                        graphics_owner: enable_graphics,
+                        graphics_owner: local_graphics_owner,
+                        remote_graphics,
                         graphics_reply: Vec::new(),
                         cursor_moves: 0,
                     })
@@ -6124,6 +6305,22 @@ impl TerminalMirror {
             .send(MirrorCommand::FeedOutput {
                 seq,
                 bytes: bytes.to_vec(),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv().unwrap_or(false)
+    }
+
+    fn feed_graphics(&self, seq: u64, graphics: StaticGraphicsFrame) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(MirrorCommand::FeedGraphicsFrame {
+                seq,
+                graphics,
                 reply: tx,
             })
             .is_err()

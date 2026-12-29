@@ -16,7 +16,7 @@ From a shell or another agent, use `runner session` (`start`, `list`, `show`, `c
 
 Hover any URL or file path and **⌘-click** / **Ctrl-click** to open it: web URLs open in your browser, and local file paths (including `:line`, `(line,col)`, and `#Lline` suffixes) open under **Runner preview** (the default)—in a peer **Files** pane from live local chats and terminals, or in the right sidebar inside a mission—or in your chosen external editor, configurable in [Settings → General → File links](../guides/appearance.md#file-links).
 
-Local terminals display inline images from programs using the Kitty graphics protocol (such as `kitten icat` or `chafa`), including animations, and support pixel-accurate mouse reporting. When a program captures the mouse, hold **Shift** and drag to select text or use **Shift+Wheel** to scroll through the terminal's history. Remote terminals display text only, and inline images do not survive reattaching after closing the app.
+Local terminals display inline images from programs using the Kitty graphics protocol (such as `kitten icat`, `chafa`, or Codex prompt previews), including animations, and support pixel-accurate mouse reporting. When a program captures the mouse, hold **Shift** and drag to select text or use **Shift+Wheel** to scroll through the terminal's history. Between a compatible host and desktop viewer, remote terminals automatically display static inline image previews (such as Codex photo previews and direct Kitty images) in the cells the program chooses without animations; mobile apps and older hosts or clients stay text-only, and inline images do not persist across fresh snapshots or reattaching after quitting the host.
 
 ## Lifecycle actions
 

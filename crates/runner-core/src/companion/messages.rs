@@ -193,7 +193,8 @@ impl ClientMessage {
                 cellWidth: Option<u16> => "an unsigned 16-bit integer or null",
                 cellHeight: Option<u16> => "an unsigned 16-bit integer or null",
                 control: ControlMode => "a string", history: Option<u32> => "an unsigned 32-bit integer or null",
-                resume: Option<u64> => "an unsigned 64-bit integer or null"),
+                resume: Option<u64> => "an unsigned 64-bit integer or null",
+                graphics: Option<TerminalGraphicsMode> => "a string or null"),
             "input" => decode!(Input, session: String => "a string",
                 data: TerminalBytes => "standard padded base64"),
             "takeControl" => decode!(TakeControl, session: String => "a string",
@@ -299,6 +300,7 @@ pub enum HostMessage {
     FeedAppended(FeedAppended),
     Snapshot(Snapshot),
     Output(Output),
+    Graphics(TerminalGraphics),
     Resized(Resized),
     Closed(Closed),
     Clipboard(ClipboardPush),
@@ -341,6 +343,7 @@ impl<'de> Deserialize<'de> for HostMessage {
             "feedAppended" => decode!(FeedAppended),
             "snapshot" => decode!(Snapshot),
             "output" => decode!(Output),
+            "graphics" => decode!(Graphics),
             "resized" => decode!(Resized),
             "closed" => decode!(Closed),
             "clipboard" => decode!(Clipboard),
@@ -423,6 +426,7 @@ pub struct PostRequest {
 }
 
 wire_enum!(ControlMode, IfFree, { Take => "take", IfFree => "ifFree", Observe => "observe" });
+wire_enum!(TerminalGraphicsMode, None, { None => "none", Static => "static" });
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -439,6 +443,8 @@ pub struct AttachRequest {
     pub history: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics: Option<TerminalGraphicsMode>,
 }
 
 impl AttachRequest {
@@ -456,6 +462,12 @@ impl AttachRequest {
             self.cell_height.unwrap_or(0),
         )
         .unwrap_or((0, 0))
+    }
+
+    pub fn wants_static_graphics(&self) -> bool {
+        self.graphics
+            .as_ref()
+            .is_some_and(|mode| mode.effective() == TerminalGraphicsMode::Static)
     }
 }
 
@@ -727,6 +739,14 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
 pub use crate::model::QuestionOutcome;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -801,6 +821,8 @@ pub struct Snapshot {
     pub preceding_char: Option<char>,
     #[serde(default)]
     pub unfinished_len: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graphics: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -809,6 +831,200 @@ pub struct Output {
     pub session: String,
     pub seq: u64,
     pub data: TerminalBytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalScreen {
+    Primary,
+    Alternate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalImageFormat {
+    Png,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalImagePlacement {
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub placement_id: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_x: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_y: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_width: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_height: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cell_x_offset: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cell_y_offset: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub columns: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rows: u32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub z: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_placement: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub parent_id: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub parent_placement_id: u32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub horizontal_offset: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub vertical_offset: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TerminalGraphicsDelete {
+    All,
+    #[serde(rename_all = "camelCase")]
+    ById {
+        image_id: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        placement_id: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    ByNumber {
+        image_number: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        placement_id: u32,
+    },
+    AtCursor,
+    #[serde(rename_all = "camelCase")]
+    AtCell {
+        x: u32,
+        y: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    AtCellZ {
+        x: u32,
+        y: u32,
+        z: i32,
+    },
+    #[serde(rename_all = "camelCase")]
+    IdRange {
+        first: u32,
+        last: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    Column {
+        x: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    Row {
+        y: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    ZIndex {
+        z: i32,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum TerminalGraphicsOp {
+    #[serde(rename_all = "camelCase")]
+    Image {
+        transfer_id: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        image_id: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        image_number: u32,
+        format: TerminalImageFormat,
+        width: u32,
+        height: u32,
+        total_bytes: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        offset: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+        data: TerminalBytes,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<TerminalImagePlacement>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Place {
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        image_id: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        image_number: u32,
+        placement: TerminalImagePlacement,
+    },
+    #[serde(rename_all = "camelCase")]
+    Delete {
+        selector: TerminalGraphicsDelete,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        free_data: bool,
+    },
+}
+
+impl std::fmt::Debug for TerminalGraphicsOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Image {
+                transfer_id,
+                image_id,
+                image_number,
+                format,
+                width,
+                height,
+                total_bytes,
+                offset,
+                more,
+                data,
+                placement,
+            } => f
+                .debug_struct("Image")
+                .field("transfer_id", transfer_id)
+                .field("image_id", image_id)
+                .field("image_number", image_number)
+                .field("format", format)
+                .field("width", width)
+                .field("height", height)
+                .field("total_bytes", total_bytes)
+                .field("offset", offset)
+                .field("more", more)
+                .field("bytes", &data.0.len())
+                .field("placement", placement)
+                .finish(),
+            Self::Place {
+                image_id,
+                image_number,
+                placement,
+            } => f
+                .debug_struct("Place")
+                .field("image_id", image_id)
+                .field("image_number", image_number)
+                .field("placement", placement)
+                .finish(),
+            Self::Delete {
+                selector,
+                free_data,
+            } => f
+                .debug_struct("Delete")
+                .field("selector", selector)
+                .field("free_data", free_data)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalGraphics {
+    pub session: String,
+    pub seq: u64,
+    pub screen: TerminalScreen,
+    #[serde(flatten)]
+    pub op: TerminalGraphicsOp,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
