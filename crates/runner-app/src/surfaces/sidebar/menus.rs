@@ -995,8 +995,49 @@ impl Sidebar {
             SidebarMenuAction::AllHostsOpenRemoteRow { target, .. } => {
                 self.activate_all_hosts_target(target, window, cx);
             }
+            SidebarMenuAction::AllHostsArchiveRemoteTab {
+                computer_id,
+                tab_id,
+                session_ids,
+            } => {
+                if let Some(shell) = self.shell.upgrade() {
+                    window.defer(cx, move |window, cx| {
+                        shell.update(cx, |root, cx| {
+                            root.request_remote_archive_all_from_all_hosts(
+                                computer_id,
+                                tab_id,
+                                session_ids,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                }
+            }
         }
     }
+}
+
+pub(super) fn archive_tab_menu_item(
+    split: bool,
+    archive_all: bool,
+    tab_session_count: usize,
+    overrides: &keymap::KeymapOverrides,
+) -> UiMenuItem {
+    let close_shortcut = (!archive_all && tab_session_count == 1)
+        .then(|| keymap::effective_binding("close-pane", overrides))
+        .flatten()
+        .map(|combo| keymap::format_combo(&combo).into());
+    let mut item = UiMenuItem::new(if split {
+        crate::i18n::message("ui.archive_all")
+    } else {
+        crate::i18n::message("ui.archive")
+    })
+    .icon("archive.svg")
+    .separator_before(true)
+    .destructive(true);
+    item.shortcut = close_shortcut;
+    item
 }
 
 /// One ordered list for a tab row, matching the pane title menu: Rename… ·
@@ -1058,15 +1099,7 @@ pub(super) fn tab_menu_entries(
         ));
     }
     if !chat_session_ids.is_empty() {
-        let mut item = UiMenuItem::new(if split {
-            crate::i18n::message("ui.archive_all")
-        } else {
-            crate::i18n::message("ui.archive")
-        })
-        .icon("archive.svg")
-        .separator_before(true)
-        .destructive(true);
-        item.shortcut = close_shortcut;
+        let item = archive_tab_menu_item(split, archive_all, tab_session_ids.len(), overrides);
         entries.push((
             item,
             SidebarMenuAction::ArchiveTab {

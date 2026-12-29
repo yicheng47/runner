@@ -46,8 +46,20 @@ pub(crate) struct RemoteArchivePreviewState {
     pub(crate) overview_fingerprint: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ArchiveConfirmOwner {
+    #[cfg(test)]
+    ActiveWorkspace,
+    Local,
+    Remote {
+        computer_id: String,
+        from_all_hosts: bool,
+    },
+}
+
 pub(crate) struct TerminalCloseConfirm {
     pub(crate) id: u64,
+    pub(crate) owner: ArchiveConfirmOwner,
     pub(crate) target: TerminalCloseTarget,
     pub(crate) focus: FocusHandle,
     pub(crate) previous_focus: Option<FocusHandle>,
@@ -57,8 +69,25 @@ pub(crate) struct TerminalCloseConfirm {
 }
 
 impl TerminalCloseConfirm {
+    #[cfg(test)]
     pub(crate) fn open(
         pending: &mut Option<Self>,
+        target: TerminalCloseTarget,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::open_with_owner(
+            pending,
+            ArchiveConfirmOwner::ActiveWorkspace,
+            target,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_with_owner(
+        pending: &mut Option<Self>,
+        owner: ArchiveConfirmOwner,
         target: TerminalCloseTarget,
         window: &mut Window,
         cx: &mut App,
@@ -72,6 +101,7 @@ impl TerminalCloseConfirm {
         focus.focus(window, cx);
         *pending = Some(Self {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            owner,
             target,
             focus,
             previous_focus,
@@ -79,6 +109,16 @@ impl TerminalCloseConfirm {
             worktree_check_generation: 0,
             remote_preview: None,
         });
+    }
+
+    pub(crate) fn is_from_all_hosts(&self) -> bool {
+        matches!(
+            self.owner,
+            ArchiveConfirmOwner::Remote {
+                from_all_hosts: true,
+                ..
+            }
+        )
     }
 
     pub(crate) fn restore_focus(&self, window: &mut Window, cx: &mut App) {

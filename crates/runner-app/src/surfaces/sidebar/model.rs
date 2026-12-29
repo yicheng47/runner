@@ -431,11 +431,56 @@ impl Sidebar {
 }
 
 impl Sidebar {
+    pub(super) fn all_hosts_remote_archive_supported(
+        &self,
+        computer_id: &str,
+        session_ids: &[String],
+        cx: &App,
+    ) -> bool {
+        if session_ids.is_empty() {
+            return false;
+        }
+        let store = self.app_store.read(cx);
+        let clients = store.remote_clients.read(cx);
+        if clients.connection(computer_id) != crate::surfaces::remote_client::Connection::Connected
+            || clients.changed_identities.contains(computer_id)
+            || !clients
+                .computers
+                .iter()
+                .any(|c| c.id == computer_id && c.paired && !c.is_turned_off())
+        {
+            return false;
+        }
+        let Some(overview) = clients.overviews.get(computer_id) else {
+            return false;
+        };
+        let shells = session_ids.iter().any(|id| {
+            overview
+                .sessions
+                .get(id)
+                .is_some_and(|session| session.kind == runner_core::companion::SessionKind::Shell)
+        });
+        let required: &[&str] = if shells {
+            &["archive", "close", "layout"]
+        } else {
+            &["archive", "layout"]
+        };
+        clients.remote_host_allows_features(computer_id, required)
+    }
+
     pub(super) fn menu_action_supported(&self, action: &SidebarMenuAction, cx: &App) -> bool {
         if let SidebarMenuAction::TogglePin { node_id, .. } = action {
             if self.pin_blocked_for_node(node_id, cx) {
                 return false;
             }
+        }
+        if let SidebarMenuAction::AllHostsArchiveRemoteTab {
+            computer_id,
+            session_ids,
+            ..
+        } = action
+        {
+            return self.all_hosts_remote_archive_supported(computer_id, session_ids, cx);
         }
         if !self.front_page.is_remote() {
             return true;
@@ -484,7 +529,8 @@ impl Sidebar {
             | SidebarMenuAction::AllHostsHideHost(_)
             | SidebarMenuAction::AllHostsSwitchLocalView(_)
             | SidebarMenuAction::AllHostsToggleRemotePin { .. }
-            | SidebarMenuAction::AllHostsOpenRemoteRow { .. } => true,
+            | SidebarMenuAction::AllHostsOpenRemoteRow { .. }
+            | SidebarMenuAction::AllHostsArchiveRemoteTab { .. } => true,
         }
     }
 }

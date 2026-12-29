@@ -482,19 +482,17 @@ impl LauncherState {
         }
     }
 
-    pub(crate) fn tab_pending(
-        target: &FrontPageTarget,
+    pub(crate) fn remote_tab_pending_for(
+        computer: &str,
         tab: &str,
         store: &Entity<AppStore>,
         remote_client: &crate::surfaces::remote_client::RemoteClient,
         cx: &App,
     ) -> bool {
-        let key = format!("{}:{tab}", computer_key(target));
+        let key = format!("remote:{computer}:{tab}");
         let pending = store.read(cx).launcher_tabs_pending.clone();
         let mut pending = pending.lock().unwrap();
-        if let (FrontPageTarget::Remote { computer, .. }, Some(Some(before))) =
-            (target, pending.get(&key))
-        {
+        if let Some(Some(before)) = pending.get(&key) {
             let clients = store.read(cx).remote_clients.read(cx);
             if clients.overviews.get(computer).is_some_and(|overview| {
                 overview
@@ -508,7 +506,31 @@ impl LauncherState {
                 pending.remove(&key);
             }
         }
-        pending.contains_key(&key) || remote_client.layout_pending(tab)
+        pending.contains_key(&key)
+            || (remote_client.computer_id() == Some(computer) && remote_client.layout_pending(tab))
+    }
+
+    pub(crate) fn tab_pending(
+        target: &FrontPageTarget,
+        tab: &str,
+        store: &Entity<AppStore>,
+        remote_client: &crate::surfaces::remote_client::RemoteClient,
+        cx: &App,
+    ) -> bool {
+        match target {
+            FrontPageTarget::Remote { computer, .. } => {
+                Self::remote_tab_pending_for(computer, tab, store, remote_client, cx)
+            }
+            FrontPageTarget::Local => {
+                let key = format!("{}:{tab}", computer_key(target));
+                store
+                    .read(cx)
+                    .launcher_tabs_pending
+                    .lock()
+                    .unwrap()
+                    .contains_key(&key)
+            }
+        }
     }
 
     pub(crate) fn session_pending(

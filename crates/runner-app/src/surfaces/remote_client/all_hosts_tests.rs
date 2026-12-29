@@ -7841,6 +7841,7 @@ fn all_hosts_identical_ids_pins_links_collapse_and_unavailable_parity() {
                 live_titles: remote_live,
             },
         ),
+        pending_remote_archives: Default::default(),
         local_live_titles: local_live,
     };
     assert_eq!(
@@ -9925,4 +9926,1255 @@ fn all_hosts_remote_mission_snapshot_drops_in_flight_submissions_while_preservin
                 .is_focused(window));
         })
         .unwrap();
+}
+
+#[test]
+fn all_hosts_remote_row_menu_eligibility_and_capability_gating() {
+    use runner_core::companion::SplitDirection;
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+    let _ = seed_local_workspace(&store, &mut cx);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let win_pc = make_computer(
+        "win-pc",
+        "Win PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.20:4800"),
+        None,
+    );
+    let mac_studio = make_computer(
+        "mac-studio",
+        "Mac Studio",
+        "macos",
+        true,
+        true,
+        Some("192.168.1.21:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, win_pc.clone(), mac_studio.clone()]);
+
+    let mut win_ov = empty_overview();
+    for (id, title, kind) in [
+        ("ws-pin", "Pinned Chat", SessionKind::Chat),
+        ("ws-chat", "Plain Chat", SessionKind::Chat),
+        ("ws-s1", "Split Left", SessionKind::Chat),
+        ("ws-s2", "Split Right", SessionKind::Chat),
+        ("ws-dchat", "Drawer Chat", SessionKind::Chat),
+        ("ws-dshell", "Drawer Shell", SessionKind::Shell),
+        ("ws-shell", "Solo Shell", SessionKind::Shell),
+        ("ws-m", "Mission Worker", SessionKind::Chat),
+    ] {
+        win_ov.sessions.insert(
+            id.into(),
+            make_remote_session(title, kind, Status::Working, None),
+        );
+    }
+    win_ov.tabs.push(make_remote_tab(
+        "wtab-pin",
+        "Pinned Chat",
+        "ws-pin",
+        None,
+        true,
+    ));
+    win_ov.tabs.push(make_remote_tab(
+        "wtab-chat",
+        "Plain Chat",
+        "ws-chat",
+        None,
+        false,
+    ));
+    win_ov.tabs.push(Tab {
+        id: "wtab-split".into(),
+        name: "Remote Split".into(),
+        project: None,
+        pinned: false,
+        panes: Pane::Split {
+            split: SplitDirection::Row,
+            sizes: [0.5, 0.5],
+            a: Box::new(Pane::Leaf {
+                session: Some("ws-s1".into()),
+            }),
+            b: Box::new(Pane::Leaf {
+                session: Some("ws-s2".into()),
+            }),
+        },
+        shells: Vec::new(),
+        has_local_files: false,
+    });
+    win_ov.tabs.push(Tab {
+        id: "wtab-drawer".into(),
+        name: "Drawer Chat".into(),
+        project: None,
+        pinned: false,
+        panes: Pane::Leaf {
+            session: Some("ws-dchat".into()),
+        },
+        shells: vec!["ws-dshell".into()],
+        has_local_files: false,
+    });
+    win_ov.tabs.push(make_remote_tab(
+        "wtab-shell",
+        "Solo Shell",
+        "ws-shell",
+        None,
+        false,
+    ));
+    win_ov.missions.push(make_remote_mission(
+        "wm-solo",
+        "Solo Mission",
+        "ws-m",
+        None,
+        None,
+        false,
+    ));
+
+    let mut studio_ov = empty_overview();
+    studio_ov.sessions.insert(
+        "ms-chat".into(),
+        make_remote_session("Studio Chat", SessionKind::Chat, Status::Working, None),
+    );
+    studio_ov.tabs.push(make_remote_tab(
+        "mstab-chat",
+        "Studio Chat",
+        "ms-chat",
+        None,
+        false,
+    ));
+
+    fake.set_per_computer_overview("win-pc", win_ov.clone());
+    fake.set_per_computer_overview("mac-studio", studio_ov.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), win_ov);
+        c.connections
+            .insert("mac-studio".into(), Connection::Connected);
+        c.overviews.insert("mac-studio".into(), studio_ov);
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-archive-menu");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(1400.)));
+    wait_for_computers(&mut visual, &clients, &["self", "win-pc", "mac-studio"]);
+
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings
+                    .sidebar
+                    .view_mut(PresetKind::AllHosts)
+                    .unwrap()
+                    .pinned_section = true;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let archive_label = crate::i18n::text("ui.archive");
+    let archive_all_label = crate::i18n::text("ui.archive_all");
+    let close_terminal_label = crate::i18n::text("ui.close_terminal");
+
+    // 1. Pinned remote chat, plain remote chat, and remote split offer Archive / Archive all.
+    let pin_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-pin").unwrap();
+    let pin_items = right_click_menu_items(&mut visual, window, pin_bounds);
+    let pin_archive = pin_items
+        .iter()
+        .find(|item| item.label.as_ref() == archive_label)
+        .expect("pinned remote chat must offer Archive");
+    assert!(pin_archive.destructive);
+    assert!(pin_archive.separator_before);
+    assert_eq!(pin_archive.icon.as_deref(), Some("archive.svg"));
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // Verify the row hover `⋯` button opens the same Archive item.
+    let chat_row_bounds = bounds_of(
+        &mut visual,
+        "SIDEBAR_ROW all-hosts-row-remote:win-pc:wtab-chat",
+    )
+    .unwrap();
+    visual.simulate_mouse_move(chat_row_bounds.center(), None, Default::default());
+    refresh_and_render(&mut visual);
+    let more_bounds = bounds_of(&mut visual, "ALL_HOSTS_ACTIONS:remote:win-pc:wtab-chat")
+        .expect("hovering remote chat row must reveal ⋯ actions button");
+    visual.simulate_click(more_bounds.center(), Default::default());
+    refresh_and_render(&mut visual);
+    let more_items = window
+        .read_with(&visual, |root, cx| {
+            root.sidebar.read(cx).test_context_menu_items(cx)
+        })
+        .unwrap()
+        .expect("clicking ⋯ must open row menu");
+    assert!(more_items
+        .iter()
+        .any(|item| item.label.as_ref() == archive_label && item.destructive));
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    let split_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-split").unwrap();
+    let split_items = right_click_menu_items(&mut visual, window, split_bounds);
+    let split_archive = split_items
+        .iter()
+        .find(|item| item.label.as_ref() == archive_all_label)
+        .expect("remote 2-chat split must offer Archive all");
+    assert!(split_archive.destructive);
+    assert!(split_archive.separator_before);
+    assert_eq!(split_archive.icon.as_deref(), Some("archive.svg"));
+    assert!(split_archive.shortcut.is_none());
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // 2. Standalone remote mission and shell-only remote tab keep menus unchanged (no Archive/Close).
+    let mission_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wm-solo").unwrap();
+    let mission_items = right_click_menu_items(&mut visual, window, mission_bounds);
+    assert!(!mission_items.iter().any(
+        |item| item.label.as_ref() == archive_label || item.label.as_ref() == archive_all_label
+    ));
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    let shell_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-shell").unwrap();
+    let shell_items = right_click_menu_items(&mut visual, window, shell_bounds);
+    assert!(!shell_items.iter().any(|item| {
+        item.label.as_ref() == archive_label
+            || item.label.as_ref() == archive_all_label
+            || item.label.as_ref() == close_terminal_label
+    }));
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // 3. Never-opened host lacking `archive`: clicking Archive discovers first, refuses with
+    //    error toast and ZERO archive/layout/preview writes, and hides Archive on next open.
+    fake.clear_action_requests();
+    fake.set_features(&["overview", "layout", "pin"]);
+    let studio_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:mac-studio:mstab-chat").unwrap();
+    let studio_items = right_click_menu_items(&mut visual, window, studio_bounds);
+    assert!(studio_items
+        .iter()
+        .any(|item| item.label.as_ref() == archive_label));
+    select_open_menu_item(&mut visual, &studio_items, archive_label);
+    wait_until(
+        &mut visual,
+        "mac-studio archive capability refusal",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.toasts
+                        .active()
+                        .is_some_and(|toast| toast.tone == crate::toast::ToastTone::Error)
+                })
+                .unwrap()
+        },
+    );
+    let studio_reqs = fake.action_requests_for("mac-studio");
+    assert!(
+        studio_reqs.iter().any(|req| req["type"] == "overview"),
+        "discovery must run on never-opened host"
+    );
+    assert!(
+        !studio_reqs.iter().any(|req| matches!(
+            req["type"].as_str(),
+            Some("archive" | "close" | "layout" | "worktreeArchivePreview")
+        )),
+        "host lacking archive must send ZERO archive/close/layout/preview RPCs, got {studio_reqs:?}"
+    );
+    let studio_items_after = right_click_menu_items(&mut visual, window, studio_bounds);
+    assert!(
+        !studio_items_after
+            .iter()
+            .any(|item| item.label.as_ref() == archive_label),
+        "discovered host lacking archive must omit Archive from the menu"
+    );
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // 4. Discovered host lacking `close` hides Archive on chat+drawer-shell while keeping plain chat.
+    fake.set_features(&["archive", "layout"]);
+    let win_access = clients.update(&mut visual, |c, cx| c.front_page_access(&win_pc, cx));
+    wait_until(&mut visual, "win-pc archive+layout discovered", |_| {
+        win_access.features_discovered()
+    });
+    let drawer_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-drawer").unwrap();
+    let drawer_items = right_click_menu_items(&mut visual, window, drawer_bounds);
+    assert!(
+        !drawer_items
+            .iter()
+            .any(|item| item.label.as_ref() == archive_label),
+        "tab with drawer shell must hide Archive when host lacks close"
+    );
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    let chat_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-chat").unwrap();
+    let chat_items = right_click_menu_items(&mut visual, window, chat_bounds);
+    assert!(
+        chat_items
+            .iter()
+            .any(|item| item.label.as_ref() == archive_label),
+        "plain chat tab must still offer Archive when host has archive + layout"
+    );
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    // 5. Discovered host lacking `layout` hides both Archive and Archive all.
+    fake.set_features(&["archive"]);
+    win_access.set_features(vec!["archive".into()]);
+    let chat_items_no_layout = right_click_menu_items(&mut visual, window, chat_bounds);
+    assert!(!chat_items_no_layout
+        .iter()
+        .any(|item| item.label.as_ref() == archive_label));
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+
+    let split_items_no_layout = right_click_menu_items(&mut visual, window, split_bounds);
+    assert!(!split_items_no_layout
+        .iter()
+        .any(|item| item.label.as_ref() == archive_all_label));
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+}
+
+#[test]
+fn all_hosts_remote_archive_with_local_focus_plain_split_drawer_confirm_and_unavailable() {
+    use runner_core::companion::SplitDirection;
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+    let (loc_run, _, _, _, _) = seed_local_workspace(&store, &mut cx);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let win_pc = make_computer(
+        "win-pc",
+        "Win PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.20:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, win_pc.clone()]);
+
+    let mut win_ov = empty_overview();
+    for (id, title, kind) in [
+        ("ws-plain", "Remote Plain", SessionKind::Chat),
+        ("ws-s1", "Split Chat 1", SessionKind::Chat),
+        ("ws-s2", "Split Chat 2", SessionKind::Chat),
+        ("ws-dchat", "Drawer Chat", SessionKind::Chat),
+        ("ws-dshell", "Drawer Shell", SessionKind::Shell),
+        ("ws-keep", "Untouched Remote", SessionKind::Chat),
+    ] {
+        win_ov.sessions.insert(
+            id.into(),
+            make_remote_session(title, kind, Status::Working, None),
+        );
+    }
+    win_ov.tabs.push(make_remote_tab(
+        "wtab-plain",
+        "Remote Plain",
+        "ws-plain",
+        None,
+        false,
+    ));
+    win_ov.tabs.push(Tab {
+        id: "wtab-split".into(),
+        name: "Remote Split".into(),
+        project: None,
+        pinned: false,
+        panes: Pane::Split {
+            split: SplitDirection::Row,
+            sizes: [0.5, 0.5],
+            a: Box::new(Pane::Leaf {
+                session: Some("ws-s1".into()),
+            }),
+            b: Box::new(Pane::Leaf {
+                session: Some("ws-s2".into()),
+            }),
+        },
+        shells: Vec::new(),
+        has_local_files: false,
+    });
+    win_ov.tabs.push(Tab {
+        id: "wtab-drawer".into(),
+        name: "Drawer Chat".into(),
+        project: None,
+        pinned: false,
+        panes: Pane::Leaf {
+            session: Some("ws-dchat".into()),
+        },
+        shells: vec!["ws-dshell".into()],
+        has_local_files: false,
+    });
+    win_ov.tabs.push(make_remote_tab(
+        "wtab-keep",
+        "Untouched Remote",
+        "ws-keep",
+        None,
+        false,
+    ));
+    fake.set_per_computer_overview("win-pc", win_ov.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("win-pc".into(), Connection::Connected);
+        c.overviews.insert("win-pc".into(), win_ov.clone());
+        cx.notify();
+    });
+
+    let window = add_window(
+        &mut cx,
+        &store,
+        temp.path(),
+        "all-hosts-archive-local-focus",
+    );
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "win-pc"]);
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            root.tabs.activate(&loc_run);
+            root.route = crate::AppRoute::Chat;
+            root.choose_all_hosts(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    let archive_label = crate::i18n::text("ui.archive");
+    let archive_all_label = crate::i18n::text("ui.archive_all");
+
+    // 1. Plain remote chat archives immediately while local chat stays focused and All Hosts stays selected.
+    fake.clear_action_requests();
+    let plain_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-plain").unwrap();
+    let items = right_click_menu_items(&mut visual, window, plain_bounds);
+    select_open_menu_item(&mut visual, &items, archive_label);
+    wait_until(&mut visual, "plain remote chat archived", |_| {
+        fake.action_requests_for("win-pc")
+            .iter()
+            .any(|req| req["type"] == "archive" && req["target"]["id"] == "ws-plain")
+    });
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.tabs.active_tab_id(), Some(loc_run.as_str()));
+            assert!(!root.panes.has_close_confirm());
+            assert!(
+                root.app_store
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .any(|s| s.session_id == "loc-run" && s.archived_at.is_none()),
+                "local focused chat must remain unarchived"
+            );
+        })
+        .unwrap();
+    // Host pushes updated overview without wtab-plain -> row vanishes from All Hosts.
+    win_ov.sessions.remove("ws-plain");
+    win_ov.tabs.retain(|t| t.id != "wtab-plain");
+    fake.set_per_computer_overview("win-pc", win_ov.clone());
+    fake.emit(
+        "remote/overview",
+        serde_json::json!({"computer": "win-pc", "overview": win_ov}),
+    );
+    wait_until(&mut visual, "wtab-plain removed from All Hosts", |visual| {
+        refresh_and_render(visual);
+        bounds_of(visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-plain").is_none()
+    });
+
+    // 2. Chat-only remote split archives both sessions immediately via Archive all without touching wtab-keep.
+    fake.clear_action_requests();
+    let split_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-split").unwrap();
+    let split_items = right_click_menu_items(&mut visual, window, split_bounds);
+    select_open_menu_item(&mut visual, &split_items, archive_all_label);
+    wait_until(&mut visual, "remote split both sessions archived", |_| {
+        let reqs = fake.action_requests_for("win-pc");
+        reqs.iter()
+            .any(|req| req["type"] == "archive" && req["target"]["id"] == "ws-s1")
+            && reqs
+                .iter()
+                .any(|req| req["type"] == "archive" && req["target"]["id"] == "ws-s2")
+    });
+    assert!(
+        !fake
+            .action_requests_for("win-pc")
+            .iter()
+            .any(|req| req["target"]["id"] == "ws-keep"),
+        "Archive all must only archive that split tab's sessions"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.tabs.active_tab_id(), Some(loc_run.as_str()));
+        })
+        .unwrap();
+
+    // 3a. Opening a remote confirmation from All Hosts while local focus is on AppRoute::Launcher
+    //     (e.g. after ⌘N) visibly renders CONFIRM_DIALOG_PANEL and Escape cancels cleanly back to Launcher.
+    fake.clear_action_requests();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_new_tab_modal(&crate::NewTab, window, cx);
+            assert_eq!(root.route, crate::AppRoute::Launcher);
+            assert!(root.remote_client.is_local());
+            assert!(root.all_hosts_mode);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    let drawer_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-drawer").unwrap();
+    let drawer_items = right_click_menu_items(&mut visual, window, drawer_bounds);
+    select_open_menu_item(&mut visual, &drawer_items, archive_label);
+    wait_until(
+        &mut visual,
+        "drawer shell confirmation opened on Launcher route",
+        |visual| {
+            window
+                .read_with(visual, |root, _| root.panes.has_close_confirm())
+                .unwrap()
+        },
+    );
+    refresh_and_render(&mut visual);
+    assert!(
+        visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some(),
+        "All Hosts confirmation modal must mount visibly on AppRoute::Launcher"
+    );
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(!root.panes.has_close_confirm());
+            assert_eq!(root.route, crate::AppRoute::Launcher);
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+    assert!(fake
+        .action_requests_for("win-pc")
+        .iter()
+        .all(|req| req["type"] != "archive" && req["type"] != "close"));
+
+    // Return to the focused local chat before testing cancel + confirm from AppRoute::Chat.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.tabs.activate(&loc_run);
+            root.set_route(crate::AppRoute::Chat, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+
+    // 3b. Remote chat with drawer shell opens confirmation; Cancel sends 0 RPCs, Confirm sends archive + close.
+    fake.clear_action_requests();
+    let drawer_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-drawer").unwrap();
+    let drawer_items = right_click_menu_items(&mut visual, window, drawer_bounds);
+    select_open_menu_item(&mut visual, &drawer_items, archive_label);
+    wait_until(&mut visual, "drawer shell confirmation opened", |visual| {
+        window
+            .read_with(visual, |root, _| root.panes.has_close_confirm())
+            .unwrap()
+    });
+    refresh_and_render(&mut visual);
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
+    assert!(
+        fake.action_requests_for("win-pc")
+            .iter()
+            .all(|req| req["type"] != "archive" && req["type"] != "close"),
+        "opening confirmation must send no archive/close writes"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+        })
+        .unwrap();
+
+    // Cancel via Escape leaves both chats intact and stays in All Hosts.
+    visual.simulate_keystrokes("escape");
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert!(!root.panes.has_close_confirm());
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.tabs.active_tab_id(), Some(loc_run.as_str()));
+        })
+        .unwrap();
+    assert!(fake
+        .action_requests_for("win-pc")
+        .iter()
+        .all(|req| req["type"] != "archive" && req["type"] != "close"));
+
+    // Reopen and confirm -> sends archive for ws-dchat and close for ws-dshell to win-pc.
+    let drawer_items = right_click_menu_items(&mut visual, window, drawer_bounds);
+    select_open_menu_item(&mut visual, &drawer_items, archive_label);
+    wait_until(
+        &mut visual,
+        "drawer shell confirmation reopened",
+        |visual| {
+            window
+                .read_with(visual, |root, _| root.panes.has_close_confirm())
+                .unwrap()
+        },
+    );
+    visual.simulate_keystrokes("enter");
+    wait_until(&mut visual, "drawer chat archived and shell closed", |_| {
+        let reqs = fake.action_requests_for("win-pc");
+        reqs.iter()
+            .any(|req| req["type"] == "archive" && req["target"]["id"] == "ws-dchat")
+            && reqs
+                .iter()
+                .any(|req| req["type"] == "close" && req["session"] == "ws-dshell")
+    });
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.tabs.active_tab_id(), Some(loc_run.as_str()));
+        })
+        .unwrap();
+
+    // 4. RPC failure surfaces error toast and clears pending marks; offline target never redirects to local.
+    fake.clear_action_requests();
+    fake.queue_result(
+        "archive",
+        Err(runner_core::protocol::ClientError::msg(
+            "host archive failed",
+        )),
+    );
+    let keep_bounds = bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:win-pc:wtab-keep").unwrap();
+    let keep_items = right_click_menu_items(&mut visual, window, keep_bounds);
+    select_open_menu_item(&mut visual, &keep_items, archive_label);
+    wait_until(&mut visual, "remote archive error toast shown", |visual| {
+        window
+            .read_with(visual, |root, cx| {
+                root.toasts.active().is_some_and(|toast| {
+                    toast.tone == crate::toast::ToastTone::Error
+                        && toast.message.contains("host archive failed")
+                }) && !root.remote_client.has_pending_archive_for(
+                    "win-pc",
+                    &["ws-keep".into()],
+                    &[],
+                    cx,
+                )
+            })
+            .unwrap()
+    });
+
+    // Disconnect win-pc then invoke archive -> errors cleanly and never archives local chat.
+    fake.clear_action_requests();
+    clients.update(&mut visual, |c, cx| {
+        c.connections.insert("win-pc".into(), Connection::Offline);
+        c.invalidate_capabilities("win-pc");
+        cx.notify();
+    });
+    refresh_and_render(&mut visual);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.request_remote_archive_all_from_all_hosts(
+                "win-pc".into(),
+                "wtab-keep".into(),
+                vec!["ws-keep".into()],
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    assert!(fake.action_requests_for("win-pc").is_empty());
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert!(root.remote_client.is_local());
+            assert!(root.toasts.active().is_some_and(|toast| {
+                toast.tone == crate::toast::ToastTone::Error
+                    && toast.message.as_str()
+                        == crate::i18n::text("ui.target_tab_moved_or_unavailable")
+            }));
+            assert!(root
+                .app_store
+                .read(cx)
+                .sessions
+                .iter()
+                .any(|s| s.session_id == "loc-run" && s.archived_at.is_none()));
+        })
+        .unwrap();
+}
+
+#[test]
+fn all_hosts_remote_archive_inactive_host_with_colliding_ids_worktree_and_linked_mission() {
+    use runner_core::companion::SplitDirection;
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    super::tests::enable_worktrees(&fake);
+    fake.set_controller(runner_core::protocol::terminal::TerminalController::HostDesktop);
+
+    let self_comp = Computer {
+        id: "self".into(),
+        name: "My Mac".into(),
+        is_self: true,
+        online: true,
+        fingerprint: "local-fp".into(),
+        ..Default::default()
+    };
+    let host_a = make_computer(
+        "host-a",
+        "Alpha Mac",
+        "macos",
+        true,
+        true,
+        Some("192.168.1.30:4800"),
+        None,
+    );
+    let host_b = make_computer(
+        "host-b",
+        "Beta PC",
+        "windows",
+        true,
+        true,
+        Some("192.168.1.31:4800"),
+        None,
+    );
+    fake.set_computers(vec![self_comp, host_a.clone(), host_b.clone()]);
+
+    // Deliberately give host-a and host-b IDENTICAL tab, session, and mission IDs!
+    let build_host_overview = |prefix: &str| {
+        let mut ov = empty_overview();
+        ov.sessions.insert(
+            "shared-chat".into(),
+            make_remote_session(
+                &format!("{prefix} Chat"),
+                SessionKind::Chat,
+                Status::Working,
+                None,
+            ),
+        );
+        ov.sessions.insert(
+            "shared-m-slot".into(),
+            make_remote_session(
+                &format!("{prefix} Worker"),
+                SessionKind::Chat,
+                Status::Working,
+                None,
+            ),
+        );
+        ov.sessions.insert(
+            "shared-s1".into(),
+            make_remote_session(
+                &format!("{prefix} Split 1"),
+                SessionKind::Chat,
+                Status::Working,
+                None,
+            ),
+        );
+        ov.sessions.insert(
+            "shared-s2".into(),
+            make_remote_session(
+                &format!("{prefix} Split 2"),
+                SessionKind::Chat,
+                Status::Working,
+                None,
+            ),
+        );
+        ov.sessions.insert(
+            "shared-wt-s".into(),
+            make_remote_session(
+                &format!("{prefix} Wt Chat"),
+                SessionKind::Chat,
+                Status::Working,
+                None,
+            ),
+        );
+        ov.tabs.push(make_remote_tab(
+            "shared-tab",
+            &format!("{prefix} Chat"),
+            "shared-chat",
+            None,
+            false,
+        ));
+        ov.tabs.push(Tab {
+            id: "shared-split".into(),
+            name: format!("{prefix} Split"),
+            project: None,
+            pinned: false,
+            panes: Pane::Split {
+                split: SplitDirection::Row,
+                sizes: [0.5, 0.5],
+                a: Box::new(Pane::Leaf {
+                    session: Some("shared-s1".into()),
+                }),
+                b: Box::new(Pane::Leaf {
+                    session: Some("shared-s2".into()),
+                }),
+            },
+            shells: Vec::new(),
+            has_local_files: false,
+        });
+        ov.tabs.push(make_remote_tab(
+            "shared-wt-tab",
+            &format!("{prefix} Wt Chat"),
+            "shared-wt-s",
+            None,
+            false,
+        ));
+        ov.missions.push(make_remote_mission(
+            "shared-mission",
+            &format!("{prefix} Mission"),
+            "shared-m-slot",
+            None,
+            Some("shared-chat"),
+            false,
+        ));
+        ov
+    };
+
+    let ov_a = build_host_overview("Alpha");
+    let mut ov_b = build_host_overview("Beta");
+    fake.set_per_computer_overview("host-a", ov_a.clone());
+    fake.set_per_computer_overview("host-b", ov_b.clone());
+    clients.update(&mut cx, |c, cx| {
+        c.refresh(cx);
+        c.connections.insert("host-a".into(), Connection::Connected);
+        c.overviews.insert("host-a".into(), ov_a);
+        c.connections.insert("host-b".into(), Connection::Connected);
+        c.overviews.insert("host-b".into(), ov_b.clone());
+        cx.notify();
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "all-hosts-archive-cross-host");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(900.)));
+    wait_for_computers(&mut visual, &clients, &["self", "host-a", "host-b"]);
+
+    // Focus host-a's shared-tab inside All Hosts.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_all_hosts(window, cx);
+            root.open_remote_tab_from_all_hosts(
+                "host-a",
+                "shared-tab".into(),
+                "shared-chat".into(),
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "host-a worktree archive discovered",
+        |visual| {
+            window
+                .read_with(visual, |root, cx| {
+                    root.remote_client.computer_id() == Some("host-a")
+                        && root.front_page_client(cx).supports_worktree_archive()
+                })
+                .unwrap()
+        },
+    );
+    refresh_and_render(&mut visual);
+
+    let archive_label = crate::i18n::text("ui.archive");
+    let archive_all_label = crate::i18n::text("ui.archive_all");
+
+    // 1. Archive inactive host-b's `shared-tab` (linked mission + clean worktree preview) while
+    //    host-a's identically-named `shared-tab` is focused!
+    fake.clear_action_requests();
+    fake.queue_result(
+        "worktreeArchivePreview",
+        Ok(serde_json::json!({
+            "linkedMissions": ["shared-mission"],
+            "candidates": [{
+                "mainCheckout": r"C:\Users\dev\beta-repo",
+                "path": r"C:\Users\dev\beta-repo\.worktrees\feat-beta",
+                "branch": "feat/beta",
+                "commit": "abc1234",
+                "uncommitted": 0
+            }]
+        })),
+    );
+    let beta_tab_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-b:shared-tab").unwrap();
+    let beta_items = right_click_menu_items(&mut visual, window, beta_tab_bounds);
+    select_open_menu_item(&mut visual, &beta_items, archive_label);
+    wait_until(
+        &mut visual,
+        "host-b verified worktree preview opened",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.panes.close_confirm.as_ref().is_some_and(|confirm| {
+                        confirm.remote_preview.as_ref().is_some_and(|rp| {
+                            rp.status
+                                == crate::surfaces::panes::RemoteArchivePreviewStatus::Verified
+                        })
+                    })
+                })
+                .unwrap()
+        },
+    );
+    refresh_and_render(&mut visual);
+
+    assert!(visual
+        .debug_bounds("CONFIRM_LINKED_MISSION shared-mission")
+        .is_some());
+    assert!(visual
+        .debug_bounds("CONFIRM_WORKTREE_CLEAN feat/beta true")
+        .is_some());
+    // Preview went ONLY to host-b, never host-a; focused workspace stays on host-a!
+    assert!(fake
+        .action_requests_for("host-b")
+        .iter()
+        .any(|req| req["type"] == "worktreeArchivePreview"));
+    assert!(
+        !fake
+            .action_requests_for("host-a")
+            .iter()
+            .any(|req| matches!(
+                req["type"].as_str(),
+                Some("worktreeArchivePreview" | "archive" | "worktreeRemove")
+            )),
+        "host-a must receive ZERO archive/preview/worktreeRemove requests"
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("host-a"));
+            let confirm = root.panes.close_confirm.as_ref().unwrap();
+            assert_eq!(
+                root.confirm_remote_computer_id(confirm).as_deref(),
+                Some("host-b")
+            );
+            assert_eq!(
+                root.remote_session_for("host-b", "shared-chat", cx)
+                    .map(|s| s.label(None)),
+                Some("Beta Chat".into())
+            );
+            let linked =
+                root.remote_linked_missions_for_chats("host-b", &["shared-chat".into()], cx);
+            assert_eq!(linked.len(), 1);
+            assert_eq!(linked[0].title, "Beta Mission");
+        })
+        .unwrap();
+
+    // Disconnecting active workspace host-a does NOT drop host-b's open archive dialog.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host-a", "state": "reconnecting"}),
+    );
+    wait_until(&mut visual, "host-a reconnecting applied", |visual| {
+        clients.read_with(visual, |c, _| {
+            c.connection("host-a") == Connection::Reconnecting
+        })
+    });
+    window
+        .read_with(&visual, |root, _| {
+            assert!(
+                root.panes.has_close_confirm(),
+                "disconnecting unrelated active host-a must keep host-b's confirm dialog"
+            );
+        })
+        .unwrap();
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host-a", "state": "connected"}),
+    );
+    wait_until(&mut visual, "host-a reconnected", |visual| {
+        clients.read_with(visual, |c, _| {
+            c.connection("host-a") == Connection::Connected
+        })
+    });
+
+    // Transient disconnect of host-b marks host-b's dialog stale and blocks Confirm until reconnect.
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host-b", "state": "reconnecting"}),
+    );
+    wait_until(
+        &mut visual,
+        "host-b dialog marked stale on disconnect",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.panes
+                        .close_confirm
+                        .as_ref()
+                        .and_then(|c| c.remote_preview.as_ref())
+                        .is_some_and(|rp| rp.stale)
+                })
+                .unwrap()
+        },
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.confirm_terminal_close(window, cx);
+            assert!(
+                root.panes.has_close_confirm(),
+                "confirm while host-b is disconnected must stay blocked"
+            );
+        })
+        .unwrap();
+    assert!(fake
+        .action_requests_for("host-b")
+        .iter()
+        .all(|req| req["type"] != "archive"));
+
+    // Reconnect host-b -> Confirm refreshes against host-b, executes archive + worktreeRemove on host-b ONLY!
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host-b", "state": "connected"}),
+    );
+    wait_until(
+        &mut visual,
+        "host-b rediscovered after reconnect",
+        |visual| {
+            window
+                .read_with(visual, |root, cx| {
+                    root.remote_front_page_client_for("host-b", cx)
+                        .is_some_and(|c| c.valid() && c.features_discovered())
+                })
+                .unwrap()
+        },
+    );
+    fake.queue_result(
+        "worktreeArchivePreview",
+        Ok(serde_json::json!({
+            "linkedMissions": ["shared-mission"],
+            "candidates": [{
+                "mainCheckout": r"C:\Users\dev\beta-repo",
+                "path": r"C:\Users\dev\beta-repo\.worktrees\feat-beta",
+                "branch": "feat/beta",
+                "commit": "abc1234",
+                "uncommitted": 0
+            }]
+        })),
+    );
+    fake.queue_result(
+        "archive",
+        Ok(serde_json::json!({"archivedMissions": ["shared-mission"]})),
+    );
+    fake.queue_result("worktreeRemove", Ok(serde_json::json!({})));
+    visual.simulate_keystrokes("enter");
+    wait_until(
+        &mut visual,
+        "host-b archive and worktreeRemove completed",
+        |_| {
+            let reqs = fake.action_requests_for("host-b");
+            reqs.iter()
+                .any(|req| req["type"] == "archive" && req["target"]["id"] == "shared-chat")
+                && reqs.iter().any(|req| req["type"] == "worktreeRemove")
+        },
+    );
+    assert!(
+        !fake
+            .action_requests_for("host-a")
+            .iter()
+            .any(|req| matches!(
+                req["type"].as_str(),
+                Some("archive" | "close" | "layout" | "worktreeArchivePreview" | "worktreeRemove")
+            )),
+        "host-a must still have ZERO archive/preview/worktreeRemove requests"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.all_hosts_mode);
+            assert_eq!(root.remote_client.computer_id(), Some("host-a"));
+            assert!(!root.panes.has_close_confirm());
+        })
+        .unwrap();
+
+    // 2. Pending TabStart reservation on inactive host-b's `shared-split` blocks archiving host-b;
+    //    once released, a colliding `shared-split` reservation on active host-a does NOT block host-b.
+    fake.clear_action_requests();
+    let pending_tabs = window
+        .read_with(&visual, |root, cx| {
+            root.app_store.read(cx).launcher_tabs_pending.clone()
+        })
+        .unwrap();
+    let host_b_guard = crate::surfaces::start_chat::launcher::TabStart::reserve(
+        pending_tabs.clone(),
+        "remote:host-b:shared-split".into(),
+    )
+    .expect("reserve host-b shared-split");
+    let beta_split_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-b:shared-split").unwrap();
+    let beta_split_items = right_click_menu_items(&mut visual, window, beta_split_bounds);
+    select_open_menu_item(&mut visual, &beta_split_items, archive_all_label);
+    refresh_and_render(&mut visual);
+    visual.run_until_parked();
+    assert!(
+        fake.action_requests_for("host-b").is_empty(),
+        "pending TabStart on host-b's shared-split must block preview/archive writes"
+    );
+    window
+        .read_with(&visual, |root, _| {
+            assert!(!root.panes.has_close_confirm());
+        })
+        .unwrap();
+    drop(host_b_guard);
+
+    let host_a_guard = crate::surfaces::start_chat::launcher::TabStart::reserve(
+        pending_tabs.clone(),
+        "remote:host-a:shared-split".into(),
+    )
+    .expect("reserve colliding host-a shared-split");
+    fake.queue_result(
+        "worktreeArchivePreview",
+        Ok(serde_json::json!({"linkedMissions": [], "candidates": []})),
+    );
+    let beta_split_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-b:shared-split").unwrap();
+    let beta_split_items = right_click_menu_items(&mut visual, window, beta_split_bounds);
+    select_open_menu_item(&mut visual, &beta_split_items, archive_all_label);
+    wait_until(&mut visual, "host-b split archived", |_| {
+        let reqs = fake.action_requests_for("host-b");
+        reqs.iter()
+            .any(|req| req["type"] == "archive" && req["target"]["id"] == "shared-s1")
+            && reqs
+                .iter()
+                .any(|req| req["type"] == "archive" && req["target"]["id"] == "shared-s2")
+    });
+    drop(host_a_guard);
+    assert!(
+        !fake
+            .action_requests_for("host-a")
+            .iter()
+            .any(|req| matches!(
+                req["type"].as_str(),
+                Some("archive" | "close" | "layout" | "worktreeArchivePreview")
+            )),
+        "Archive all on host-b must never touch host-a"
+    );
+
+    // 3a. A TabStart reservation acquired on host-b while its confirm dialog is open blocks execution on Confirm.
+    fake.clear_action_requests();
+    fake.queue_result(
+        "worktreeArchivePreview",
+        Ok(serde_json::json!({
+            "linkedMissions": [],
+            "candidates": [{
+                "mainCheckout": r"C:\Users\dev\beta-repo",
+                "path": r"C:\Users\dev\beta-repo\.worktrees\feat-wt",
+                "branch": "feat/wt",
+                "commit": "def5678",
+                "uncommitted": 0
+            }]
+        })),
+    );
+    let beta_wt_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-b:shared-wt-tab").unwrap();
+    let beta_wt_items = right_click_menu_items(&mut visual, window, beta_wt_bounds);
+    select_open_menu_item(&mut visual, &beta_wt_items, archive_label);
+    wait_until(
+        &mut visual,
+        "host-b wt confirm opened for TabStart check",
+        |visual| {
+            window
+                .read_with(visual, |root, _| root.panes.has_close_confirm())
+                .unwrap()
+        },
+    );
+    let late_host_b_guard = crate::surfaces::start_chat::launcher::TabStart::reserve(
+        pending_tabs.clone(),
+        "remote:host-b:shared-wt-tab".into(),
+    )
+    .expect("reserve host-b shared-wt-tab while confirm open");
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.confirm_terminal_close(window, cx);
+        })
+        .unwrap();
+    refresh_and_render(&mut visual);
+    visual.run_until_parked();
+    assert!(
+        fake.action_requests_for("host-b")
+            .iter()
+            .all(|req| req["type"] != "archive" && req["type"] != "worktreeRemove"),
+        "TabStart reservation acquired while confirm is open must block archive/worktreeRemove"
+    );
+    drop(late_host_b_guard);
+
+    // 3b. Target disappearing from host-b's overview while confirm dialog is open cancels cleanly with zero writes.
+    fake.clear_action_requests();
+    fake.queue_result(
+        "worktreeArchivePreview",
+        Ok(serde_json::json!({
+            "linkedMissions": [],
+            "candidates": [{
+                "mainCheckout": r"C:\Users\dev\beta-repo",
+                "path": r"C:\Users\dev\beta-repo\.worktrees\feat-wt",
+                "branch": "feat/wt",
+                "commit": "def5678",
+                "uncommitted": 0
+            }]
+        })),
+    );
+    let beta_wt_bounds =
+        bounds_of(&mut visual, "ALL_HOSTS_TITLE:remote:host-b:shared-wt-tab").unwrap();
+    let beta_wt_items = right_click_menu_items(&mut visual, window, beta_wt_bounds);
+    select_open_menu_item(&mut visual, &beta_wt_items, archive_label);
+    wait_until(&mut visual, "host-b wt confirm opened", |visual| {
+        window
+            .read_with(visual, |root, _| root.panes.has_close_confirm())
+            .unwrap()
+    });
+    ov_b.sessions.remove("shared-wt-s");
+    ov_b.tabs.retain(|t| t.id != "shared-wt-tab");
+    fake.set_per_computer_overview("host-b", ov_b.clone());
+    fake.emit(
+        "remote/overview",
+        serde_json::json!({"computer": "host-b", "overview": ov_b}),
+    );
+    wait_until(
+        &mut visual,
+        "host-b confirm cancelled when tab vanished",
+        |visual| {
+            window
+                .read_with(visual, |root, _| !root.panes.has_close_confirm())
+                .unwrap()
+        },
+    );
+    assert!(fake
+        .action_requests_for("host-b")
+        .iter()
+        .all(|req| req["type"] != "archive" && req["type"] != "worktreeRemove"));
+    assert!(fake.action_requests_for("host-a").is_empty());
 }

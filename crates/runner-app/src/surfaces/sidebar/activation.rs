@@ -213,6 +213,7 @@ impl NativeRoot {
         });
         crate::surfaces::sidebar::all_hosts::AllHostsWindowSnapshot {
             active_remote,
+            pending_remote_archives: self.remote_client.pending_archive_sets(),
             local_live_titles: self.local_attached_titles(cx),
         }
     }

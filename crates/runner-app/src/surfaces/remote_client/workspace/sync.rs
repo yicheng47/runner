@@ -143,6 +143,23 @@ impl RemoteClient {
     ) -> SyncRemoteOutcome {
         self.sync_computer_pair(cx);
         let clients = state(&self.app_store, cx);
+        let stale_pending_computers: Vec<String> = {
+            let state = clients.read(cx);
+            self.pending_archive_computers()
+                .into_iter()
+                .filter(|computer| {
+                    state.connection(computer) != Connection::Connected
+                        || state.changed_identities.contains(computer)
+                        || !state
+                            .computers
+                            .iter()
+                            .any(|c| c.id == *computer && c.paired && !c.is_turned_off())
+                })
+                .collect()
+        };
+        for computer in stale_pending_computers {
+            self.clear_pending_archives_for(&computer, cx);
+        }
         let Some(remote) = self.workspace.as_mut() else {
             return SyncRemoteOutcome {
                 disconnected: false,

@@ -175,10 +175,16 @@ impl NativeRoot {
             && self.template_import_modal.is_some())
         .then(|| self.render_template_import_modal(window, cx))
         .flatten();
-        let terminal_close_confirm = ((self.remote_client.is_active()
-            || matches!(self.route, AppRoute::Chat | AppRoute::Mission(_)))
-            && self.panes.has_close_confirm())
-        .then(|| self.render_terminal_close_confirm(cx));
+        let terminal_close_confirm = self
+            .panes
+            .close_confirm
+            .as_ref()
+            .is_some_and(|confirm| {
+                self.remote_client.is_active()
+                    || matches!(self.route, AppRoute::Chat | AppRoute::Mission(_))
+                    || (self.route != AppRoute::Settings && confirm.is_from_all_hosts())
+            })
+            .then(|| self.render_terminal_close_confirm(cx));
         let fork_confirm = ((self.remote_client.is_active() || self.route == AppRoute::Chat)
             && self.chat_lifecycle.is_fork_confirm_open())
         .then(|| self.render_fork_confirm(cx));

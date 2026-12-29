@@ -37,8 +37,9 @@ pub(crate) use crews::CrewSurfaces;
 pub(crate) use mission_workspace::MissionWorkspace;
 pub(crate) use panes::{
     adjacent_pane_index, drop_allowed, pane_close_behavior, pane_fractions, split_decision,
-    ArchiveAllSource, PaneCloseBehavior, PaneKey, PaneRename, PendingPaneClose,
-    PendingPaneTransition, SplitDecision, TerminalCloseConfirm, TerminalCloseTarget,
+    ArchiveAllSource, ArchiveConfirmOwner, PaneCloseBehavior, PaneKey, PaneRename,
+    PendingPaneClose, PendingPaneTransition, SplitDecision, TerminalCloseConfirm,
+    TerminalCloseTarget,
 };
 pub(crate) use roles::RoleSurfaces;
 pub(crate) use settings::page::{SettingsPane, SettingsState};

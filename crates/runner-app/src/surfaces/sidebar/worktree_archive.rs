@@ -703,7 +703,13 @@ impl NativeRoot {
         if self.panes.has_close_confirm() {
             return;
         }
-        TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+        TerminalCloseConfirm::open_with_owner(
+            &mut self.panes.close_confirm,
+            crate::surfaces::panes::ArchiveConfirmOwner::Local,
+            target,
+            window,
+            cx,
+        );
         let Some(confirm) = self.panes.close_confirm.as_mut() else {
             return;
         };
@@ -878,8 +884,9 @@ impl NativeRoot {
         }
     }
 
-    pub(crate) fn remote_archive_preview_targets(
+    pub(crate) fn remote_archive_preview_targets_for(
         &self,
+        computer_id: &str,
         session_ids: &[String],
         mission_ids: &[String],
         cx: &App,
@@ -887,9 +894,7 @@ impl NativeRoot {
         let sessions = session_ids
             .iter()
             .map(|id| {
-                let is_shell = self
-                    .front_page_session(id, cx)
-                    .is_some_and(|session| session.identity.runtime == "shell");
+                let is_shell = self.remote_session_is_shell(computer_id, id, cx);
                 WorktreeArchiveSessionTarget {
                     id: id.clone(),
                     with_missions: !is_shell,
@@ -910,25 +915,66 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let client = self.front_page_client(cx);
+        self.open_remote_archive_confirm_async_for(
+            client,
+            false,
+            target,
+            session_ids,
+            mission_ids,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_remote_archive_confirm_async_for(
+        &mut self,
+        client: FrontPageClient,
+        from_all_hosts: bool,
+        target: TerminalCloseTarget,
+        session_ids: &[String],
+        mission_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.panes.has_close_confirm() {
             return;
         }
-        let client = self.front_page_client(cx);
+        let Some(computer_id) = client.target.computer_id().map(str::to_owned) else {
+            return;
+        };
+        let owner = crate::surfaces::panes::ArchiveConfirmOwner::Remote {
+            computer_id: computer_id.clone(),
+            from_all_hosts,
+        };
         if !client.is_remote() || !client.supports_worktree_archive() {
-            TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+            TerminalCloseConfirm::open_with_owner(
+                &mut self.panes.close_confirm,
+                owner,
+                target,
+                window,
+                cx,
+            );
             cx.notify();
             return;
         }
         let (preview_sessions, preview_missions) =
-            self.remote_archive_preview_targets(session_ids, mission_ids, cx);
+            self.remote_archive_preview_targets_for(&computer_id, session_ids, mission_ids, cx);
         let initial_linked = self
-            .linked_missions_for_chats(session_ids, cx)
+            .remote_linked_missions_for_chats(&computer_id, session_ids, cx)
             .into_iter()
             .map(|m| m.id)
             .collect::<Vec<_>>();
         let start_fingerprint =
-            remote_archive_overview_fingerprint(self.remote_client.overview(cx));
-        TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+            remote_archive_overview_fingerprint(self.remote_overview_for(&computer_id, cx));
+        TerminalCloseConfirm::open_with_owner(
+            &mut self.panes.close_confirm,
+            owner,
+            target,
+            window,
+            cx,
+        );
         let Some(confirm) = self.panes.close_confirm.as_mut() else {
             return;
         };
@@ -962,16 +1008,27 @@ impl NativeRoot {
             let _ = weak.update(cx, |this, cx| {
                 #[cfg(test)]
                 let _applied = applied;
-                let current_client = this.front_page_client(cx);
+                let current_client = this.remote_front_page_client_for(&computer_id, cx);
                 let current_fingerprint =
-                    remote_archive_overview_fingerprint(this.remote_client.overview(cx));
+                    remote_archive_overview_fingerprint(this.remote_overview_for(&computer_id, cx));
+                let permanently_unavailable =
+                    this.remote_host_permanently_unavailable(&computer_id, cx);
+                let confirm_scope_valid =
+                    this.panes.close_confirm.as_ref().is_some_and(|confirm| {
+                        if confirm.is_from_all_hosts() {
+                            this.all_hosts_mode
+                                || this.remote_client.computer_id() == Some(computer_id.as_str())
+                        } else {
+                            this.remote_client.computer_id() == Some(computer_id.as_str())
+                        }
+                    });
                 let Some(confirm) = this.panes.close_confirm.as_mut() else {
                     return;
                 };
                 if confirm.id != confirm_id || confirm.worktree_check_generation != generation {
                     return;
                 }
-                if current_client.target.computer_id() != client.target.computer_id() {
+                if !confirm_scope_valid || permanently_unavailable {
                     this.panes.take_close_confirm();
                     cx.notify();
                     return;
@@ -980,11 +1037,11 @@ impl NativeRoot {
                     return;
                 };
                 rp.refreshing = false;
-                if !current_client.valid() {
+                let Some(current_client) = current_client.filter(|c| c.valid()) else {
                     rp.stale = true;
                     cx.notify();
                     return;
-                }
+                };
                 if current_client.features_discovered()
                     && !current_client.supports_worktree_archive()
                 {
@@ -1042,6 +1099,35 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let client = self.front_page_client(cx);
+        self.request_remote_archive_with_preview_for(
+            client,
+            false,
+            dedup_key,
+            target,
+            tab_id,
+            session_ids,
+            mission_ids,
+            fallback_archive,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_remote_archive_with_preview_for(
+        &mut self,
+        client: FrontPageClient,
+        from_all_hosts: bool,
+        dedup_key: String,
+        target: TerminalCloseTarget,
+        select_tab_id: Option<String>,
+        session_ids: Vec<String>,
+        mission_ids: Vec<String>,
+        fallback_archive: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.panes.has_close_confirm()
             || self
                 .pending_remote_archive_previews
@@ -1049,7 +1135,9 @@ impl NativeRoot {
         {
             return;
         }
-        let client = self.front_page_client(cx);
+        let Some(computer_id) = client.target.computer_id().map(str::to_owned) else {
+            return;
+        };
         if !client.is_remote() || !client.supports_worktree_archive() {
             fallback_archive(self, window, cx);
             return;
@@ -1060,9 +1148,9 @@ impl NativeRoot {
         self.pending_remote_archive_previews
             .insert(dedup_key.clone(), req_id);
         let (preview_sessions, preview_missions) =
-            self.remote_archive_preview_targets(&session_ids, &mission_ids, cx);
+            self.remote_archive_preview_targets_for(&computer_id, &session_ids, &mission_ids, cx);
         let start_fingerprint =
-            remote_archive_overview_fingerprint(self.remote_client.overview(cx));
+            remote_archive_overview_fingerprint(self.remote_overview_for(&computer_id, cx));
         let req_client = client.clone();
         let req_sessions = preview_sessions.clone();
         let req_missions = preview_missions.clone();
@@ -1085,22 +1173,48 @@ impl NativeRoot {
                     return;
                 }
                 this.pending_remote_archive_previews.remove(&dedup_key);
-                let current_client = this.front_page_client(cx);
-                if this.remote_client.ui.epoch != origin_epoch
+                let context_valid = if from_all_hosts {
+                    this.all_hosts_mode
+                        || this.remote_client.computer_id() == Some(computer_id.as_str())
+                } else {
+                    this.remote_client.ui.epoch == origin_epoch
+                        && this.remote_client.computer_id() == Some(computer_id.as_str())
+                };
+                let Some(current_client) = this.remote_front_page_client_for(&computer_id, cx)
+                else {
+                    return;
+                };
+                if !context_valid
                     || !client.valid()
                     || current_client.target != client.target
                     || !current_client.supports_worktree_archive()
                 {
                     return;
                 }
+                let target_tab_id = match &target {
+                    TerminalCloseTarget::ArchiveAll { tab_id, .. } => tab_id.as_deref(),
+                    TerminalCloseTarget::ArchiveChatPane { close, .. } => {
+                        Some(close.tab_id.as_str())
+                    }
+                    TerminalCloseTarget::ArchiveMission { .. } => None,
+                };
                 if this.panes.has_close_confirm()
-                    || this
-                        .remote_client
-                        .has_pending_archive(&session_ids, &mission_ids, cx)
+                    || this.remote_client.has_pending_archive_for(
+                        &computer_id,
+                        &session_ids,
+                        &mission_ids,
+                        cx,
+                    )
+                    || this.launcher_remote_sessions_pending_for(
+                        &computer_id,
+                        target_tab_id,
+                        &session_ids,
+                        cx,
+                    )
                 {
                     return;
                 }
-                let Some(overview) = this.remote_client.overview(cx) else {
+                let Some(overview) = this.remote_overview_for(&computer_id, cx) else {
                     return;
                 };
                 if !this.remote_archive_target_matches(&target, overview) {
@@ -1122,22 +1236,31 @@ impl NativeRoot {
                             .any(|opt| opt.state != WorktreeRemoveState::Unavailable);
                         if !has_visible_options && preview.linked_missions.is_empty() {
                             if overview_changed {
-                                let needs_confirm =
-                                    !this.linked_missions_for_chats(&session_ids, cx).is_empty()
-                                        || session_ids.iter().any(|id| {
-                                            this.front_page_session(id, cx).is_some_and(|s| {
+                                let needs_confirm = !this
+                                    .remote_linked_missions_for_chats(
+                                        &computer_id,
+                                        &session_ids,
+                                        cx,
+                                    )
+                                    .is_empty()
+                                    || session_ids.iter().any(|id| {
+                                        this.remote_session_for(&computer_id, id, cx).is_some_and(
+                                            |s| {
                                                 s.identity.runtime != "shell"
                                                     && s.status == crate::SessionStatus::Running
-                                            })
-                                        });
+                                            },
+                                        )
+                                    });
                                 if needs_confirm {
-                                    if let Some(tab) = tab_id {
+                                    if let Some(tab) = select_tab_id {
                                         this.select_remote_item(
                                             crate::surfaces::remote_client::RemoteItem::Tab(tab),
                                             cx,
                                         );
                                     }
-                                    this.open_remote_archive_confirm_async(
+                                    this.open_remote_archive_confirm_async_for(
+                                        current_client,
+                                        from_all_hosts,
                                         target,
                                         &session_ids,
                                         &mission_ids,
@@ -1150,14 +1273,18 @@ impl NativeRoot {
                             fallback_archive(this, window, cx);
                             return;
                         }
-                        if let Some(tab) = tab_id {
+                        if let Some(tab) = select_tab_id {
                             this.select_remote_item(
                                 crate::surfaces::remote_client::RemoteItem::Tab(tab),
                                 cx,
                             );
                         }
-                        TerminalCloseConfirm::open(
+                        TerminalCloseConfirm::open_with_owner(
                             &mut this.panes.close_confirm,
+                            crate::surfaces::panes::ArchiveConfirmOwner::Remote {
+                                computer_id: computer_id.clone(),
+                                from_all_hosts,
+                            },
                             target,
                             window,
                             cx,
@@ -1180,22 +1307,26 @@ impl NativeRoot {
                     }
                     Ok(_) | Err(_) => {
                         if overview_changed {
-                            let needs_confirm =
-                                !this.linked_missions_for_chats(&session_ids, cx).is_empty()
-                                    || session_ids.iter().any(|id| {
-                                        this.front_page_session(id, cx).is_some_and(|s| {
+                            let needs_confirm = !this
+                                .remote_linked_missions_for_chats(&computer_id, &session_ids, cx)
+                                .is_empty()
+                                || session_ids.iter().any(|id| {
+                                    this.remote_session_for(&computer_id, id, cx)
+                                        .is_some_and(|s| {
                                             s.identity.runtime != "shell"
                                                 && s.status == crate::SessionStatus::Running
                                         })
-                                    });
+                                });
                             if needs_confirm {
-                                if let Some(tab) = tab_id {
+                                if let Some(tab) = select_tab_id {
                                     this.select_remote_item(
                                         crate::surfaces::remote_client::RemoteItem::Tab(tab),
                                         cx,
                                     );
                                 }
-                                this.open_remote_archive_confirm_async(
+                                this.open_remote_archive_confirm_async_for(
+                                    current_client,
+                                    from_all_hosts,
                                     target,
                                     &session_ids,
                                     &mission_ids,
@@ -1214,8 +1345,47 @@ impl NativeRoot {
     }
 
     pub(crate) fn reconcile_remote_archive_confirm(&mut self, cx: &mut Context<Self>) {
-        let current_client = self.front_page_client(cx);
-        let current_overview = self.remote_client.overview(cx);
+        let Some((computer_id, from_all_hosts, has_remote_preview)) =
+            self.panes.close_confirm.as_ref().and_then(|confirm| {
+                self.confirm_remote_computer_id(confirm).map(|cid| {
+                    (
+                        cid,
+                        confirm.is_from_all_hosts(),
+                        confirm.remote_preview.is_some(),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        let scope_valid = if from_all_hosts {
+            self.all_hosts_mode || self.remote_client.computer_id() == Some(computer_id.as_str())
+        } else {
+            self.remote_client.computer_id() == Some(computer_id.as_str())
+        };
+        if !scope_valid || self.remote_host_permanently_unavailable(&computer_id, cx) {
+            self.panes.take_close_confirm();
+            cx.notify();
+            return;
+        }
+        let connected = self
+            .app_store
+            .read(cx)
+            .remote_clients
+            .read(cx)
+            .connection(&computer_id)
+            == crate::surfaces::remote_client::Connection::Connected;
+        let current_client = if connected {
+            self.ensure_remote_front_page_client_for(&computer_id, cx)
+        } else {
+            if !has_remote_preview {
+                self.panes.take_close_confirm();
+                cx.notify();
+                return;
+            }
+            None
+        };
+        let current_overview = self.remote_overview_for(&computer_id, cx);
         let current_fingerprint = remote_archive_overview_fingerprint(current_overview);
         let target_still_valid =
             self.panes
@@ -1229,11 +1399,9 @@ impl NativeRoot {
         let mut changed = false;
         if let Some(confirm) = self.panes.close_confirm.as_mut() {
             if let Some(rp) = confirm.remote_preview.as_mut() {
-                if !current_client.is_remote()
-                    || current_client.target.computer_id() != rp.target.computer_id()
-                {
+                if rp.target.computer_id() != Some(computer_id.as_str()) {
                     cancel = true;
-                } else if !current_client.valid() {
+                } else if !current_client.as_ref().is_some_and(|c| c.valid()) {
                     if !rp.stale {
                         rp.stale = true;
                         changed = true;
@@ -1244,31 +1412,32 @@ impl NativeRoot {
                             confirm.worktree_check_generation.wrapping_add(1);
                         changed = true;
                     }
-                } else if let Some(valid) = target_still_valid {
-                    let downgraded = current_client.features_discovered()
-                        && !current_client.supports_worktree_archive()
-                        && rp.status != RemoteArchivePreviewStatus::ArchiveOnly;
-                    if !valid {
-                        cancel = true;
-                    } else if (downgraded
-                        || current_client.target != rp.target
-                        || current_fingerprint != rp.overview_fingerprint)
+                } else if let Some(current_client) = current_client.as_ref() {
+                    if let Some(valid) = target_still_valid {
+                        let downgraded = current_client.features_discovered()
+                            && !current_client.supports_worktree_archive()
+                            && rp.status != RemoteArchivePreviewStatus::ArchiveOnly;
+                        if !valid {
+                            cancel = true;
+                        } else if (downgraded
+                            || current_client.target != rp.target
+                            || current_fingerprint != rp.overview_fingerprint)
+                            && !rp.stale
+                        {
+                            rp.stale = true;
+                            changed = true;
+                        }
+                    } else if (current_client.target != rp.target
+                        || (current_client.features_discovered()
+                            && !current_client.supports_worktree_archive()
+                            && rp.status != RemoteArchivePreviewStatus::ArchiveOnly))
                         && !rp.stale
                     {
                         rp.stale = true;
                         changed = true;
                     }
-                } else if (current_client.target != rp.target
-                    || (current_client.features_discovered()
-                        && !current_client.supports_worktree_archive()
-                        && rp.status != RemoteArchivePreviewStatus::ArchiveOnly))
-                    && !rp.stale
-                {
-                    rp.stale = true;
-                    changed = true;
                 }
-            } else if current_client.is_remote()
-                && current_client.valid()
+            } else if current_client.as_ref().is_some_and(|c| c.valid())
                 && target_still_valid == Some(false)
             {
                 cancel = true;
@@ -1287,9 +1456,17 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current_client = self.front_page_client(cx);
+        let Some((computer_id, from_all_hosts)) = self.panes.close_confirm.as_ref().and_then(|c| {
+            self.confirm_remote_computer_id(c)
+                .map(|cid| (cid, c.is_from_all_hosts()))
+        }) else {
+            return;
+        };
+        let Some(current_client) = self.remote_front_page_client_for(&computer_id, cx) else {
+            return;
+        };
         let start_fingerprint =
-            remote_archive_overview_fingerprint(self.remote_client.overview(cx));
+            remote_archive_overview_fingerprint(self.remote_overview_for(&computer_id, cx));
         let Some(confirm) = self.panes.close_confirm.as_mut() else {
             return;
         };
@@ -1345,26 +1522,34 @@ impl NativeRoot {
             let _ = weak.update_in(cx, |this, window, cx| {
                 #[cfg(test)]
                 let _applied = applied;
-                let now_client = this.front_page_client(cx);
+                let now_client = this.remote_front_page_client_for(&computer_id, cx);
                 let now_fingerprint =
-                    remote_archive_overview_fingerprint(this.remote_client.overview(cx));
+                    remote_archive_overview_fingerprint(this.remote_overview_for(&computer_id, cx));
                 let target_valid = this
                     .panes
                     .close_confirm
                     .as_ref()
-                    .zip(this.remote_client.overview(cx))
+                    .zip(this.remote_overview_for(&computer_id, cx))
                     .is_some_and(|(confirm, overview)| {
                         this.remote_archive_target_matches(&confirm.target, overview)
                     });
+                let scope_valid = if from_all_hosts {
+                    this.all_hosts_mode
+                        || this.remote_client.computer_id() == Some(computer_id.as_str())
+                } else {
+                    this.remote_client.computer_id() == Some(computer_id.as_str())
+                };
+                let permanently_unavailable =
+                    this.remote_host_permanently_unavailable(&computer_id, cx);
                 let Some(confirm) = this.panes.close_confirm.as_mut() else {
                     return;
                 };
                 if confirm.id != confirm_id || confirm.worktree_check_generation != generation {
                     return;
                 }
-                if !now_client.is_remote()
-                    || now_client.target.computer_id() != current_client.target.computer_id()
-                    || (now_client.valid() && !target_valid)
+                if !scope_valid
+                    || permanently_unavailable
+                    || (now_client.as_ref().is_some_and(|c| c.valid()) && !target_valid)
                 {
                     if let Some(confirm) = this.panes.take_close_confirm() {
                         confirm.restore_focus(window, cx);
@@ -1376,11 +1561,11 @@ impl NativeRoot {
                     return;
                 };
                 rp.refreshing = false;
-                if !now_client.valid() {
+                let Some(now_client) = now_client.filter(|c| c.valid()) else {
                     rp.stale = true;
                     cx.notify();
                     return;
-                }
+                };
                 if now_client.features_discovered() && !now_client.supports_worktree_archive() {
                     confirm.worktree_options.clear();
                     rp.target = now_client.target;
@@ -1498,17 +1683,20 @@ impl NativeRoot {
         worktrees: Vec<WorktreeToRemove>,
         cx: &mut Context<Self>,
     ) {
+        let Some(computer_id) = client.target.computer_id().map(str::to_owned) else {
+            return;
+        };
+        let target_current = self
+            .remote_front_page_client_for(&computer_id, cx)
+            .is_some_and(|current| current.target == client.target);
         if worktrees.is_empty()
             || !client.is_remote()
             || !client.valid()
             || !client.supports_worktree_archive()
-            || self.front_page_client(cx).target != client.target
+            || !target_current
         {
             return;
         }
-        let Some(computer_id) = client.target.computer_id().map(str::to_owned) else {
-            return;
-        };
         enum RemoteRemoveOutcome {
             Removed,
             Refused(String),
@@ -1596,8 +1784,9 @@ impl NativeRoot {
                         cx,
                     );
                 }
-                let still_on_host =
-                    this.front_page_client(cx).target.computer_id() == Some(computer_id.as_str());
+                let still_on_host = this.front_page_client(cx).target.computer_id()
+                    == Some(computer_id.as_str())
+                    || this.all_hosts_mode;
                 for (wt, outcome) in outcomes {
                     match outcome {
                         RemoteRemoveOutcome::Removed => {}

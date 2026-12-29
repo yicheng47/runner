@@ -469,6 +469,19 @@ impl NativeRoot {
                         == crate::app_settings::PresetKind::AllHosts));
         if !wants_follows {
             self.all_hosts_follows.clear();
+            if !self.all_hosts_mode {
+                let active_cid = self.remote_client.computer_id().map(str::to_owned);
+                self.pending_remote_archive_previews.retain(|key, _| {
+                    let Some(rest) = key.strip_prefix("remote:") else {
+                        return true;
+                    };
+                    let Some((cid, _)) = rest.split_once(':') else {
+                        return true;
+                    };
+                    active_cid.as_deref() == Some(cid)
+                });
+            }
+            self.reconcile_remote_archive_confirm(cx);
             return;
         }
         let signed_in = self.remote_signed_in(cx);
@@ -519,6 +532,7 @@ impl NativeRoot {
         if !self.all_hosts_follows.is_empty() {
             self.all_hosts_follows.clear();
         }
+        self.reconcile_remote_archive_confirm(cx);
         if loaded {
             let reconciled = self.update_app_settings(cx, true, |settings| {
                 settings.sidebar.reconcile_availability(false)

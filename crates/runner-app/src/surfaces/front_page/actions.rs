@@ -851,6 +851,7 @@ impl NativeRoot {
 }
 
 impl NativeRoot {
+    #[cfg(test)]
     pub(crate) fn remote_archive_sessions(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         if self.remote_client.is_local() {
             return;

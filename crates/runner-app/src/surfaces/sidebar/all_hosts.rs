@@ -388,9 +388,13 @@ pub(crate) struct ActiveRemoteHostSnapshot {
     pub(crate) live_titles: HashMap<String, String>,
 }
 
+pub(crate) type PendingRemoteArchiveSets = (HashSet<String>, HashSet<String>);
+pub(crate) type PendingRemoteArchiveMap = HashMap<String, PendingRemoteArchiveSets>;
+
 #[derive(Clone, Default)]
 pub(crate) struct AllHostsWindowSnapshot {
     pub(crate) active_remote: Option<ActiveRemoteHostSnapshot>,
+    pub(crate) pending_remote_archives: PendingRemoteArchiveMap,
     pub(crate) local_live_titles: HashMap<String, String>,
 }
 
@@ -403,6 +407,15 @@ impl AllHostsWindowSnapshot {
         self.active_remote
             .as_ref()
             .filter(|remote| remote.computer_id == computer_id)
+    }
+
+    pub(crate) fn remote_mission_archiving(&self, computer_id: &str, mission_id: &str) -> bool {
+        self.active_remote_for(computer_id)
+            .is_some_and(|remote| remote.archiving_missions.contains(mission_id))
+            || self
+                .pending_remote_archives
+                .get(computer_id)
+                .is_some_and(|(_, missions)| missions.contains(mission_id))
     }
 
     pub(crate) fn live_title_for_host(
@@ -496,11 +509,52 @@ impl Sidebar {
         self.build_all_hosts_projection_with_index(tabs, view, None, |_| None, &index, cx)
     }
 
+    pub(super) fn build_all_hosts_projection_for_snapshot(
+        &self,
+        tabs: &TabSet,
+        view: &SidebarView,
+        snapshot: &AllHostsWindowSnapshot,
+        local_index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> AllHostsProjection {
+        self.build_all_hosts_projection_inner(
+            tabs,
+            view,
+            snapshot.active_remote.as_ref(),
+            Some(&snapshot.pending_remote_archives),
+            |id| snapshot.local_live_title(id),
+            local_index,
+            cx,
+        )
+    }
+
     pub(super) fn build_all_hosts_projection_with_index(
         &self,
         tabs: &TabSet,
         view: &SidebarView,
         active_remote_info: Option<&ActiveRemoteHostSnapshot>,
+        live_title: impl Fn(&str) -> Option<String>,
+        local_index: &SidebarProjectionIndex,
+        cx: &App,
+    ) -> AllHostsProjection {
+        self.build_all_hosts_projection_inner(
+            tabs,
+            view,
+            active_remote_info,
+            None,
+            live_title,
+            local_index,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_all_hosts_projection_inner(
+        &self,
+        tabs: &TabSet,
+        view: &SidebarView,
+        active_remote_info: Option<&ActiveRemoteHostSnapshot>,
+        pending_remote_archives: Option<&PendingRemoteArchiveMap>,
         live_title: impl Fn(&str) -> Option<String>,
         local_index: &SidebarProjectionIndex,
         cx: &App,
@@ -558,12 +612,15 @@ impl Sidebar {
                     };
                     let active_for_host =
                         active_remote_info.filter(|remote| remote.computer_id == computer.id);
+                    let pending_for_host =
+                        pending_remote_archives.and_then(|map| map.get(&computer.id));
                     let candidates = self.build_remote_all_hosts_candidates(
                         computer,
                         overview,
                         clients,
                         view,
                         active_for_host,
+                        pending_for_host,
                         cx,
                     );
                     let (pinned, items) =
@@ -740,12 +797,44 @@ impl Sidebar {
         clients: &ClientState,
         view: &SidebarView,
         active_remote: Option<&ActiveRemoteHostSnapshot>,
+        pending_archives: Option<&PendingRemoteArchiveSets>,
         cx: &App,
     ) -> Vec<(bool, AllHostsRow)> {
         let store = self.app_store.read(cx);
-        let empty_set = HashSet::new();
-        let archiving_sessions = active_remote.map_or(&empty_set, |r| &r.archiving_sessions);
-        let archiving_missions = active_remote.map_or(&empty_set, |r| &r.archiving_missions);
+        let merged_sessions;
+        let archiving_sessions: &HashSet<String> = match (active_remote, pending_archives) {
+            (Some(remote), Some((pending_s, _))) if !pending_s.is_empty() => {
+                merged_sessions = remote
+                    .archiving_sessions
+                    .union(pending_s)
+                    .cloned()
+                    .collect();
+                &merged_sessions
+            }
+            (Some(remote), _) => &remote.archiving_sessions,
+            (None, Some((pending_s, _))) => pending_s,
+            (None, None) => {
+                merged_sessions = HashSet::new();
+                &merged_sessions
+            }
+        };
+        let merged_missions;
+        let archiving_missions: &HashSet<String> = match (active_remote, pending_archives) {
+            (Some(remote), Some((_, pending_m))) if !pending_m.is_empty() => {
+                merged_missions = remote
+                    .archiving_missions
+                    .union(pending_m)
+                    .cloned()
+                    .collect();
+                &merged_missions
+            }
+            (Some(remote), _) => &remote.archiving_missions,
+            (None, Some((_, pending_m))) => pending_m,
+            (None, None) => {
+                merged_missions = HashSet::new();
+                &merged_missions
+            }
+        };
         let active_layouts = active_remote.map(|r| &r.layouts);
         let project_paths = active_remote.map(|r| &r.project_paths);
 
@@ -1070,11 +1159,10 @@ impl Sidebar {
                 let launcher_host = self.launcher_target_host_for(shell_ref, cx);
                 let selection = AllHostsSelection::from_root(shell_ref);
                 let active_tabs = tabs.unwrap_or(&shell_ref.tabs);
-                let projection = self.build_all_hosts_projection_with_index(
+                let projection = self.build_all_hosts_projection_for_snapshot(
                     active_tabs,
                     view,
-                    snapshot.active_remote.as_ref(),
-                    |id| snapshot.local_live_title(id),
+                    &snapshot,
                     index,
                     cx,
                 );
@@ -1726,67 +1814,68 @@ impl Sidebar {
             sidebar_row_label(label, active, false).into_any_element()
         };
 
-        let trailing: Option<gpui::Div> = if let Some((index, hint)) =
-            self.visible_tab_shortcut(index, cx)
-        {
-            Some(sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active)))
-        } else if !renaming && self.hovered_row.as_deref() == Some(row.row_key.as_str()) {
-            let owner = cx.entity();
-            let menu_row = row.clone();
-            Some(
-                sidebar_row_trailing_slot().child(
-                    IconButton::new(
-                        SharedString::from(format!("all-hosts-actions-{}", row.row_key)),
-                        "more-horizontal.svg",
-                    )
-                    .size(IconButtonSize::Xs)
-                    .stop_click_propagation(true)
-                    .tooltip(crate::i18n::text("ui.more_actions"))
-                    .on_press(move |window, cx| {
-                        owner.update(cx, |this, cx| {
-                            this.open_all_hosts_row_menu(
-                                &menu_row,
-                                window.mouse_position(),
-                                window,
-                                cx,
+        let trailing: Option<gpui::Div> =
+            if let Some((index, hint)) = self.visible_tab_shortcut(index, cx) {
+                Some(sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active)))
+            } else if !renaming && self.hovered_row.as_deref() == Some(row.row_key.as_str()) {
+                let owner = cx.entity();
+                let menu_row = row.clone();
+                let actions_key = row.row_key.clone();
+                Some(
+                    sidebar_row_trailing_slot()
+                        .debug_selector(move || format!("ALL_HOSTS_ACTIONS:{actions_key}"))
+                        .child(
+                            IconButton::new(
+                                SharedString::from(format!("all-hosts-actions-{}", row.row_key)),
+                                "more-horizontal.svg",
                             )
-                        });
-                    }),
-                ),
-            )
-        } else if let Some(attention) = group.attention {
-            Some(
-                sidebar_row_trailing_slot().child(super::rows_render::group_state_glyph(
-                    &row.row_key,
-                    attention,
-                )),
-            )
-        } else if let SidebarRow::Mission { summary, .. } = &row.source {
-            let archiving = match &row.host {
-                AllHostsKey::Local => self.archiving_missions.contains(&summary.mission.id),
-                AllHostsKey::Remote(computer_id) => render_ctx
-                    .snapshot
-                    .active_remote_for(computer_id)
-                    .is_some_and(|remote| remote.archiving_missions.contains(&summary.mission.id)),
+                            .size(IconButtonSize::Xs)
+                            .stop_click_propagation(true)
+                            .tooltip(crate::i18n::text("ui.more_actions"))
+                            .on_press(move |window, cx| {
+                                owner.update(cx, |this, cx| {
+                                    this.open_all_hosts_row_menu(
+                                        &menu_row,
+                                        window.mouse_position(),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                        ),
+                )
+            } else if let Some(attention) = group.attention {
+                Some(
+                    sidebar_row_trailing_slot().child(super::rows_render::group_state_glyph(
+                        &row.row_key,
+                        attention,
+                    )),
+                )
+            } else if let SidebarRow::Mission { summary, .. } = &row.source {
+                let archiving = match &row.host {
+                    AllHostsKey::Local => self.archiving_missions.contains(&summary.mission.id),
+                    AllHostsKey::Remote(computer_id) => render_ctx
+                        .snapshot
+                        .remote_mission_archiving(computer_id, &summary.mission.id),
+                };
+                Some(sidebar_row_trailing_slot().child(
+                    self.render_mission_attention_with_archiving(
+                        summary,
+                        &row.row_key,
+                        archiving,
+                        cx,
+                    ),
+                ))
+            } else if !show_host_tag || row.rollup.priority_value() > 0 {
+                Some(
+                    sidebar_row_trailing_slot().child(row.rollup.render_pane_with_elapsed(
+                        SharedString::from(format!("all-hosts-status-{}", row.row_key)),
+                        row.host == AllHostsKey::Local,
+                    )),
+                )
+            } else {
+                None
             };
-            Some(
-                sidebar_row_trailing_slot().child(self.render_mission_attention_with_archiving(
-                    summary,
-                    &row.row_key,
-                    archiving,
-                    cx,
-                )),
-            )
-        } else if !show_host_tag || row.rollup.priority_value() > 0 {
-            Some(
-                sidebar_row_trailing_slot().child(row.rollup.render_pane_with_elapsed(
-                    SharedString::from(format!("all-hosts-status-{}", row.row_key)),
-                    row.host == AllHostsKey::Local,
-                )),
-            )
-        } else {
-            None
-        };
 
         let bordered = !group.in_group && shape.is_none();
         let pin_id = row_id.clone();
@@ -3017,6 +3106,46 @@ impl Sidebar {
                         .separator_before(true),
                         SidebarMenuAction::AllHostsSwitchWindow(computer_id.clone()),
                     ));
+                }
+                if let SidebarRow::Tab {
+                    node,
+                    layout,
+                    members,
+                    ..
+                } = &row.source
+                    && !layout.is_app_only()
+                {
+                    let multi_pane = layout.root.leaves().len() > 1;
+                    let archive_all = multi_pane || !layout.drawer_shells().is_empty();
+                    let chat_session_ids: Vec<String> = members
+                        .iter()
+                        .filter(|member| {
+                            !runner_core::protocol::model::Runtime::parse(&member.identity.runtime)
+                                .is_some_and(runner_core::protocol::model::Runtime::is_shell)
+                        })
+                        .map(|member| member.session_id.clone())
+                        .collect();
+                    if !chat_session_ids.is_empty() {
+                        let tab_session_ids = layout.all_session_ids();
+                        let item = super::menus::archive_tab_menu_item(
+                            multi_pane,
+                            archive_all,
+                            tab_session_ids.len(),
+                            &self.settings(cx).keymap_overrides,
+                        );
+                        entries.push((
+                            item,
+                            SidebarMenuAction::AllHostsArchiveRemoteTab {
+                                computer_id: computer_id.clone(),
+                                tab_id: node.id.clone(),
+                                session_ids: if archive_all {
+                                    tab_session_ids
+                                } else {
+                                    chat_session_ids
+                                },
+                            },
+                        ));
+                    }
                 }
                 self.open_sidebar_context_menu(position, entries, window, cx);
             }

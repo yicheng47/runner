@@ -259,28 +259,56 @@ fn render_linked_missions_note(missions: &[LinkedMissionArchiveItem]) -> AnyElem
 }
 
 impl NativeRoot {
+    fn archive_confirm_session(
+        &self,
+        confirm: &TerminalCloseConfirm,
+        session_id: &str,
+        cx: &App,
+    ) -> Option<SessionDisplay> {
+        match self.confirm_remote_computer_id(confirm) {
+            Some(computer_id) => self.remote_session_for(&computer_id, session_id, cx),
+            None => self
+                .session_entry(session_id, cx)
+                .map(SessionDisplay::local),
+        }
+    }
+
     fn linked_missions_for_confirm(
         &self,
         confirm: &TerminalCloseConfirm,
         session_ids: &[String],
         cx: &App,
     ) -> Vec<LinkedMissionArchiveItem> {
-        if let Some(rp) = confirm
-            .remote_preview
-            .as_ref()
-            .filter(|rp| rp.status == RemoteArchivePreviewStatus::Verified)
-        {
-            return self.remote_linked_mission_items_from_ids(&rp.preview_linked_missions, cx);
+        if let Some(computer_id) = self.confirm_remote_computer_id(confirm) {
+            if let Some(rp) = confirm
+                .remote_preview
+                .as_ref()
+                .filter(|rp| rp.status == RemoteArchivePreviewStatus::Verified)
+            {
+                return self.remote_linked_mission_items_from_ids_for(
+                    &computer_id,
+                    &rp.preview_linked_missions,
+                    cx,
+                );
+            }
+            return self.remote_linked_missions_for_chats(&computer_id, session_ids, cx);
         }
-        self.linked_missions_for_chats(session_ids, cx)
+        let store = self.app_store.read(cx);
+        crate::surfaces::sidebar::linked_missions_for_local_chats(
+            session_ids,
+            &store.sessions,
+            &store.missions,
+            &store.nodes,
+        )
     }
 
-    fn remote_linked_mission_items_from_ids(
+    fn remote_linked_mission_items_from_ids_for(
         &self,
+        computer_id: &str,
         ids: &[String],
         cx: &App,
     ) -> Vec<LinkedMissionArchiveItem> {
-        let overview = self.remote_client.overview(cx);
+        let overview = self.remote_overview_for(computer_id, cx);
         let mut seen = HashSet::new();
         ids.iter()
             .filter(|id| seen.insert((*id).clone()))
@@ -360,7 +388,7 @@ impl NativeRoot {
                 let mut terminals = 0usize;
                 let mut running_chats = 0usize;
                 for id in session_ids {
-                    let entry = self.front_page_session(id, cx);
+                    let entry = self.archive_confirm_session(confirm, id, cx);
                     let is_shell = entry.as_ref().is_some_and(|session| {
                         Runtime::parse(&session.identity.runtime).is_some_and(Runtime::is_shell)
                     });
@@ -454,7 +482,7 @@ impl NativeRoot {
                 }
             }
             TerminalCloseTarget::ArchiveChatPane { session_id, .. } => {
-                let entry = self.front_page_session(session_id, cx);
+                let entry = self.archive_confirm_session(confirm, session_id, cx);
                 let label = entry
                     .as_ref()
                     .map(|entry| entry.label(None))
@@ -478,44 +506,45 @@ impl NativeRoot {
                 (copy, linked_missions, WorktreeCleanScope::Chat)
             }
             TerminalCloseTarget::ArchiveMission { mission_id } => {
-                let (label, running) = if self.remote_client.is_active() {
-                    if let Some(overview) = self.remote_client.overview(cx)
-                        && let Some(mission) =
-                            overview.missions.iter().find(|m| m.id == *mission_id)
-                    {
-                        let label = if mission.title.trim().is_empty() {
-                            mission_id.clone()
+                let (label, running) =
+                    if let Some(computer_id) = self.confirm_remote_computer_id(confirm) {
+                        if let Some(overview) = self.remote_overview_for(&computer_id, cx)
+                            && let Some(mission) =
+                                overview.missions.iter().find(|m| m.id == *mission_id)
+                        {
+                            let label = if mission.title.trim().is_empty() {
+                                mission_id.clone()
+                            } else {
+                                mission.title.clone()
+                            };
+                            let running = mission.members.iter().any(|member| {
+                                overview.sessions.get(&member.session).is_some_and(|s| {
+                                    !matches!(
+                                        s.status.status.effective(),
+                                        runner_core::companion::Status::Stopped
+                                            | runner_core::companion::Status::Error
+                                    )
+                                })
+                            });
+                            (label, running)
                         } else {
-                            mission.title.clone()
-                        };
-                        let running = mission.members.iter().any(|member| {
-                            overview.sessions.get(&member.session).is_some_and(|s| {
-                                !matches!(
-                                    s.status.status.effective(),
-                                    runner_core::companion::Status::Stopped
-                                        | runner_core::companion::Status::Error
-                                )
-                            })
-                        });
-                        (label, running)
+                            (mission_id.clone(), false)
+                        }
                     } else {
-                        (mission_id.clone(), false)
-                    }
-                } else {
-                    let summary = self
-                        .app_store
-                        .read(cx)
-                        .missions
-                        .iter()
-                        .find(|summary| summary.mission.id == *mission_id);
-                    let label = summary
-                        .map(|summary| summary.mission.title.as_str())
-                        .filter(|title| !title.trim().is_empty())
-                        .unwrap_or(mission_id.as_str())
-                        .to_owned();
-                    let running = summary.is_some_and(|summary| summary.any_session_live);
-                    (label, running)
-                };
+                        let summary = self
+                            .app_store
+                            .read(cx)
+                            .missions
+                            .iter()
+                            .find(|summary| summary.mission.id == *mission_id);
+                        let label = summary
+                            .map(|summary| summary.mission.title.as_str())
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or(mission_id.as_str())
+                            .to_owned();
+                        let running = summary.is_some_and(|summary| summary.any_session_live);
+                        (label, running)
+                    };
                 let copy = ArchiveConfirmCopy {
                     title: crate::i18n::text("ui.archive_mission").to_owned(),
                     body: if running {
@@ -538,10 +567,19 @@ impl NativeRoot {
             .remote_preview
             .as_ref()
             .is_some_and(|rp| rp.refreshing);
-        let confirm_disabled = confirm.remote_preview.as_ref().is_some_and(|rp| {
-            let client = self.front_page_client(cx);
-            rp.refreshing || !client.valid() || !client.features_discovered()
-        });
+        let confirm_disabled = if let Some(computer_id) = self.confirm_remote_computer_id(confirm) {
+            let client = self.remote_front_page_client_for(&computer_id, cx);
+            if let Some(rp) = confirm.remote_preview.as_ref() {
+                rp.refreshing
+                    || client
+                        .as_ref()
+                        .is_none_or(|c| !c.valid() || !c.features_discovered())
+            } else {
+                client.as_ref().is_none_or(|c| !c.valid())
+            }
+        } else {
+            false
+        };
         let worktree_note = render_worktree_remove_options(
             &confirm.worktree_options,
             scope,
