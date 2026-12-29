@@ -185,6 +185,7 @@ pub struct Scrollbar {
     drag_grab: Option<Pixels>,
     min_thumb: f32,
     widens: bool,
+    scroll_only: bool,
     on_drag: Option<DragListener>,
     scrolling: bool,
     list_hovered: bool,
@@ -193,6 +194,12 @@ pub struct Scrollbar {
 }
 
 impl Scrollbar {
+    pub fn sidebar(handle: ScrollHandle, owner: EntityId) -> Self {
+        let mut bar = Self::app(handle, owner);
+        bar.scroll_only = true;
+        bar
+    }
+
     pub fn app(handle: ScrollHandle, owner: EntityId) -> Self {
         let read_handle = handle.clone();
         let write_handle = handle;
@@ -291,6 +298,7 @@ impl Scrollbar {
             drag_grab: None,
             min_thumb: 20.,
             widens: true,
+            scroll_only: false,
             on_drag: None,
             scrolling: false,
             list_hovered: false,
@@ -377,6 +385,7 @@ impl Scrollbar {
     pub fn is_visible(&self) -> bool {
         matches!(self.kind, ScrollbarKind::Terminal | ScrollbarKind::Viewer)
             || self.list_hovered
+            || (self.scroll_only && self.strip_hovered)
             || self.scrolling
             || self.drag_grab.is_some()
     }
@@ -443,9 +452,10 @@ impl Drop for Scrollbar {
 
 impl Render for Scrollbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.kind == ScrollbarKind::Viewer {
+        let reset_track_hover = self.kind == ScrollbarKind::Viewer || self.scroll_only;
+        if reset_track_hover {
             let mut fresh_mount = false;
-            window.use_keyed_state("viewer-scrollbar-mount", cx, |_, _| {
+            window.use_keyed_state("scrollbar-mount", cx, |_, _| {
                 fresh_mount = true;
             });
             if fresh_mount {
@@ -458,7 +468,7 @@ impl Render for Scrollbar {
         let metrics = (self.metrics)();
         let thumb = metrics.thumb(self.track_length(), self.min_thumb);
         let visible = self.is_visible() && thumb.is_some();
-        if self.kind == ScrollbarKind::Viewer && !visible {
+        if reset_track_hover && !visible {
             self.strip_hovered = false;
         }
         let horizontal = self.horizontal;
@@ -511,10 +521,10 @@ impl Render for Scrollbar {
             }
         };
         let kind = self.kind;
-        // Use a distinct ID for a fitting, non-interactive Viewer track so GPUI
+        // Use a distinct ID for a non-interactive track so GPUI
         // drops its cached `on_hover` state while hidden and re-emits enter if
         // overflow returns under a stationary pointer.
-        let track_id = if kind == ScrollbarKind::Viewer && !visible {
+        let track_id = if reset_track_hover && !visible {
             "theme-scrollbar-idle"
         } else {
             "theme-scrollbar"
@@ -585,7 +595,10 @@ impl Render for Scrollbar {
                                 || scrollbar.last_metrics != metrics
                                 || scrollbar.last_track_insets != insets
                             {
-                                if metrics.position != scrollbar.last_metrics.position {
+                                // Layout changes can move the sidebar without user input.
+                                if metrics.position != scrollbar.last_metrics.position
+                                    && (!scrollbar.scroll_only || dragging)
+                                {
                                     scrollbar.mark_activity(cx);
                                 }
                                 scrollbar.track_bounds = bounds;
@@ -701,10 +714,22 @@ impl Render for Scrollbar {
             .when(
                 matches!(kind, ScrollbarKind::App | ScrollbarKind::Viewer),
                 |list| {
-                    list.top_0()
-                        .left_0()
-                        .size_full()
-                        .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
+                    let list = list.top_0().left_0().size_full();
+                    if self.scroll_only {
+                        return list.on_scroll(cx.listener(
+                            |this, event: &gpui::ScrollEvent, window, cx| {
+                                let metrics = (this.metrics)();
+                                if scrolls(px(metrics.content - metrics.viewport))
+                                    && event.delta.pixel_delta(window.line_height())
+                                        != Point::default()
+                                {
+                                    this.mark_activity(cx);
+                                    cx.notify();
+                                }
+                            },
+                        ));
+                    }
+                    list.hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
                             if this.list_hovered != *hovered {
                                 this.list_hovered = *hovered;
@@ -1032,6 +1057,61 @@ mod tests {
         assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_some());
         visual.executor().advance_clock(Duration::from_millis(1));
         visual.run_until_parked();
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+    }
+
+    #[test]
+    fn sidebar_scrollbar_only_accepts_hover_and_drag_after_scrolling() {
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let (mut visual, bar, presses) = open(ScrollbarKind::App, 1.);
+        bar.update(&mut visual, |bar, cx| {
+            bar.scroll_only = true;
+            (bar.scroll_to)(40., cx);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let list = visual.debug_bounds("SCROLLBAR_LIST").unwrap();
+        let track = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
+        visual.simulate_mouse_move(track.center(), None, Default::default());
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+        visual.simulate_click(track.center(), Default::default());
+        assert_eq!(presses.get(), 1);
+        visual.simulate_mouse_move(list.center(), None, Default::default());
+        visual.simulate_mouse_move(gpui::point(px(0.), px(0.)), None, Default::default());
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+        visual.simulate_mouse_move(list.center(), None, Default::default());
+        visual.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+
+        visual.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+        assert_eq!(
+            bar.read_with(&visual, |bar, _| (bar.metrics)().position),
+            80.
+        );
+        let thumb = visual.debug_bounds("SCROLLBAR_THUMB").unwrap();
+        visual.simulate_mouse_move(thumb.center(), None, Default::default());
+        visual.executor().advance_clock(SCROLL_ACTIVITY_LINGER);
+        visual.run_until_parked();
+        let color = theme::with_alpha(theme::muted(), 0.6);
+        assert_thumb(&mut visual, 6., 3., 1., color);
+
+        visual.simulate_mouse_down(thumb.center(), MouseButton::Left, Default::default());
+        for _ in 0..2 {
+            visual.simulate_mouse_move(list.center(), Some(MouseButton::Left), Default::default());
+        }
+        visual.executor().advance_clock(SCROLL_ACTIVITY_LINGER);
+        visual.run_until_parked();
+        assert_thumb(&mut visual, 6., 3., 1., color);
+        assert!(visual.debug_bounds("SCROLLBAR_THUMB").unwrap().top() > thumb.top());
+        visual.simulate_mouse_up(list.center(), MouseButton::Left, Default::default());
         assert!(visual.debug_bounds("SCROLLBAR_THUMB").is_none());
     }
 

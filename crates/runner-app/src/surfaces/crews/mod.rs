@@ -281,7 +281,7 @@ impl CrewSurfaces {
         });
         let scroll = ScrollHandle::new();
         let owner = cx.entity_id();
-        let scrollbar = cx.new(|_| Scrollbar::app(scroll.clone(), owner));
+        let scrollbar = cx.new(|_| Scrollbar::sidebar(scroll.clone(), owner));
         let mut list = ListControls::default();
         list.set_page_size(page_size);
         Self {
