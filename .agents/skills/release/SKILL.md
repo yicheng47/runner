@@ -101,29 +101,44 @@ Confirm the release is published (`gh release view v<version> --json isDraft` is
 
 ### WeChat / linux.do
 
-Use this plain-text shape, omitting empty sections:
+Follow the shared rules in `~/repos/yicheng47/social/runner/releases/README.md#wechat-user-group-release-note-rules`:
+
+- **State what updated, not how it behaves.** Keep each bullet to one short phrase (roughly 10–30 Chinese characters, scannable at a glance on a phone). Do not write `标题：一大段行为说明……`, step-by-step UI walkthroughs, button positions, defaults, shortcuts (unless the shortcut itself is the update), edge cases, fallback behavior, or internal implementation mechanics; all of that belongs in the GitHub Release notes linked at the bottom.
+- **Group minor items and omit QA matrices.** Merge related fixes into one concise bullet, skip internal work and minor polish, and do not append a QA/device validation-scope paragraph to the WeChat note (keep honest validation scope on GitHub Release and Discord).
+- **Plain text only.** WeChat renders no markdown, so no `#` headings, `**bold**`, or `[links](…)`. Number the items under `✨ 新功能` and `🛠 问题修复` (omit empty sections), keep product terms as the app shows them, and place the release URL bare on its own line (which linux.do renders as a card and WeChat as a link).
+
+Before / after:
+
+- Too long: `4. 远程终端支持粘贴图片与文件：可在远程聊天、拆分窗格、任务成员和抽屉 Shell 中粘贴截图、粘贴文件或拖入本地文件，经加密通道私密上传并粘贴主机路径（支持 Windows WSL2 路径转换）`
+- Target: `4. 远程终端支持粘贴图片、粘贴文件和拖入本地文件`
+
+Example:
 
 ```text
-【Runner <version> 发布】
+【Runner 0.23.0 发布】
 macOS / Windows / Linux 均已上线，应用内 Settings → Updates 即可更新，设置、聊天和 mission 都会保留。
 
 ✨ 新功能
-1. 终端设置重新分组，新增行高、光标闪烁、回滚行数、选中即复制四项设置
-2. ……
+1. Files & Changes 改为同级窗格，启动器新增底部工具栏
+2. 新增 All Hosts 多主机侧边栏与统一 Computers 切换
+3. 远程终端支持粘贴图片、粘贴文件和拖入本地文件
+4. 远程终端支持聚焦窗格优先传输与隐藏标签页暂停
+5. CLI --node 新增 runner session 与 mission link/unlink
+6. Files Markdown 预览与本地任务 Feed 支持图片查看
+7. oh-my-pi 支持动态发现模型，Remote access 拆分局域网与 Tailscale 开关
 
 🛠 问题修复
-1. Windows / Linux：Ctrl+D、Ctrl+K、Ctrl+S、Ctrl+M 在终端里不再被 Runner 占用……
-2. ……
+1. 优化 Files & Changes 刷新速度与 Windows Git 性能
+2. 修复窗口缩放丢失选区，以及 Windows 终端滚轮、快捷键与输入法问题
+3. 提升远程终端写入可靠性，修复远程 Feed 输入框焦点问题
+4. 修复 macOS 标题栏对齐与侧边栏快捷键目标不一致问题
+5. 修复终端行号链接识别、MCP 禁用状态及 OpenCode v2 思考力度丢失问题
 
 完整更新说明：
-https://github.com/yicheng47/runner/releases/tag/v<version>
+https://github.com/yicheng47/runner/releases/tag/v0.23.0
 
 有问题欢迎在群里反馈 🙏
 ```
-
-- Plain text only: WeChat renders no markdown, so no `#` headings, `**bold**` or `[links](…)`. Number the items under the ✨ 新功能 and 🛠 问题修复 lines; omit a section that is empty.
-- Shorten each 中文 bullet to one line in plain words, keeping product terms as the app shows them.
-- The release URL sits bare on its own line, which linux.do renders as a card and WeChat as a link.
 
 ### Discord
 
