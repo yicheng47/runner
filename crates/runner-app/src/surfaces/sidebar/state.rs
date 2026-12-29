@@ -11,7 +11,7 @@ impl Sidebar {
     ) -> Self {
         let scroll = ScrollHandle::new();
         let scroll_owner = cx.entity_id();
-        let scrollbar = cx.new(|_| Scrollbar::app(scroll.clone(), scroll_owner));
+        let scrollbar = cx.new(|_| Scrollbar::sidebar(scroll.clone(), scroll_owner));
         let store_revisions = app_store.read(cx).revisions;
         app_store.update(cx, |store, cx| store.add_worktree_watch_consumer(cx));
         let watch_store = app_store.downgrade();

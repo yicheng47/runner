@@ -3004,10 +3004,10 @@ fn remote_libraries_preserve_local_list_query_and_pending_search() {
 }
 
 #[test]
-fn role_list_scrollbar_reveals_over_rows_and_lingers_on_leave() {
+fn role_list_scrollbar_reveals_on_scroll_and_hides_while_hovering_rows() {
     use crate::app_settings::SidebarSelection;
     use gpui::{point, px, size, Modifiers};
-    let mut page = role_page_harness("role-scrollbar-hover");
+    let mut page = role_page_harness("role-scrollbar");
     for i in 0..26 {
         create_test_role(&page.core, &format!("scroll-role-{i}"), None);
     }
@@ -3036,10 +3036,14 @@ fn role_list_scrollbar_reveals_over_rows_and_lingers_on_leave() {
         page.visual
             .simulate_mouse_move(list.center(), None, Modifiers::default());
         page.visual.run_until_parked();
+        assert!(page.visual.debug_bounds("SCROLLBAR_THUMB").is_none());
+        page.visual.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        });
         let thumb = page.visual.debug_bounds("SCROLLBAR_THUMB").unwrap();
         assert!((thumb.size.width - px(4. * zoom)).abs() < px(0.5));
-        page.visual
-            .simulate_mouse_move(point(px(900.), px(0.)), None, Modifiers::default());
         page.visual
             .executor()
             .advance_clock(std::time::Duration::from_millis(899));

@@ -63,6 +63,8 @@ Press **⌘F** / **Ctrl+Shift+F** inside any terminal to search its output and s
 
 ## Organize the left sidebar
 
+Scroll the left sidebar to reveal its scrollbar. It hides shortly after you stop scrolling, even if the pointer stays over a row. Hover over the scrollbar or drag it to keep it visible.
+
 Use the left sidebar view switcher (or **⌘.** / **Ctrl+.**) to switch between **Projects**, **Active**, and **All Hosts** (shown whenever at least one remote computer is paired), or jump to **Crews** and **Roles** under **TEAM**:
 
 - **Projects view:** Groups tabs and missions under **PINNED**, **PROJECTS**, and **RECENTS**. Tabs running in linked Git worktrees display their branch below the title, and archiving the last session in a clean Runner-created `.worktrees/` folder offers to delete the folder while keeping the branch.
