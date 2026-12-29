@@ -1160,6 +1160,7 @@ async fn follow_catches_an_append_during_cursor_work_without_another_event() {
             attachment_count: 0,
             attachments: vec![],
             text: "during Follow".into(),
+            question: None,
         },
     };
     fake.appended.lock().unwrap().push(entry.clone());
@@ -1595,6 +1596,7 @@ async fn a_held_stream_does_not_hold_back_other_streams_or_feeds() {
             attachment_count: 0,
             attachments: vec![],
             text: "during a hold".into(),
+            question: None,
         },
     });
     adapter.feeds.insert(
@@ -2121,6 +2123,7 @@ fn feed_entry(id: &str) -> FeedEntry {
             attachment_count: 0,
             attachments: vec![],
             text: id.into(),
+            question: None,
         },
     }
 }

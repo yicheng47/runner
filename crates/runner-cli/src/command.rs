@@ -146,8 +146,16 @@ fn supports_node_flag(command: &Command) -> bool {
                 | MissionCommand::Stop { .. }
                 | MissionCommand::Resume { .. }
                 | MissionCommand::Archive { .. }
+                | MissionCommand::Rename { .. }
+                | MissionCommand::Pin { .. }
+                | MissionCommand::Unpin { .. }
+                | MissionCommand::Move { .. }
                 | MissionCommand::Link { .. }
                 | MissionCommand::Unlink { .. }
+                | MissionCommand::Feed { .. }
+                | MissionCommand::DismissQuestion { .. }
+                | MissionCommand::ReopenQuestion { .. }
+                | MissionCommand::Answer { .. }
         } | Command::Session {
             command: SessionCommand::Start { .. }
                 | SessionCommand::List { .. }
@@ -236,7 +244,7 @@ fn validate_node_flag(cli: &Cli, context: Option<&BusContext>) -> Result<(), Cli
     }
     if !supports_node_flag(&cli.command) {
         return Err(CliError::usage(format!(
-            "runner {}: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive|link|unlink` and `session start|list|show|stop|resume|restart|archive|rename|pin|unpin|fork` (run `runner node list` to inspect nodes)",
+            "runner {}: --node currently supports only `mission list|show|start|add-role|remove-role|stop|resume|archive|rename|pin|unpin|move|link|unlink|feed|dismiss-question|reopen-question|answer` and `session start|list|show|stop|resume|restart|archive|rename|pin|unpin|fork` (run `runner node list` to inspect nodes)",
             command_label(&cli.command)
         )));
     }
@@ -823,28 +831,37 @@ async fn run_remote(
     }
     if let Command::Mission {
         command:
-            MissionCommand::Feed {
-                mission,
+            ref mission_command @ MissionCommand::Feed {
+                ref mission,
                 watch: true,
                 since,
                 limit,
                 oldest_first,
-                types,
-                from,
+                ref types,
+                ref from,
                 all,
             },
-    } = &cli.command
+    } = cli.command
     {
+        if let Some(raw_node) = cli.node.as_deref() {
+            match resolve_target_node(&client, raw_node, context, false).await? {
+                ResolvedTarget::Local => {}
+                ResolvedTarget::Remote(_) => {
+                    validate_remote_mission_command(mission_command)?;
+                    unreachable!("validate_remote_mission_command rejects remote --watch");
+                }
+            }
+        }
         let mission_id = resolve_mission_arg(&client, mission.as_deref(), context).await?;
-        let filter = FeedFilter::new(types.as_deref(), from.as_deref(), *all)?;
+        let filter = FeedFilter::new(types.as_deref(), from.as_deref(), all)?;
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         follow_feed(
             &client,
             &mission_id,
-            *since,
-            *limit,
-            *oldest_first,
+            since,
+            limit,
+            oldest_first,
             &filter,
             cli.json,
             cli.quiet,
@@ -904,18 +921,26 @@ async fn run_connected_with_stdin_and_host(
             if let Some(raw_node) = cli.node.as_deref() {
                 let writing = !matches!(
                     command,
-                    MissionCommand::List { .. } | MissionCommand::Show { .. }
+                    MissionCommand::List { .. }
+                        | MissionCommand::Show { .. }
+                        | MissionCommand::Feed { .. }
                 );
                 match resolve_target_node(client, raw_node, context, writing).await? {
-                    ResolvedTarget::Local => {
-                        Ok((run_mission(client, command, context, session).await?, None))
-                    }
-                    ResolvedTarget::Remote(node) => {
-                        Ok((run_remote_mission(client, &node, command).await?, None))
-                    }
+                    ResolvedTarget::Local => Ok((
+                        run_mission_with_stdin(client, command, context, session, stdin).await?,
+                        None,
+                    )),
+                    ResolvedTarget::Remote(node) => Ok((
+                        run_remote_mission_with_stdin(client, &node, command, cli.json, stdin)
+                            .await?,
+                        None,
+                    )),
                 }
             } else {
-                Ok((run_mission(client, command, context, session).await?, None))
+                Ok((
+                    run_mission_with_stdin(client, command, context, session, stdin).await?,
+                    None,
+                ))
             }
         }
         Command::Session { command } => {

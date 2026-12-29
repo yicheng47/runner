@@ -507,6 +507,8 @@ struct Inbox {
     host_gate: Arc<HostSleepGate>,
     wake_released_rx: watch::Receiver<u64>,
     test_host_name: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_features: Option<Vec<&'static str>>,
     #[cfg(test)]
     hooks: TestHooks,
 }
@@ -1043,6 +1045,16 @@ pub fn spawn_loopback_for_test(
     events: crate::events::EventChannel,
     host_name: Option<String>,
 ) -> RemoteHandle {
+    spawn_loopback_for_test_with_features(root, events, host_name, None)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn spawn_loopback_for_test_with_features(
+    root: PathBuf,
+    events: crate::events::EventChannel,
+    host_name: Option<String>,
+    features: Option<Vec<&'static str>>,
+) -> RemoteHandle {
     spawn_with_signal_and_options(
         root,
         Arc::new(store::MemoryStore::default()),
@@ -1052,6 +1064,7 @@ pub fn spawn_loopback_for_test(
         Arc::new(liveness::Signal::default()),
         true,
         host_name,
+        features,
         #[cfg(test)]
         TestHooks::default(),
     )
@@ -1108,6 +1121,8 @@ fn spawn_with_signal(
         signal,
         false,
         None,
+        #[cfg(any(test, feature = "test-support"))]
+        None,
         #[cfg(test)]
         hooks,
     )
@@ -1123,6 +1138,7 @@ fn spawn_with_signal_and_options(
     signal: Arc<liveness::Signal>,
     loopback_lan: bool,
     test_host_name: Option<String>,
+    #[cfg(any(test, feature = "test-support"))] test_features: Option<Vec<&'static str>>,
     #[cfg(test)] hooks: TestHooks,
 ) -> RemoteHandle {
     let (tx, rx) = mpsc::channel(16);
@@ -1267,6 +1283,8 @@ fn spawn_with_signal_and_options(
         host_gate: host_gate.clone(),
         wake_released_rx: wake_released_rx.clone(),
         test_host_name,
+        #[cfg(any(test, feature = "test-support"))]
+        test_features,
         #[cfg(test)]
         hooks: hooks.clone(),
     });
@@ -2104,6 +2122,10 @@ async fn run(
                                             inbox.companion.clone(),
                                             linger.0.clone(),
                                         );
+                                        #[cfg(any(test, feature = "test-support"))]
+                                        if let Some(features) = &inbox.test_features {
+                                            pool.features = features.clone();
+                                        }
                                         pool.set_endpoint_provider(endpoint_provider.clone());
                                         pool.set_route_usage_recorder(Some(route_usage_cb.clone()));
                                         pool
@@ -2256,6 +2278,10 @@ async fn run(
                             inbox.companion.clone(),
                             linger.0.clone(),
                         );
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Some(features) = &inbox.test_features {
+                            pool.features = features.clone();
+                        }
                         pool.set_endpoint_provider(endpoint_provider.clone());
                         pool.set_route_usage_recorder(Some(route_usage_cb.clone()));
                         pool

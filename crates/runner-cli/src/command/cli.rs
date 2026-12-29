@@ -519,16 +519,16 @@ pub(super) enum MissionCommand {
     /// Hides routine session_status, inbox_read and answer copies by default, including with --from or --watch. Unfiltered one-shot --json returns raw events.
     Feed {
         mission: Option<String>,
-        /// Watch pushed events until the mission ends or all its sessions exit.
+        /// Watch pushed events until the mission ends or all its sessions exit (local only).
         #[arg(long, alias = "follow")]
         watch: bool,
-        /// Start after this byte offset.
+        /// Start after this byte offset (local only).
         #[arg(long)]
         since: Option<u64>,
         /// Maximum events to return.
         #[arg(long)]
         limit: Option<usize>,
-        /// Ask the backend for chronological order.
+        /// Ask the backend for chronological order (local only).
         #[arg(long)]
         oldest_first: bool,
         /// Comma-separated signal kinds (or message) to include.

@@ -322,8 +322,17 @@ REMOTE NODES
       [--speed <inherit|standard|fast>] [--task <text> | --task-file <path|->]
     runner --node <node> mission remove-role <mission> <handle>
     runner --node <node> mission stop|resume|archive <mission>
+    runner --node <node> mission rename <mission> <title>
+    runner --node <node> mission pin|unpin <mission>
+    runner --node <node> mission move <mission> (--project <id-or-name> | --unfile)
     runner --node <node> mission link <mission> --chat <session>
     runner --node <node> mission unlink <mission>
+    runner --node <node> mission feed <mission> [--limit <n>] [--types <list>]
+      [--from <handle>] [--all]
+    runner --node <node> mission dismiss-question <mission> <question_id>
+    runner --node <node> mission reopen-question <mission> <question_id>
+    runner --node <node> mission answer <mission> <question_id> <choice>
+      [--note <text> | --note-file <path|->]
     runner --node <node> session list [--live] [--kind chat|member|shell]
       [--project <id-or-name>] [--mission <id-or-prefix>] [--tab <tab-id>] [--search <text>]
     runner --node <node> session show <session>
@@ -343,6 +352,18 @@ REMOTE NODES
   reports to an existing direct chat in the same project on that host (`--chat` is required with
   a known session ID or unique prefix on that host; `--no-report` is refused; `runner node show`
   does not list remote chats).
+  Remote `mission feed` returns one bounded latest window (default 50, max 500, empty for 0),
+  chronological in text and newest-first in JSON, omitting unavailable log offsets and keeping
+  private attachment paths off the wire. Older hosts without `feedIncludeAll` still serve plain
+  reads and visible filters, but refuse `--all`, unfiltered `--json`, and omitted types
+  (`session_status`, `inbox_read`) with an upgrade hint. Remote `mission feed --watch`,
+  `--since`, and `--oldest-first`, as well as remote `mission wait`, `mission unarchive`, and
+  `msg post`, are refused with exit 2.
+  Remote `mission answer` reads `--note` or `--note-file <path|->` on the caller and delivers
+  choice and condition together when the host supports `answerNote`; older hosts still accept
+  plain answers and refuse noted answers before dispatch. Moving a mission out of its linked
+  chat's project drops the link; same-project moves are no-ops. Never retry an uncertain remote
+  mutation automatically — inspect with `mission feed` or `mission show` on that node first.
   Remote `session show` and mutations require an explicit session ID or unique prefix. Remote
   `session list --archived`, `session list --tab here`, `session unarchive`, `capture`, `send`,
   and `send-key` are refused with exit 2.
@@ -1647,13 +1668,13 @@ Options:
           Print the tool result as exact JSON
 
       --watch
-          Watch pushed events until the mission ends or all its sessions exit
+          Watch pushed events until the mission ends or all its sessions exit (local only)
 
   -q
           Print only result IDs
 
       --since <SINCE>
-          Start after this byte offset
+          Start after this byte offset (local only)
 
       --limit <LIMIT>
           Maximum events to return
@@ -1662,7 +1683,7 @@ Options:
           Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
 
       --oldest-first
-          Ask the backend for chronological order
+          Ask the backend for chronological order (local only)
 
       --types <TYPES>
           Comma-separated signal kinds (or message) to include

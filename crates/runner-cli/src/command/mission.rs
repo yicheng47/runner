@@ -37,11 +37,12 @@ pub(super) fn require_chat(
     }
 }
 
-pub(super) async fn run_mission(
+pub(super) async fn run_mission_with_stdin(
     client: &impl Caller,
     command: &MissionCommand,
     context: &BusContext,
     session: Option<&str>,
+    stdin: impl std::io::Read,
 ) -> Result<ToolResponse, CliError> {
     require_chat(command, session)?;
     match command {
@@ -292,7 +293,7 @@ pub(super) async fn run_mission(
             note,
             note_file,
         } => {
-            let note = answer_note(note.as_deref(), note_file.as_deref())?;
+            let note = answer_note_with_stdin(note.as_deref(), note_file.as_deref(), stdin)?;
             let mission_id = resolve_mission(client, mission).await?;
             let mut payload = json!({"question_id": question_id, "choice": choice});
             insert_string(&mut payload, "note", note.as_deref());
@@ -306,8 +307,12 @@ pub(super) async fn run_mission(
     }
 }
 
-fn answer_note(inline: Option<&str>, file: Option<&Path>) -> Result<Option<String>, CliError> {
-    let Some(note) = read_text(inline, file, "note")? else {
+pub(super) fn answer_note_with_stdin(
+    inline: Option<&str>,
+    file: Option<&Path>,
+    stdin: impl std::io::Read,
+) -> Result<Option<String>, CliError> {
+    let Some(note) = read_text_with_stdin(inline, file, "note", stdin)? else {
         return Ok(None);
     };
     let note = note.trim();

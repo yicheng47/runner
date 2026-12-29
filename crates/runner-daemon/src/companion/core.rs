@@ -2362,6 +2362,7 @@ mod tests {
                 mission: "m".into(),
                 limit: 500,
                 before: None,
+                include_all: false,
             })
             .unwrap();
         for entries in [&updates, &page.entries] {
@@ -2408,6 +2409,7 @@ mod tests {
                 mission: "m".into(),
                 limit: 1,
                 before,
+                include_all: false,
             })
             .unwrap()
         };
@@ -2431,7 +2433,8 @@ mod tests {
                 id: 3,
                 mission: "m".into(),
                 question: a.clone(),
-                text: "yes".into()
+                text: "yes".into(),
+                note: None,
             })
             .is_err());
         let newest = page(None);
@@ -2515,6 +2518,7 @@ mod tests {
                     mission: "m".into(),
                     limit: 500,
                     before,
+                    include_all: false,
                 })
                 .unwrap()
         };
@@ -3402,5 +3406,186 @@ mod tests {
             .unwrap();
             assert!(y_opens.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn answer_question_with_note_records_condition_and_rejects_blank_or_stale() {
+        use runner_core::{EventDraft, EventLog};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = Arc::new(crate::test_support::test_core_in(temp.path().into()));
+        let dir = seed_cached_mission_fixture(&core, "m", "c", "agent");
+        let log = EventLog::open(&dir).unwrap();
+        let host = DaemonCore::new(Arc::downgrade(&core));
+
+        let ask1 = log
+            .append(EventDraft::signal(
+                Some("c"),
+                "m",
+                "coder",
+                "ask",
+                json!({"prompt": "First?", "choices": ["Yes", "No"]}),
+            ))
+            .unwrap()
+            .id;
+        let ask2 = log
+            .append(EventDraft::signal(
+                Some("c"),
+                "m",
+                "coder",
+                "ask",
+                json!({"prompt": "Second?", "choices": ["A", "B"]}),
+            ))
+            .unwrap()
+            .id;
+
+        // Blank note is refused with BadRequest without resolving the question.
+        let blank_err = host
+            .answer_question(AnswerRequest {
+                id: 1,
+                mission: "m".into(),
+                question: ask1.clone(),
+                text: "Yes".into(),
+                note: Some("   \n\t ".into()),
+            })
+            .unwrap_err();
+        assert_eq!(blank_err.0, ErrorCode::BadRequest);
+        assert_eq!(
+            crate::ops::mission::feed::mission_status(&core, "m")
+                .unwrap()
+                .pending_ask_count,
+            2
+        );
+
+        // Trimmed note is recorded alongside the choice in a single respond signal.
+        host.answer_question(AnswerRequest {
+            id: 2,
+            mission: "m".into(),
+            question: ask1.clone(),
+            text: "Yes".into(),
+            note: Some("  Use the development profile only. \n".into()),
+        })
+        .unwrap();
+
+        // Answering the already-answered question again fails and NEVER redirects to ask2.
+        assert!(host
+            .answer_question(AnswerRequest {
+                id: 3,
+                mission: "m".into(),
+                question: ask1.clone(),
+                text: "No".into(),
+                note: Some("Should not land".into()),
+            })
+            .is_err());
+
+        let status = crate::ops::mission::feed::mission_status(&core, "m").unwrap();
+        assert_eq!(status.pending_ask_count, 1);
+        assert_eq!(status.pending_asks[0].question_id, ask2);
+
+        // Append routine/failed status, inbox_read, and an answer copy message to test feed_page.
+        let _ = log.append(EventDraft::signal(
+            Some("c"),
+            "m",
+            "coder",
+            "session_status",
+            json!({"state": "busy"}),
+        ));
+        let _ = log.append(EventDraft::signal(
+            Some("c"),
+            "m",
+            "coder",
+            "session_status",
+            json!({"state": "idle", "status": {"lifecycle": "error"}}),
+        ));
+        let _ = log.append(EventDraft::signal(
+            Some("c"),
+            "m",
+            "coder",
+            "inbox_read",
+            json!({"through_id": ask1}),
+        ));
+        let mut copy = EventDraft::message(
+            Some("c"),
+            "m",
+            "human",
+            Some("coder".into()),
+            "Answer to \"First?\": Yes — Use the development profile only.",
+        );
+        copy.payload["question_id"] = json!(ask1);
+        let copy_id = log.append(copy).unwrap().id;
+
+        // Default feed_page and live updates() preserve desktop/phone filtering.
+        let default_page = host
+            .feed_page(FeedRequest {
+                id: 4,
+                mission: "m".into(),
+                before: None,
+                limit: 50,
+                include_all: false,
+            })
+            .unwrap();
+        let updates = host.updates("m", 0).unwrap().entries;
+        for entries in [&default_page.entries, &updates] {
+            assert!(entries.iter().all(|e| e.id != copy_id));
+            assert!(entries.iter().all(|e| !matches!(
+                &e.content,
+                FeedContent::Signal { signal, .. }
+                    if signal == "session_status" || signal == "inbox_read"
+            )));
+            assert!(entries.iter().any(|e| matches!(
+                &e.content,
+                FeedContent::Answer {
+                    question,
+                    text,
+                    note: Some(note),
+                } if question == &ask1
+                    && text == "Yes"
+                    && note == "Use the development profile only."
+            )));
+        }
+
+        // Opt-in include_all: true returns status, inbox_read, and answer copies with question id.
+        let full_page = host
+            .feed_page(FeedRequest {
+                id: 5,
+                mission: "m".into(),
+                before: None,
+                limit: 50,
+                include_all: true,
+            })
+            .unwrap();
+        assert!(full_page.entries.iter().any(|e| {
+            e.id == copy_id
+                && matches!(
+                    &e.content,
+                    FeedContent::Message {
+                        question: Some(q),
+                        ..
+                    } if q == &ask1
+                )
+        }));
+        assert_eq!(
+            full_page
+                .entries
+                .iter()
+                .filter(|e| matches!(
+                    &e.content,
+                    FeedContent::Signal { signal, .. } if signal == "session_status"
+                ))
+                .count(),
+            2
+        );
+        assert_eq!(
+            full_page
+                .entries
+                .iter()
+                .filter(|e| matches!(
+                    &e.content,
+                    FeedContent::Signal { signal, .. } if signal == "inbox_read"
+                ))
+                .count(),
+            1
+        );
     }
 }

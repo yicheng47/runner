@@ -606,6 +606,9 @@ pub(super) fn postprocess_response(cli: &Cli, response: ToolResponse) -> ToolRes
     else {
         return response;
     };
+    if response.value.get("node").is_some() {
+        return response;
+    }
     let filter = FeedFilter::new(types.as_deref(), from.as_deref(), *all)
         .expect("feed filters were validated before connecting");
     if cli.json && !filter.is_explicit() {

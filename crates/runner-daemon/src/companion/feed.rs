@@ -132,11 +132,15 @@ fn entry(
     mission_dir: Option<&Path>,
     asks: &FeedQuestions,
     budget: usize,
+    include_all: bool,
 ) -> Result<Option<(FeedEntry, usize)>> {
-    if matches!(
-        event.signal_kind(),
-        Some(SignalKind::SessionStatus | SignalKind::InboxRead)
-    ) || event.kind == EventKind::Message && event.payload.get("question_id").is_some()
+    let answer_copy =
+        event.kind == EventKind::Message && event.payload.get("question_id").is_some();
+    if !include_all
+        && (matches!(
+            event.signal_kind(),
+            Some(SignalKind::SessionStatus | SignalKind::InboxRead)
+        ) || answer_copy)
     {
         return Ok(None);
     }
@@ -157,6 +161,16 @@ fn entry(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .into(),
+            question: include_all
+                .then(|| {
+                    event
+                        .payload
+                        .get("question_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .flatten(),
         },
         EventKind::Signal => match event.signal_kind() {
             Some(SignalKind::Ask) if asks.valid.contains(&event.id) => FeedContent::Ask {
@@ -278,9 +292,13 @@ impl DaemonCore {
         let mut entries = vec![];
         let mut bytes = 0;
         for row in page.events {
-            if let Some((entry, size)) =
-                entry(row.event, mission_dir.as_deref(), &asks, ENTRY_BUDGET)?
-            {
+            if let Some((entry, size)) = entry(
+                row.event,
+                mission_dir.as_deref(),
+                &asks,
+                ENTRY_BUDGET,
+                false,
+            )? {
                 if bytes + size > ENTRY_BUDGET {
                     return Ok(Updates {
                         entries,
@@ -361,7 +379,13 @@ fn select_page(
     let mut older = false;
     let mut found = request.before.is_none();
     for event in events {
-        if let Some((entry, size)) = entry(event, mission_dir, asks, page_entry_budget)? {
+        if let Some((entry, size)) = entry(
+            event,
+            mission_dir,
+            asks,
+            page_entry_budget,
+            request.include_all,
+        )? {
             if request.before.as_deref() == Some(&entry.id) {
                 found = true;
                 break;
@@ -393,13 +417,32 @@ fn select_page(
 impl DaemonCore {
     pub(super) fn answer_question(&self, request: AnswerRequest) -> Result<()> {
         let core = self.core()?;
+        let note = match request.note {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(Failure(
+                        ErrorCode::BadRequest,
+                        "The answer note must not be blank.",
+                        None,
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let mut payload =
+            serde_json::json!({"question_id": request.question, "choice": request.text});
+        if let Some(note) = note {
+            payload["note"] = serde_json::Value::String(note);
+        }
         crate::daemon::block_on(crate::ops::mission::mission_signal_impl(
             &core,
             p::PostSignalInput {
                 mission_id: request.mission,
                 from: None,
                 signal_type: SignalKind::Respond.as_str().into(),
-                payload: serde_json::json!({"question_id":request.question,"choice":request.text}),
+                payload,
             },
         ))
         .map_err(failed)?;
@@ -598,18 +641,24 @@ mod tests {
             signal_type: None,
             payload: serde_json::json!({"text":""}),
         };
-        let old = entry(event.clone(), None, &Default::default(), ENTRY_BUDGET)
-            .unwrap()
-            .unwrap()
-            .0
-            .content;
+        let old = entry(
+            event.clone(),
+            None,
+            &Default::default(),
+            ENTRY_BUDGET,
+            false,
+        )
+        .unwrap()
+        .unwrap()
+        .0
+        .content;
         let wire = serde_json::to_value(&old).unwrap();
         assert_eq!(wire, serde_json::json!({"kind":"message", "text":""}));
         assert_eq!(serde_json::from_value::<FeedContent>(wire).unwrap(), old);
         event.payload["attachments"] =
             serde_json::json!([{"path":"/host/foo","name":"foo"},{"path":"attachments/a.png"}]);
         let wire = serde_json::to_value(
-            entry(event, None, &Default::default(), ENTRY_BUDGET)
+            entry(event, None, &Default::default(), ENTRY_BUDGET, false)
                 .unwrap()
                 .unwrap()
                 .0
@@ -620,6 +669,209 @@ mod tests {
             wire,
             serde_json::json!({"kind":"message","text":"","attachmentCount":2})
         );
+    }
+
+    #[test]
+    fn include_all_opt_in_retains_status_inbox_and_answer_copy_while_default_stays_filtered() {
+        let now = chrono::Utc::now();
+        let make = |id: &str, kind: EventKind, sig: Option<SignalKind>, payload| Event {
+            id: id.into(),
+            ts: now,
+            crew_id: None,
+            mission_id: "m".into(),
+            kind,
+            from: "qa".into(),
+            to: Default::default(),
+            signal_type: sig.map(Into::into),
+            payload,
+        };
+        let events = vec![
+            make(
+                "01E00000000000000000000001",
+                EventKind::Message,
+                None,
+                serde_json::json!({"text": "visible"}),
+            ),
+            make(
+                "01E00000000000000000000002",
+                EventKind::Signal,
+                Some(SignalKind::SessionStatus),
+                serde_json::json!({"state": "idle", "status": {"lifecycle": "error"}}),
+            ),
+            make(
+                "01E00000000000000000000003",
+                EventKind::Signal,
+                Some(SignalKind::InboxRead),
+                serde_json::json!({"through_id": "01E00000000000000000000001"}),
+            ),
+            make(
+                "01E00000000000000000000004",
+                EventKind::Message,
+                None,
+                serde_json::json!({
+                    "text": "Answer to \"Ship?\": Yes",
+                    "question_id": "01Q00000000000000000000001",
+                }),
+            ),
+        ];
+
+        let default_page = select_page(
+            FeedRequest {
+                id: 1,
+                mission: "m".into(),
+                before: None,
+                limit: 50,
+                include_all: false,
+            },
+            events.clone(),
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(default_page.entries.len(), 1);
+        assert_eq!(default_page.entries[0].id, "01E00000000000000000000001");
+
+        let full_page = select_page(
+            FeedRequest {
+                id: 2,
+                mission: "m".into(),
+                before: None,
+                limit: 50,
+                include_all: true,
+            },
+            events,
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(full_page.entries.len(), 4);
+        assert_eq!(full_page.entries[0].id, "01E00000000000000000000004");
+        assert!(matches!(
+            &full_page.entries[0].content,
+            FeedContent::Message {
+                question: Some(qid),
+                ..
+            } if qid == "01Q00000000000000000000001"
+        ));
+        assert!(matches!(
+            &full_page.entries[1].content,
+            FeedContent::Signal { signal, .. } if signal == "inbox_read"
+        ));
+        assert!(matches!(
+            &full_page.entries[2].content,
+            FeedContent::Signal { signal, payload }
+                if signal == "session_status"
+                    && payload.pointer("/status/lifecycle").and_then(|v| v.as_str()) == Some("error")
+        ));
+        assert_eq!(full_page.entries[3].id, "01E00000000000000000000001");
+
+        // Nonzero window boundary: with `limit = 3`, `include_all: true` counts the 3 newer
+        // hidden events toward the window so the older visible event falls outside, while the
+        // default companion projection (`include_all: false`) drops hidden events before paging
+        // and still returns the older visible event.
+        let bounded_full = select_page(
+            FeedRequest {
+                id: 3,
+                mission: "m".into(),
+                before: None,
+                limit: 3,
+                include_all: true,
+            },
+            vec![
+                make(
+                    "01E00000000000000000000001",
+                    EventKind::Message,
+                    None,
+                    serde_json::json!({"text": "older visible"}),
+                ),
+                make(
+                    "01E00000000000000000000002",
+                    EventKind::Signal,
+                    Some(SignalKind::SessionStatus),
+                    serde_json::json!({"state": "busy", "status": {"lifecycle": "running"}}),
+                ),
+                make(
+                    "01E00000000000000000000003",
+                    EventKind::Signal,
+                    Some(SignalKind::InboxRead),
+                    serde_json::json!({"through_id": "01E00000000000000000000001"}),
+                ),
+                make(
+                    "01E00000000000000000000004",
+                    EventKind::Message,
+                    None,
+                    serde_json::json!({
+                        "text": "Answer copy",
+                        "question_id": "01Q00000000000000000000001",
+                    }),
+                ),
+            ],
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        let bounded_ids: Vec<&str> = bounded_full.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            bounded_ids,
+            [
+                "01E00000000000000000000004",
+                "01E00000000000000000000003",
+                "01E00000000000000000000002",
+            ]
+        );
+        assert_eq!(
+            bounded_full.before.as_deref(),
+            Some("01E00000000000000000000002")
+        );
+
+        let bounded_default = select_page(
+            FeedRequest {
+                id: 4,
+                mission: "m".into(),
+                before: None,
+                limit: 3,
+                include_all: false,
+            },
+            vec![
+                make(
+                    "01E00000000000000000000001",
+                    EventKind::Message,
+                    None,
+                    serde_json::json!({"text": "older visible"}),
+                ),
+                make(
+                    "01E00000000000000000000002",
+                    EventKind::Signal,
+                    Some(SignalKind::SessionStatus),
+                    serde_json::json!({"state": "busy", "status": {"lifecycle": "running"}}),
+                ),
+                make(
+                    "01E00000000000000000000003",
+                    EventKind::Signal,
+                    Some(SignalKind::InboxRead),
+                    serde_json::json!({"through_id": "01E00000000000000000000001"}),
+                ),
+                make(
+                    "01E00000000000000000000004",
+                    EventKind::Message,
+                    None,
+                    serde_json::json!({
+                        "text": "Answer copy",
+                        "question_id": "01Q00000000000000000000001",
+                    }),
+                ),
+            ],
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bounded_default.entries.len(), 1);
+        assert_eq!(bounded_default.entries[0].id, "01E00000000000000000000001");
+        assert_eq!(bounded_default.before, None);
     }
 
     #[test]
@@ -650,6 +902,7 @@ mod tests {
                 mission: "m".into(),
                 before: None,
                 limit: 50,
+                include_all: false,
             },
             events(),
             None,
@@ -671,6 +924,7 @@ mod tests {
                 mission: "m".into(),
                 before: newest.before,
                 limit: 50,
+                include_all: false,
             },
             events(),
             None,

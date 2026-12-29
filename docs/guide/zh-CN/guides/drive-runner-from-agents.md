@@ -131,7 +131,7 @@ runner node list
 runner node show "Mac Studio" --json
 ```
 
-通过全局 `--node <node>` 标志（可放在子命令前后）按完整指纹、精确名称或唯一十六进制前缀指定已配对远程节点（或 `local` / 本机名称），执行远程 `mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`link`、`unlink`，以及远程 `session start`、`list`、`show`、`stop`、`resume`、`restart`、`archive`、`rename`、`pin`、`unpin` 与 `fork`：
+通过全局 `--node <node>` 标志（可放在子命令前后）按完整指纹、精确名称或唯一十六进制前缀指定已配对远程节点（或 `local` / 本机名称），执行远程 `mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`rename`、`pin`、`unpin`、`move`、`link`、`unlink`、`feed`、`dismiss-question`、`reopen-question`、`answer`，以及远程 `session start`、`list`、`show`、`stop`、`resume`、`restart`、`archive`、`rename`、`pin`、`unpin` 与 `fork`：
 
 ```sh
 runner --node "Mac Studio" session list --kind chat --project "My app" --json
@@ -142,10 +142,23 @@ runner --node "Mac Studio" session start --shell --cwd /absolute/host/path -q
 mission=$(runner --node "Mac Studio" mission start --crew "Pair coding" --project "My app" --title "Build release" --goal-file brief.md -q)
 runner --node "Mac Studio" mission list --json
 runner --node "Mac Studio" mission show "$mission"
+runner --node "Mac Studio" mission feed "$mission" --limit 30
+runner --node "Mac Studio" mission feed "$mission" --types ask --from qa
+# Read the question ID and choice from the inspected ask above:
+read -r ask_id
+read -r choice
+runner --node "Mac Studio" mission dismiss-question "$mission" "$ask_id"
+runner --node "Mac Studio" mission reopen-question "$mission" "$ask_id"
+runner --node "Mac Studio" mission answer "$mission" "$ask_id" "$choice" --note "Use the development profile only."
+runner --node "Mac Studio" mission rename "$mission" "Review desktop release"
+runner --node "Mac Studio" mission pin "$mission"
+runner --node "Mac Studio" mission unpin "$mission"
 runner --node "Mac Studio" mission add-role "$mission" reviewer --task "Review the changes."
 runner --node "Mac Studio" mission remove-role "$mission" reviewer
 runner --node "Mac Studio" mission link "$mission" --chat "$chat"
 runner --node "Mac Studio" mission unlink "$mission"
+runner --node "Mac Studio" mission move "$mission" --unfile
+runner --node "Mac Studio" mission move "$mission" --project "My app"
 runner --node "Mac Studio" mission stop "$mission"
 runner --node "Mac Studio" mission resume "$mission"
 runner --node "Mac Studio" mission archive "$mission"
@@ -153,12 +166,16 @@ runner --node "Mac Studio" mission archive "$mission"
 
 远程 `mission start` 与 `session start` 都必须指定 `--project` 或 `--cwd`，绝不会继承本机当前工作目录（`--cwd` 会原样传给远程主机，包括 Windows 路径）；在支持该功能的主机上省略 `--crew` 可启动空任务，配合 `--worktree <branch> [--base <ref>]` 可在远程主机上创建或复用工作树。启动远程聊天时，`--prompt` 或 `--prompt-file <path|->` 在调用端读取并在主机上送达一次首轮提示（结果与日志绝不回显提示正文）；`--shell` 或 `--runtime shell` 会打开独立主机终端标签页（可用 `session stop` 关闭）。启动远程聊天不会自动关联任务或抢占主机焦点：先用 `runner --node <node> session list --kind chat --project <project> --json` 发现已有直接聊天（或先启动一个），再显式执行 `runner --node <node> mission link "$mission" --chat "$chat"`（由于远程关联始终启用汇报，因此拒绝 `--no-report`，而 `mission unlink` 会在不停止任务的情况下解除关联）。远程 `session show` 与所有修改命令都要求显式提供会话 ID 或唯一前缀；远程 `list --archived`、`list --tab here`、`--target`、`unarchive`、`capture`、`send` 与 `send-key` 会以退出码 `2` 被拒绝。未配对的电脑在通过设置或 `runner remote pair` 配对前不会出现在节点列表中。在任务成员会话内部，使用 `--node` 指向远程节点或运行 `runner node show <remote>` 会以退出码 `2` 被拒绝。
 
+远程 `mission feed` 拉取最近一个有界窗口（默认 `50`、上限 `500`、`0` 返回空），在该窗口上应用 `--types`、`--from` 与 `--all`，纯文本按时间正序输出、JSON 按最新优先输出，且不会改动收件箱、待处理问题、跟随状态或终端控制权。远程 JSON 结构为 `{"node": "<id>", "mission_id": "<id>", "events": [{"event": {"id", "ts", "mission_id", "kind", "from", "to", "type"?, "payload"}}]}`：与本地日志记录不同，不可用的字节偏移（`next_offset` 与 `skipped`）会被省略，附件元数据不包含主机 `path` 字段（旧版主机仅返回 `attachment_count`），超出伴侣分页预算的单条事件会以 `feedEntryTooLarge` 信号表示。尚未支持 `feedIncludeAll` 的旧版主机在分页前会丢弃 `session_status`、`inbox_read` 和回答副本消息——普通读取、`--from` 及可见 `--types` 仍可正常使用，而 `--all`、无筛选的 `--json` 以及请求 `session_status` 或 `inbox_read` 的 `--types` 会提示需要升级，不会静默返回不完整结果。远程 `mission feed --watch`（`--follow`）、`--since`、`--oldest-first` 以及远程 `mission wait`、`mission unarchive` 与 `msg post` 会以退出码 `2` 被拒绝。
+
+远程 `mission dismiss-question`、`reopen-question` 与 `answer` 复用主机的问题规则：忽略问题不会发送回复，重新打开会恢复原问题 ID，过期或已回答的问题绝不会改投到其他问题。`--note` 与 `--note-file <path|->` 在调用端读取并校验，在主机声明支持 `answerNote` 时随选项一并送达；不支持 `answerNote` 的旧版主机仍接受不带备注的回答，并在发送前拒绝带备注的回答。远程 `mission rename`、`pin`、`unpin` 与 `move`（`--project <id-or-name>` 或 `--unfile`）遵循本地语义：同项目移动是空操作，保持原有排序与关联；跨项目移动或移回最近记录会保留工作目录、置顶状态与无关侧边栏顺序，并将任务移出关联聊天所在项目时自动解除关联。
+
 远程修改失败时，请先查看标准错误输出，再决定下一步。Runner 不会自动重发写入请求。
 
 - **未发送写入请求。** 请求在到达主机前就已停止。请先解决提示的问题再重试。
 - **主机拒绝了请求。** 请检查提示中列出的条件，例如主机是否支持该功能、工作树是否有效、运行时版本是否过旧。
-- **结果未知或主机报告失败。** 按提示运行 `session list`、`mission list` 或 `show`，检查主机上的实际状态。即使回复丢失或格式有误，修改也可能已生效。旧版守护进程可能无法确认请求是否已发出。
-- **主机已确认关联或解除关联，但验证失败。** 运行 `runner --node <node> mission show <id> --json` 检查当前关联。
+- **结果未知或主机报告失败。** 按提示运行 `session list`、`mission list`、`mission feed` 或 `show`，检查主机上的实际状态。即使回复丢失或格式有误，修改也可能已生效。旧版守护进程可能无法确认请求是否已发出。
+- **主机已确认关联、解除关联、重命名、置顶、取消置顶或移动，但验证失败。** 运行 `runner --node <node> mission show <id> --json` 检查任务当前状态。
 
 执行 `session archive --with-missions` 时，主机可能已归档聊天和部分关联任务，随后才报告失败。请同时运行 `runner --node <node> session list --json` 和 `runner --node <node> mission list --json`，并保留错误信息中列出的 ID。
 

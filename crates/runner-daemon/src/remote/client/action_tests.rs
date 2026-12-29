@@ -3425,3 +3425,251 @@ async fn remote_session_launch_capabilities_downgrade_refuses_before_host_withou
         "legacy desktop archive withMissions must still reach the host"
     );
 }
+
+#[tokio::test]
+async fn remote_feed_include_all_and_answer_note_downgrade_refuse_independently_1806() {
+    let host = Host::new().await;
+    let dir = host._root.path().join("work-1806");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Capable host advertises both feedIncludeAll and answerNote.
+    let overview_reply = host
+        .fixture
+        .client
+        .request(
+            "2".into(),
+            c::ClientMessage::Overview(c::OverviewRequest { id: 0 }),
+        )
+        .await
+        .unwrap();
+    assert!(overview_reply.supports_remote_mission_extensions);
+    for feature in [c::FEED_INCLUDE_ALL_FEATURE, c::ANSWER_NOTE_FEATURE] {
+        assert!(
+            overview_reply.features.iter().any(|f| f == feature),
+            "host must advertise {feature}"
+        );
+    }
+
+    // Start a crew mission and seed two pending questions plus hidden feed events.
+    let started = host
+        .ok(json!({
+            "type": "startMission",
+            "crew": "crew",
+            "project": null,
+            "title": "Remote 1806",
+            "goal": "Test feed and answer extensions",
+            "cwd": dir.to_string_lossy(),
+            "cols": 120,
+            "rows": 40
+        }))
+        .await;
+    let mission_id = started["mission"].as_str().unwrap().to_owned();
+    let mission_dir =
+        runner_core::event_log::mission_dir(&host.core.app_data_dir, Some("crew"), &mission_id);
+    let log = runner_core::event_log::EventLog::open(&mission_dir).unwrap();
+    let q1 = log
+        .append(runner_core::EventDraft::signal(
+            Some("crew"),
+            &mission_id,
+            "coder",
+            "ask",
+            json!({"prompt": "Ship with note?", "choices": ["Yes", "No"]}),
+        ))
+        .unwrap()
+        .id;
+    let q2 = log
+        .append(runner_core::EventDraft::signal(
+            Some("crew"),
+            &mission_id,
+            "coder",
+            "ask",
+            json!({"prompt": "Plain answer?", "choices": ["Yes", "No"]}),
+        ))
+        .unwrap()
+        .id;
+    log.append(runner_core::EventDraft::signal(
+        Some("crew"),
+        &mission_id,
+        "coder",
+        "session_status",
+        json!({"state": "idle", "status": {"lifecycle": "error"}}),
+    ))
+    .unwrap();
+    log.append(runner_core::EventDraft::signal(
+        Some("crew"),
+        &mission_id,
+        "coder",
+        "inbox_read",
+        json!({"through_id": q1}),
+    ))
+    .unwrap();
+
+    // Capable host accepts AnswerRequest with note and FeedRequest with includeAll.
+    host.ok(json!({
+        "type": "answer",
+        "mission": mission_id,
+        "question": q1,
+        "text": "Yes",
+        "note": "Use the development profile only."
+    }))
+    .await;
+    let full_feed: c::FeedPage = serde_json::from_value(
+        host.ok(json!({
+            "type": "feed",
+            "mission": mission_id,
+            "before": null,
+            "limit": 50,
+            "includeAll": true
+        }))
+        .await,
+    )
+    .unwrap();
+    assert!(full_feed.entries.iter().any(|e| matches!(
+        &e.content,
+        c::FeedContent::Answer {
+            question,
+            text,
+            note: Some(note),
+        } if question == &q1 && text == "Yes" && note == "Use the development profile only."
+    )));
+    assert!(full_feed.entries.iter().any(|e| matches!(
+        &e.content,
+        c::FeedContent::Signal { signal, .. } if signal == "session_status"
+    )));
+    assert!(full_feed.entries.iter().any(|e| matches!(
+        &e.content,
+        c::FeedContent::Signal { signal, .. } if signal == "inbox_read"
+    )));
+
+    // 2. Host downgrades to omit ONLY `feedIncludeAll` (keeping `answerNote`).
+    let without_feed_all: Vec<&'static str> = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != c::FEED_INCLUDE_ALL_FEATURE)
+        .collect();
+    let mut events = host.fixture.client.0.events.subscribe();
+    host.fixture.set_features(without_feed_all).await;
+    host.fixture.drop_route().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.name == "remote/connection" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client must observe dropped route");
+    host.fixture.client.overview("2".into()).await.unwrap();
+
+    let err_feed_all = host
+        .request_raw(json!({
+            "type": "feed",
+            "mission": mission_id,
+            "before": null,
+            "limit": 50,
+            "includeAll": true
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_feed_all.message,
+        runner_core::remote::FEED_INCLUDE_ALL_UNSUPPORTED_ERROR
+    );
+
+    // Default feed (includeAll omitted/false) still works against the downgraded host.
+    let legacy_feed: c::FeedPage = serde_json::from_value(
+        host.ok(json!({
+            "type": "feed",
+            "mission": mission_id,
+            "before": null,
+            "limit": 50
+        }))
+        .await,
+    )
+    .unwrap();
+    assert!(legacy_feed.entries.iter().all(|e| !matches!(
+        &e.content,
+        c::FeedContent::Signal { signal, .. }
+            if signal == "session_status" || signal == "inbox_read"
+    )));
+
+    // 3. Host downgrades to omit ONLY `answerNote` (keeping `feedIncludeAll`).
+    let without_answer_note: Vec<&'static str> = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != c::ANSWER_NOTE_FEATURE)
+        .collect();
+    host.fixture.set_features(without_answer_note).await;
+    host.fixture.drop_route().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev.name == "remote/connection" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client must observe dropped route");
+    host.fixture.client.overview("2".into()).await.unwrap();
+
+    // Answer with note is refused BEFORE dispatch, so q2 stays pending on the host!
+    let err_answer_note = host
+        .request_raw(json!({
+            "type": "answer",
+            "mission": mission_id,
+            "question": q2,
+            "text": "Yes",
+            "note": "Must never be dropped"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_answer_note.message,
+        runner_core::remote::ANSWER_NOTE_UNSUPPORTED_ERROR
+    );
+    assert_eq!(
+        crate::ops::mission::feed::mission_status(&host.core, &mission_id)
+            .unwrap()
+            .pending_ask_count,
+        1,
+        "downgraded route must not submit an unnoted answer when note was requested"
+    );
+
+    // Unnoted answer still succeeds against the host without `answerNote`,
+    // and includeAll feed still succeeds because `feedIncludeAll` is present.
+    host.ok(json!({
+        "type": "answer",
+        "mission": mission_id,
+        "question": q2,
+        "text": "Yes"
+    }))
+    .await;
+    assert_eq!(
+        crate::ops::mission::feed::mission_status(&host.core, &mission_id)
+            .unwrap()
+            .pending_ask_count,
+        0
+    );
+    let full_again: c::FeedPage = serde_json::from_value(
+        host.ok(json!({
+            "type": "feed",
+            "mission": mission_id,
+            "before": null,
+            "limit": 50,
+            "includeAll": true
+        }))
+        .await,
+    )
+    .unwrap();
+    assert!(full_again.entries.iter().any(|e| matches!(
+        &e.content,
+        c::FeedContent::Signal { signal, .. } if signal == "inbox_read"
+    )));
+
+    crate::daemon::block_on(crate::ops::mission::mission_stop_impl(
+        &host.core, mission_id,
+    ))
+    .unwrap();
+}

@@ -131,7 +131,7 @@ runner node list
 runner node show "Mac Studio" --json
 ```
 
-Target a paired remote node—or `local` / the current computer—by exact fingerprint, exact name, or unique hex prefix using the global `--node <node>` flag (accepted before or after subcommands) on `mission list`, `show`, `start`, `add-role`, `remove-role`, `stop`, `resume`, `archive`, `link`, and `unlink`, and on `session start`, `list`, `show`, `stop`, `resume`, `restart`, `archive`, `rename`, `pin`, `unpin`, and `fork`:
+Target a paired remote node—or `local` / the current computer—by exact fingerprint, exact name, or unique hex prefix using the global `--node <node>` flag (accepted before or after subcommands) on `mission list`, `show`, `start`, `add-role`, `remove-role`, `stop`, `resume`, `archive`, `rename`, `pin`, `unpin`, `move`, `link`, `unlink`, `feed`, `dismiss-question`, `reopen-question`, and `answer`, and on `session start`, `list`, `show`, `stop`, `resume`, `restart`, `archive`, `rename`, `pin`, `unpin`, and `fork`:
 
 ```sh
 runner --node "Mac Studio" session list --kind chat --project "My app" --json
@@ -142,10 +142,23 @@ runner --node "Mac Studio" session start --shell --cwd /absolute/host/path -q
 mission=$(runner --node "Mac Studio" mission start --crew "Pair coding" --project "My app" --title "Build release" --goal-file brief.md -q)
 runner --node "Mac Studio" mission list --json
 runner --node "Mac Studio" mission show "$mission"
+runner --node "Mac Studio" mission feed "$mission" --limit 30
+runner --node "Mac Studio" mission feed "$mission" --types ask --from qa
+# Read the question ID and choice from the inspected ask above:
+read -r ask_id
+read -r choice
+runner --node "Mac Studio" mission dismiss-question "$mission" "$ask_id"
+runner --node "Mac Studio" mission reopen-question "$mission" "$ask_id"
+runner --node "Mac Studio" mission answer "$mission" "$ask_id" "$choice" --note "Use the development profile only."
+runner --node "Mac Studio" mission rename "$mission" "Review desktop release"
+runner --node "Mac Studio" mission pin "$mission"
+runner --node "Mac Studio" mission unpin "$mission"
 runner --node "Mac Studio" mission add-role "$mission" reviewer --task "Review the changes."
 runner --node "Mac Studio" mission remove-role "$mission" reviewer
 runner --node "Mac Studio" mission link "$mission" --chat "$chat"
 runner --node "Mac Studio" mission unlink "$mission"
+runner --node "Mac Studio" mission move "$mission" --unfile
+runner --node "Mac Studio" mission move "$mission" --project "My app"
 runner --node "Mac Studio" mission stop "$mission"
 runner --node "Mac Studio" mission resume "$mission"
 runner --node "Mac Studio" mission archive "$mission"
@@ -153,12 +166,16 @@ runner --node "Mac Studio" mission archive "$mission"
 
 Remote `mission start` and `session start` require `--project` or `--cwd` and never inherit your local working directory (`--cwd` is sent verbatim to the remote host, including Windows paths); omitting `--crew` starts a crewless remote mission when the host supports it, and `--worktree <branch> [--base <ref>]` creates or reuses a worktree on the remote host. For remote chats, `--prompt` or `--prompt-file <path|->` reads on the caller and delivers one initial turn on the host without echoing prompt text; `--shell` or `--runtime shell` starts a standalone host terminal tab (close it with `session stop`). Starting a remote chat does not automatically link missions or steal host focus: discover an existing chat with `runner --node <node> session list --kind chat --project <project> --json` (or start one) and link it explicitly with `runner --node <node> mission link "$mission" --chat "$chat"` (`--no-report` is refused because remote linking always enables reports, and `mission unlink` clears the link without stopping the mission). Remote `session show` and mutations require an explicit session ID or unique prefix; remote `list --archived`, `list --tab here`, `--target`, `unarchive`, `capture`, `send`, and `send-key` exit `2`. Unpaired computers stay hidden until paired through Settings or `runner remote pair`. Inside a mission, targeting remote nodes with `--node` or `runner node show <remote>` is refused with exit `2`.
 
+Remote `mission feed` fetches one bounded latest window (default `50`, maximum `500`, empty for `0`), applies `--types`, `--from`, and `--all` to that window, prints events chronologically in plain text and newest first in JSON, and leaves inboxes, questions, follows, and terminal control untouched. Remote JSON has the shape `{"node": "<id>", "mission_id": "<id>", "events": [{"event": {"id", "ts", "mission_id", "kind", "from", "to", "type"?, "payload"}}]}`: unlike local log records, unavailable byte offsets (`next_offset` and `skipped`) are omitted, attachment entries carry metadata without host `path` fields (or `attachment_count` on older hosts), and entries larger than the companion page budget appear as `feedEntryTooLarge` signals. Older hosts without `feedIncludeAll` drop `session_status`, `inbox_read`, and answer-copy messages before paging—plain reads, `--from`, and visible `--types` still work against them, while `--all`, unfiltered `--json`, and `--types` naming `session_status` or `inbox_read` report the upgrade requirement instead of returning incomplete results. Remote `mission feed --watch` (`--follow`), `--since`, and `--oldest-first`, along with remote `mission wait`, `mission unarchive`, and `msg post`, are refused with exit `2`.
+
+Remote `mission dismiss-question`, `reopen-question`, and `answer` reuse the host's question rules: dismissing sends no reply, reopening restores the same question ID, and a stale or already answered question never redirects to another question. `--note` and `--note-file <path|->` are read and validated on the calling computer and sent together with the choice when the host advertises `answerNote`; hosts without `answerNote` still accept plain answers and refuse a supplied note before sending anything. Remote `mission rename`, `pin`, `unpin`, and `move` (`--project <id-or-name>` or `--unfile`) match local semantics: a same-project move is a no-op that keeps sidebar order and links intact, moving preserves the working directory, pin state, and unrelated sidebar order, and moving a mission out of its linked chat's project drops the link.
+
 When a remote change fails, check stderr before sending another command. Runner never repeats the write automatically.
 
 - **No write was sent.** The request stopped before it could reach the host. Correct the reported problem before trying again.
 - **The host refused the request.** Check the reported requirement, such as a missing feature, an invalid worktree, or an outdated runtime.
-- **The result is unknown or the host reported a failure.** Inspect the host with the suggested `session list`, `mission list`, or `show` command. A lost or malformed reply can hide a successful change. Older daemons may lack the information needed to confirm dispatch.
-- **The host acknowledged a link or unlink, but verification failed.** Run `runner --node <node> mission show <id> --json` to check the current link.
+- **The result is unknown or the host reported a failure.** Inspect the host with the suggested `session list`, `mission list`, `mission feed`, or `show` command. A lost or malformed reply can hide a successful change. Older daemons may lack the information needed to confirm dispatch.
+- **The host acknowledged a link, unlink, rename, pin, unpin, or move, but verification failed.** Run `runner --node <node> mission show <id> --json` to check the mission's current state.
 
 With `session archive --with-missions`, the host can archive the chat and only some linked missions before reporting a failure. Check both `runner --node <node> session list --json` and `runner --node <node> mission list --json`. Keep any IDs printed with the error.
 

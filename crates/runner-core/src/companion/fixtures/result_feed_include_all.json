@@ -1,0 +1,55 @@
+{
+  "type": "result",
+  "id": 13,
+  "result": {
+    "entries": [
+      {
+        "id": "01ME0000000000000000000006",
+        "ts": "2026-10-20T04:00:06Z",
+        "from": "qa",
+        "to": [],
+        "kind": "signal",
+        "signal": "inbox_read",
+        "payload": {
+          "through_id": "01ME0000000000000000000005"
+        }
+      },
+      {
+        "id": "01ME0000000000000000000005",
+        "ts": "2026-10-20T04:00:05Z",
+        "from": "human",
+        "to": [
+          "qa"
+        ],
+        "kind": "message",
+        "text": "Answer to \"Run the full suite?\": Yes — Use the development profile only.",
+        "question": "01MA0000000000000000000000"
+      },
+      {
+        "id": "01ME0000000000000000000004",
+        "ts": "2026-10-20T04:00:04Z",
+        "from": "human",
+        "to": [],
+        "kind": "answer",
+        "note": "Use the development profile only.",
+        "question": "01MA0000000000000000000000",
+        "text": "Yes"
+      },
+      {
+        "id": "01ME0000000000000000000003",
+        "ts": "2026-10-20T04:00:03Z",
+        "from": "qa",
+        "to": [],
+        "kind": "signal",
+        "signal": "session_status",
+        "payload": {
+          "state": "idle",
+          "status": {
+            "lifecycle": "error"
+          }
+        }
+      }
+    ],
+    "before": null
+  }
+}
