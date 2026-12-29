@@ -21,6 +21,40 @@ pub(crate) struct LinkedMissionArchiveItem {
     pub(crate) idle_state: LinkedMissionIdleState,
 }
 
+fn ready_remote_worktree_cleanup(
+    done: &crate::surfaces::front_page::actions::ArchiveCompletion,
+    cleanup: RemoteArchiveCleanup,
+    target_current: bool,
+) -> Option<RemoteArchiveCleanup> {
+    let removed_set: std::collections::BTreeSet<&str> =
+        done.removed.iter().map(String::as_str).collect();
+    let expected_sessions: std::collections::BTreeSet<&str> = cleanup
+        .expected_sessions
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let complete_archive = done.error.is_none()
+        && !expected_sessions.is_empty()
+        && done.planned == cleanup.expected_sessions.len()
+        && done.removed.len() == done.planned
+        && removed_set == expected_sessions
+        && done.verified_archived_missions;
+    let actual_links: std::collections::BTreeSet<&str> =
+        done.archived_missions.iter().map(String::as_str).collect();
+    let expected_links: std::collections::BTreeSet<&str> = cleanup
+        .expected_linked_missions
+        .iter()
+        .map(String::as_str)
+        .collect();
+    (complete_archive
+        && actual_links == expected_links
+        && !cleanup.worktrees.is_empty()
+        && cleanup.client.valid()
+        && cleanup.client.supports_worktree_archive()
+        && target_current)
+        .then_some(cleanup)
+}
+
 pub(crate) fn linked_missions_for_local_chats(
     session_ids: &[String],
     sessions: &[DirectSessionEntry],
@@ -208,92 +242,239 @@ pub(crate) fn archive_confirmation_counts(
 }
 
 impl NativeRoot {
+    pub(crate) fn confirm_remote_computer_id(
+        &self,
+        confirm: &TerminalCloseConfirm,
+    ) -> Option<String> {
+        match &confirm.owner {
+            ArchiveConfirmOwner::Local => None,
+            ArchiveConfirmOwner::Remote { computer_id, .. } => Some(computer_id.clone()),
+            #[cfg(test)]
+            ArchiveConfirmOwner::ActiveWorkspace => {
+                self.remote_client.computer_id().map(str::to_owned)
+            }
+        }
+    }
+
+    pub(crate) fn remote_overview_for<'a>(
+        &self,
+        computer_id: &str,
+        cx: &'a App,
+    ) -> Option<&'a runner_core::companion::Overview> {
+        self.app_store
+            .read(cx)
+            .remote_clients
+            .read(cx)
+            .overviews
+            .get(computer_id)
+    }
+
+    pub(crate) fn remote_session_is_shell(
+        &self,
+        computer_id: &str,
+        session_id: &str,
+        cx: &App,
+    ) -> bool {
+        self.remote_overview_for(computer_id, cx)
+            .and_then(|overview| overview.sessions.get(session_id))
+            .is_some_and(|session| session.kind == runner_core::companion::SessionKind::Shell)
+    }
+
+    pub(crate) fn remote_session_for(
+        &self,
+        computer_id: &str,
+        session_id: &str,
+        cx: &App,
+    ) -> Option<SessionDisplay> {
+        if self.remote_client.computer_id() == Some(computer_id) {
+            return self.remote_client.session(session_id, cx);
+        }
+        let overview = self.remote_overview_for(computer_id, cx)?;
+        let session = overview.sessions.get(session_id)?;
+        Some(SessionDisplay::remote(
+            session_id, session, false, false, true,
+        ))
+    }
+
+    pub(crate) fn remote_host_permanently_unavailable(&self, computer_id: &str, cx: &App) -> bool {
+        let clients = self.app_store.read(cx).remote_clients.read(cx);
+        if clients.changed_identities.contains(computer_id) {
+            return true;
+        }
+        if matches!(
+            clients.connection(computer_id),
+            crate::surfaces::remote_client::Connection::Forgotten
+                | crate::surfaces::remote_client::Connection::Revoked
+                | crate::surfaces::remote_client::Connection::TurnedOff
+        ) {
+            return true;
+        }
+        !clients
+            .computers
+            .iter()
+            .any(|c| c.id == computer_id && c.paired && !c.is_turned_off())
+    }
+
+    pub(crate) fn remote_front_page_client_for(
+        &self,
+        computer_id: &str,
+        cx: &App,
+    ) -> Option<crate::surfaces::front_page::FrontPageClient> {
+        if self.remote_client.computer_id() == Some(computer_id) {
+            let client = self.front_page_client(cx);
+            return client.is_remote().then_some(client);
+        }
+        let store = self.app_store.read(cx);
+        let clients = store.remote_clients.read(cx);
+        if clients.connection(computer_id) != crate::surfaces::remote_client::Connection::Connected
+            || clients.changed_identities.contains(computer_id)
+        {
+            return None;
+        }
+        let computer = clients
+            .computers
+            .iter()
+            .find(|c| c.id == computer_id && c.paired && !c.is_turned_off())?;
+        let access = clients.remote_access(computer_id)?;
+        if !matches!(
+            &access.target,
+            crate::surfaces::front_page::FrontPageTarget::Remote { fingerprint, .. }
+                if fingerprint.as_str() == computer.fingerprint.as_str()
+        ) {
+            return None;
+        }
+        Some(crate::surfaces::front_page::FrontPageClient::remote(
+            store.client.clone(),
+            access,
+        ))
+    }
+
+    pub(crate) fn ensure_remote_front_page_client_for(
+        &mut self,
+        computer_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::surfaces::front_page::FrontPageClient> {
+        if self.remote_client.computer_id() == Some(computer_id) {
+            let client = self.front_page_client(cx);
+            return client.is_remote().then_some(client);
+        }
+        let clients = self.app_store.read(cx).remote_clients.clone();
+        let computer = {
+            let state = clients.read(cx);
+            if state.connection(computer_id)
+                != crate::surfaces::remote_client::Connection::Connected
+                || state.changed_identities.contains(computer_id)
+            {
+                return None;
+            }
+            state
+                .computers
+                .iter()
+                .find(|c| c.id == computer_id && c.paired && !c.is_turned_off())?
+                .clone()
+        };
+        let access = clients.update(cx, |state, cx| state.front_page_access(&computer, cx));
+        Some(crate::surfaces::front_page::FrontPageClient::remote(
+            self.core(cx).clone(),
+            access,
+        ))
+    }
+
+    pub(crate) fn remote_linked_missions_for_chats(
+        &self,
+        computer_id: &str,
+        session_ids: &[String],
+        cx: &App,
+    ) -> Vec<LinkedMissionArchiveItem> {
+        let Some(overview) = self.remote_overview_for(computer_id, cx) else {
+            return Vec::new();
+        };
+        let chat_ids = session_ids
+            .iter()
+            .filter(|id| {
+                !overview.sessions.get(id.as_str()).is_some_and(|session| {
+                    session.kind == runner_core::companion::SessionKind::Shell
+                })
+            })
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        if chat_ids.is_empty() {
+            return Vec::new();
+        }
+        let sidebar_nodes = crate::surfaces::remote_client::sidebar_nodes(overview);
+        let node_positions = sidebar_nodes
+            .iter()
+            .filter(|node| node.kind == runner_core::companion::SidebarNodeKind::Mission)
+            .map(|node| (node.id.as_str(), (node.position, node.id.as_str())))
+            .collect::<HashMap<_, _>>();
+        let mut matched = overview
+            .missions
+            .iter()
+            .filter(|mission| {
+                mission
+                    .linked_chat
+                    .as_ref()
+                    .is_some_and(|chat| chat_ids.contains(chat.session_id.as_str()))
+            })
+            .collect::<Vec<_>>();
+        matched.sort_by_key(|mission| {
+            node_positions
+                .get(mission.id.as_str())
+                .map(|(position, node_id)| (0u8, *position, *node_id))
+                .unwrap_or((1u8, i64::MAX, mission.id.as_str()))
+        });
+        let mut seen = HashSet::new();
+        matched
+            .into_iter()
+            .filter(|mission| seen.insert(mission.id.clone()))
+            .map(|mission| {
+                let live = mission.members.iter().any(|member| {
+                    overview
+                        .sessions
+                        .get(&member.session)
+                        .is_some_and(|session| {
+                            !matches!(
+                                session.status.status.effective(),
+                                runner_core::companion::Status::Stopped
+                                    | runner_core::companion::Status::Error
+                            )
+                        })
+                });
+                let phase = mission.phase.as_ref().and_then(|phase| phase.protocol());
+                let running = live
+                    || (mission.state == runner_core::companion::MissionState::Running
+                        && mission.members.is_empty()
+                        && !matches!(phase, Some(MissionPhase::Settled | MissionPhase::Ended)));
+                let idle_state = if phase == Some(MissionPhase::Settled)
+                    || (phase.is_none()
+                        && mission.state == runner_core::companion::MissionState::Running)
+                {
+                    LinkedMissionIdleState::Settled
+                } else {
+                    LinkedMissionIdleState::Ended
+                };
+                let title = if mission.title.trim().is_empty() {
+                    mission.id.clone()
+                } else {
+                    mission.title.clone()
+                };
+                LinkedMissionArchiveItem {
+                    id: mission.id.clone(),
+                    title,
+                    running,
+                    idle_state,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn linked_missions_for_chats(
         &self,
         session_ids: &[String],
         cx: &App,
     ) -> Vec<LinkedMissionArchiveItem> {
-        if self.remote_client.is_active() {
-            let chat_ids = session_ids
-                .iter()
-                .filter(|id| {
-                    !self
-                        .front_page_session(id, cx)
-                        .is_some_and(|session| session.identity.runtime == "shell")
-                })
-                .map(String::as_str)
-                .collect::<HashSet<_>>();
-            if chat_ids.is_empty() {
-                return Vec::new();
-            }
-            let Some(overview) = self.remote_client.overview(cx) else {
-                return Vec::new();
-            };
-            let sidebar_nodes = crate::surfaces::remote_client::sidebar_nodes(overview);
-            let node_positions = sidebar_nodes
-                .iter()
-                .filter(|node| node.kind == runner_core::companion::SidebarNodeKind::Mission)
-                .map(|node| (node.id.as_str(), (node.position, node.id.as_str())))
-                .collect::<HashMap<_, _>>();
-            let mut matched = overview
-                .missions
-                .iter()
-                .filter(|mission| {
-                    mission
-                        .linked_chat
-                        .as_ref()
-                        .is_some_and(|chat| chat_ids.contains(chat.session_id.as_str()))
-                })
-                .collect::<Vec<_>>();
-            matched.sort_by_key(|mission| {
-                node_positions
-                    .get(mission.id.as_str())
-                    .map(|(position, node_id)| (0u8, *position, *node_id))
-                    .unwrap_or((1u8, i64::MAX, mission.id.as_str()))
-            });
-            let mut seen = HashSet::new();
-            return matched
-                .into_iter()
-                .filter(|mission| seen.insert(mission.id.clone()))
-                .map(|mission| {
-                    let live = mission.members.iter().any(|member| {
-                        overview
-                            .sessions
-                            .get(&member.session)
-                            .is_some_and(|session| {
-                                !matches!(
-                                    session.status.status.effective(),
-                                    runner_core::companion::Status::Stopped
-                                        | runner_core::companion::Status::Error
-                                )
-                            })
-                    });
-                    let phase = mission.phase.as_ref().and_then(|phase| phase.protocol());
-                    let running = live
-                        || (mission.state == runner_core::companion::MissionState::Running
-                            && mission.members.is_empty()
-                            && !matches!(phase, Some(MissionPhase::Settled | MissionPhase::Ended)));
-                    let idle_state = if phase == Some(MissionPhase::Settled)
-                        || (phase.is_none()
-                            && mission.state == runner_core::companion::MissionState::Running)
-                    {
-                        LinkedMissionIdleState::Settled
-                    } else {
-                        LinkedMissionIdleState::Ended
-                    };
-                    let title = if mission.title.trim().is_empty() {
-                        mission.id.clone()
-                    } else {
-                        mission.title.clone()
-                    };
-                    LinkedMissionArchiveItem {
-                        id: mission.id.clone(),
-                        title,
-                        running,
-                        idle_state,
-                    }
-                })
-                .collect();
+        if let Some(computer_id) = self.remote_client.computer_id() {
+            return self.remote_linked_missions_for_chats(computer_id, session_ids, cx);
         }
         let store = self.app_store.read(cx);
         linked_missions_for_local_chats(session_ids, &store.sessions, &store.missions, &store.nodes)
@@ -339,8 +520,19 @@ impl NativeRoot {
                 };
                 if supports_wt {
                     self.open_remote_archive_confirm_async(target, &session_ids, &[], window, cx);
-                } else {
-                    TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+                } else if let Some(computer_id) =
+                    self.remote_client.computer_id().map(str::to_owned)
+                {
+                    TerminalCloseConfirm::open_with_owner(
+                        &mut self.panes.close_confirm,
+                        ArchiveConfirmOwner::Remote {
+                            computer_id,
+                            from_all_hosts: false,
+                        },
+                        target,
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 }
             } else if supports_wt {
@@ -592,38 +784,14 @@ impl NativeRoot {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
-                let ready_remote_cleanup =
-                    if let (Ok(done), Some(cleanup)) = (&result, remote_cleanup) {
-                        let removed_set: std::collections::BTreeSet<&str> =
-                            done.removed.iter().map(String::as_str).collect();
-                        let expected_sessions: std::collections::BTreeSet<&str> = cleanup
-                            .expected_sessions
-                            .iter()
-                            .map(String::as_str)
-                            .collect();
-                        let complete_archive = done.error.is_none()
-                            && !expected_sessions.is_empty()
-                            && done.planned == cleanup.expected_sessions.len()
-                            && done.removed.len() == done.planned
-                            && removed_set == expected_sessions
-                            && done.verified_archived_missions;
-                        let actual_links: std::collections::BTreeSet<&str> =
-                            done.archived_missions.iter().map(String::as_str).collect();
-                        let expected_links: std::collections::BTreeSet<&str> = cleanup
-                            .expected_linked_missions
-                            .iter()
-                            .map(String::as_str)
-                            .collect();
-                        (complete_archive
-                            && actual_links == expected_links
-                            && !cleanup.worktrees.is_empty()
-                            && cleanup.client.valid()
-                            && cleanup.client.supports_worktree_archive()
-                            && root.front_page_client(cx).target == cleanup.client.target)
-                            .then_some(cleanup)
-                    } else {
-                        None
-                    };
+                let ready_remote_cleanup = if let (Ok(done), Some(cleanup)) =
+                    (&result, remote_cleanup)
+                {
+                    let target_current = root.front_page_client(cx).target == cleanup.client.target;
+                    ready_remote_worktree_cleanup(done, cleanup, target_current)
+                } else {
+                    None
+                };
                 let Some(result) = WorkspaceAction::complete_observed(
                     root,
                     action,
@@ -694,6 +862,222 @@ impl NativeRoot {
             });
         })
         .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_remote_archive_sessions_for(
+        &mut self,
+        client: crate::surfaces::front_page::FrontPageClient,
+        session_ids: Vec<String>,
+        source: ArchiveAllSource,
+        remote_cleanup: Option<RemoteArchiveCleanup>,
+        force_with_missions: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(computer_id) = client.target.computer_id().map(str::to_owned) else {
+            return;
+        };
+        if !client.is_remote() || !client.valid() || session_ids.is_empty() {
+            return;
+        }
+        if self.remote_client.computer_id() == Some(computer_id.as_str()) {
+            if self.front_page_client(cx).target != client.target {
+                return;
+            }
+            self.archive_workspace_sessions_with_cleanup_and_tab(
+                session_ids,
+                source,
+                None,
+                Vec::new(),
+                remote_cleanup,
+                force_with_missions,
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
+        if self
+            .remote_client
+            .has_pending_archive_for(&computer_id, &session_ids, &[], cx)
+        {
+            return;
+        }
+        let Some(overview) = self.remote_overview_for(&computer_id, cx) else {
+            self.show_remote_action_error(
+                computer_id,
+                "archive-sessions".into(),
+                crate::i18n::text("ui.target_tab_moved_or_unavailable").to_owned(),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let mut plan = session_ids
+            .iter()
+            .filter_map(|id| {
+                let session = overview.sessions.get(id)?;
+                let operation = if session.kind == runner_core::companion::SessionKind::Shell {
+                    ArchiveSessionOperation::CloseTerminal
+                } else {
+                    let running = !matches!(
+                        session.status.status.effective(),
+                        runner_core::companion::Status::Stopped
+                            | runner_core::companion::Status::Error
+                    );
+                    let linked_missions = self
+                        .remote_linked_missions_for_chats(
+                            &computer_id,
+                            std::slice::from_ref(id),
+                            cx,
+                        )
+                        .into_iter()
+                        .map(|mission| mission.id)
+                        .collect::<Vec<_>>();
+                    if linked_missions.is_empty() && !force_with_missions {
+                        ArchiveSessionOperation::ArchiveChat { running }
+                    } else {
+                        ArchiveSessionOperation::ArchiveChatWithMissions {
+                            running,
+                            linked_missions,
+                        }
+                    }
+                };
+                Some((id.clone(), operation))
+            })
+            .collect::<Vec<_>>();
+        if plan.len() != session_ids.len() {
+            return;
+        }
+        plan.sort_by_key(|(_, operation)| *operation == ArchiveSessionOperation::CloseTerminal);
+        let tagged_layouts: Vec<(PaneLayout, bool)> = overview
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let layout = crate::surfaces::front_page::model::reconcile_tab(tab, None, None);
+                layout
+                    .all_session_ids()
+                    .iter()
+                    .any(|id| session_ids.contains(id))
+                    .then_some((layout, tab.has_local_files))
+            })
+            .collect();
+        if tagged_layouts
+            .iter()
+            .any(|(layout, _)| self.launcher_remote_tab_pending_for(&computer_id, &layout.id, cx))
+        {
+            return;
+        }
+        let mut required = vec!["archive"];
+        if tagged_layouts.iter().any(|(_, skip)| !skip) {
+            required.push("layout");
+        }
+        if plan
+            .iter()
+            .any(|(_, operation)| *operation == ArchiveSessionOperation::CloseTerminal)
+        {
+            required.push("close");
+        }
+        if !client.supports(&required) {
+            self.show_remote_action_error(
+                computer_id,
+                "archive-sessions".into(),
+                "This action is unavailable on the selected computer.".into(),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let archive_sessions = session_ids.clone();
+        let archive_missions: Vec<String> = plan
+            .iter()
+            .flat_map(|(_, operation)| operation.linked_missions().iter().cloned())
+            .collect();
+        let Some(pending_token) = self.remote_client.begin_pending_archive_for(
+            &computer_id,
+            &archive_sessions,
+            &archive_missions,
+            cx,
+        ) else {
+            return;
+        };
+        self.dismiss_remote_action_toast(&computer_id, "archive-sessions", cx);
+        if self.all_hosts_mode {
+            self.sidebar.update(cx, |_, cx| cx.notify());
+        }
+        let planned = session_ids.len();
+        let bg_client = client.clone();
+        let bg_ids = session_ids;
+        let task = cx.background_spawn(async move {
+            let (removed, archived_missions, verified_archived_missions, error) =
+                bg_client.archive_sessions(plan);
+            if let Some(error) = &error {
+                return Err(error.clone());
+            }
+            for (mut layout, skip_layout) in tagged_layouts {
+                for id in &bg_ids {
+                    layout.remove_session(id);
+                    layout.remove_drawer_shell(id);
+                }
+                if !skip_layout && !layout.all_session_ids().is_empty() {
+                    bg_client
+                        .layout(&layout, layout.parent_id.clone())
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            Ok(crate::surfaces::front_page::actions::ArchiveCompletion {
+                planned,
+                removed,
+                archived_missions,
+                verified_archived_missions,
+                error,
+                completion: Default::default(),
+            })
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |root, _, cx| {
+                root.remote_client.finish_pending_archive(pending_token, cx);
+                if root.all_hosts_mode {
+                    root.sidebar.update(cx, |_, cx| cx.notify());
+                }
+                match result {
+                    Ok(done) => {
+                        root.dismiss_remote_action_toast(&computer_id, "archive-sessions", cx);
+                        let ready_remote_cleanup = remote_cleanup.and_then(|cleanup| {
+                            let target_current = root
+                                .remote_front_page_client_for(&computer_id, cx)
+                                .is_some_and(|c| c.target == cleanup.client.target);
+                            ready_remote_worktree_cleanup(&done, cleanup, target_current)
+                        });
+                        if let Some(cleanup) = ready_remote_cleanup {
+                            root.remove_checked_remote_worktrees(
+                                cleanup.client,
+                                cleanup.worktrees,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        root.remote_client.refresh_overview(computer_id.clone(), cx);
+                        root.show_remote_action_error(
+                            computer_id,
+                            "archive-sessions".into(),
+                            error,
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                root.sync_remote_state(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn execute_remote_archive_mission(

@@ -38,7 +38,7 @@ pub(crate) use active::{
 pub(crate) use all_hosts::{AllHostsKey, LOCAL_HOST_COLLAPSE_KEY};
 pub(crate) use archive::{
     archive_all_confirmation_body, archive_confirmation_counts, archive_targets_for_chats,
-    LinkedMissionArchiveItem, LinkedMissionIdleState,
+    linked_missions_for_local_chats, LinkedMissionArchiveItem, LinkedMissionIdleState,
 };
 pub(crate) use elements::{
     default_session_label, direct_chat_display_status, project_children, session_label,
@@ -296,6 +296,11 @@ enum SidebarMenuAction {
     AllHostsOpenRemoteRow {
         computer_id: String,
         target: SidebarActivationTarget,
+    },
+    AllHostsArchiveRemoteTab {
+        computer_id: String,
+        tab_id: String,
+        session_ids: Vec<String>,
     },
 }
 

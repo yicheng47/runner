@@ -25,14 +25,8 @@ impl Sidebar {
         if view.preset == crate::app_settings::PresetKind::AllHosts {
             let default_inputs = super::all_hosts::AllHostsWindowSnapshot::default();
             let inputs = all_hosts_inputs.unwrap_or(&default_inputs);
-            let projection = self.build_all_hosts_projection_with_index(
-                tabs,
-                &view,
-                inputs.active_remote.as_ref(),
-                |id| inputs.local_live_title(id),
-                &index,
-                cx,
-            );
+            let projection =
+                self.build_all_hosts_projection_for_snapshot(tabs, &view, inputs, &index, cx);
             self.apply_all_hosts_shortcut_rows(&projection, cx);
             return;
         }

@@ -172,17 +172,30 @@ impl RemoteClient {
         let Some(remote) = self.workspace.as_ref() else {
             return false;
         };
-        let computer = &remote.computer.id;
-        let sidebar = remote.sidebar.read(cx);
+        self.has_pending_archive_for(&remote.computer.id, sessions, missions, cx)
+    }
+
+    pub(crate) fn has_pending_archive_for(
+        &self,
+        computer: &str,
+        sessions: &[String],
+        missions: &[String],
+        cx: &App,
+    ) -> bool {
+        let active_sidebar = self
+            .workspace
+            .as_ref()
+            .filter(|remote| remote.computer.id == computer)
+            .map(|remote| remote.sidebar.read(cx));
         sessions.iter().any(|id| {
-            sidebar.session_archiving(id)
+            active_sidebar.is_some_and(|sidebar| sidebar.session_archiving(id))
                 || self.pending_archives.iter().any(|entry| {
-                    entry.computer == *computer && entry.sessions.iter().any(|item| item == id)
+                    entry.computer == computer && entry.sessions.iter().any(|item| item == id)
                 })
         }) || missions.iter().any(|id| {
-            sidebar.mission_archiving(id)
+            active_sidebar.is_some_and(|sidebar| sidebar.mission_archiving(id))
                 || self.pending_archives.iter().any(|entry| {
-                    entry.computer == *computer && entry.missions.iter().any(|item| item == id)
+                    entry.computer == computer && entry.missions.iter().any(|item| item == id)
                 })
         })
     }
@@ -193,33 +206,77 @@ impl RemoteClient {
         missions: &[String],
         cx: &mut Context<NativeRoot>,
     ) -> Option<u64> {
+        let computer = self.workspace.as_ref()?.computer.id.clone();
+        self.begin_pending_archive_for(&computer, sessions, missions, cx)
+    }
+
+    pub(crate) fn begin_pending_archive_for(
+        &mut self,
+        computer: &str,
+        sessions: &[String],
+        missions: &[String],
+        cx: &mut Context<NativeRoot>,
+    ) -> Option<u64> {
         if (sessions.is_empty() && missions.is_empty())
-            || self.has_pending_archive(sessions, missions, cx)
+            || self.has_pending_archive_for(computer, sessions, missions, cx)
         {
             return None;
         }
-        let remote = self.workspace.as_mut()?;
-        let computer = remote.computer.id.clone();
-        let newly_marked_missions = {
-            let sidebar = remote.sidebar.read(cx);
-            missions
-                .iter()
-                .filter(|id| !sidebar.mission_archiving(id))
-                .cloned()
-                .collect::<Vec<_>>()
+        let newly_marked_missions = match self
+            .workspace
+            .as_ref()
+            .filter(|remote| remote.computer.id == computer)
+        {
+            Some(remote) => {
+                let sidebar = remote.sidebar.read(cx);
+                missions
+                    .iter()
+                    .filter(|id| !sidebar.mission_archiving(id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }
+            None => missions.to_vec(),
         };
         let token = self.next_archive_token;
         self.next_archive_token = self.next_archive_token.wrapping_add(1);
         self.pending_archives.push(PendingRemoteArchive {
             token,
-            computer,
+            computer: computer.to_owned(),
             sessions: sessions.to_vec(),
             missions: newly_marked_missions.clone(),
         });
-        remote.sidebar.update(cx, |sidebar, cx| {
-            sidebar.begin_archiving(sessions, &newly_marked_missions, cx);
-        });
+        if let Some(remote) = self
+            .workspace
+            .as_ref()
+            .filter(|remote| remote.computer.id == computer)
+        {
+            remote.sidebar.update(cx, |sidebar, cx| {
+                sidebar.begin_archiving(sessions, &newly_marked_missions, cx);
+            });
+        }
         Some(token)
+    }
+
+    pub(crate) fn pending_archive_sets(
+        &self,
+    ) -> HashMap<String, (HashSet<String>, HashSet<String>)> {
+        let mut sets: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
+        for entry in &self.pending_archives {
+            let (sessions, missions) = sets.entry(entry.computer.clone()).or_default();
+            sessions.extend(entry.sessions.iter().cloned());
+            missions.extend(entry.missions.iter().cloned());
+        }
+        sets
+    }
+
+    pub(crate) fn pending_archive_computers(&self) -> Vec<String> {
+        let mut computers = Vec::new();
+        for entry in &self.pending_archives {
+            if !computers.contains(&entry.computer) {
+                computers.push(entry.computer.clone());
+            }
+        }
+        computers
     }
 
     pub(crate) fn finish_pending_archive(&mut self, token: u64, cx: &mut Context<NativeRoot>) {

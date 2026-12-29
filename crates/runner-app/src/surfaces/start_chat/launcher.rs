@@ -4557,6 +4557,60 @@ impl NativeRoot {
         LauncherState::tab_pending(&target, tab, &self.app_store, &self.remote_client, cx)
     }
 
+    pub(crate) fn launcher_remote_tab_pending_for(
+        &self,
+        computer_id: &str,
+        tab_id: &str,
+        cx: &App,
+    ) -> bool {
+        LauncherState::remote_tab_pending_for(
+            computer_id,
+            tab_id,
+            &self.app_store,
+            &self.remote_client,
+            cx,
+        )
+    }
+
+    pub(crate) fn launcher_remote_sessions_pending_for(
+        &self,
+        computer_id: &str,
+        tab_id: Option<&str>,
+        session_ids: &[String],
+        cx: &App,
+    ) -> bool {
+        fn pane_contains_any(pane: &runner_core::companion::Pane, session_ids: &[String]) -> bool {
+            match pane {
+                runner_core::companion::Pane::Leaf { session } => session
+                    .as_ref()
+                    .is_some_and(|id| session_ids.iter().any(|target| target == id)),
+                runner_core::companion::Pane::Split { a, b, .. } => {
+                    pane_contains_any(a, session_ids) || pane_contains_any(b, session_ids)
+                }
+                runner_core::companion::Pane::Unknown(_) => false,
+            }
+        }
+        if tab_id.is_some_and(|tab| self.launcher_remote_tab_pending_for(computer_id, tab, cx)) {
+            return true;
+        }
+        if self.remote_client.computer_id() == Some(computer_id) {
+            return session_ids
+                .iter()
+                .any(|id| self.launcher_session_pending(id, cx));
+        }
+        let Some(overview) = self.remote_overview_for(computer_id, cx) else {
+            return false;
+        };
+        overview.tabs.iter().any(|tab| {
+            (pane_contains_any(&tab.panes, session_ids)
+                || tab
+                    .shells
+                    .iter()
+                    .any(|id| session_ids.iter().any(|target| target == id)))
+                && self.launcher_remote_tab_pending_for(computer_id, &tab.id, cx)
+        })
+    }
+
     pub(crate) fn launcher_files_cwd(&self, pane: Option<&PaneKey>, cx: &App) -> Option<PathBuf> {
         let launcher = self.launchers.get(&FrontPageTarget::Local, pane)?;
         normalized_value(launcher.read(cx).cwd.read(cx).text()).map(PathBuf::from)

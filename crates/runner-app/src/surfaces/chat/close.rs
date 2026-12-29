@@ -445,8 +445,19 @@ impl NativeRoot {
                         window,
                         cx,
                     );
-                } else {
-                    TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
+                } else if let Some(computer_id) =
+                    self.remote_client.computer_id().map(str::to_owned)
+                {
+                    TerminalCloseConfirm::open_with_owner(
+                        &mut self.panes.close_confirm,
+                        ArchiveConfirmOwner::Remote {
+                            computer_id,
+                            from_all_hosts: false,
+                        },
+                        target,
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 }
             }
@@ -649,6 +660,348 @@ impl NativeRoot {
         cx.notify();
     }
 
+    pub(crate) fn request_remote_archive_all_from_all_hosts(
+        &mut self,
+        computer_id: String,
+        tab_id: String,
+        session_ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session_ids.is_empty() || self.panes.has_close_confirm() {
+            return;
+        }
+        if self
+            .remote_client
+            .has_pending_archive_for(&computer_id, &session_ids, &[], cx)
+            || self.launcher_remote_sessions_pending_for(
+                &computer_id,
+                Some(&tab_id),
+                &session_ids,
+                cx,
+            )
+        {
+            return;
+        }
+        if self.remote_client.computer_id() == Some(computer_id.as_str())
+            && session_ids
+                .iter()
+                .any(|id| self.sidebar_archiving_session(id, cx))
+        {
+            return;
+        }
+        let target_check = TerminalCloseTarget::ArchiveAll {
+            tab_id: Some(tab_id.clone()),
+            session_ids: session_ids.clone(),
+            source: ArchiveAllSource::Sidebar,
+            confirmation_body: "".into(),
+        };
+        let target_matches = self
+            .remote_overview_for(&computer_id, cx)
+            .is_some_and(|overview| self.remote_archive_target_matches(&target_check, overview));
+        if !target_matches {
+            self.show_remote_action_error(
+                computer_id,
+                "archive-sessions".into(),
+                crate::i18n::text("ui.target_tab_moved_or_unavailable").to_owned(),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.ensure_remote_front_page_client_for(&computer_id, cx) else {
+            self.show_remote_action_error(
+                computer_id,
+                "archive-sessions".into(),
+                crate::i18n::text("ui.target_tab_moved_or_unavailable").to_owned(),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let required_for =
+            |root: &Self, cid: &str, ids: &[String], cx: &App| -> &'static [&'static str] {
+                let has_shell = ids
+                    .iter()
+                    .any(|id| root.remote_session_is_shell(cid, id, cx));
+                if has_shell {
+                    &["archive", "close", "layout"]
+                } else {
+                    &["archive", "layout"]
+                }
+            };
+        if client.features_discovered() {
+            let required = required_for(self, &computer_id, &session_ids, cx);
+            if !client.supports(required) {
+                self.show_remote_action_error(
+                    computer_id,
+                    "archive-sessions".into(),
+                    "This action is unavailable on the selected computer.".into(),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            self.request_remote_archive_all_for_client(
+                client,
+                Some(&tab_id),
+                session_ids,
+                ArchiveAllSource::Sidebar,
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
+        let mut key_ids = session_ids.clone();
+        key_ids.sort();
+        let dedup_key = format!(
+            "remote:{computer_id}:discover:tab:{tab_id}:{}",
+            key_ids.join(",")
+        );
+        if self
+            .pending_remote_archive_previews
+            .contains_key(&dedup_key)
+        {
+            return;
+        }
+        self.remote_archive_preview_seq = self.remote_archive_preview_seq.wrapping_add(1);
+        let req_id = self.remote_archive_preview_seq;
+        self.pending_remote_archive_previews
+            .insert(dedup_key.clone(), req_id);
+        let discover_client = client.clone();
+        let task = cx.background_spawn(async move {
+            if !discover_client.features_discovered() {
+                discover_client
+                    .discover()
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<(), String>(())
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.pending_remote_archive_previews.get(&dedup_key) != Some(&req_id) {
+                    return;
+                }
+                this.pending_remote_archive_previews.remove(&dedup_key);
+                if let Err(error) = result {
+                    this.show_remote_action_error(
+                        computer_id,
+                        "archive-sessions".into(),
+                        error,
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                if !this.all_hosts_mode
+                    && this.remote_client.computer_id() != Some(computer_id.as_str())
+                {
+                    return;
+                }
+                let Some(current_client) = this.remote_front_page_client_for(&computer_id, cx)
+                else {
+                    this.show_remote_action_error(
+                        computer_id,
+                        "archive-sessions".into(),
+                        crate::i18n::text("ui.target_tab_moved_or_unavailable").to_owned(),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                };
+                if !client.valid()
+                    || current_client.target != client.target
+                    || !current_client.features_discovered()
+                {
+                    return;
+                }
+                let target_check = TerminalCloseTarget::ArchiveAll {
+                    tab_id: Some(tab_id.clone()),
+                    session_ids: session_ids.clone(),
+                    source: ArchiveAllSource::Sidebar,
+                    confirmation_body: "".into(),
+                };
+                let target_matches =
+                    this.remote_overview_for(&computer_id, cx)
+                        .is_some_and(|overview| {
+                            this.remote_archive_target_matches(&target_check, overview)
+                        });
+                if !target_matches {
+                    this.show_remote_action_error(
+                        computer_id,
+                        "archive-sessions".into(),
+                        crate::i18n::text("ui.target_tab_moved_or_unavailable").to_owned(),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                let required = required_for(this, &computer_id, &session_ids, cx);
+                if !current_client.supports(required) {
+                    this.show_remote_action_error(
+                        computer_id,
+                        "archive-sessions".into(),
+                        "This action is unavailable on the selected computer.".into(),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.request_remote_archive_all_for_client(
+                    current_client,
+                    Some(&tab_id),
+                    session_ids,
+                    ArchiveAllSource::Sidebar,
+                    true,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_remote_archive_all_for_client(
+        &mut self,
+        client: crate::surfaces::front_page::FrontPageClient,
+        tab_id: Option<&str>,
+        session_ids: Vec<String>,
+        source: ArchiveAllSource,
+        from_all_hosts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(computer_id) = client.target.computer_id().map(str::to_owned) else {
+            return;
+        };
+        if self
+            .remote_client
+            .has_pending_archive_for(&computer_id, &session_ids, &[], cx)
+            || self.launcher_remote_sessions_pending_for(&computer_id, tab_id, &session_ids, cx)
+        {
+            return;
+        }
+        let has_linked_missions = !self
+            .remote_linked_missions_for_chats(&computer_id, &session_ids, cx)
+            .is_empty();
+        let terminals = session_ids
+            .iter()
+            .filter(|id| self.remote_session_is_shell(&computer_id, id, cx))
+            .count();
+        let confirmation_body = super::super::sidebar::archive_confirmation_counts(
+            session_ids.len().saturating_sub(terminals),
+            terminals,
+        );
+        let supports_wt = client.supports_worktree_archive();
+        if confirmation_body.is_none() && !has_linked_missions {
+            if supports_wt {
+                let mut key_ids = session_ids.clone();
+                key_ids.sort();
+                let dedup_key = if from_all_hosts {
+                    match tab_id {
+                        Some(tab) => {
+                            format!("remote:{computer_id}:tab:{tab}:{}", key_ids.join(","))
+                        }
+                        None => format!("remote:{computer_id}:sessions:{}", key_ids.join(",")),
+                    }
+                } else {
+                    match tab_id {
+                        Some(tab) => format!("tab:{tab}:{}", key_ids.join(",")),
+                        None => format!("sessions:{}", key_ids.join(",")),
+                    }
+                };
+                let fallback_client = client.clone();
+                let fallback_ids = session_ids.clone();
+                self.request_remote_archive_with_preview_for(
+                    client,
+                    from_all_hosts,
+                    dedup_key,
+                    TerminalCloseTarget::ArchiveAll {
+                        tab_id: tab_id.map(str::to_owned),
+                        session_ids: session_ids.clone(),
+                        source,
+                        confirmation_body: "".into(),
+                    },
+                    (!from_all_hosts)
+                        .then_some(tab_id)
+                        .flatten()
+                        .map(str::to_owned),
+                    session_ids,
+                    Vec::new(),
+                    move |this, window, cx| {
+                        this.execute_remote_archive_sessions_for(
+                            fallback_client,
+                            fallback_ids,
+                            source,
+                            None,
+                            false,
+                            window,
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                self.execute_remote_archive_sessions_for(
+                    client,
+                    session_ids,
+                    source,
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        if !from_all_hosts && let Some(tab) = tab_id {
+            self.select_remote_item(
+                crate::surfaces::remote_client::RemoteItem::Tab(tab.into()),
+                cx,
+            );
+        }
+        let target = TerminalCloseTarget::ArchiveAll {
+            tab_id: tab_id.map(str::to_owned),
+            session_ids: session_ids.clone(),
+            source,
+            confirmation_body: confirmation_body.unwrap_or_else(|| "".into()),
+        };
+        if supports_wt {
+            self.open_remote_archive_confirm_async_for(
+                client,
+                from_all_hosts,
+                target,
+                &session_ids,
+                &[],
+                window,
+                cx,
+            );
+        } else {
+            TerminalCloseConfirm::open_with_owner(
+                &mut self.panes.close_confirm,
+                ArchiveConfirmOwner::Remote {
+                    computer_id,
+                    from_all_hosts,
+                },
+                target,
+                window,
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
     pub(crate) fn request_archive_all(
         &mut self,
         tab_id: Option<&str>,
@@ -662,71 +1015,20 @@ impl NativeRoot {
         }) {
             return;
         }
-        let has_linked_missions = !self.linked_missions_for_chats(&session_ids, cx).is_empty();
         if self.remote_client.is_active() {
-            let terminals = session_ids
-                .iter()
-                .filter(|id| {
-                    self.front_page_session(id, cx)
-                        .is_some_and(|session| session.identity.runtime == "shell")
-                })
-                .count();
-            let confirmation_body = super::super::sidebar::archive_confirmation_counts(
-                session_ids.len() - terminals,
-                terminals,
-            );
-            let supports_wt = self.front_page_client(cx).supports_worktree_archive();
-            if confirmation_body.is_none() && !has_linked_missions {
-                if supports_wt {
-                    let mut key_ids = session_ids.clone();
-                    key_ids.sort();
-                    let dedup_key = match tab_id {
-                        Some(tab) => format!("tab:{tab}:{}", key_ids.join(",")),
-                        None => format!("sessions:{}", key_ids.join(",")),
-                    };
-                    let fallback_ids = session_ids.clone();
-                    self.request_remote_archive_with_preview(
-                        dedup_key,
-                        TerminalCloseTarget::ArchiveAll {
-                            tab_id: tab_id.map(str::to_owned),
-                            session_ids: session_ids.clone(),
-                            source,
-                            confirmation_body: "".into(),
-                        },
-                        tab_id.map(str::to_owned),
-                        session_ids,
-                        Vec::new(),
-                        move |this, _, cx| {
-                            this.remote_archive_sessions(fallback_ids, cx);
-                        },
-                        window,
-                        cx,
-                    );
-                } else {
-                    self.remote_archive_sessions(session_ids, cx);
-                }
-                return;
-            }
-            if let Some(tab) = tab_id {
-                self.select_remote_item(
-                    crate::surfaces::remote_client::RemoteItem::Tab(tab.into()),
-                    cx,
-                );
-            }
-            let target = TerminalCloseTarget::ArchiveAll {
-                tab_id: tab_id.map(str::to_owned),
-                session_ids: session_ids.clone(),
+            let client = self.front_page_client(cx);
+            self.request_remote_archive_all_for_client(
+                client,
+                tab_id,
+                session_ids,
                 source,
-                confirmation_body: confirmation_body.unwrap_or_else(|| "".into()),
-            };
-            if supports_wt {
-                self.open_remote_archive_confirm_async(target, &session_ids, &[], window, cx);
-            } else {
-                TerminalCloseConfirm::open(&mut self.panes.close_confirm, target, window, cx);
-                cx.notify();
-            }
+                false,
+                window,
+                cx,
+            );
             return;
         }
+        let has_linked_missions = !self.linked_missions_for_chats(&session_ids, cx).is_empty();
 
         let confirmation_body = super::super::sidebar::archive_all_confirmation_body(
             &session_ids,
@@ -792,10 +1094,12 @@ impl NativeRoot {
 
     pub(crate) fn confirm_terminal_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(confirm) = self.panes.close_confirm.as_ref() {
-            if self.remote_client.is_active() {
-                let target_valid = self.remote_client.overview(cx).is_some_and(|overview| {
-                    self.remote_archive_target_matches(&confirm.target, overview)
-                });
+            if let Some(computer_id) = self.confirm_remote_computer_id(confirm) {
+                let target_valid =
+                    self.remote_overview_for(&computer_id, cx)
+                        .is_some_and(|overview| {
+                            self.remote_archive_target_matches(&confirm.target, overview)
+                        });
                 if !target_valid {
                     if let Some(confirm) = self.panes.take_close_confirm() {
                         confirm.restore_focus(window, cx);
@@ -803,55 +1107,75 @@ impl NativeRoot {
                     cx.notify();
                     return;
                 }
-            }
-            if let Some(rp) = confirm.remote_preview.as_ref() {
-                let current_client = self.front_page_client(cx);
-                if !current_client.is_remote()
-                    || current_client.target.computer_id() != rp.target.computer_id()
-                {
+                let current_client = self.remote_front_page_client_for(&computer_id, cx);
+                if let Some(rp) = confirm.remote_preview.as_ref() {
+                    if rp.target.computer_id() != Some(computer_id.as_str())
+                        || self.remote_host_permanently_unavailable(&computer_id, cx)
+                    {
+                        if let Some(confirm) = self.panes.take_close_confirm() {
+                            confirm.restore_focus(window, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    let Some(current_client) = current_client else {
+                        return;
+                    };
+                    if !current_client.is_remote()
+                        || current_client.target.computer_id() != rp.target.computer_id()
+                    {
+                        if let Some(confirm) = self.panes.take_close_confirm() {
+                            confirm.restore_focus(window, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    if rp.refreshing
+                        || !current_client.valid()
+                        || !current_client.features_discovered()
+                    {
+                        return;
+                    }
+                    match rp.status {
+                        crate::surfaces::panes::RemoteArchivePreviewStatus::Pending => {
+                            if !current_client.supports_worktree_archive() {
+                                self.downgrade_remote_archive_confirm_to_archive_only(
+                                    current_client.target,
+                                    cx,
+                                );
+                            } else {
+                                self.refresh_remote_archive_confirm_before_confirm(window, cx);
+                            }
+                            return;
+                        }
+                        crate::surfaces::panes::RemoteArchivePreviewStatus::Verified => {
+                            if !current_client.supports_worktree_archive() {
+                                self.downgrade_remote_archive_confirm_to_archive_only(
+                                    current_client.target,
+                                    cx,
+                                );
+                                return;
+                            }
+                            let current_fingerprint =
+                                super::super::sidebar::remote_archive_overview_fingerprint(
+                                    self.remote_overview_for(&computer_id, cx),
+                                );
+                            if rp.stale
+                                || current_client.target != rp.target
+                                || current_fingerprint != rp.overview_fingerprint
+                            {
+                                self.refresh_remote_archive_confirm_before_confirm(window, cx);
+                                return;
+                            }
+                        }
+                        crate::surfaces::panes::RemoteArchivePreviewStatus::ArchiveOnly => {}
+                    }
+                } else if !current_client.as_ref().is_some_and(|c| c.valid()) {
                     if let Some(confirm) = self.panes.take_close_confirm() {
                         confirm.restore_focus(window, cx);
                     }
                     cx.notify();
                     return;
-                }
-                if rp.refreshing || !current_client.valid() || !current_client.features_discovered()
-                {
-                    return;
-                }
-                match rp.status {
-                    crate::surfaces::panes::RemoteArchivePreviewStatus::Pending => {
-                        if !current_client.supports_worktree_archive() {
-                            self.downgrade_remote_archive_confirm_to_archive_only(
-                                current_client.target,
-                                cx,
-                            );
-                        } else {
-                            self.refresh_remote_archive_confirm_before_confirm(window, cx);
-                        }
-                        return;
-                    }
-                    crate::surfaces::panes::RemoteArchivePreviewStatus::Verified => {
-                        if !current_client.supports_worktree_archive() {
-                            self.downgrade_remote_archive_confirm_to_archive_only(
-                                current_client.target,
-                                cx,
-                            );
-                            return;
-                        }
-                        let current_fingerprint =
-                            super::super::sidebar::remote_archive_overview_fingerprint(
-                                self.remote_client.overview(cx),
-                            );
-                        if rp.stale
-                            || current_client.target != rp.target
-                            || current_fingerprint != rp.overview_fingerprint
-                        {
-                            self.refresh_remote_archive_confirm_before_confirm(window, cx);
-                            return;
-                        }
-                    }
-                    crate::surfaces::panes::RemoteArchivePreviewStatus::ArchiveOnly => {}
                 }
             }
         }
@@ -867,45 +1191,104 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_active() {
-            let target_valid = self.remote_client.overview(cx).is_some_and(|overview| {
-                self.remote_archive_target_matches(&confirm.target, overview)
-            });
+        if let Some(computer_id) = self.confirm_remote_computer_id(&confirm) {
+            let target_valid = self
+                .remote_overview_for(&computer_id, cx)
+                .is_some_and(|overview| {
+                    self.remote_archive_target_matches(&confirm.target, overview)
+                });
+            let Some(client) = self
+                .remote_front_page_client_for(&computer_id, cx)
+                .filter(|c| c.is_remote() && c.valid())
+            else {
+                confirm.restore_focus(window, cx);
+                cx.notify();
+                return;
+            };
             if !target_valid {
                 confirm.restore_focus(window, cx);
                 cx.notify();
                 return;
             }
+            let verified = confirm.remote_preview.as_ref().is_some_and(|rp| {
+                rp.status == crate::surfaces::panes::RemoteArchivePreviewStatus::Verified
+            });
+            let worktree_removals = if confirm.remote_preview.is_some() && !verified {
+                Vec::new()
+            } else {
+                super::super::sidebar::checked_worktrees_to_remove(&confirm)
+            };
+            let force_with_missions = verified;
+            let expected_sessions = match &confirm.target {
+                TerminalCloseTarget::ArchiveChatPane { session_id, .. } => vec![session_id.clone()],
+                TerminalCloseTarget::ArchiveAll { session_ids, .. } => session_ids.clone(),
+                TerminalCloseTarget::ArchiveMission { .. } => Vec::new(),
+            };
+            let remote_cleanup = confirm.remote_preview.as_ref().and_then(|rp| {
+                (verified
+                    && client.is_remote()
+                    && client.valid()
+                    && client.supports_worktree_archive()
+                    && client.target == rp.target
+                    && !worktree_removals.is_empty())
+                .then(|| super::super::sidebar::RemoteArchiveCleanup {
+                    client: client.clone(),
+                    expected_sessions,
+                    expected_linked_missions: rp.preview_linked_missions.clone(),
+                    worktrees: worktree_removals.clone(),
+                })
+            });
+            confirm.restore_focus(window, cx);
+            match confirm.target {
+                TerminalCloseTarget::ArchiveChatPane { session_id, close } => {
+                    if self.remote_client.computer_id() != Some(computer_id.as_str()) {
+                        return;
+                    }
+                    self.archive_workspace_sessions_with_cleanup(
+                        vec![session_id],
+                        ArchiveAllSource::Chat,
+                        Some(close),
+                        worktree_removals,
+                        remote_cleanup,
+                        force_with_missions,
+                        window,
+                        cx,
+                    );
+                }
+                TerminalCloseTarget::ArchiveAll {
+                    tab_id,
+                    session_ids,
+                    source,
+                    ..
+                } => {
+                    if self.launcher_remote_sessions_pending_for(
+                        &computer_id,
+                        tab_id.as_deref(),
+                        &session_ids,
+                        cx,
+                    ) {
+                        return;
+                    }
+                    self.execute_remote_archive_sessions_for(
+                        client,
+                        session_ids,
+                        source,
+                        remote_cleanup,
+                        force_with_missions,
+                        window,
+                        cx,
+                    );
+                }
+                TerminalCloseTarget::ArchiveMission { mission_id } => {
+                    if self.remote_client.computer_id() != Some(computer_id.as_str()) {
+                        return;
+                    }
+                    self.execute_remote_archive_mission(&mission_id, remote_cleanup, cx);
+                }
+            }
+            return;
         }
-        let verified = confirm.remote_preview.as_ref().is_some_and(|rp| {
-            rp.status == crate::surfaces::panes::RemoteArchivePreviewStatus::Verified
-        });
-        let worktree_removals = if confirm.remote_preview.is_some() && !verified {
-            Vec::new()
-        } else {
-            super::super::sidebar::checked_worktrees_to_remove(&confirm)
-        };
-        let force_with_missions = verified;
-        let expected_sessions = match &confirm.target {
-            TerminalCloseTarget::ArchiveChatPane { session_id, .. } => vec![session_id.clone()],
-            TerminalCloseTarget::ArchiveAll { session_ids, .. } => session_ids.clone(),
-            TerminalCloseTarget::ArchiveMission { .. } => Vec::new(),
-        };
-        let remote_cleanup = confirm.remote_preview.as_ref().and_then(|rp| {
-            let client = self.front_page_client(cx);
-            (verified
-                && client.is_remote()
-                && client.valid()
-                && client.supports_worktree_archive()
-                && client.target == rp.target
-                && !worktree_removals.is_empty())
-            .then(|| super::super::sidebar::RemoteArchiveCleanup {
-                client,
-                expected_sessions,
-                expected_linked_missions: rp.preview_linked_missions.clone(),
-                worktrees: worktree_removals.clone(),
-            })
-        });
+        let worktree_removals = super::super::sidebar::checked_worktrees_to_remove(&confirm);
         confirm.restore_focus(window, cx);
         match confirm.target {
             TerminalCloseTarget::ArchiveChatPane { session_id, close } => {
@@ -914,8 +1297,8 @@ impl NativeRoot {
                     ArchiveAllSource::Chat,
                     Some(close),
                     worktree_removals,
-                    remote_cleanup,
-                    force_with_missions,
+                    None,
+                    false,
                     window,
                     cx,
                 );
@@ -926,37 +1309,30 @@ impl NativeRoot {
                 source,
                 ..
             } => {
-                let delete_tab = (!self.remote_client.is_active())
-                    .then_some(tab_id)
-                    .flatten()
-                    .filter(|tid| {
-                        self.tabs.tabs().iter().any(|layout| {
-                            layout.id == *tid
-                                && layout.has_app_panes()
-                                && layout
-                                    .all_session_ids()
-                                    .iter()
-                                    .all(|id| session_ids.contains(id))
-                        })
-                    });
+                let delete_tab = tab_id.filter(|tid| {
+                    self.tabs.tabs().iter().any(|layout| {
+                        layout.id == *tid
+                            && layout.has_app_panes()
+                            && layout
+                                .all_session_ids()
+                                .iter()
+                                .all(|id| session_ids.contains(id))
+                    })
+                });
                 self.archive_workspace_sessions_with_cleanup_and_tab(
                     session_ids,
                     source,
                     None,
                     worktree_removals,
-                    remote_cleanup,
-                    force_with_missions,
+                    None,
+                    false,
                     delete_tab,
                     window,
                     cx,
                 );
             }
             TerminalCloseTarget::ArchiveMission { mission_id } => {
-                if self.front_page_client(cx).is_remote() {
-                    self.execute_remote_archive_mission(&mission_id, remote_cleanup, cx);
-                } else {
-                    self.execute_archive_mission(&mission_id, worktree_removals, window, cx);
-                }
+                self.execute_archive_mission(&mission_id, worktree_removals, window, cx);
             }
         }
     }

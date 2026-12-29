@@ -18,17 +18,39 @@ impl NativeRoot {
         self.panes.clear_pending_close_focus();
         self.chat_lifecycle.clear_fork_confirm();
         let keep_confirm = keep_same_host_archive_confirm
-            && self
-                .panes
-                .close_confirm
-                .as_ref()
-                .and_then(|confirm| confirm.remote_preview.as_ref())
-                .is_some_and(|rp| rp.target.computer_id() == self.remote_client.computer_id());
+            && self.panes.close_confirm.as_ref().is_some_and(|confirm| {
+                let target_computer = confirm
+                    .remote_preview
+                    .as_ref()
+                    .and_then(|rp| rp.target.computer_id())
+                    .map(str::to_owned)
+                    .or_else(|| self.confirm_remote_computer_id(confirm));
+                match target_computer.as_deref() {
+                    Some(cid) => {
+                        (confirm.remote_preview.is_some()
+                            && Some(cid) == self.remote_client.computer_id())
+                            || (confirm.is_from_all_hosts()
+                                && Some(cid) != self.remote_client.computer_id())
+                    }
+                    None => false,
+                }
+            });
         if !keep_confirm {
             self.panes.clear_close_confirm();
         }
         self.chat_restore_fallback = None;
-        self.pending_remote_archive_previews.clear();
+        if keep_same_host_archive_confirm {
+            let disconnected = self.remote_client.computer_id();
+            self.pending_remote_archive_previews.retain(|key, _| {
+                match (key.strip_prefix("remote:"), disconnected) {
+                    (Some(rest), Some(cid)) => !rest.starts_with(&format!("{cid}:")),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
+            });
+        } else {
+            self.pending_remote_archive_previews.clear();
+        }
     }
 
     pub(crate) fn resume_remote_mission_from_sidebar(
@@ -681,7 +703,32 @@ impl NativeRoot {
         if outcome.disconnected {
             self.clear_remote_transients_inner(true);
         }
+        if !self.pending_remote_archive_previews.is_empty() {
+            let clients = self.app_store.read(cx).remote_clients.read(cx);
+            self.pending_remote_archive_previews.retain(|key, _| {
+                let Some(rest) = key.strip_prefix("remote:") else {
+                    return true;
+                };
+                let Some((cid, _)) = rest.split_once(':') else {
+                    return true;
+                };
+                clients.connection(cid) == Connection::Connected
+                    && !clients.changed_identities.contains(cid)
+                    && clients
+                        .computers
+                        .iter()
+                        .any(|c| c.id == cid && c.paired && !c.is_turned_off())
+            });
+        }
         if let Some(changed_shells) = outcome.shell_titles_only {
+            if self
+                .panes
+                .close_confirm
+                .as_ref()
+                .is_some_and(|confirm| self.confirm_remote_computer_id(confirm).is_some())
+            {
+                self.reconcile_remote_archive_confirm(cx);
+            }
             self.notify_remote_title_regions(&changed_shells, false, cx);
             return;
         }

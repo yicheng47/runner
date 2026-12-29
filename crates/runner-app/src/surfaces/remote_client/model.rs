@@ -592,6 +592,10 @@ impl ClientState {
             .is_some_and(|access| access.lacks("ping"))
     }
 
+    pub(crate) fn remote_access(&self, computer: &str) -> Option<Arc<RemoteAccess>> {
+        self.capabilities.get(computer).cloned()
+    }
+
     pub(crate) fn remote_host_allows_features(&self, computer: &str, required: &[&str]) -> bool {
         match self.capabilities.get(computer) {
             Some(access) if access.features_discovered() => access.supports(required),
