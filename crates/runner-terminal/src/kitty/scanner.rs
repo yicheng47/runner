@@ -291,7 +291,12 @@ impl Scanner {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum VtBoundaryState {
+struct VtBoundaryState {
+    state: BoundaryState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BoundaryState {
     #[default]
     Ground,
     Escape,
@@ -305,7 +310,7 @@ enum VtBoundaryState {
 
 impl VtBoundaryState {
     fn is_unfinished(self) -> bool {
-        self != Self::Ground
+        self.state != BoundaryState::Ground
     }
 
     fn advance(&mut self, bytes: &[u8]) {
@@ -315,71 +320,73 @@ impl VtBoundaryState {
     }
 
     fn byte(&mut self, byte: u8) {
-        if matches!(self, Self::Utf8(_)) && !(0x80..=0xbf).contains(&byte) {
-            *self = Self::Ground;
+        if matches!(self.state, BoundaryState::Utf8(_)) && !(0x80..=0xbf).contains(&byte) {
+            self.state = BoundaryState::Ground;
         }
         if matches!(byte, 0x18 | 0x1a) {
-            *self = Self::Ground;
+            self.state = BoundaryState::Ground;
             return;
         }
-        if matches!(self, Self::Escape | Self::Csi | Self::DcsHeader)
-            && matches!(byte, 0..=0x1f | 0x7f)
+        if matches!(
+            self.state,
+            BoundaryState::Escape | BoundaryState::Csi | BoundaryState::DcsHeader
+        ) && matches!(byte, 0..=0x1f | 0x7f)
             && byte != 0x1b
         {
             return;
         }
-        match *self {
-            Self::Ground => {
-                *self = match byte {
-                    0x1b => Self::Escape,
-                    0xc2..=0xdf => Self::Utf8(1),
-                    0xe0..=0xef => Self::Utf8(2),
-                    0xf0..=0xf4 => Self::Utf8(3),
-                    _ => Self::Ground,
+        match self.state {
+            BoundaryState::Ground => {
+                self.state = match byte {
+                    0x1b => BoundaryState::Escape,
+                    0xc2..=0xdf => BoundaryState::Utf8(1),
+                    0xe0..=0xef => BoundaryState::Utf8(2),
+                    0xf0..=0xf4 => BoundaryState::Utf8(3),
+                    _ => BoundaryState::Ground,
                 };
             }
-            Self::Escape => {
-                *self = match byte {
-                    0x1b => Self::Escape,
-                    b'[' => Self::Csi,
-                    b']' => Self::Osc,
-                    b'P' => Self::DcsHeader,
-                    b'X' | b'^' | b'_' => Self::String,
-                    0..=0x2f => Self::Escape,
-                    _ => Self::Ground,
+            BoundaryState::Escape => {
+                self.state = match byte {
+                    0x1b => BoundaryState::Escape,
+                    b'[' => BoundaryState::Csi,
+                    b']' => BoundaryState::Osc,
+                    b'P' => BoundaryState::DcsHeader,
+                    b'X' | b'^' | b'_' => BoundaryState::String,
+                    0..=0x2f => BoundaryState::Escape,
+                    _ => BoundaryState::Ground,
                 };
             }
-            Self::Csi | Self::DcsHeader => {
+            BoundaryState::Csi | BoundaryState::DcsHeader => {
                 if byte == 0x1b {
-                    *self = Self::Escape;
+                    self.state = BoundaryState::Escape;
                 } else if (0x40..=0x7e).contains(&byte) {
-                    *self = if matches!(self, Self::DcsHeader) {
-                        Self::String
+                    self.state = if matches!(self.state, BoundaryState::DcsHeader) {
+                        BoundaryState::String
                     } else {
-                        Self::Ground
+                        BoundaryState::Ground
                     };
                 }
             }
-            Self::Osc | Self::String => {
+            BoundaryState::Osc | BoundaryState::String => {
                 if byte == 0x1b {
-                    *self = Self::StringEscape;
-                } else if byte == 7 && matches!(self, Self::Osc) {
-                    *self = Self::Ground;
+                    self.state = BoundaryState::StringEscape;
+                } else if byte == 7 && matches!(self.state, BoundaryState::Osc) {
+                    self.state = BoundaryState::Ground;
                 }
             }
-            Self::StringEscape => {
+            BoundaryState::StringEscape => {
                 if byte == b'\\' {
-                    *self = Self::Ground;
+                    self.state = BoundaryState::Ground;
                 } else {
-                    *self = Self::Escape;
+                    self.state = BoundaryState::Escape;
                     self.byte(byte);
                 }
             }
-            Self::Utf8(left) => {
-                *self = if left == 1 {
-                    Self::Ground
+            BoundaryState::Utf8(left) => {
+                self.state = if left == 1 {
+                    BoundaryState::Ground
                 } else {
-                    Self::Utf8(left - 1)
+                    BoundaryState::Utf8(left - 1)
                 };
             }
         }
@@ -397,7 +404,7 @@ pub fn strip_graphics_commands(bytes: &[u8]) -> Option<Vec<u8>> {
         ScanOutput::Plain(_) => None,
         ScanOutput::Items(items) => {
             let mut has_graphics = false;
-            let mut boundary = VtBoundaryState::Ground;
+            let mut boundary = VtBoundaryState::default();
             let mut out = Vec::new();
             for item in items {
                 match item {

@@ -2065,6 +2065,7 @@ impl crate::companion::core::Core for GatedCore {
         let make = move || {
             let snapshot = runner_core::protocol::terminal::TerminalSnapshot {
                 graphics_owner: false,
+                remote_graphics: false,
                 seq: 1,
                 format: Default::default(),
                 unavailable: false,

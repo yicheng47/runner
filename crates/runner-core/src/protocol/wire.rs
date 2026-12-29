@@ -30,6 +30,7 @@ pub const TYPED_INPUT: u8 = 20;
 pub const SNAPSHOT_ERROR: u8 = 21;
 pub const GRAPHICS_SYNC: u8 = 22;
 pub const GRAPHICS_ACK: u8 = 23;
+pub const TERMINAL_GRAPHICS: u8 = 24;
 pub const PROTOCOL_MISMATCH: &str =
     "Runner CLI and daemon use different client protocols. Restart Runner and retry.";
 
@@ -38,6 +39,8 @@ pub const PROTOCOL_MISMATCH: &str =
 pub struct SnapshotHeaderMeta {
     #[serde(default)]
     pub graphics_owner: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_graphics: bool,
     pub controller: super::terminal::TerminalController,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub title_stack: Vec<Option<String>>,
@@ -255,11 +258,158 @@ pub fn snapshot_header(id: u64, subscriber: u64, snapshot: &TerminalSnapshot) ->
     );
     let meta = SnapshotHeaderMeta {
         graphics_owner: snapshot.graphics_owner,
+        remote_graphics: snapshot.remote_graphics,
         controller: snapshot.controller.clone(),
         title_stack: snapshot.title_stack.clone(),
     };
     frame.payload.extend(serde_json::to_vec(&meta).unwrap());
     frame
+}
+
+#[derive(Serialize, Deserialize)]
+struct TerminalGraphicsMeta {
+    screen: crate::companion::TerminalScreen,
+    op: TerminalGraphicsMetaOp,
+}
+
+#[derive(Serialize, Deserialize)]
+enum TerminalGraphicsMetaOp {
+    PutImage {
+        image_id: u32,
+        image_number: u32,
+        width: u32,
+        height: u32,
+        placement: Option<crate::companion::TerminalImagePlacement>,
+    },
+    Place {
+        image_id: u32,
+        image_number: u32,
+        placement: crate::companion::TerminalImagePlacement,
+    },
+    Delete {
+        selector: crate::companion::TerminalGraphicsDelete,
+        free_data: bool,
+    },
+}
+
+pub fn terminal_graphics(
+    id: u64,
+    seq: u64,
+    graphics: &super::terminal::StaticGraphicsFrame,
+) -> io::Result<Frame> {
+    use super::terminal::StaticGraphicsOp;
+    let (meta_op, png_bytes): (TerminalGraphicsMetaOp, &[u8]) = match &graphics.op {
+        StaticGraphicsOp::PutImage {
+            image_id,
+            image_number,
+            width,
+            height,
+            png,
+            placement,
+        } => (
+            TerminalGraphicsMetaOp::PutImage {
+                image_id: *image_id,
+                image_number: *image_number,
+                width: *width,
+                height: *height,
+                placement: placement.clone(),
+            },
+            png.as_slice(),
+        ),
+        StaticGraphicsOp::Place {
+            image_id,
+            image_number,
+            placement,
+        } => (
+            TerminalGraphicsMetaOp::Place {
+                image_id: *image_id,
+                image_number: *image_number,
+                placement: placement.clone(),
+            },
+            &[],
+        ),
+        StaticGraphicsOp::Delete {
+            selector,
+            free_data,
+        } => (
+            TerminalGraphicsMetaOp::Delete {
+                selector: selector.clone(),
+                free_data: *free_data,
+            },
+            &[],
+        ),
+    };
+    let meta = serde_json::to_vec(&TerminalGraphicsMeta {
+        screen: graphics.screen,
+        op: meta_op,
+    })?;
+    let meta_len = u32::try_from(meta.len()).map_err(|_| invalid("graphics metadata too large"))?;
+    let total_payload = 8 + 8 + 4 + meta.len() + png_bytes.len();
+    Frame::check_len(1 + total_payload)?;
+    let mut payload = Vec::with_capacity(total_payload);
+    payload.extend_from_slice(&id.to_le_bytes());
+    payload.extend_from_slice(&seq.to_le_bytes());
+    payload.extend_from_slice(&meta_len.to_le_bytes());
+    payload.extend_from_slice(&meta);
+    payload.extend_from_slice(png_bytes);
+    Ok(Frame {
+        kind: TERMINAL_GRAPHICS,
+        payload,
+    })
+}
+
+pub fn decode_terminal_graphics(
+    binary: &mut Binary<'_>,
+) -> io::Result<(u64, super::terminal::StaticGraphicsFrame)> {
+    use super::terminal::{StaticGraphicsFrame, StaticGraphicsOp};
+    let seq = binary.u64()?;
+    let meta_len = binary.u32()? as usize;
+    let meta_bytes = binary.take(meta_len)?;
+    let meta: TerminalGraphicsMeta = serde_json::from_slice(meta_bytes)?;
+    let op = match meta.op {
+        TerminalGraphicsMetaOp::PutImage {
+            image_id,
+            image_number,
+            width,
+            height,
+            placement,
+        } => {
+            if binary.0.len() > crate::companion::REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES {
+                return Err(invalid("remote terminal image payload exceeds limit"));
+            }
+            StaticGraphicsOp::PutImage {
+                image_id,
+                image_number,
+                width,
+                height,
+                png: binary.0.to_vec().into(),
+                placement,
+            }
+        }
+        TerminalGraphicsMetaOp::Place {
+            image_id,
+            image_number,
+            placement,
+        } => StaticGraphicsOp::Place {
+            image_id,
+            image_number,
+            placement,
+        },
+        TerminalGraphicsMetaOp::Delete {
+            selector,
+            free_data,
+        } => StaticGraphicsOp::Delete {
+            selector,
+            free_data,
+        },
+    };
+    Ok((
+        seq,
+        StaticGraphicsFrame {
+            screen: meta.screen,
+            op,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -329,5 +479,72 @@ mod tests {
         let decoded = Frame::read(&mut frame.encode().unwrap().as_slice()).unwrap();
         assert_eq!(decoded.decode::<Hello>().unwrap().client, "app");
         assert!(Frame::read(&mut [0; 4].as_slice()).is_err());
+    }
+
+    #[test]
+    fn terminal_graphics_and_snapshot_remote_graphics_flag_round_trip() {
+        use super::super::terminal::{StaticGraphicsFrame, StaticGraphicsOp};
+        use crate::companion::{TerminalGraphicsDelete, TerminalImagePlacement, TerminalScreen};
+
+        let snapshot = TerminalSnapshot {
+            remote_graphics: true,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        let hdr = snapshot_header(7, 9, &snapshot);
+        assert_eq!(hdr.kind, SNAPSHOT);
+        let json_start = hdr.payload.iter().position(|&b| b == b'{').unwrap();
+        let meta: SnapshotHeaderMeta = serde_json::from_slice(&hdr.payload[json_start..]).unwrap();
+        assert!(meta.remote_graphics);
+        assert!(!meta.graphics_owner);
+
+        for graphics in [
+            StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 49408,
+                    image_number: 0,
+                    width: 1,
+                    height: 1,
+                    png: vec![0x89, b'P', b'N', b'G'].into(),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 6,
+                        rows: 3,
+                        ..Default::default()
+                    }),
+                },
+            },
+            StaticGraphicsFrame {
+                screen: TerminalScreen::Alternate,
+                op: StaticGraphicsOp::Place {
+                    image_id: 0,
+                    image_number: 12,
+                    placement: TerminalImagePlacement {
+                        placement_id: 3,
+                        z: -1,
+                        ..Default::default()
+                    },
+                },
+            },
+            StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::ById {
+                        image_id: 49408,
+                        placement_id: 0,
+                    },
+                    free_data: true,
+                },
+            },
+        ] {
+            let frame = terminal_graphics(7, 55, &graphics).unwrap();
+            assert_eq!(frame.kind, TERMINAL_GRAPHICS);
+            let mut bin = Binary(&frame.payload);
+            assert_eq!(bin.u64().unwrap(), 7);
+            let (seq, decoded) = decode_terminal_graphics(&mut bin).unwrap();
+            assert_eq!(seq, 55);
+            assert_eq!(decoded, graphics);
+        }
     }
 }

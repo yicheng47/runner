@@ -927,6 +927,7 @@ impl Transport for Fake {
             subscriber_id: 17,
             snapshot: TerminalSnapshot {
                 graphics_owner: false,
+                remote_graphics: false,
                 seq: 1,
                 activity: None,
                 format: Default::default(),

@@ -787,10 +787,21 @@ impl crate::companion::core::Core for TestCore {
         history: usize,
         channel: u64,
     ) -> crate::companion::core::Result<crate::companion::core::Attachment> {
+        self.attach_with_graphics(target, history, channel, false)
+    }
+    fn attach_with_graphics(
+        self: Arc<Self>,
+        target: &str,
+        history: usize,
+        channel: u64,
+        graphics: bool,
+    ) -> crate::companion::core::Result<crate::companion::core::Attachment> {
         self.attaches.fetch_add(1, Ordering::Relaxed);
         self.last_attach_channel.store(channel, Ordering::SeqCst);
         if let Some(core) = self.backend.get() {
-            return core.clone().attach(target, history, channel);
+            return core
+                .clone()
+                .attach_with_graphics(target, history, channel, graphics);
         }
         let gate = self.attach_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -804,11 +815,16 @@ impl crate::companion::core::Core for TestCore {
                 None,
             ));
         }
-        let terminal = self.clone().terminal(target, history)?;
+        let mut terminal = self.clone().terminal(target, history)?;
+        terminal.snapshot.remote_graphics = graphics;
         let target = target.to_owned();
         Ok(crate::companion::core::Attachment {
             terminal,
-            resync: Arc::new(move |_| self.clone().terminal(&target, history)),
+            resync: Arc::new(move |_| {
+                let mut terminal = self.clone().terminal(&target, history)?;
+                terminal.snapshot.remote_graphics = graphics;
+                Ok(terminal)
+            }),
         })
     }
     fn reattach_channel(
@@ -1810,6 +1826,7 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
                 control: c::ControlMode::IfFree,
                 history: None,
                 resume: None,
+                graphics: None,
             }))
             .unwrap(),
         )
@@ -4015,6 +4032,330 @@ async fn remote_terminal_strips_kitty_graphics_from_pre_phase1_host_snapshot_and
     assert_eq!(lines[0], "snapok");
     assert_eq!(lines[1], "beforeaftertail");
     drop(mirror);
+}
+
+#[tokio::test]
+async fn remote_terminal_static_graphics_end_to_end_codex_recovery_validation_and_isolation() {
+    use runner_core::companion::{TerminalGraphicsDelete, TerminalImagePlacement, TerminalScreen};
+    use runner_core::protocol::{
+        ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+    };
+    use runner_terminal::terminal::TerminalMirror;
+    use std::collections::VecDeque;
+
+    struct ClosedEvents;
+    impl EventSubscription for ClosedEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            runner_core::protocol::ClientEvent,
+                            EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(EventError::Closed) })
+        }
+    }
+    struct MultiAttachment(StdMutex<VecDeque<TerminalAttachment>>);
+    impl Transport for MultiAttachment {
+        fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+            Err(ClientError::msg("unused"))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(ClosedEvents)
+        }
+        fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ClientError::msg("no attachment"))
+        }
+    }
+
+    fn make_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+        let mut s = u64::from(seed)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            pixels.push((s >> 24) as u8);
+            pixels.push((s >> 32) as u8);
+            pixels.push((s >> 40) as u8);
+            pixels.push(255);
+        }
+        let frame =
+            runner_terminal::kitty::validate_and_encode_static_graphics(RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Image {
+                    image_id: 1,
+                    image_number: 0,
+                    format: RawStaticImageFormat::Rgba,
+                    width,
+                    height,
+                    compression: RawStaticCompression::None,
+                    data: pixels.into(),
+                    placement: None,
+                },
+            })
+            .unwrap();
+        let StaticGraphicsOp::PutImage { png, .. } = frame.op else {
+            unreachable!();
+        };
+        png.to_vec()
+    }
+
+    // 1. Paired host <-> remote client: real Codex chunked PNG + text + resize re-place + delete +
+    //    in-place resume retains the image + fresh snapshot clears it + cross-session isolation.
+    let fixture = Fixture::new().await;
+    fixture.pair().await;
+
+    let attach_a = fixture
+        .client
+        .attach(RemoteTerminal {
+            computer: "2".into(),
+            session: "session-a".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        attach_a.snapshot.remote_graphics,
+        "compatible host must negotiate static remote graphics"
+    );
+
+    let attach_b = fixture
+        .client
+        .attach(RemoteTerminal {
+            computer: "2".into(),
+            session: "session-b".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: false,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert!(attach_b.snapshot.remote_graphics);
+
+    let mirror_a = TerminalMirror::attach_remote(
+        DaemonClient::new(Arc::new(MultiAttachment(StdMutex::new(VecDeque::from([
+            attach_a,
+        ]))))),
+        "session-a".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _viewer_a = mirror_a.view();
+
+    let mirror_b = TerminalMirror::attach_remote(
+        DaemonClient::new(Arc::new(MultiAttachment(StdMutex::new(VecDeque::from([
+            attach_b,
+        ]))))),
+        "session-b".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _viewer_b = mirror_b.view();
+
+    let (tx_a, _tx_b) = {
+        let streams = fixture.core.streams.lock().unwrap();
+        (streams[0].clone(), streams[1].clone())
+    };
+
+    // Multi-chunk PNG (> 32 KiB) + Codex DEC 2026 placement + [Image #1].
+    let large_png = make_png(100, 100, 11);
+    assert!(large_png.len() > c::TERMINAL_CHUNK_SIZE);
+    tx_a.send(TerminalFrame::Output {
+        seq: 1,
+        bytes: b"\x1b[?2026h\x1b7\x1b[4;3H".to_vec().into(),
+    })
+    .unwrap();
+    tx_a.send(TerminalFrame::RawStaticGraphics {
+        seq: 2,
+        raw: RawStaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: RawStaticGraphicsOp::Image {
+                image_id: 49408,
+                image_number: 0,
+                format: RawStaticImageFormat::Png,
+                width: 0,
+                height: 0,
+                compression: RawStaticCompression::None,
+                data: large_png.clone().into(),
+                placement: Some(TerminalImagePlacement {
+                    columns: 6,
+                    rows: 3,
+                    ..Default::default()
+                }),
+            },
+        },
+    })
+    .unwrap();
+    tx_a.send(TerminalFrame::Output {
+        seq: 3,
+        bytes: b"\x1b8\x1b[8;1H[Image #1]\x1b[?2026l".to_vec().into(),
+    })
+    .unwrap();
+
+    let mirror_wait = Arc::clone(&mirror_a);
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let snap = mirror_wait.viewport_snapshot();
+            if snap.image_placements().len() == 1
+                && mirror_wait.visible_lines().get(7).map(String::as_str) == Some("[Image #1]")
+            {
+                let p = &snap.image_placements()[0];
+                assert_eq!(p.image_id, 49408);
+                assert_eq!((p.viewport_row, p.viewport_col), (3, 2));
+                assert_eq!((p.grid_cols, p.grid_rows), (6, 3));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for remote Codex preview: activity={:?} lines={:?} placements={:?} live_keys={:?}",
+                mirror_wait.output_activity(),
+                mirror_wait.visible_lines(),
+                snap.image_placements(),
+                mirror_wait.live_image_keys(),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    })
+    .await
+    .unwrap();
+
+    // Cross-session isolation: session-b must have zero images or placements.
+    assert!(mirror_b.viewport_snapshot().image_placements().is_empty());
+    assert!(mirror_b.live_image_keys().is_empty());
+
+    // Reconnect in-place via LingerStore: valid image on session-a stays rendered and accepts
+    // subsequent re-placement and edits without a fresh snapshot.
+    let attaches_before = fixture.core.attaches.load(Ordering::Relaxed);
+    let resumes_before = fixture.core.resumes.load(Ordering::Relaxed);
+    fixture.drop_route().await;
+    let resume_deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    while fixture.core.resumes.load(Ordering::Relaxed) <= resumes_before {
+        assert!(
+            tokio::time::Instant::now() < resume_deadline,
+            "timed out waiting for in-place resume"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        fixture.core.attaches.load(Ordering::Relaxed),
+        attaches_before,
+        "in-place resume must reuse the lingering stream without taking a fresh snapshot"
+    );
+
+    // Move image on resumed stream (d=i + move + a=p) and add text.
+    tx_a.send(TerminalFrame::RawStaticGraphics {
+        seq: 4,
+        raw: RawStaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: RawStaticGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::ById {
+                    image_id: 49408,
+                    placement_id: 0,
+                },
+                free_data: false,
+            },
+        },
+    })
+    .unwrap();
+    tx_a.send(TerminalFrame::Output {
+        seq: 5,
+        bytes: b"\x1b[6;5H".to_vec().into(),
+    })
+    .unwrap();
+    tx_a.send(TerminalFrame::RawStaticGraphics {
+        seq: 6,
+        raw: RawStaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: RawStaticGraphicsOp::Place {
+                image_id: 49408,
+                image_number: 0,
+                placement: TerminalImagePlacement {
+                    columns: 6,
+                    rows: 3,
+                    ..Default::default()
+                },
+            },
+        },
+    })
+    .unwrap();
+    tx_a.send(TerminalFrame::Output {
+        seq: 7,
+        bytes: b"\x1b[9;1Hstill editable".to_vec().into(),
+    })
+    .unwrap();
+
+    let mirror_wait = Arc::clone(&mirror_a);
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let snap = mirror_wait.viewport_snapshot();
+            if snap.image_placements().len() == 1
+                && (
+                    snap.image_placements()[0].viewport_row,
+                    snap.image_placements()[0].viewport_col,
+                ) == (5, 4)
+                && mirror_wait.visible_lines().get(8).map(String::as_str) == Some("still editable")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for post-resume move & edit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Legacy host without `terminalGraphics` feature stays strictly text-only (`remote_graphics == false`).
+    let legacy_features: Vec<_> = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != c::TERMINAL_GRAPHICS_FEATURE)
+        .collect();
+    let legacy_fixture =
+        Fixture::with_host(Arc::new(MemoryStore::default()), &legacy_features).await;
+    legacy_fixture.pair().await;
+    let legacy_att = legacy_fixture
+        .client
+        .attach(RemoteTerminal {
+            computer: "2".into(),
+            session: "legacy-session".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert!(!legacy_att.snapshot.remote_graphics);
+    drop(mirror_a);
+    drop(mirror_b);
 }
 
 impl Fixture {

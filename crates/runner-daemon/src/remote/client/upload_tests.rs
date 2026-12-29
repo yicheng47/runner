@@ -2057,6 +2057,7 @@ async fn host_teardown_with_linger_and_session_kill_during_after_rename_block_ad
                 control: c::ControlMode::Take,
                 history: Some(2),
                 resume: None,
+                graphics: None,
             }))
             .await
             .unwrap();

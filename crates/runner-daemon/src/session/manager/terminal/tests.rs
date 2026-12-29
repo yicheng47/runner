@@ -2616,6 +2616,7 @@ fn companion_snapshot_rep_continuation_fixtures_match_host() {
             more: false,
             preceding_char: snapshot.preceding_char,
             unfinished_len: snapshot.unfinished_len,
+            graphics: false,
         });
         // Verify both the legacy saved JSON fixture and the freshly generated
         // Ghostty Formatter snapshot share the companion schema and replay with
@@ -2638,6 +2639,7 @@ fn companion_snapshot_rep_continuation_fixtures_match_host() {
             let mut restored = runner_terminal::replay::Terminal::from_snapshot(
                 &runner_core::protocol::terminal::TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: snap.seq,
                     format: runner_core::protocol::terminal::SnapshotFormat::Vt,
                     unavailable: false,
@@ -2731,6 +2733,7 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
                 control: ControlMode::Take,
                 history: Some(0),
                 resume: None,
+                graphics: None,
             }))
             .await
             .unwrap();
@@ -2891,6 +2894,7 @@ async fn companion_hidden_upstream_frame_queue_overflow_recovers_without_false_c
             control: ControlMode::Take,
             history: Some(0),
             resume: None,
+            graphics: None,
         }))
         .await
         .unwrap();
@@ -3789,6 +3793,7 @@ async fn companion_strips_30mib_kitty_transmission_without_empty_frame_or_resync
             control: ControlMode::Take,
             history: Some(0),
             resume: None,
+            graphics: None,
         }))
         .await
         .unwrap();
@@ -4506,5 +4511,671 @@ fn reclaim_terminal_if_free_handles_both_orders_of_remote_reconnect_race() {
         core.sessions.terminal_model("race-left").unwrap().size(),
         (118, 38)
     );
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn remote_graphics_coexists_with_local_owner_and_legacy_subscriber_with_single_reply_cursor_and_media_isolation(
+) {
+    use base64::Engine as _;
+    use runner_core::companion::{TerminalGraphicsDelete, TerminalScreen};
+    use runner_core::protocol::terminal::{
+        GraphicsAck, RawStaticGraphicsOp, RawStaticImageFormat, TerminalFrame,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(RecordingRuntime::default());
+    let core = Arc::new(test_core_with_runtime(temp.path(), runtime.clone()));
+    let role = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "probe", "probe", "trae", "probe");
+        crate::ops::role::get(&conn, "probe").unwrap()
+    };
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let spawned = core
+        .sessions
+        .spawn_direct(
+            &role,
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::clone(&events),
+        )
+        .unwrap();
+    let id = spawned.id.as_str();
+
+    // Attach all 3 subscribers simultaneously: local owner, opted-in remote graphics, legacy text-only.
+    let mut owner = core.sessions.attach_terminal(id).unwrap();
+    assert!(owner.snapshot.graphics_owner);
+    assert!(!owner.snapshot.remote_graphics);
+    let (mut remote_gfx, _) = core
+        .sessions
+        .attach_companion_terminal_with_graphics(id, 0, true)
+        .unwrap();
+    assert!(!remote_gfx.snapshot.graphics_owner);
+    assert!(remote_gfx.snapshot.remote_graphics);
+    let (mut legacy, _) = core
+        .sessions
+        .attach_companion_terminal_with_graphics(id, 0, false)
+        .unwrap();
+    assert!(!legacy.snapshot.graphics_owner);
+    assert!(!legacy.snapshot.remote_graphics);
+
+    // 1. Real Codex chunked PNG + resize/wrap d=i + a=p + delete d=I sequence.
+    let runner_core::protocol::terminal::StaticGraphicsOp::PutImage { png, .. } =
+        runner_terminal::kitty::validate_and_encode_static_graphics(
+            runner_core::protocol::terminal::RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Image {
+                    image_id: 1,
+                    image_number: 0,
+                    format: RawStaticImageFormat::Rgba,
+                    width: 2,
+                    height: 2,
+                    compression: runner_core::protocol::terminal::RawStaticCompression::None,
+                    data: vec![
+                        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                    ]
+                    .into(),
+                    placement: None,
+                },
+            },
+        )
+        .unwrap()
+        .op
+    else {
+        unreachable!();
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png.as_slice());
+    let split = ((b64.len() / 2) & !3).max(4);
+    let codex_chunk = format!(
+        "\x1b[?2026h\x1b7\x1b[4;3H\x1b_Ga=T,t=d,f=100,c=6,r=3,q=2,i=49408,m=1,C=1;{}\x1b\\\x1b_Gm=0,q=2;{}\x1b\\\x1b8[Image #1]\x1b[?2026l\x1b_Ga=d,d=i,i=49408,q=2\x1b\\\x1b_Ga=p,i=49408,c=6,r=3,C=1,q=2\x1b\\\x1b_Ga=d,d=I,i=49408,q=2\x1b\\",
+        &b64[..split],
+        &b64[split..],
+    );
+    core.sessions
+        .ingest_output_chunk(id, None, codex_chunk.as_bytes(), events.as_ref());
+
+    // Local owner receives exact raw Kitty bytes.
+    let TerminalFrame::Output {
+        bytes: owner_bytes, ..
+    } = owner.frames.recv().unwrap()
+    else {
+        panic!("expected local owner Output");
+    };
+    assert_eq!(owner_bytes.as_slice(), codex_chunk.as_bytes());
+
+    // Legacy text-only subscriber receives ONLY stripped text (zero Kitty APC or graphics frames).
+    let TerminalFrame::Output {
+        bytes: legacy_bytes,
+        ..
+    } = legacy.frames.recv().unwrap()
+    else {
+        panic!("expected legacy Output");
+    };
+    assert!(!legacy_bytes.windows(3).any(|w| w == b"\x1b_G"));
+    assert!(std::str::from_utf8(&legacy_bytes)
+        .unwrap()
+        .contains("[Image #1]"));
+
+    // Opted-in remote graphics subscriber receives ordered Text + PutImage + Text + Delete(free=false) + Place + Delete(free=true).
+    let mut saw_put = false;
+    let mut saw_del_place = false;
+    let mut saw_place = false;
+    let mut saw_del_free = false;
+    let mut remote_text = Vec::new();
+    for _ in 0..6 {
+        match remote_gfx.frames.recv().unwrap() {
+            TerminalFrame::Output { bytes, .. } => {
+                assert!(!bytes.windows(3).any(|w| w == b"\x1b_G"));
+                remote_text.extend_from_slice(&bytes);
+            }
+            TerminalFrame::RawStaticGraphics { raw, .. } => {
+                assert_eq!(raw.screen, TerminalScreen::Primary);
+                match raw.op {
+                    RawStaticGraphicsOp::Image {
+                        image_id: 49408,
+                        format: RawStaticImageFormat::Png,
+                        ref data,
+                        ref placement,
+                        ..
+                    } => {
+                        assert_eq!(data.as_slice(), png.as_slice());
+                        assert_eq!(
+                            placement.as_ref().map(|p| (p.columns, p.rows)),
+                            Some((6, 3))
+                        );
+                        saw_put = true;
+                    }
+                    RawStaticGraphicsOp::Delete {
+                        selector:
+                            TerminalGraphicsDelete::ById {
+                                image_id: 49408,
+                                placement_id: 0,
+                            },
+                        free_data: false,
+                    } => saw_del_place = true,
+                    RawStaticGraphicsOp::Place {
+                        image_id: 49408, ..
+                    } => saw_place = true,
+                    RawStaticGraphicsOp::Delete {
+                        selector:
+                            TerminalGraphicsDelete::ById {
+                                image_id: 49408,
+                                placement_id: 0,
+                            },
+                        free_data: true,
+                    } => saw_del_free = true,
+                    other => panic!("unexpected remote raw op: {other:?}"),
+                }
+            }
+            other => panic!("unexpected frame on remote graphics subscriber: {other:?}"),
+        }
+    }
+    assert!(saw_put && saw_del_place && saw_place && saw_del_free);
+    assert!(std::str::from_utf8(&remote_text)
+        .unwrap()
+        .contains("[Image #1]"));
+
+    // 2. Deterministic shell C=0 + a=q fence: single PTY reply from local owner and ordered
+    //    synthetic cursor advance delivered to BOTH remote graphics and legacy BEFORE trailing text.
+    let shell_stream = b"BEFORE\x1b_Ga=T,t=d,f=24,s=1,v=1,i=7;AAAA\x1b\\AFTER";
+    let sessions_for_ack = core.sessions.clone();
+    let owner_sub_id = owner.subscriber_id;
+    let ack_id = id.to_owned();
+    let ack_thread = std::thread::spawn(move || {
+        let mut saw_output = false;
+        loop {
+            match owner.frames.recv().unwrap() {
+                TerminalFrame::Output { .. } => saw_output = true,
+                TerminalFrame::GraphicsSync {
+                    fence_id,
+                    report_cursor,
+                } => {
+                    assert!(saw_output && report_cursor);
+                    sessions_for_ack.graphics_ack(
+                        &ack_id,
+                        GraphicsAck {
+                            subscriber_id: owner_sub_id,
+                            fence_id,
+                            reply_bytes: b"\x1b_Gi=7;OK\x1b\\".to_vec(),
+                            cursor_advance: Some((2, 0)),
+                        },
+                    );
+                    break;
+                }
+                other => panic!("unexpected owner frame: {other:?}"),
+            }
+        }
+        owner
+    });
+    core.sessions
+        .ingest_output_chunk(id, None, shell_stream, events.as_ref());
+    let _owner = ack_thread.join().unwrap();
+
+    // Exactly one PTY reply (from local owner) was written to the session's PTY runtime.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while runtime.writes().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for single local owner reply"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(runtime.writes(), vec![b"\x1b_Gi=7;OK\x1b\\".to_vec()]);
+
+    // Remote graphics subscriber receives BEFORE -> Image(i=7) -> synthetic cursor advance -> AFTER.
+    let mut remote_seq = Vec::new();
+    for _ in 0..4 {
+        match remote_gfx.frames.recv().unwrap() {
+            TerminalFrame::Output { bytes, .. } => {
+                remote_seq.push(format!("text:{}", String::from_utf8_lossy(&bytes)));
+            }
+            TerminalFrame::RawStaticGraphics { raw, .. } => match raw.op {
+                RawStaticGraphicsOp::Image { image_id: 7, .. } => {
+                    remote_seq.push("img:7".into());
+                }
+                other => panic!("unexpected op: {other:?}"),
+            },
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        remote_seq,
+        vec![
+            "text:BEFORE".to_string(),
+            "img:7".to_string(),
+            "text:\x1bD\x1bD\x1b[1G".to_string(),
+            "text:AFTER".to_string(),
+        ]
+    );
+    // Legacy subscriber receives BEFORE -> synthetic cursor advance -> AFTER.
+    let mut legacy_seq = Vec::new();
+    for _ in 0..3 {
+        let TerminalFrame::Output { bytes, .. } = legacy.frames.recv().unwrap() else {
+            panic!("expected legacy Output");
+        };
+        legacy_seq.push(bytes.to_vec());
+    }
+    assert_eq!(
+        legacy_seq,
+        vec![
+            b"BEFORE".to_vec(),
+            b"\x1bD\x1bD\x1b[1G".to_vec(),
+            b"AFTER".to_vec()
+        ]
+    );
+
+    // 3. Host t=f file medium must stay on host: daemon never opens it for remote subscribers
+    //    and invalidates any previous remote image sharing i=7 with Delete(free_data=true).
+    let host_file = temp.path().join("secret-host-image.rgb");
+    std::fs::write(&host_file, [1u8, 2, 3]).unwrap();
+    let path_b64 =
+        base64::engine::general_purpose::STANDARD.encode(host_file.to_string_lossy().as_bytes());
+    let file_cmd = format!("\x1b_Ga=T,t=f,f=24,s=1,v=1,i=7,C=1,q=2;{path_b64}\x1b\\");
+    core.sessions
+        .ingest_output_chunk(id, None, file_cmd.as_bytes(), events.as_ref());
+    match remote_gfx.frames.recv().unwrap() {
+        TerminalFrame::RawStaticGraphics { raw, .. } => {
+            assert!(matches!(
+                raw.op,
+                RawStaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::ById {
+                        image_id: 7,
+                        placement_id: 0,
+                    },
+                    free_data: true,
+                }
+            ));
+        }
+        other => panic!("expected invalidation Delete for host t=f, got {other:?}"),
+    }
+
+    core.sessions.begin_shutdown();
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn remote_graphics_without_local_owner_does_not_stall_or_reply_and_relaunch_resyncs() {
+    use base64::Engine as _;
+    use runner_core::protocol::terminal::{RawStaticGraphicsOp, TerminalFrame};
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(RecordingRuntime::default());
+    let core = Arc::new(test_core_with_runtime(temp.path(), runtime.clone()));
+    let role = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "probe", "probe", "trae", "probe");
+        crate::ops::role::get(&conn, "probe").unwrap()
+    };
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let spawned = core
+        .sessions
+        .spawn_direct(
+            &role,
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::clone(&events),
+        )
+        .unwrap();
+    let id = spawned.id.as_str();
+
+    // Attach ONLY a remote graphics subscriber (no local viewer -> graphics_owner == None).
+    let (mut remote_gfx, _) = core
+        .sessions
+        .attach_companion_terminal_with_graphics(id, 0, true)
+        .unwrap();
+    assert!(remote_gfx.snapshot.remote_graphics);
+
+    let runner_core::protocol::terminal::StaticGraphicsOp::PutImage { png, .. } =
+        runner_terminal::kitty::validate_and_encode_static_graphics(
+            runner_core::protocol::terminal::RawStaticGraphicsFrame {
+                screen: runner_core::companion::TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Image {
+                    image_id: 1,
+                    image_number: 0,
+                    format: runner_core::protocol::terminal::RawStaticImageFormat::Rgba,
+                    width: 1,
+                    height: 1,
+                    compression: runner_core::protocol::terminal::RawStaticCompression::None,
+                    data: vec![1, 2, 3, 255].into(),
+                    placement: None,
+                },
+            },
+        )
+        .unwrap()
+        .op
+    else {
+        unreachable!();
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png.as_slice());
+    let stream = format!(
+        "\x1b_Ga=q,i=1,s=1,v=1,f=24;AAAA\x1b\\\x1b_Ga=T,t=d,f=100,i=49408,c=6,r=3,C=1,q=2;{b64}\x1b\\[Image #1]"
+    );
+    let started = Instant::now();
+    core.sessions
+        .ingest_output_chunk(id, None, stream.as_bytes(), events.as_ref());
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "missing local owner must not stall on a graphics fence"
+    );
+    core.sessions.terminal_model(id).unwrap().flush_events();
+    assert!(
+        runtime.writes().is_empty(),
+        "missing local owner must never synthesize a Kitty query reply"
+    );
+
+    // Direct static image and text still reach the opted-in remote graphics subscriber.
+    let f1 = remote_gfx.frames.recv().unwrap();
+    assert!(matches!(
+        f1,
+        TerminalFrame::RawStaticGraphics {
+            raw: runner_core::protocol::terminal::RawStaticGraphicsFrame {
+                op: RawStaticGraphicsOp::Image {
+                    image_id: 49408,
+                    ..
+                },
+                ..
+            },
+            ..
+        }
+    ));
+    let f2 = remote_gfx.frames.recv().unwrap();
+    match f2 {
+        TerminalFrame::Output { bytes, .. } => assert_eq!(bytes.as_slice(), b"[Image #1]"),
+        other => panic!("expected text after image, got {other:?}"),
+    }
+
+    // Rebinding the session on relaunch must send Resync to remote graphics subscribers so no
+    // stale image survives across session relaunch.
+    let (model, started_at) = {
+        let state = core.sessions.session_state(id).unwrap();
+        let guard = state.lock().unwrap();
+        (
+            guard.terminal.clone().unwrap(),
+            guard.terminal_started_at.clone().unwrap(),
+        )
+    };
+    core.sessions.rebind_terminal_session_from_binding(
+        id,
+        &model,
+        &started_at,
+        super::SessionTerminalBinding {
+            runtime: None,
+            plain_shell: false,
+            agent: false,
+            cwd: None,
+            initial_title: "rebound".into(),
+            started_at: None,
+            started_at_ts: None,
+        },
+    );
+    assert!(matches!(
+        remote_gfx.frames.recv().unwrap(),
+        TerminalFrame::Resync
+    ));
+    core.sessions.begin_shutdown();
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn upstream_frame_queue_slow_remote_graphics_reader_preserves_text_and_clears_stale_images() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_core::companion::{TerminalGraphicsDelete, TerminalScreen};
+    use runner_core::protocol::terminal::{
+        RawStaticCompression, RawStaticGraphicsFrame, RawStaticGraphicsOp, RawStaticImageFormat,
+        TerminalFrame, REMOTE_TERMINAL_QUEUE_CAPACITY,
+    };
+
+    // 1. Direct upstream `FrameQueue` capacity isolation: flooding 80 graphics frames plus a
+    //    real Delete(i=7) alongside 64 text frames (= full companion text capacity) must never
+    //    consume text slots, never Resync, and must preserve an ordered delete/clear for i=7.
+    let queue = super::FrameQueue {
+        companion: true,
+        graphics_owner: false,
+        remote_graphics: true,
+        ..Default::default()
+    };
+    let mut seq = 1u64;
+    for i in 0..60usize {
+        assert!(queue.push(TerminalFrame::Output {
+            seq,
+            bytes: format!("pre-{i:02};").into_bytes().into(),
+        }));
+        seq += 1;
+    }
+    for id in 100..180u32 {
+        assert!(queue.push(TerminalFrame::RawStaticGraphics {
+            seq,
+            raw: RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Image {
+                    image_id: id,
+                    image_number: 0,
+                    format: RawStaticImageFormat::Png,
+                    width: 0,
+                    height: 0,
+                    compression: RawStaticCompression::None,
+                    data: vec![0u8; 64 * 1024].into(),
+                    placement: None,
+                },
+            },
+        }));
+        seq += 1;
+    }
+    assert!(queue.push(TerminalFrame::RawStaticGraphics {
+        seq,
+        raw: RawStaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: RawStaticGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::ById {
+                    image_id: 7,
+                    placement_id: 0,
+                },
+                free_data: true,
+            },
+        },
+    }));
+    seq += 1;
+    for i in 0..4usize {
+        assert!(queue.push(TerminalFrame::Output {
+            seq,
+            bytes: format!("tail-{i:02};").into_bytes().into(),
+        }));
+        seq += 1;
+    }
+
+    let drained = queue.drain();
+    assert!(
+        !drained.iter().any(|f| matches!(f, TerminalFrame::Resync)),
+        "graphics saturation must never push text into Resync"
+    );
+    let text_frames: Vec<String> = drained
+        .iter()
+        .filter_map(|f| match f {
+            TerminalFrame::Output { bytes, .. } => {
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text_frames.len(),
+        REMOTE_TERMINAL_QUEUE_CAPACITY,
+        "all 64 reserved text frames must survive graphics flood"
+    );
+    assert_eq!(text_frames[0], "pre-00;");
+    assert_eq!(text_frames[59], "pre-59;");
+    assert_eq!(text_frames[60], "tail-00;");
+    assert_eq!(text_frames[63], "tail-03;");
+
+    let clears_image_7 = drained.iter().any(|f| {
+        matches!(
+            f,
+            TerminalFrame::RawStaticGraphics {
+                raw: RawStaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: RawStaticGraphicsOp::Delete {
+                        selector: TerminalGraphicsDelete::ById {
+                            image_id: 7,
+                            placement_id: 0,
+                        } | TerminalGraphicsDelete::IdRange {
+                            first: 1,
+                            last: u32::MAX,
+                        },
+                        free_data: true,
+                    },
+                },
+                ..
+            }
+        )
+    });
+    assert!(
+        clears_image_7,
+        "drained graphics must retain an ordered delete or full-screen clear for i=7"
+    );
+
+    // 2. End-to-end stopped reader on a live session's upstream `FrameQueue`:
+    //    display i=7, stop reading, flood 80 images + replacement/delete of i=7 + trailing
+    //    text through `ingest_output_chunk`, then resume reading and verify zero Resync,
+    //    all trailing text intact, and no stale i=7 surviving.
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(RecordingRuntime::default());
+    let core = Arc::new(test_core_with_runtime(temp.path(), runtime));
+    let role = {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "probe", "probe", "trae", "probe");
+        crate::ops::role::get(&conn, "probe").unwrap()
+    };
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let spawned = core
+        .sessions
+        .spawn_direct(
+            &role,
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::clone(&events),
+        )
+        .unwrap();
+    let id = spawned.id.as_str();
+
+    let (mut remote_gfx, _) = core
+        .sessions
+        .attach_companion_terminal_with_graphics(id, 0, true)
+        .unwrap();
+
+    let png_b64 = {
+        let runner_core::protocol::terminal::StaticGraphicsOp::PutImage { png, .. } =
+            runner_terminal::kitty::validate_and_encode_static_graphics(RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Image {
+                    image_id: 1,
+                    image_number: 0,
+                    format: RawStaticImageFormat::Rgba,
+                    width: 1,
+                    height: 1,
+                    compression: RawStaticCompression::None,
+                    data: vec![255, 0, 0, 255].into(),
+                    placement: None,
+                },
+            })
+            .unwrap()
+            .op
+        else {
+            unreachable!();
+        };
+        STANDARD.encode(png.as_slice())
+    };
+
+    // Display i=7 first and drain so the viewer holds i=7 before stalling.
+    let initial = format!("\x1b_Ga=T,t=d,f=100,i=7,c=2,r=1,C=1,q=2;{png_b64}\x1b\\");
+    core.sessions
+        .ingest_output_chunk(id, None, initial.as_bytes(), events.as_ref());
+    assert!(matches!(
+        remote_gfx.frames.recv().unwrap(),
+        TerminalFrame::RawStaticGraphics {
+            raw: RawStaticGraphicsFrame {
+                op: RawStaticGraphicsOp::Image { image_id: 7, .. },
+                ..
+            },
+            ..
+        }
+    ));
+
+    // Reader is now stopped: flood 80 images, then delete i=7, then emit 12 trailing text chunks.
+    for img_id in 200..280u32 {
+        let cmd = format!("\x1b_Ga=T,t=d,f=100,i={img_id},c=2,r=1,C=1,q=2;{png_b64}\x1b\\");
+        core.sessions
+            .ingest_output_chunk(id, None, cmd.as_bytes(), events.as_ref());
+    }
+    core.sessions
+        .ingest_output_chunk(id, None, b"\x1b_Ga=d,d=I,i=7,q=2\x1b\\", events.as_ref());
+    for n in 0..12u32 {
+        let text = format!("after-{n:02}|");
+        core.sessions
+            .ingest_output_chunk(id, None, text.as_bytes(), events.as_ref());
+    }
+    core.sessions.terminal_model(id).unwrap().flush_events();
+
+    // Resume reading until all 12 trailing text chunks are received; assert zero Resync and
+    // that i=7 is cleared by the drained graphics stream.
+    let mut combined_text = String::new();
+    let mut cleared_7 = false;
+    while !combined_text.contains("after-11|") {
+        let frame = remote_gfx.frames.recv().unwrap();
+        match frame {
+            TerminalFrame::Resync => panic!("slow graphics reader must never trigger Resync"),
+            TerminalFrame::Output { bytes, .. } => {
+                combined_text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            TerminalFrame::RawStaticGraphics { raw, .. } => {
+                if matches!(
+                    raw.op,
+                    RawStaticGraphicsOp::Delete {
+                        selector: TerminalGraphicsDelete::ById {
+                            image_id: 7,
+                            placement_id: 0,
+                        } | TerminalGraphicsDelete::IdRange {
+                            first: 1,
+                            last: u32::MAX,
+                        },
+                        free_data: true,
+                    }
+                ) {
+                    cleared_7 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    for n in 0..12u32 {
+        assert!(
+            combined_text.contains(&format!("after-{n:02}|")),
+            "missing trailing text chunk {n}: {combined_text}"
+        );
+    }
+    assert!(
+        cleared_7,
+        "stopped reader must receive an ordered clear/delete removing stale i=7"
+    );
+
+    core.sessions.begin_shutdown();
     core.sessions.drain_terminal_workers();
 }

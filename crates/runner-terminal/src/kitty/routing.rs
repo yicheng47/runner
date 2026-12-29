@@ -5,7 +5,7 @@ use base64::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Action {
+pub(super) enum Action {
     Transmit,
     TransmitAndDisplay,
     Query,
@@ -17,15 +17,15 @@ enum Action {
 }
 
 #[derive(Debug)]
-struct ParsedHeader<'a> {
-    payload: Option<&'a [u8]>,
-    action: Action,
-    medium: char,
-    kv: KvTable,
+pub(super) struct ParsedHeader<'a> {
+    pub(super) payload: Option<&'a [u8]>,
+    pub(super) action: Action,
+    pub(super) medium: char,
+    pub(super) kv: KvTable,
 }
 
 #[derive(Clone, Debug)]
-struct KvTable {
+pub(super) struct KvTable {
     values: [Option<u32>; 52],
 }
 
@@ -44,7 +44,7 @@ impl KvTable {
         }
     }
 
-    fn get(&self, key: u8) -> Option<u32> {
+    pub(super) fn get(&self, key: u8) -> Option<u32> {
         Self::index(key).and_then(|idx| self.values[idx])
     }
 
@@ -126,7 +126,7 @@ fn parse_kv_value(key: u8, raw: &[u8]) -> Option<u32> {
 }
 
 impl<'a> ParsedHeader<'a> {
-    fn parse(raw_cmd: &'a [u8]) -> Option<Self> {
+    pub(super) fn parse(raw_cmd: &'a [u8]) -> Option<Self> {
         let mut parsed = Self {
             payload: None,
             action: Action::Transmit,
@@ -336,10 +336,16 @@ impl<'a> ParsedHeader<'a> {
     }
 }
 
+pub enum RemoteBatchItem {
+    Text(Vec<u8>),
+    Graphics(runner_core::protocol::terminal::RawStaticGraphicsFrame),
+}
+
 #[derive(Default)]
 pub struct GraphicsBatch {
     pub owner: Vec<Vec<u8>>,
     pub text: Vec<u8>,
+    pub remote: Vec<RemoteBatchItem>,
     pub fence: Option<bool>,
     pub remaining: std::vec::IntoIter<ScanItem>,
 }
@@ -359,6 +365,31 @@ impl GraphicsBatch {
             frame.extend_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
         }
+    }
+
+    pub(crate) fn append_remote_text(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let need_new = match self.remote.last() {
+                Some(RemoteBatchItem::Text(buf)) => buf.len() == MAX_RELAY_FRAME_BYTES,
+                _ => true,
+            };
+            if need_new {
+                self.remote.push(RemoteBatchItem::Text(Vec::new()));
+            }
+            let Some(RemoteBatchItem::Text(buf)) = self.remote.last_mut() else {
+                unreachable!()
+            };
+            let count = bytes.len().min(MAX_RELAY_FRAME_BYTES - buf.len());
+            buf.extend_from_slice(&bytes[..count]);
+            bytes = &bytes[count..];
+        }
+    }
+
+    pub(crate) fn append_remote_graphics(
+        &mut self,
+        frame: runner_core::protocol::terminal::RawStaticGraphicsFrame,
+    ) {
+        self.remote.push(RemoteBatchItem::Graphics(frame));
     }
 }
 

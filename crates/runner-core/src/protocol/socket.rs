@@ -250,6 +250,8 @@ impl Frames {
     fn frame_bytes(frame: &TerminalFrame) -> usize {
         match frame {
             TerminalFrame::Output { bytes, .. } => bytes.len(),
+            TerminalFrame::Graphics { graphics, .. } => graphics.byte_len(),
+            TerminalFrame::RawStaticGraphics { raw, .. } => raw.byte_len(),
             TerminalFrame::Resized { .. }
             | TerminalFrame::GraphicsSync { .. }
             | TerminalFrame::Resync => 0,
@@ -749,6 +751,7 @@ impl SocketTransport {
                             preceding_char,
                             controller: meta.controller,
                             graphics_owner: meta.graphics_owner,
+                            remote_graphics: meta.remote_graphics,
                         }));
                     }
                 } else if let Some(pending) = attaching.get_mut(&id) {
@@ -769,6 +772,7 @@ impl SocketTransport {
                         preceding_char,
                         controller: meta.controller,
                         graphics_owner: meta.graphics_owner,
+                        remote_graphics: meta.remote_graphics,
                     });
                 }
             }
@@ -818,6 +822,7 @@ impl SocketTransport {
             | wire::RESIZED
             | wire::RESYNC
             | wire::GRAPHICS_SYNC
+            | wire::TERMINAL_GRAPHICS
             | wire::TERMINAL_CLOSED => {
                 let mut binary = Binary(&frame.payload);
                 let id = binary.u64()?;
@@ -875,6 +880,10 @@ impl SocketTransport {
                             fence_id: binary.u64()?,
                             report_cursor: binary.take(1)?[0] != 0,
                         }),
+                        wire::TERMINAL_GRAPHICS => {
+                            let (seq, graphics) = wire::decode_terminal_graphics(&mut binary)?;
+                            queue.push(TerminalFrame::Graphics { seq, graphics });
+                        }
                         wire::RESYNC => queue.push(TerminalFrame::Resync),
                         _ => queue.close(),
                     }
@@ -2043,6 +2052,7 @@ mod tests {
             let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
             let expected = TerminalSnapshot {
                 graphics_owner: false,
+                remote_graphics: false,
                 seq: 55,
                 format,
                 unavailable,
@@ -2155,6 +2165,7 @@ mod tests {
             assert_eq!(binary.string().unwrap(), "big-session");
             let header = TerminalSnapshot {
                 graphics_owner: false,
+                remote_graphics: false,
                 seq: 1,
                 activity: None,
                 format: crate::protocol::terminal::SnapshotFormat::GhosttyBinary,

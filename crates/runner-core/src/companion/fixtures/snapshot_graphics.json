@@ -1,0 +1,14 @@
+{
+  "type": "snapshot",
+  "session": "01M60000000000000000000000",
+  "seq": 10,
+  "cols": 100,
+  "rows": 30,
+  "cellWidth": 16,
+  "cellHeight": 32,
+  "data": "G1sySg==",
+  "more": false,
+  "precedingChar": null,
+  "unfinishedLen": 0,
+  "graphics": true
+}

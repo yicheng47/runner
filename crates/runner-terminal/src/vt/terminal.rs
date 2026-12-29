@@ -138,8 +138,11 @@ pub(crate) struct TerminalConfig {
     pub(crate) cell_size_px: (u32, u32),
     /// Install query/effect callbacks (`WRITE_PTY`, `COLOR_SCHEME`, `SIZE`,
     /// `PROGRAM_STATUS`, `SEMANTIC_PROMPT`, `PWD_CHANGED`, `CLIPBOARD_WRITE`,
-    /// `TITLE_CHANGED`, `RESET`). Graphics owners install only a filtered write callback for Kitty replies.
+    /// `TITLE_CHANGED`, `RESET`).
     pub(crate) enable_host_callbacks: bool,
+    /// Install the filtered Kitty-only `WRITE_PTY` callback (`on_graphics_reply`).
+    /// Strictly limited to local graphics owners; remote mirrors must keep this false.
+    pub(crate) enable_graphics_replies: bool,
     /// Install only `TITLE_CHANGED` and `RESET` callbacks (used by
     /// `TitleParser` without enabling reply-producing host callbacks).
     pub(crate) enable_title_events: bool,
@@ -162,6 +165,7 @@ impl Default for TerminalConfig {
             color_scheme: ColorScheme::Dark,
             cell_size_px: (0, 0),
             enable_host_callbacks: true,
+            enable_graphics_replies: false,
             enable_title_events: false,
             enable_render_hold: true,
         }
@@ -1080,7 +1084,7 @@ impl Terminal {
                     title as *const c_void,
                 ))?;
             }
-            if !config.enable_host_callbacks && config.kitty_image_storage_limit != 0 {
+            if !config.enable_host_callbacks && config.enable_graphics_replies {
                 check(sys::ghostty_terminal_set(
                     self.raw,
                     sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
@@ -1220,6 +1224,49 @@ impl Terminal {
     pub(crate) fn vt_write(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
             unsafe { sys::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len()) };
+        }
+    }
+
+    /// Write `bytes` while neutralizing every APC/SOS/PM string at Ghostty's
+    /// own parser boundary so peer VT can never invoke Kitty graphics (or any
+    /// other APC handler), regardless of introducer form (`ESC _`, `ESC X`,
+    /// `ESC ^`, or 8-bit `0x9F`/`0x98`/`0x9E`) or chunk splitting.
+    pub(crate) fn vt_write_ignoring_apc(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let mask: u32 = sys::GHOSTTY_TERMINAL_BOUNDARY_APC_START as u32;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let mut stop = sys::GhosttyTerminalWriteStop {
+                size: size_of::<sys::GhosttyTerminalWriteStop>(),
+                ..Default::default()
+            };
+            let rc = unsafe {
+                sys::ghostty_terminal_vt_write_until(
+                    self.raw,
+                    rest.as_ptr(),
+                    rest.len(),
+                    mask,
+                    &mut stop,
+                )
+            };
+            match rc {
+                sys::GHOSTTY_SUCCESS => {
+                    // Ghostty's parser just entered `sos_pm_apc_string` and reset
+                    // `apc_handler` to `.identify` (`len == 0`). Feeding one non-'G'
+                    // byte prevents Kitty recognition while keeping the parser in
+                    // `sos_pm_apc_string` so the remaining payload is ignored with
+                    // zero allocation until its real terminator or abort.
+                    self.vt_write(b" ");
+                    if stop.consumed == 0 || stop.consumed >= rest.len() {
+                        break;
+                    }
+                    rest = &rest[stop.consumed..];
+                }
+                _ => break,
+            }
         }
     }
 

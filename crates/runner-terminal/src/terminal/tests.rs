@@ -326,6 +326,7 @@ fn reconnect_cancels_an_idle_subscription_replaced_by_resync() {
                 subscriber_id: id,
                 snapshot: runner_core::protocol::terminal::TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -554,6 +555,7 @@ impl runner_core::protocol::Transport for ScriptedHost {
             subscriber_id: 1,
             snapshot: TerminalSnapshot {
                 graphics_owner: false,
+                remote_graphics: false,
                 seq: 0,
                 format: Default::default(),
                 unavailable: false,
@@ -822,6 +824,7 @@ fn output_advances_the_scroll_mark_and_a_hold_keeps_the_viewport_still() {
                 subscriber_id: 0,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -1689,6 +1692,7 @@ fn snapshot_mirror_with_waker(
     let unfinished = term.unfinished().to_vec();
     let snapshot = TerminalSnapshot {
         graphics_owner: false,
+        remote_graphics: false,
         seq,
         format: SnapshotFormat::Vt,
         unavailable: false,
@@ -4227,6 +4231,7 @@ fn selection_copies_tabs_as_spaces_including_across_soft_wraps() {
                 subscriber_id: 0,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -5341,6 +5346,7 @@ fn mirror_push_sink_uses_one_thread_publishes_lazily_and_exits_cleanly_on_drop()
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 0,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -5631,6 +5637,7 @@ fn push_mailbox_bounds_backlog_to_single_resync_and_services_deadlines_under_tra
                 subscriber_id: (n + 1) as u64,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -6225,6 +6232,7 @@ fn recv_based_mirror_drop_cancels_idle_reader_and_avoids_self_join_deadlock() {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 0,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -8256,6 +8264,7 @@ fn sync_copy_and_input_ordering_during_dec_2026_hold_preserve_later_selections()
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 0,
                     format: Default::default(),
                     unavailable: false,
@@ -8454,6 +8463,7 @@ fn kitty_mirror_ownership_media_policy_animation_pause_and_unified_placements() 
                 .pop_front()
                 .unwrap_or_else(|| TerminalSnapshot {
                     graphics_owner: subscriber_id == 1 || replaces != 0,
+                    remote_graphics: false,
                     seq: 0,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -8841,7 +8851,15 @@ fn kitty_original_stream_matches_single_vt_through_animation_edits_and_eviction(
         ModelOptions::default(),
     )
     .unwrap();
-    let mut config = mirror_vt_config(40, 12, CellSize::normalized(10, 20), 100, true, false);
+    let mut config = mirror_vt_config(
+        40,
+        12,
+        CellSize::normalized(10, 20),
+        100,
+        true,
+        false,
+        false,
+    );
     config.kitty_image_storage_limit = 32;
     let mut owner = vt::Terminal::new(&config).unwrap();
     config.enable_host_callbacks = true;
@@ -9196,6 +9214,7 @@ fn bridge_attach_does_not_block_palette_session_or_titles_1626() {
                 subscriber_id: self.next_sub.fetch_add(1, Ordering::SeqCst),
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 1,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -9356,6 +9375,7 @@ fn bridge_attach_single_flight_and_epoch_races_1626() {
                 subscriber_id: self.next_sub.fetch_add(1, Ordering::SeqCst),
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: attempt as u64,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -9674,6 +9694,7 @@ fn mirror_async_resync_and_metadata_do_not_block_ui_or_shutdown_1626() {
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: sub * 10,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -9933,6 +9954,7 @@ fn mirror_configure_and_palette_dedup_issue_zero_commands_and_rpcs_1626() {
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 1,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -10080,6 +10102,7 @@ fn reconnect_palette_and_configure_rpcs_do_not_block_ui_and_preserve_order_1626(
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: sub,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -10438,6 +10461,7 @@ fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
             100,
             false,
             false,
+            false,
             palette::RUNNER,
             CursorShape::Block,
             true,
@@ -10520,6 +10544,7 @@ fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
                     subscriber_id: sub,
                     snapshot: TerminalSnapshot {
                         graphics_owner: false,
+                        remote_graphics: false,
                         seq: sub * 10,
                         format: SnapshotFormat::Vt,
                         unavailable: false,
@@ -10550,6 +10575,7 @@ fn streamed_snapshot_stages_off_actor_including_stale_and_reattach_1626() {
                         subscriber_id: sub,
                         snapshot: TerminalSnapshot {
                             graphics_owner: false,
+                            remote_graphics: false,
                             seq: sub * 10,
                             format: SnapshotFormat::GhosttyBinary,
                             unavailable: false,
@@ -10812,6 +10838,7 @@ fn bridge_lifecycle_drop_runs_off_sessions_lock_and_event_thread_1626() {
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: sub,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -11055,6 +11082,7 @@ fn metadata_refresh_rejects_stale_yields_pool_and_preserves_hidden_wake_1626() {
                 subscriber_id: sub,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: sub,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -11355,6 +11383,7 @@ fn composition_clear_retry_serializes_with_set_composing_without_blocking_actor_
                 subscriber_id: 1,
                 snapshot: TerminalSnapshot {
                     graphics_owner: false,
+                    remote_graphics: false,
                     seq: 1,
                     format: SnapshotFormat::Vt,
                     unavailable: false,
@@ -11672,6 +11701,7 @@ fn push_sink_resync_retains_subscription_until_replacement_and_clears_on_failure
                         subscriber_id: sub,
                         snapshot: TerminalSnapshot {
                             graphics_owner: false,
+                            remote_graphics: false,
                             seq: sub * 10,
                             format: SnapshotFormat::Vt,
                             unavailable: false,
@@ -11701,6 +11731,7 @@ fn push_sink_resync_retains_subscription_until_replacement_and_clears_on_failure
                         subscriber_id: sub,
                         snapshot: TerminalSnapshot {
                             graphics_owner: false,
+                            remote_graphics: false,
                             seq: sub * 10,
                             format: SnapshotFormat::GhosttyBinary,
                             unavailable: false,
@@ -12611,4 +12642,1033 @@ fn independent_owner_and_passive_selections_preserve_exact_bytes_across_row_chan
     assert!(released_snap.pane_selection(pane_b).is_some());
 
     drop(frames);
+}
+
+#[test]
+fn remote_mirror_applies_validated_codex_static_graphics_strips_raw_kitty_and_isolates_screens() {
+    use base64::Engine as _;
+    use runner_core::companion::{TerminalGraphicsDelete, TerminalImagePlacement, TerminalScreen};
+    use runner_core::protocol::{
+        terminal::{
+            FrameSink, GraphicsAck, SnapshotFormat, StaticGraphicsFrame, StaticGraphicsOp,
+            TerminalAttachment, TerminalFrame, TerminalSnapshot, TerminalSubscription,
+        },
+        ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    fn sample_png_2x2() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ])
+            .unwrap();
+        drop(writer);
+        out
+    }
+
+    struct ClosedEvents;
+    impl EventSubscription for ClosedEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            runner_core::protocol::ClientEvent,
+                            EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(EventError::Closed) })
+        }
+    }
+
+    type SharedSink = Arc<Mutex<Option<FrameSink>>>;
+    struct PushSub(SharedSink);
+    impl TerminalSubscription for PushSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.0.lock().unwrap() = Some(sink);
+            true
+        }
+    }
+
+    struct RemoteGfxTransport {
+        snapshots: Mutex<VecDeque<TerminalSnapshot>>,
+        sinks: Mutex<Vec<SharedSink>>,
+        graphics_acks: AtomicUsize,
+        pty_inputs: AtomicUsize,
+    }
+    impl Transport for RemoteGfxTransport {
+        fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+            Err(ClientError::msg("unused"))
+        }
+        fn input(&self, _session_id: &str, _bytes: &[u8]) -> std::result::Result<(), ClientError> {
+            self.pty_inputs.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn graphics_ack(&self, _session_id: &str, _ack: GraphicsAck) {
+            self.graphics_acks.fetch_add(1, Ordering::AcqRel);
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(ClosedEvents)
+        }
+        fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            let snapshot = self
+                .snapshots
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ClientError::msg("no snapshot"))?;
+            let slot: SharedSink = Arc::default();
+            self.sinks.lock().unwrap().push(Arc::clone(&slot));
+            let sub_id = self.sinks.lock().unwrap().len() as u64;
+            Ok(TerminalAttachment {
+                subscriber_id: sub_id,
+                snapshot,
+                frames: Box::new(PushSub(slot)),
+            })
+        }
+    }
+
+    let png = sample_png_2x2();
+    let temp = tempfile::tempdir().unwrap();
+    let secret_file = temp.path().join("host-only.rgb");
+    std::fs::write(&secret_file, [255u8; 16]).unwrap();
+    let secret_b64 =
+        base64::engine::general_purpose::STANDARD.encode(secret_file.to_string_lossy().as_bytes());
+    let raw_file_apc = format!("\x1b_Ga=T,t=f,f=32,s=2,v=2,i=99;{secret_b64}\x1b\\");
+    let raw_direct_apc = "\x1b_Ga=T,t=d,f=24,s=1,v=1,i=88;AAAA\x1b\\";
+
+    let transport = Arc::new(RemoteGfxTransport {
+        snapshots: Mutex::new(VecDeque::from([
+            TerminalSnapshot {
+                graphics_owner: false,
+                remote_graphics: true,
+                seq: 1,
+                format: SnapshotFormat::Vt,
+                unavailable: false,
+                cols: 40,
+                rows: 12,
+                cell_width: 10,
+                cell_height: 20,
+                bytes: format!("SNAP{raw_direct_apc}{raw_file_apc}OK").into_bytes(),
+                title_stack: Vec::new(),
+                stream: None,
+                unfinished_len: 0,
+                preceding_char: None,
+                activity: None,
+                controller: Default::default(),
+            },
+            TerminalSnapshot {
+                graphics_owner: false,
+                remote_graphics: true,
+                seq: 20,
+                format: SnapshotFormat::Vt,
+                unavailable: false,
+                cols: 40,
+                rows: 12,
+                cell_width: 10,
+                cell_height: 20,
+                bytes: b"FRESH".to_vec(),
+                title_stack: Vec::new(),
+                stream: None,
+                unfinished_len: 0,
+                preceding_char: None,
+                activity: None,
+                controller: Default::default(),
+            },
+        ])),
+        sinks: Mutex::default(),
+        graphics_acks: AtomicUsize::new(0),
+        pty_inputs: AtomicUsize::new(0),
+    });
+
+    let mirror = TerminalMirror::attach_remote(
+        DaemonClient::new(transport.clone()),
+        "remote-gfx".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _viewer = mirror.view();
+    mirror.flush();
+
+    // Raw Kitty APC in initial snapshot must be stripped even with remote_graphics enabled.
+    assert_eq!(mirror.visible_lines()[0], "SNAPOK");
+    assert!(mirror.viewport_snapshot().image_placements().is_empty());
+    assert!(mirror.live_image_keys().is_empty());
+
+    let sink = |frame: TerminalFrame| {
+        let guard = transport.sinks.lock().unwrap();
+        let slot = guard.last().unwrap().lock().unwrap();
+        slot.as_ref().unwrap()(Some(frame))
+    };
+    let wait_seq = |expected: u64| {
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                mirror.output_activity().last_seq >= expected
+            }),
+            "timed out waiting for seq {expected}, got {:?}",
+            mirror.output_activity()
+        );
+    };
+
+    // Raw Kitty APC (including split direct + t=f file + a=q query) in live Output must be stripped.
+    assert!(sink(TerminalFrame::Output {
+        seq: 2,
+        bytes: format!(
+            "\r\nA\x1b_Ga=q,i=1,s=1,v=1,f=24;AAAA\x1b\\{raw_file_apc}\x1b_Ga=T,i=77,f=24,s=1,v=1;"
+        )
+        .into_bytes()
+        .into(),
+    }));
+    assert!(sink(TerminalFrame::Output {
+        seq: 3,
+        bytes: b"AAAA\x1b\\B".to_vec().into(),
+    }));
+    assert!(wait_for(Duration::from_secs(2), || {
+        mirror.visible_lines()[1] == "AB"
+    }));
+    assert!(mirror.live_image_keys().is_empty());
+    assert_eq!(transport.graphics_acks.load(Ordering::Acquire), 0);
+    assert_eq!(transport.pty_inputs.load(Ordering::Acquire), 0);
+
+    // Real Codex DEC 2026 + save/move cursor + PutImage + restore cursor + [Image #1] + end sync.
+    assert!(sink(TerminalFrame::Output {
+        seq: 4,
+        bytes: b"\x1b[?2026h\x1b7\x1b[4;3H".to_vec().into(),
+    }));
+    assert!(sink(TerminalFrame::Graphics {
+        seq: 5,
+        graphics: StaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: StaticGraphicsOp::PutImage {
+                image_id: 49408,
+                image_number: 0,
+                width: 2,
+                height: 2,
+                png: png.clone().into(),
+                placement: Some(TerminalImagePlacement {
+                    columns: 6,
+                    rows: 3,
+                    ..Default::default()
+                }),
+            },
+        },
+    }));
+    wait_seq(5);
+    // Held inside DEC 2026 until ESC[?2026l closes.
+    assert!(mirror.is_render_held());
+    assert!(mirror.viewport_snapshot().image_placements().is_empty());
+
+    assert!(sink(TerminalFrame::Output {
+        seq: 6,
+        bytes: b"\x1b8\x1b[8;1H[Image #1]\x1b[?2026l".to_vec().into(),
+    }));
+    wait_seq(6);
+    assert!(!mirror.is_render_held());
+    let snap = mirror.viewport_snapshot();
+    assert_eq!(mirror.visible_lines()[7], "[Image #1]");
+    let placements = snap.image_placements();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].image_id, 49408);
+    assert_eq!(
+        (placements[0].viewport_row, placements[0].viewport_col),
+        (3, 2)
+    );
+    assert_eq!((placements[0].grid_cols, placements[0].grid_rows), (6, 3));
+    let pixels = mirror.kitty_image_pixels(49408).expect("remote pixels");
+    assert_eq!((pixels.width, pixels.height), (2, 2));
+
+    // Codex resize/wrap re-placement: d=i (keep data), move cursor, a=p.
+    assert!(sink(TerminalFrame::Graphics {
+        seq: 7,
+        graphics: StaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: StaticGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::ById {
+                    image_id: 49408,
+                    placement_id: 0,
+                },
+                free_data: false,
+            },
+        },
+    }));
+    assert!(sink(TerminalFrame::Output {
+        seq: 8,
+        bytes: b"\x1b[5;4H".to_vec().into(),
+    }));
+    assert!(sink(TerminalFrame::Graphics {
+        seq: 9,
+        graphics: StaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: StaticGraphicsOp::Place {
+                image_id: 49408,
+                image_number: 0,
+                placement: TerminalImagePlacement {
+                    columns: 6,
+                    rows: 3,
+                    ..Default::default()
+                },
+            },
+        },
+    }));
+    wait_seq(9);
+    let moved = mirror.viewport_snapshot();
+    assert_eq!(moved.image_placements().len(), 1);
+    assert_eq!(
+        (
+            moved.image_placements()[0].viewport_row,
+            moved.image_placements()[0].viewport_col,
+        ),
+        (4, 3)
+    );
+
+    // Wrong screen is ignored: Alternate op while on Primary has no effect.
+    assert!(sink(TerminalFrame::Graphics {
+        seq: 10,
+        graphics: StaticGraphicsFrame {
+            screen: TerminalScreen::Alternate,
+            op: StaticGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::All,
+                free_data: true,
+            },
+        },
+    }));
+    wait_seq(10);
+    assert_eq!(mirror.viewport_snapshot().image_placements().len(), 1);
+
+    // Delete attachment (d=I) removes both placement and image data.
+    assert!(sink(TerminalFrame::Graphics {
+        seq: 11,
+        graphics: StaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: StaticGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::ById {
+                    image_id: 49408,
+                    placement_id: 0,
+                },
+                free_data: true,
+            },
+        },
+    }));
+    wait_seq(11);
+    assert!(mirror.viewport_snapshot().image_placements().is_empty());
+    assert!(mirror.live_image_keys().is_empty());
+
+    // Place again on Alternate screen and verify RIS (`ESC c`) and fresh snapshot resync clear all.
+    assert!(sink(TerminalFrame::Output {
+        seq: 12,
+        bytes: b"\x1b[?1049h\x1b[2;2H".to_vec().into(),
+    }));
+    assert!(sink(TerminalFrame::Graphics {
+        seq: 13,
+        graphics: StaticGraphicsFrame {
+            screen: TerminalScreen::Alternate,
+            op: StaticGraphicsOp::PutImage {
+                image_id: 500,
+                image_number: 0,
+                width: 2,
+                height: 2,
+                png: png.clone().into(),
+                placement: Some(TerminalImagePlacement {
+                    columns: 2,
+                    rows: 1,
+                    ..Default::default()
+                }),
+            },
+        },
+    }));
+    wait_seq(13);
+    assert_eq!(mirror.viewport_snapshot().image_placements().len(), 1);
+    assert!(sink(TerminalFrame::Output {
+        seq: 14,
+        bytes: b"\x1bc".to_vec().into(),
+    }));
+    wait_seq(14);
+    assert!(mirror.viewport_snapshot().image_placements().is_empty());
+    assert!(mirror.live_image_keys().is_empty());
+
+    // Add a new primary image, then resync with fresh snapshot -> must clear prior image.
+    assert!(sink(TerminalFrame::Graphics {
+        seq: 15,
+        graphics: StaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: StaticGraphicsOp::PutImage {
+                image_id: 501,
+                image_number: 0,
+                width: 2,
+                height: 2,
+                png: png.into(),
+                placement: Some(TerminalImagePlacement {
+                    columns: 2,
+                    rows: 1,
+                    ..Default::default()
+                }),
+            },
+        },
+    }));
+    wait_seq(15);
+    assert_eq!(mirror.viewport_snapshot().image_placements().len(), 1);
+
+    let _ = sink(TerminalFrame::Resync);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.visible_lines()[0] != "FRESH" {
+        assert!(Instant::now() < deadline, "timed out waiting for resync");
+        thread::sleep(Duration::from_millis(5));
+    }
+    mirror.flush();
+    assert!(mirror.viewport_snapshot().image_placements().is_empty());
+    assert!(mirror.live_image_keys().is_empty());
+    assert_eq!(transport.graphics_acks.load(Ordering::Acquire), 0);
+    assert_eq!(transport.pty_inputs.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn remote_mirror_enforces_image_and_placement_caps_and_flushes_burst_before_graphics() {
+    use runner_core::companion::{
+        TerminalImagePlacement, TerminalScreen, REMOTE_GRAPHICS_MAX_IMAGES,
+        REMOTE_GRAPHICS_MAX_PLACEMENTS,
+    };
+    use runner_core::protocol::{
+        terminal::{
+            SnapshotFormat, StaticGraphicsFrame, StaticGraphicsOp, TerminalAttachment,
+            TerminalFrame, TerminalSnapshot, TerminalSubscription,
+        },
+        ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+    };
+
+    struct ClosedEvents;
+    impl EventSubscription for ClosedEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            runner_core::protocol::ClientEvent,
+                            EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(EventError::Closed) })
+        }
+    }
+    struct IdleSub;
+    impl TerminalSubscription for IdleSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: runner_core::protocol::terminal::FrameSink) -> bool {
+            true
+        }
+    }
+    struct SingleRemoteTransport(Mutex<Option<TerminalSnapshot>>);
+    impl Transport for SingleRemoteTransport {
+        fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+            Err(ClientError::msg("unused"))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(ClosedEvents)
+        }
+        fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.0.lock().unwrap().take().unwrap(),
+                frames: Box::new(IdleSub),
+            })
+        }
+    }
+
+    let mut png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png, 1, 1);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&[10, 20, 30, 255]).unwrap();
+    }
+    let png: runner_core::protocol::terminal::SharedBytes = png.into();
+
+    let mirror = TerminalMirror::attach_remote(
+        DaemonClient::new(Arc::new(SingleRemoteTransport(Mutex::new(Some(
+            TerminalSnapshot {
+                graphics_owner: false,
+                remote_graphics: true,
+                seq: 1,
+                format: SnapshotFormat::Vt,
+                unavailable: false,
+                cols: 40,
+                rows: 12,
+                cell_width: 10,
+                cell_height: 20,
+                bytes: Vec::new(),
+                title_stack: Vec::new(),
+                stream: None,
+                unfinished_len: 0,
+                preceding_char: None,
+                activity: None,
+                controller: Default::default(),
+            },
+        ))))),
+        "remote-caps".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _viewer = mirror.view();
+
+    // Feed two quick Output chunks so BurstHold holds the second cursor move, then immediately
+    // feed a Graphics frame: apply_graphics_frame must flush BurstHold first so the image lands
+    // at row 4, col 6 (1-indexed ESC[5;7H).
+    let t0 = Instant::now();
+    mirror.test_feed_at(2, b"line0\r\n", t0);
+    mirror.test_feed_at(3, b"\x1b[5;7H", t0 + Duration::from_millis(1));
+    assert!(mirror.feed_graphics(
+        4,
+        StaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: StaticGraphicsOp::PutImage {
+                image_id: 1,
+                image_number: 0,
+                width: 1,
+                height: 1,
+                png: png.clone(),
+                placement: Some(TerminalImagePlacement {
+                    columns: 2,
+                    rows: 1,
+                    ..Default::default()
+                }),
+            },
+        },
+    ));
+    mirror.flush();
+    let snap = mirror.viewport_snapshot();
+    let placements = snap.image_placements();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(
+        (placements[0].viewport_row, placements[0].viewport_col),
+        (4, 6)
+    );
+
+    // Upload 70 distinct images (> REMOTE_GRAPHICS_MAX_IMAGES = 64) and verify cap holds.
+    let mut seq = 5u64;
+    for id in 2..=70u32 {
+        assert!(mirror.feed_graphics(
+            seq,
+            StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: id,
+                    image_number: 0,
+                    width: 1,
+                    height: 1,
+                    png: png.clone(),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 1,
+                        rows: 1,
+                        ..Default::default()
+                    }),
+                },
+            },
+        ));
+        seq += 1;
+    }
+    mirror.flush();
+    assert!(mirror.live_image_keys().len() <= REMOTE_GRAPHICS_MAX_IMAGES);
+    assert!(mirror.kitty_image_pixels(70).is_some());
+
+    // Push 270 placements (> REMOTE_GRAPHICS_MAX_PLACEMENTS = 256) on one image and verify cap.
+    for pid in 1..=270u32 {
+        assert!(mirror.feed_graphics(
+            seq,
+            StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Place {
+                    image_id: 70,
+                    image_number: 0,
+                    placement: TerminalImagePlacement {
+                        placement_id: pid,
+                        columns: 1,
+                        rows: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+        ));
+        seq += 1;
+    }
+    mirror.flush();
+    assert!(mirror.viewport_snapshot().image_placements().len() <= REMOTE_GRAPHICS_MAX_PLACEMENTS);
+}
+
+#[test]
+fn remote_mirror_gates_all_vt_apc_sos_pm_forms_and_splits_at_parser_boundary() {
+    use runner_core::companion::{TerminalImagePlacement, TerminalScreen};
+    use runner_core::protocol::{
+        terminal::{
+            SnapshotFormat, StaticGraphicsFrame, StaticGraphicsOp, TerminalAttachment,
+            TerminalFrame, TerminalSnapshot, TerminalSubscription,
+        },
+        ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+    };
+
+    struct ClosedEvents;
+    impl EventSubscription for ClosedEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            runner_core::protocol::ClientEvent,
+                            EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(EventError::Closed) })
+        }
+    }
+    struct IdleSub;
+    impl TerminalSubscription for IdleSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: runner_core::protocol::terminal::FrameSink) -> bool {
+            true
+        }
+    }
+    struct SingleRemoteTransport(Mutex<Option<TerminalSnapshot>>);
+    impl Transport for SingleRemoteTransport {
+        fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+            Err(ClientError::msg("unused"))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(ClosedEvents)
+        }
+        fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.0.lock().unwrap().take().unwrap(),
+                frames: Box::new(IdleSub),
+            })
+        }
+    }
+
+    // Positive control: without `vt_write_ignoring_apc`, Ghostty routes `ESC X G ...`
+    // through its APC handler and creates an image + advances the cursor.
+    {
+        let mut raw_term = vt::Terminal::new(&vt::TerminalConfig {
+            cols: 40,
+            rows: 10,
+            kitty_image_storage_limit: 32 * 1024 * 1024,
+            cell_size_px: (10, 20),
+            enable_host_callbacks: false,
+            enable_graphics_replies: false,
+            ..Default::default()
+        })
+        .unwrap();
+        raw_term.vt_write(b"A\x1bXGa=T,t=d,f=32,s=1,v=1,i=12,c=4,r=3;/wAA/w==\x1b\\B");
+        assert_eq!(
+            raw_term.kitty_graphics_images().len(),
+            1,
+            "positive control: raw Ghostty must execute SOS-prefixed Kitty APC"
+        );
+        assert_ne!(
+            raw_term.cursor_pos(),
+            (2, 0),
+            "positive control: raw Ghostty Kitty placement must move the cursor"
+        );
+    }
+
+    // 1. Direct parser-boundary check on `vt::Terminal::vt_write_ignoring_apc`:
+    //    every 7-bit (`ESC _`, `ESC X`, `ESC ^`) and 8-bit (`0x9F`, `0x98`, `0x9E`)
+    //    form that Ghostty routes to its APC/Kitty handler must be neutralized across
+    //    whole-slice and 1-byte-at-a-time splits without creating images or moving the cursor.
+    let forms: &[(&str, &[u8])] = &[
+        (
+            "7-bit APC",
+            b"A\x1b_Ga=T,t=d,f=32,s=1,v=1,i=11,c=4,r=3;/wAA/w==\x1b\\B",
+        ),
+        (
+            "7-bit SOS",
+            b"A\x1bXGa=T,t=d,f=32,s=1,v=1,i=12,c=4,r=3;/wAA/w==\x1b\\B",
+        ),
+        (
+            "7-bit PM",
+            b"A\x1b^Ga=T,t=d,f=32,s=1,v=1,i=13,c=4,r=3;/wAA/w==\x1b\\B",
+        ),
+        (
+            "8-bit C1 APC inside CSI",
+            b"A\x1b[1\x9fGa=T,t=d,f=32,s=1,v=1,i=14,c=4,r=3;/wAA/w==\x9cB",
+        ),
+        (
+            "8-bit C1 SOS inside CSI",
+            b"A\x1b[1\x98Ga=T,t=d,f=32,s=1,v=1,i=15,c=4,r=3;/wAA/w==\x1b\\B",
+        ),
+        (
+            "8-bit C1 PM inside CSI",
+            b"A\x1b[1\x9eGa=T,t=d,f=32,s=1,v=1,i=16,c=4,r=3;/wAA/w==\x1b\\B",
+        ),
+    ];
+
+    for (label, payload) in forms {
+        for split_by_byte in [false, true] {
+            let mut term = vt::Terminal::new(&vt::TerminalConfig {
+                cols: 40,
+                rows: 10,
+                kitty_image_storage_limit: 32 * 1024 * 1024,
+                cell_size_px: (10, 20),
+                enable_host_callbacks: false,
+                enable_graphics_replies: false,
+                ..Default::default()
+            })
+            .unwrap();
+            if split_by_byte {
+                for b in *payload {
+                    term.vt_write_ignoring_apc(&[*b]);
+                }
+            } else {
+                term.vt_write_ignoring_apc(payload);
+            }
+            assert!(
+                term.kitty_graphics_images().is_empty(),
+                "{label} (split={split_by_byte}) must not create Kitty images"
+            );
+            assert_eq!(
+                term.cursor_pos(),
+                (2, 0),
+                "{label} (split={split_by_byte}) must not shift cursor via Kitty placement"
+            );
+            let c0 = term
+                .grid_ref(vt::GridPointTag::Active, 0, 0)
+                .unwrap()
+                .cell()
+                .unwrap()
+                .codepoint;
+            let c1 = term
+                .grid_ref(vt::GridPointTag::Active, 1, 0)
+                .unwrap()
+                .cell()
+                .unwrap()
+                .codepoint;
+            assert_eq!(
+                (c0, c1),
+                (u32::from(b'A'), u32::from(b'B')),
+                "{label} text must remain AB"
+            );
+        }
+    }
+
+    // 2. End-to-end on remote `TerminalMirror`: snapshot prefix, snapshot `unfinished`
+    //    split across into live Output, and live alternate VT forms cannot add or delete
+    //    images or shift the cursor, while typed `TerminalFrame::Graphics` still renders.
+    let mut png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png, 1, 1);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+    }
+    // Snapshot prefix carries SOS + PM Kitty attempts; snapshot `unfinished` ends right
+    // after `ESC X` so the first live Output chunk starts with `Ga=T...`.
+    let mut snap_bytes = Vec::new();
+    snap_bytes.extend_from_slice(b"SNAP");
+    snap_bytes.extend_from_slice(b"\x1bXGa=T,t=d,f=32,s=1,v=1,i=20,c=4,r=3;/wAA/w==\x1b\\");
+    snap_bytes.extend_from_slice(b"\x1b^Ga=T,t=d,f=32,s=1,v=1,i=21,c=4,r=3;/wAA/w==\x1b\\");
+    snap_bytes.extend_from_slice(b"\x1bX");
+
+    let mirror = TerminalMirror::attach_remote(
+        DaemonClient::new(Arc::new(SingleRemoteTransport(Mutex::new(Some(
+            TerminalSnapshot {
+                graphics_owner: false,
+                remote_graphics: true,
+                seq: 1,
+                format: SnapshotFormat::Vt,
+                unavailable: false,
+                cols: 40,
+                rows: 10,
+                cell_width: 10,
+                cell_height: 20,
+                bytes: snap_bytes,
+                title_stack: Vec::new(),
+                stream: None,
+                unfinished_len: 2,
+                preceding_char: None,
+                activity: None,
+                controller: Default::default(),
+            },
+        ))))),
+        "remote-vt-gate".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _viewer = mirror.view();
+    mirror.flush();
+    assert!(mirror.live_image_keys().is_empty());
+    assert_eq!(mirror.visible_lines()[0], "SNAP");
+
+    // Finish the split SOS Kitty attempt from the snapshot across live Output chunks.
+    let t0 = Instant::now();
+    mirror.test_feed_at(
+        2,
+        b"Ga=T,t=d,f=32,s=1,v=1,i=22,c=4,r=3;/wAA/w==\x1b\\OK",
+        t0,
+    );
+    mirror.flush();
+    assert!(
+        mirror.live_image_keys().is_empty(),
+        "split snapshot->live SOS Kitty attempt must be ignored"
+    );
+    assert_eq!(mirror.visible_lines()[0], "SNAPOK");
+
+    // Typed `TerminalFrame::Graphics` still places an image cleanly.
+    assert!(mirror.feed_graphics(
+        3,
+        StaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: StaticGraphicsOp::PutImage {
+                image_id: 49408,
+                image_number: 0,
+                width: 1,
+                height: 1,
+                png: png.into(),
+                placement: Some(TerminalImagePlacement {
+                    columns: 2,
+                    rows: 1,
+                    ..Default::default()
+                }),
+            },
+        },
+    ));
+    mirror.flush();
+    assert_eq!(mirror.viewport_snapshot().image_placements().len(), 1);
+    assert_eq!(
+        mirror.viewport_snapshot().image_placements()[0].image_id,
+        49408
+    );
+
+    // Peer raw VT using APC, SOS, PM, and 8-bit C1 forms (split byte-by-byte) must NOT
+    // delete image 49408, add images, or move cursor via Kitty commands.
+    let attack = b"\x1bXGa=d,d=A\x1b\\\x1b^Ga=d,d=I,i=49408\x1b\\\x1b_Ga=T,t=d,f=32,s=1,v=1,i=99,c=4,r=3;/wAA/w==\x1b\\\x1b[1\x9fGa=d,d=A\x9c!";
+    for (seq, byte) in (4u64..).zip(attack.iter()) {
+        mirror.test_feed_at(seq, &[*byte], t0 + Duration::from_millis(seq));
+    }
+    mirror.flush();
+    assert_eq!(
+        mirror.viewport_snapshot().image_placements().len(),
+        1,
+        "peer raw VT forms must not mutate or delete typed remote graphics"
+    );
+    assert_eq!(
+        mirror.viewport_snapshot().image_placements()[0].image_id,
+        49408
+    );
+    assert_eq!(mirror.live_image_keys().len(), 1);
+    assert_eq!(mirror.visible_lines()[0], "SNAPOK!");
+}
+
+#[test]
+fn remote_rejected_replacement_invalidates_prior_explicit_id_until_fresh_upload() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use runner_core::companion::{TerminalGraphicsDelete, REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES};
+    use runner_core::protocol::{
+        terminal::{
+            RawStaticGraphicsOp, SnapshotFormat, StaticGraphicsFrame, StaticGraphicsOp,
+            TerminalAttachment, TerminalFrame, TerminalSnapshot, TerminalSubscription,
+        },
+        ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+    };
+
+    struct ClosedEvents;
+    impl EventSubscription for ClosedEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            runner_core::protocol::ClientEvent,
+                            EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(EventError::Closed) })
+        }
+    }
+    struct IdleSub;
+    impl TerminalSubscription for IdleSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("closed"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, _sink: runner_core::protocol::terminal::FrameSink) -> bool {
+            true
+        }
+    }
+    struct SingleRemoteTransport(Mutex<Option<TerminalSnapshot>>);
+    impl Transport for SingleRemoteTransport {
+        fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+            Err(ClientError::msg("unused"))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(ClosedEvents)
+        }
+        fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.0.lock().unwrap().take().unwrap(),
+                frames: Box::new(IdleSub),
+            })
+        }
+    }
+
+    let make_png = |rgba: [u8; 4]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 1, 1);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+        drop(writer);
+        out
+    };
+
+    let mirror = TerminalMirror::attach_remote(
+        DaemonClient::new(Arc::new(SingleRemoteTransport(Mutex::new(Some(
+            TerminalSnapshot {
+                graphics_owner: false,
+                remote_graphics: true,
+                seq: 1,
+                format: SnapshotFormat::Vt,
+                unavailable: false,
+                cols: 40,
+                rows: 10,
+                cell_width: 10,
+                cell_height: 20,
+                bytes: Vec::new(),
+                title_stack: Vec::new(),
+                stream: None,
+                unfinished_len: 0,
+                preceding_char: None,
+                activity: None,
+                controller: Default::default(),
+            },
+        ))))),
+        "remote-invalidated-replace".into(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let _viewer = mirror.view();
+
+    let mut extractor = crate::kitty::RemoteGraphicsExtractor::default();
+    let mut seq = 2u64;
+    let mut apply_cmd = |cmd: &[u8]| {
+        if let Some(raw) = extractor.command(0, cmd) {
+            let fallback_id = match &raw.op {
+                RawStaticGraphicsOp::Image { image_id, .. } if *image_id > 0 => Some(*image_id),
+                _ => None,
+            };
+            let screen = raw.screen;
+            let validated = crate::kitty::validate_and_encode_static_graphics(raw).or_else(|| {
+                fallback_id.map(|image_id| StaticGraphicsFrame {
+                    screen,
+                    op: StaticGraphicsOp::Delete {
+                        selector: TerminalGraphicsDelete::ById {
+                            image_id,
+                            placement_id: 0,
+                        },
+                        free_data: true,
+                    },
+                })
+            });
+            if let Some(frame) = validated {
+                assert!(mirror.feed_graphics(seq, frame));
+                seq += 1;
+            }
+        }
+    };
+
+    // 1. Display valid image i=7 (red).
+    let red_b64 = STANDARD.encode(make_png([255, 0, 0, 255]));
+    apply_cmd(format!("a=T,t=d,f=100,i=7,c=2,r=1,C=1,q=2;{red_b64}").as_bytes());
+    mirror.flush();
+    assert_eq!(mirror.viewport_snapshot().image_placements().len(), 1);
+    assert_eq!(
+        mirror.kitty_image_pixels(7).unwrap().data,
+        vec![255, 0, 0, 255]
+    );
+
+    // 2. Replace i=7 with an over-2 MiB multi-chunk PNG -> must invalidate old i=7,
+    //    and a follow-up `a=p,i=7` must NOT revive the old red pixels.
+    let half = STANDARD.encode(vec![
+        0x5Au8;
+        (REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES / 2) + 32
+    ]);
+    apply_cmd(format!("a=t,t=d,f=100,i=7,m=1,q=2;{half}").as_bytes());
+    apply_cmd(format!("m=1,q=2;{half}").as_bytes());
+    apply_cmd(b"m=0,q=2;AAAA");
+    apply_cmd(b"a=p,i=7,c=2,r=1,C=1,q=2");
+    mirror.flush();
+    assert!(
+        mirror.viewport_snapshot().image_placements().is_empty(),
+        "over-limit chunked replacement must clear old i=7 and keep a=p empty"
+    );
+    assert!(mirror.kitty_image_pixels(7).is_none());
+
+    // 3. Re-upload valid green i=7, then replace with corrupt PNG (off-PTY validation failure)
+    //    -> must also invalidate old green i=7 and keep a=p empty.
+    let green_b64 = STANDARD.encode(make_png([0, 255, 0, 255]));
+    apply_cmd(format!("a=T,t=d,f=100,i=7,c=2,r=1,C=1,q=2;{green_b64}").as_bytes());
+    mirror.flush();
+    assert_eq!(
+        mirror.kitty_image_pixels(7).unwrap().data,
+        vec![0, 255, 0, 255]
+    );
+
+    apply_cmd(b"a=T,t=d,f=100,i=7,c=2,r=1,C=1,q=2;bm90LWEtcG5n");
+    apply_cmd(b"a=p,i=7,c=2,r=1,C=1,q=2");
+    mirror.flush();
+    assert!(
+        mirror.viewport_snapshot().image_placements().is_empty(),
+        "validation-rejected replacement must clear old i=7 and keep a=p empty"
+    );
+    assert!(mirror.kitty_image_pixels(7).is_none());
+
+    // 4. Fresh valid blue i=7 renders cleanly.
+    let blue_b64 = STANDARD.encode(make_png([0, 0, 255, 255]));
+    apply_cmd(format!("a=T,t=d,f=100,i=7,c=2,r=1,C=1,q=2;{blue_b64}").as_bytes());
+    mirror.flush();
+    assert_eq!(mirror.viewport_snapshot().image_placements().len(), 1);
+    assert_eq!(
+        mirror.kitty_image_pixels(7).unwrap().data,
+        vec![0, 0, 255, 255]
+    );
 }

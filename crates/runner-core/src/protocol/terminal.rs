@@ -662,6 +662,197 @@ pub struct GraphicsAck {
     pub cursor_advance: Option<(u32, u16)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RawStaticImageFormat {
+    Png,
+    Rgb,
+    Rgba,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RawStaticCompression {
+    None,
+    Zlib,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RawStaticGraphicsOp {
+    Image {
+        image_id: u32,
+        image_number: u32,
+        format: RawStaticImageFormat,
+        width: u32,
+        height: u32,
+        compression: RawStaticCompression,
+        data: SharedBytes,
+        placement: Option<crate::companion::TerminalImagePlacement>,
+    },
+    Place {
+        image_id: u32,
+        image_number: u32,
+        placement: crate::companion::TerminalImagePlacement,
+    },
+    Delete {
+        selector: crate::companion::TerminalGraphicsDelete,
+        free_data: bool,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawStaticGraphicsFrame {
+    pub screen: crate::companion::TerminalScreen,
+    pub op: RawStaticGraphicsOp,
+}
+
+impl std::fmt::Debug for RawStaticGraphicsOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Image {
+                image_id,
+                image_number,
+                format,
+                width,
+                height,
+                compression,
+                data,
+                placement,
+            } => f
+                .debug_struct("Image")
+                .field("image_id", image_id)
+                .field("image_number", image_number)
+                .field("format", format)
+                .field("width", width)
+                .field("height", height)
+                .field("compression", compression)
+                .field("bytes", &data.len())
+                .field("placement", placement)
+                .finish(),
+            Self::Place {
+                image_id,
+                image_number,
+                placement,
+            } => f
+                .debug_struct("Place")
+                .field("image_id", image_id)
+                .field("image_number", image_number)
+                .field("placement", placement)
+                .finish(),
+            Self::Delete {
+                selector,
+                free_data,
+            } => f
+                .debug_struct("Delete")
+                .field("selector", selector)
+                .field("free_data", free_data)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RawStaticGraphicsFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawStaticGraphicsFrame")
+            .field("screen", &self.screen)
+            .field("op", &self.op)
+            .finish()
+    }
+}
+
+impl RawStaticGraphicsFrame {
+    pub fn byte_len(&self) -> usize {
+        match &self.op {
+            RawStaticGraphicsOp::Image { data, .. } => data.len(),
+            RawStaticGraphicsOp::Place { .. } | RawStaticGraphicsOp::Delete { .. } => 0,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StaticGraphicsOp {
+    PutImage {
+        image_id: u32,
+        image_number: u32,
+        width: u32,
+        height: u32,
+        png: SharedBytes,
+        placement: Option<crate::companion::TerminalImagePlacement>,
+    },
+    Place {
+        image_id: u32,
+        image_number: u32,
+        placement: crate::companion::TerminalImagePlacement,
+    },
+    Delete {
+        selector: crate::companion::TerminalGraphicsDelete,
+        free_data: bool,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticGraphicsFrame {
+    pub screen: crate::companion::TerminalScreen,
+    pub op: StaticGraphicsOp,
+}
+
+impl std::fmt::Debug for StaticGraphicsOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PutImage {
+                image_id,
+                image_number,
+                width,
+                height,
+                png,
+                placement,
+            } => f
+                .debug_struct("PutImage")
+                .field("image_id", image_id)
+                .field("image_number", image_number)
+                .field("width", width)
+                .field("height", height)
+                .field("png_bytes", &png.len())
+                .field("placement", placement)
+                .finish(),
+            Self::Place {
+                image_id,
+                image_number,
+                placement,
+            } => f
+                .debug_struct("Place")
+                .field("image_id", image_id)
+                .field("image_number", image_number)
+                .field("placement", placement)
+                .finish(),
+            Self::Delete {
+                selector,
+                free_data,
+            } => f
+                .debug_struct("Delete")
+                .field("selector", selector)
+                .field("free_data", free_data)
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for StaticGraphicsFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticGraphicsFrame")
+            .field("screen", &self.screen)
+            .field("op", &self.op)
+            .finish()
+    }
+}
+
+impl StaticGraphicsFrame {
+    pub fn byte_len(&self) -> usize {
+        match &self.op {
+            StaticGraphicsOp::PutImage { png, .. } => png.len(),
+            StaticGraphicsOp::Place { .. } | StaticGraphicsOp::Delete { .. } => 0,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum TerminalFrame {
     GraphicsSync {
@@ -671,6 +862,14 @@ pub enum TerminalFrame {
     Output {
         seq: u64,
         bytes: SharedBytes,
+    },
+    Graphics {
+        seq: u64,
+        graphics: StaticGraphicsFrame,
+    },
+    RawStaticGraphics {
+        seq: u64,
+        raw: RawStaticGraphicsFrame,
     },
     Resized {
         seq: u64,
@@ -704,6 +903,8 @@ pub enum SnapshotFormat {
 pub struct TerminalSnapshot {
     #[serde(default)]
     pub graphics_owner: bool,
+    #[serde(default)]
+    pub remote_graphics: bool,
     pub seq: u64,
     #[serde(default)]
     pub activity: Option<TerminalSnapshotActivity>,

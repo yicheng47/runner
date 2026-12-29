@@ -259,6 +259,7 @@ impl Core for Fake {
             subscriber_id,
             snapshot: TerminalSnapshot {
                 graphics_owner: false,
+                remote_graphics: false,
                 seq: subscriber_id * 10,
                 activity: None,
                 format: Default::default(),
@@ -9216,4 +9217,1267 @@ async fn attachment_fetch_host_limit_is_shared_across_channels_without_blocking_
         let done = next_non_overview(&mut a1).await;
         assert_eq!(done["type"], "result");
     }
+}
+
+fn make_test_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let mut state = u64::from(seed)
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        pixels.push((state >> 24) as u8);
+        pixels.push((state >> 32) as u8);
+        pixels.push((state >> 40) as u8);
+        pixels.push(255);
+    }
+    let frame = runner_terminal::kitty::validate_and_encode_static_graphics(
+        runner_core::protocol::terminal::RawStaticGraphicsFrame {
+            screen: TerminalScreen::Primary,
+            op: runner_core::protocol::terminal::RawStaticGraphicsOp::Image {
+                image_id: 1,
+                image_number: 0,
+                format: runner_core::protocol::terminal::RawStaticImageFormat::Rgba,
+                width,
+                height,
+                compression: runner_core::protocol::terminal::RawStaticCompression::None,
+                data: pixels.into(),
+                placement: None,
+            },
+        },
+    )
+    .expect("valid test png");
+    let StaticGraphicsOp::PutImage { png, .. } = frame.op else {
+        unreachable!();
+    };
+    png.to_vec()
+}
+
+#[tokio::test]
+async fn companion_terminal_graphics_negotiation_chunking_validation_and_opt_out() {
+    use runner_core::protocol::terminal::{
+        RawStaticCompression, RawStaticGraphicsFrame, RawStaticGraphicsOp, RawStaticImageFormat,
+    };
+
+    assert!(FEATURES.contains(&TERMINAL_GRAPHICS_FEATURE));
+
+    // 1. Declining ("none") and omitting `graphics` both produce `snapshot.graphics == false`
+    //    and drop any graphics frames cleanly while preserving text.
+    for attach_json in [
+        serde_json::json!({
+            "type": "attach", "id": 1, "session": "s1", "cols": 80, "rows": 24,
+            "control": "take", "history": 2
+        }),
+        serde_json::json!({
+            "type": "attach", "id": 1, "session": "s1", "cols": 80, "rows": 24,
+            "control": "take", "history": 2, "graphics": "none"
+        }),
+    ] {
+        let fake = Arc::new(Fake::default());
+        let queue = Arc::new(TestQueue::default());
+        *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+        let mut adapter = Adapter::new(fake, 1, "Mac".into()).unwrap();
+        adapter.request(request(attach_json)).await.unwrap();
+        assert_eq!(recv_message(&mut adapter).await["type"], "result");
+        let snap = recv_message(&mut adapter).await;
+        assert_eq!(snap["type"], "snapshot");
+        assert!(snap.get("graphics").is_none());
+        assert_eq!(recv_message(&mut adapter).await["type"], "resized");
+
+        let small_png = make_test_png(2, 2, 1);
+        push_test_frame(
+            &queue,
+            TerminalFrame::RawStaticGraphics {
+                seq: 1,
+                raw: RawStaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: RawStaticGraphicsOp::Image {
+                        image_id: 10,
+                        image_number: 0,
+                        format: RawStaticImageFormat::Png,
+                        width: 0,
+                        height: 0,
+                        compression: RawStaticCompression::None,
+                        data: small_png.into(),
+                        placement: None,
+                    },
+                },
+            },
+        );
+        push_test_frame(
+            &queue,
+            TerminalFrame::Output {
+                seq: 2,
+                bytes: b"plain-text".to_vec().into(),
+            },
+        );
+        let msg = recv_message(&mut adapter).await;
+        assert_eq!(msg["type"], "output");
+        assert_eq!(
+            serde_json::from_value::<TerminalBytes>(msg["data"].clone())
+                .unwrap()
+                .0,
+            b"plain-text"
+        );
+    }
+
+    // 2. Opting in (`graphics: "static"`) confirms `snapshot.graphics == true`, splits >32 KiB
+    //    PNG across chunked `HostMessage::Graphics` messages with placement only on the final
+    //    chunk, drops corrupt PNG off-PTY without disrupting text, and forwards Place + Delete.
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let mut adapter = Adapter::new(fake, 1, "Mac".into()).unwrap();
+    adapter
+        .request(request(serde_json::json!({
+            "type": "attach", "id": 1, "session": "s2", "cols": 80, "rows": 24,
+            "control": "take", "history": 2, "graphics": "static"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(recv_message(&mut adapter).await["type"], "result");
+    let snap = recv_message(&mut adapter).await;
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["graphics"], true);
+    let base_seq = recv_message(&mut adapter).await["seq"].as_u64().unwrap();
+
+    // Uncompressed 100x100 RGBA PNG is ~40 KiB -> forces 2 chunks (> TERMINAL_CHUNK_SIZE = 32 KiB).
+    let large_png = make_test_png(100, 100, 7);
+    assert!(large_png.len() > TERMINAL_CHUNK_SIZE);
+
+    push_test_frame(
+        &queue,
+        TerminalFrame::RawStaticGraphics {
+            seq: 1,
+            raw: RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Image {
+                    image_id: 99,
+                    image_number: 0,
+                    format: RawStaticImageFormat::Png,
+                    width: 0,
+                    height: 0,
+                    compression: RawStaticCompression::None,
+                    data: b"not-a-valid-png".to_vec().into(),
+                    placement: None,
+                },
+            },
+        },
+    );
+    push_test_frame(
+        &queue,
+        TerminalFrame::RawStaticGraphics {
+            seq: 2,
+            raw: RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Image {
+                    image_id: 49408,
+                    image_number: 0,
+                    format: RawStaticImageFormat::Png,
+                    width: 0,
+                    height: 0,
+                    compression: RawStaticCompression::None,
+                    data: large_png.clone().into(),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 6,
+                        rows: 3,
+                        ..Default::default()
+                    }),
+                },
+            },
+        },
+    );
+    push_test_frame(
+        &queue,
+        TerminalFrame::RawStaticGraphics {
+            seq: 3,
+            raw: RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::ById {
+                        image_id: 49408,
+                        placement_id: 0,
+                    },
+                    free_data: false,
+                },
+            },
+        },
+    );
+    push_test_frame(
+        &queue,
+        TerminalFrame::RawStaticGraphics {
+            seq: 4,
+            raw: RawStaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: RawStaticGraphicsOp::Place {
+                    image_id: 49408,
+                    image_number: 0,
+                    placement: TerminalImagePlacement {
+                        columns: 6,
+                        rows: 3,
+                        ..Default::default()
+                    },
+                },
+            },
+        },
+    );
+    push_test_frame(
+        &queue,
+        TerminalFrame::Output {
+            seq: 5,
+            bytes: b"[Image #1]".to_vec().into(),
+        },
+    );
+
+    // Corrupt PNG for explicit image_id 99 must emit an invalidation Delete so any prior
+    // remote image 99 is cleared instead of staying stale.
+    let inv_99: HostMessage = serde_json::from_value(recv_message(&mut adapter).await).unwrap();
+    let mut seq = base_seq + 1;
+    assert!(matches!(
+        inv_99,
+        HostMessage::Graphics(TerminalGraphics {
+            seq: s,
+            screen: TerminalScreen::Primary,
+            op: TerminalGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::ById {
+                    image_id: 99,
+                    placement_id: 0,
+                },
+                free_data: true,
+            },
+            ..
+        }) if s == seq
+    ));
+
+    let mut reassembled = Vec::new();
+    let mut transfer_id = None;
+    loop {
+        let msg: HostMessage = serde_json::from_value(recv_message(&mut adapter).await).unwrap();
+        let HostMessage::Graphics(gfx) = msg else {
+            panic!("expected chunked Graphics message, got {msg:?}");
+        };
+        seq += 1;
+        assert_eq!(gfx.seq, seq);
+        let TerminalGraphicsOp::Image {
+            transfer_id: tid,
+            image_id,
+            width,
+            height,
+            offset,
+            total_bytes,
+            more,
+            data,
+            placement,
+            ..
+        } = gfx.op
+        else {
+            panic!("expected Image op");
+        };
+        assert_eq!((image_id, width, height), (49408, 100, 100));
+        assert_eq!(total_bytes as usize, large_png.len());
+        assert_eq!(offset as usize, reassembled.len());
+        assert!(data.0.len() <= TERMINAL_CHUNK_SIZE);
+        match transfer_id {
+            None => transfer_id = Some(tid),
+            Some(prev) => assert_eq!(prev, tid),
+        }
+        reassembled.extend_from_slice(&data.0);
+        if more {
+            assert!(
+                placement.is_none(),
+                "placement must appear only on final chunk"
+            );
+        } else {
+            assert_eq!(placement.map(|p| (p.columns, p.rows)), Some((6, 3)));
+            break;
+        }
+    }
+    assert_eq!(reassembled, large_png);
+
+    let del: HostMessage = serde_json::from_value(recv_message(&mut adapter).await).unwrap();
+    seq += 1;
+    assert!(matches!(
+        del,
+        HostMessage::Graphics(TerminalGraphics {
+            seq: s,
+            op: TerminalGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::ById { image_id: 49408, placement_id: 0 },
+                free_data: false,
+            },
+            ..
+        }) if s == seq
+    ));
+    let place: HostMessage = serde_json::from_value(recv_message(&mut adapter).await).unwrap();
+    seq += 1;
+    assert!(matches!(
+        place,
+        HostMessage::Graphics(TerminalGraphics {
+            seq: s,
+            op: TerminalGraphicsOp::Place { image_id: 49408, .. },
+            ..
+        }) if s == seq
+    ));
+    let out: HostMessage = serde_json::from_value(recv_message(&mut adapter).await).unwrap();
+    seq += 1;
+    assert!(matches!(
+        out,
+        HostMessage::Output(Output { seq: s, ref data, .. }) if s == seq && data.0 == b"[Image #1]"
+    ));
+}
+
+#[tokio::test]
+async fn companion_terminal_graphics_coalesces_drops_under_pressure_and_handles_resume_boundaries()
+{
+    use runner_core::protocol::terminal::{StaticGraphicsFrame, StaticGraphicsOp};
+
+    // 1. Coalescing + queue/rate pressure: repeated PutImage for the same ID coalesces; once
+    //    rate/queue limits are exceeded, PutImage is dropped (with invalidation Delete and
+    //    subsequent Place skipped) while Output text continues with no subscription_lost/Resync.
+    let mut q = Queue {
+        graphics: true,
+        ..Queue::default()
+    };
+    let t0 = Instant::now();
+    let img_a = make_test_png(32, 32, 1);
+    let img_b = make_test_png(32, 32, 2);
+    assert!(
+        q.push_frame_at(
+            TerminalFrame::Graphics {
+                seq: 1,
+                graphics: StaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: StaticGraphicsOp::PutImage {
+                        image_id: 42,
+                        image_number: 0,
+                        width: 32,
+                        height: 32,
+                        png: img_a.into(),
+                        placement: None,
+                    },
+                },
+            },
+            t0,
+        )
+        .keep_reading
+    );
+    assert!(
+        q.push_frame_at(
+            TerminalFrame::Graphics {
+                seq: 2,
+                graphics: StaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: StaticGraphicsOp::PutImage {
+                        image_id: 42,
+                        image_number: 0,
+                        width: 32,
+                        height: 32,
+                        png: img_b.clone().into(),
+                        placement: None,
+                    },
+                },
+            },
+            t0,
+        )
+        .keep_reading
+    );
+    assert_eq!(
+        q.frames.len(),
+        1,
+        "superseded queued PutImage must coalesce"
+    );
+
+    // Exhaust the 2 MiB burst token bucket with large images at the same instant `t0`.
+    let big_png = vec![0u8; 900 * 1024];
+    for id in 100..105u32 {
+        assert!(
+            q.push_frame_at(
+                TerminalFrame::Graphics {
+                    seq: u64::from(id),
+                    graphics: StaticGraphicsFrame {
+                        screen: TerminalScreen::Primary,
+                        op: StaticGraphicsOp::PutImage {
+                            image_id: id,
+                            image_number: 0,
+                            width: 16,
+                            height: 16,
+                            png: big_png.clone().into(),
+                            placement: None,
+                        },
+                    },
+                },
+                t0,
+            )
+            .keep_reading
+        );
+    }
+    assert!(
+        !q.subscription_lost,
+        "graphics pressure must never trigger Resync"
+    );
+    assert!(
+        q.graphics_bytes <= REMOTE_GRAPHICS_QUEUE_MAX_BYTES + 256,
+        "queued graphics bytes must stay bounded"
+    );
+    assert!(
+        q.dropped_image_ids
+            .contains(&(TerminalScreen::Primary, 104)),
+        "rate-limited image must be recorded as dropped"
+    );
+    let len_before_place = q.frames.len();
+    q.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 200,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Place {
+                    image_id: 104,
+                    image_number: 0,
+                    placement: Default::default(),
+                },
+            },
+        },
+        t0,
+    );
+    assert_eq!(
+        q.frames.len(),
+        len_before_place,
+        "Place for a dropped image must be skipped"
+    );
+    assert!(
+        q.push_frame_at(
+            TerminalFrame::Output {
+                seq: 201,
+                bytes: b"still-alive".to_vec().into(),
+            },
+            t0,
+        )
+        .keep_reading
+    );
+    assert!(!q.subscription_lost);
+
+    // Flood 300 Place/Delete control ops at the same instant `t0`: control ops must be
+    // bounded by the rate/frame budget and collapse to a single ordered full-screen clear
+    // instead of bypassing rate limits or silently losing delete state.
+    for i in 0..300u64 {
+        let op = if i % 2 == 0 {
+            StaticGraphicsOp::Place {
+                image_id: 42,
+                image_number: 0,
+                placement: Default::default(),
+            }
+        } else {
+            StaticGraphicsOp::Delete {
+                selector: TerminalGraphicsDelete::AtCursor,
+                free_data: false,
+            }
+        };
+        assert!(
+            q.push_frame_at(
+                TerminalFrame::Graphics {
+                    seq: 300 + i,
+                    graphics: StaticGraphicsFrame {
+                        screen: TerminalScreen::Primary,
+                        op,
+                    },
+                },
+                t0,
+            )
+            .keep_reading
+        );
+    }
+    assert!(!q.subscription_lost);
+    assert_eq!(
+        q.graphics_frames, 1,
+        "control-op saturation must collapse Primary graphics to one full-screen clear"
+    );
+    assert!(
+        q.frames.iter().any(|f| matches!(
+            f,
+            TerminalFrame::Graphics {
+                graphics: StaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: StaticGraphicsOp::Delete {
+                        selector: TerminalGraphicsDelete::IdRange {
+                            first: 1,
+                            last: u32::MAX,
+                        },
+                        free_data: true,
+                    },
+                },
+                ..
+            }
+        )),
+        "saturation must retain an ordered full-screen graphics clear"
+    );
+    assert!(
+        q.frames.iter().any(|f| matches!(
+            f,
+            TerminalFrame::Output { bytes, .. } if bytes.as_slice() == b"still-alive"
+        )),
+        "queued text must survive graphics control saturation"
+    );
+
+    // Exact 2 MiB encoded PNG payload must fit a full 2 MiB burst bucket (payload bytes
+    // charged separately from queue entry overhead).
+    let mut exact_q = Queue {
+        graphics: true,
+        ..Queue::default()
+    };
+    assert!(
+        exact_q
+            .push_frame_at(
+                TerminalFrame::Graphics {
+                    seq: 1,
+                    graphics: StaticGraphicsFrame {
+                        screen: TerminalScreen::Primary,
+                        op: StaticGraphicsOp::PutImage {
+                            image_id: 500,
+                            image_number: 0,
+                            width: 16,
+                            height: 16,
+                            png: vec![0u8; REMOTE_GRAPHICS_MAX_ENCODED_IMAGE_BYTES].into(),
+                            placement: None,
+                        },
+                    },
+                },
+                t0,
+            )
+            .keep_reading
+    );
+    assert_eq!(exact_q.graphics_frames, 1);
+    assert!(
+        matches!(
+            exact_q.frames.front(),
+            Some(TerminalFrame::Graphics {
+                graphics: StaticGraphicsFrame {
+                    op: StaticGraphicsOp::PutImage { image_id: 500, .. },
+                    ..
+                },
+                ..
+            })
+        ),
+        "exact 2 MiB PNG payload must pass on a full rate bucket"
+    );
+
+    // Hidden and lingering queues must enforce the same graphics frame/rate admission
+    // while keeping their smaller byte limits and recovery behavior.
+    let mut hidden_q = Queue {
+        graphics: true,
+        hidden: true,
+        ..Queue::default()
+    };
+    for i in 0..300u64 {
+        let out = hidden_q.push_frame_at(
+            TerminalFrame::Graphics {
+                seq: i + 1,
+                graphics: StaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: StaticGraphicsOp::Place {
+                        image_id: 42,
+                        image_number: 0,
+                        placement: Default::default(),
+                    },
+                },
+            },
+            t0,
+        );
+        assert!(out.keep_reading && !out.notify_ready);
+    }
+    assert!(!hidden_q.hidden_tail_dropped);
+    assert_eq!(
+        hidden_q.graphics_frames, 1,
+        "hidden queue must cap graphics ops instead of buffering up to HIDDEN_BUFFER_LIMIT/64"
+    );
+    let over_hidden = hidden_q.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 400,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 43,
+                    image_number: 0,
+                    width: 8,
+                    height: 8,
+                    png: vec![0u8; HIDDEN_BUFFER_LIMIT + 1024].into(),
+                    placement: None,
+                },
+            },
+        },
+        t0,
+    );
+    assert!(over_hidden.keep_reading && !over_hidden.notify_ready);
+    assert!(
+        hidden_q.hidden_tail_dropped,
+        "hidden graphics exceeding HIDDEN_BUFFER_LIMIT must still drop hidden tail"
+    );
+
+    let mut linger_q = Queue {
+        graphics: true,
+        lingering: true,
+        resumable: true,
+        ..Queue::default()
+    };
+    for i in 0..300u64 {
+        assert!(
+            linger_q
+                .push_frame_at(
+                    TerminalFrame::Graphics {
+                        seq: i + 1,
+                        graphics: StaticGraphicsFrame {
+                            screen: TerminalScreen::Primary,
+                            op: StaticGraphicsOp::Place {
+                                image_id: 42,
+                                image_number: 0,
+                                placement: Default::default(),
+                            },
+                        },
+                    },
+                    t0,
+                )
+                .keep_reading
+        );
+    }
+    assert!(!linger_q.subscription_lost && linger_q.resumable);
+    assert_eq!(
+        linger_q.graphics_frames, 1,
+        "lingering queue must cap graphics ops instead of buffering up to RESUME_BUFFER_SIZE/64"
+    );
+    let over_linger = linger_q.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 400,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 44,
+                    image_number: 0,
+                    width: 8,
+                    height: 8,
+                    png: vec![0u8; RESUME_BUFFER_SIZE + 1024].into(),
+                    placement: None,
+                },
+            },
+        },
+        t0,
+    );
+    assert!(!over_linger.keep_reading);
+    assert!(
+        linger_q.subscription_lost && !linger_q.resumable,
+        "lingering graphics exceeding RESUME_BUFFER_SIZE must still force fresh snapshot"
+    );
+
+    // 2. Linger resume: matching `graphics: "static"` resumes in-place and replays buffered
+    //    Graphics; mismatched `graphics` (none vs static) or disconnecting mid-chunked-image
+    //    falls back cleanly to a fresh snapshot.
+    let fake = Arc::new(Fake::default());
+    let queue = Arc::new(TestQueue::default());
+    *fake.frames.lock().unwrap() = Some(Box::new(Frames(queue.clone())));
+    let linger = LingerStore::new();
+
+    let mut ch1 = Adapter::with_linger(
+        fake.clone(),
+        1,
+        "Mac".into(),
+        linger.clone(),
+        "fp-gfx".into(),
+        linger.token("fp-gfx"),
+    )
+    .unwrap();
+    ch1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "s-gfx", "cols": 80, "rows": 24,
+        "control": "take", "history": 2, "graphics": "static"
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut ch1).await["type"], "result");
+    assert_eq!(recv_message(&mut ch1).await["graphics"], true);
+    let base_seq = recv_message(&mut ch1).await["seq"].as_u64().unwrap();
+
+    let small_png = make_test_png(2, 2, 3);
+    push_test_frame(
+        &queue,
+        TerminalFrame::Graphics {
+            seq: 1,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 7,
+                    image_number: 0,
+                    width: 2,
+                    height: 2,
+                    png: small_png.clone().into(),
+                    placement: None,
+                },
+            },
+        },
+    );
+    let sent_gfx = recv_message(&mut ch1).await;
+    assert_eq!(sent_gfx["type"], "graphics");
+    let gfx_seq = sent_gfx["seq"].as_u64().unwrap();
+    assert_eq!(gfx_seq, base_seq + 1);
+
+    // Disconnect cleanly after complete image and reconnect with matching `graphics: "static"`
+    // from `base_seq`: replays the complete Graphics message in place without a new snapshot.
+    drop(ch1);
+    assert!(linger.contains("fp-gfx", "s-gfx"));
+    let mut ch2 = Adapter::with_linger(
+        fake.clone(),
+        2,
+        "Mac".into(),
+        linger.clone(),
+        "fp-gfx".into(),
+        linger.token("fp-gfx"),
+    )
+    .unwrap();
+    ch2.request(request(serde_json::json!({
+        "type": "attach", "id": 2, "session": "s-gfx", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": 2, "resume": base_seq, "graphics": "static"
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch2).await,
+        serde_json::json!({"type":"result","id":2,"result":{"resumed":true}})
+    );
+    let replayed = recv_message(&mut ch2).await;
+    assert_eq!(replayed["type"], "graphics");
+    assert_eq!(replayed["seq"], gfx_seq);
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 1);
+
+    // Disconnect again, reconnect with `graphics: "none"` -> mode mismatch forces fresh snapshot!
+    drop(ch2);
+    let mut ch3 = Adapter::with_linger(
+        fake.clone(),
+        3,
+        "Mac".into(),
+        linger.clone(),
+        "fp-gfx".into(),
+        linger.token("fp-gfx"),
+    )
+    .unwrap();
+    ch3.request(request(serde_json::json!({
+        "type": "attach", "id": 3, "session": "s-gfx", "cols": 80, "rows": 24,
+        "control": "ifFree", "history": 2, "resume": gfx_seq, "graphics": "none"
+    })))
+    .await
+    .unwrap();
+    assert_eq!(
+        recv_message(&mut ch3).await,
+        serde_json::json!({"type":"result","id":3,"result":null})
+    );
+    let fresh_snap = recv_message(&mut ch3).await;
+    assert_eq!(fresh_snap["type"], "snapshot");
+    assert!(fresh_snap.get("graphics").is_none());
+    assert_eq!(fake.snapshots.load(Ordering::Relaxed), 2);
+    drop(ch3);
+
+    // 3. Disconnecting mid-chunked-image (`graphics_upload.is_some()`) refuses linger so
+    //    reconnect gets a fresh snapshot instead of resuming mid-upload.
+    let fake_mid = Arc::new(Fake::default());
+    let queue_mid = Arc::new(TestQueue::default());
+    *fake_mid.frames.lock().unwrap() = Some(Box::new(Frames(queue_mid.clone())));
+    let linger_mid = LingerStore::new();
+    let mut cm1 = Adapter::with_linger(
+        fake_mid.clone(),
+        10,
+        "Mac".into(),
+        linger_mid.clone(),
+        "fp-mid".into(),
+        linger_mid.token("fp-mid"),
+    )
+    .unwrap();
+    cm1.request(request(serde_json::json!({
+        "type": "attach", "id": 1, "session": "s-mid", "cols": 80, "rows": 24,
+        "control": "take", "history": 2, "graphics": "static"
+    })))
+    .await
+    .unwrap();
+    assert_eq!(recv_message(&mut cm1).await["type"], "result");
+    assert_eq!(recv_message(&mut cm1).await["type"], "snapshot");
+    assert_eq!(recv_message(&mut cm1).await["type"], "resized");
+
+    let large_png = make_test_png(100, 100, 9);
+    assert!(large_png.len() > TERMINAL_CHUNK_SIZE);
+    push_test_frame(
+        &queue_mid,
+        TerminalFrame::Graphics {
+            seq: 1,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 55,
+                    image_number: 0,
+                    width: 100,
+                    height: 100,
+                    png: large_png.into(),
+                    placement: None,
+                },
+            },
+        },
+    );
+    let chunk1 = recv_message(&mut cm1).await;
+    assert_eq!(chunk1["type"], "graphics");
+    assert_eq!(chunk1["more"], true);
+    drop(cm1);
+    assert!(
+        !linger_mid.contains("fp-mid", "s-mid"),
+        "disconnecting mid-chunked-image must refuse linger"
+    );
+}
+
+#[test]
+fn companion_terminal_graphics_preserves_kitty_unplaced_delete_all_and_image_number_semantics() {
+    use runner_core::protocol::terminal::{
+        FrameSink, SnapshotFormat, StaticGraphicsFrame, StaticGraphicsOp, TerminalAttachment,
+        TerminalSnapshot, TerminalSubscription,
+    };
+    use runner_core::protocol::{
+        ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+    };
+    use std::sync::Mutex as StdMutex;
+
+    struct ClosedEvents;
+    impl EventSubscription for ClosedEvents {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<
+                            runner_core::protocol::ClientEvent,
+                            EventError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Err(EventError::Closed) })
+        }
+    }
+    type SharedSink = Arc<StdMutex<Option<FrameSink>>>;
+    struct PushSub(SharedSink);
+    impl TerminalSubscription for PushSub {
+        fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+            Err(ClientError::msg("push only"))
+        }
+        fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+        fn install_sink(&mut self, sink: FrameSink) -> bool {
+            *self.0.lock().unwrap() = Some(sink);
+            true
+        }
+    }
+    struct SingleRemoteTransport {
+        snapshot: StdMutex<Option<TerminalSnapshot>>,
+        sink: SharedSink,
+    }
+    impl Transport for SingleRemoteTransport {
+        fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+            Err(ClientError::msg("unused"))
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(ClosedEvents)
+        }
+        fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+            Ok(TerminalAttachment {
+                subscriber_id: 1,
+                snapshot: self.snapshot.lock().unwrap().take().unwrap(),
+                frames: Box::new(PushSub(Arc::clone(&self.sink))),
+            })
+        }
+    }
+
+    let make_mirror = || {
+        let sink: SharedSink = Arc::default();
+        let transport = Arc::new(SingleRemoteTransport {
+            snapshot: StdMutex::new(Some(TerminalSnapshot {
+                graphics_owner: false,
+                remote_graphics: true,
+                seq: 1,
+                format: SnapshotFormat::Vt,
+                unavailable: false,
+                cols: 40,
+                rows: 10,
+                cell_width: 10,
+                cell_height: 20,
+                bytes: Vec::new(),
+                title_stack: Vec::new(),
+                stream: None,
+                unfinished_len: 0,
+                preceding_char: None,
+                activity: None,
+                controller: Default::default(),
+            })),
+            sink: Arc::clone(&sink),
+        });
+        let mirror = runner_terminal::terminal::TerminalMirror::attach_remote(
+            DaemonClient::new(transport),
+            "kitty-semantics".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        (mirror, sink)
+    };
+    let send_all =
+        |mirror: &runner_terminal::terminal::TerminalMirror, sink: &SharedSink, q: &mut Queue| {
+            let mut last_seq = 1u64;
+            while let Some(frame) = q.pop() {
+                if let TerminalFrame::Graphics { seq, .. } = &frame {
+                    last_seq = *seq;
+                }
+                let guard = sink.lock().unwrap();
+                assert!(guard.as_ref().unwrap()(Some(frame)));
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while mirror.output_activity().last_seq < last_seq {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for seq {last_seq}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+    // 1. Transmit-only `a=t,i=10` -> `d=A` (`Delete::All, free_data: true`) -> `a=p,i=10`:
+    //    `d=A` only acts on visible placements in Ghostty, so `PutImage(i=10, placement: None)`
+    //    must NOT be coalesced away and the follow-up `a=p,i=10` must still render.
+    let mut q1 = Queue {
+        graphics: true,
+        ..Queue::default()
+    };
+    let t0 = Instant::now();
+    let png_a = make_test_png(2, 2, 11);
+    q1.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 2,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 10,
+                    image_number: 0,
+                    width: 2,
+                    height: 2,
+                    png: png_a.into(),
+                    placement: None,
+                },
+            },
+        },
+        t0,
+    );
+    q1.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 3,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::All,
+                    free_data: true,
+                },
+            },
+        },
+        t0,
+    );
+    q1.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 4,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Place {
+                    image_id: 10,
+                    image_number: 0,
+                    placement: TerminalImagePlacement {
+                        columns: 2,
+                        rows: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+        },
+        t0,
+    );
+    assert_eq!(
+        q1.frames.len(),
+        3,
+        "d=A must not coalesce an unplaced transmit-only image"
+    );
+
+    let (mirror1, sink1) = make_mirror();
+    let _v1 = mirror1.view();
+    send_all(&mirror1, &sink1, &mut q1);
+    assert_eq!(
+        mirror1.viewport_snapshot().image_placements().len(),
+        1,
+        "transmit-only image followed by d=A and a=p must still render"
+    );
+    assert_eq!(
+        mirror1.viewport_snapshot().image_placements()[0].image_id,
+        10
+    );
+
+    // 2. Two images sharing the same `I=5` (`image_number: 5`, `image_id: 0`), followed by
+    //    `d=N,I=5` (`Delete::ByNumber, free_data: true`): Ghostty allocates distinct IDs for
+    //    repeated `I=` and `d=N` deletes only the newest, so coalescing must keep both images
+    //    ordered and the first `I=5` placement must survive `d=N,I=5`.
+    let mut q2 = Queue {
+        graphics: true,
+        ..Queue::default()
+    };
+    let png_first = make_test_png(2, 2, 21);
+    let png_second = make_test_png(2, 2, 22);
+    q2.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 2,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 0,
+                    image_number: 5,
+                    width: 2,
+                    height: 2,
+                    png: png_first.into(),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 2,
+                        rows: 1,
+                        ..Default::default()
+                    }),
+                },
+            },
+        },
+        t0,
+    );
+    q2.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 3,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 0,
+                    image_number: 5,
+                    width: 2,
+                    height: 2,
+                    png: png_second.into(),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 3,
+                        rows: 2,
+                        ..Default::default()
+                    }),
+                },
+            },
+        },
+        t0,
+    );
+    q2.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 4,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::ByNumber {
+                        image_number: 5,
+                        placement_id: 0,
+                    },
+                    free_data: true,
+                },
+            },
+        },
+        t0,
+    );
+    assert_eq!(
+        q2.frames.len(),
+        3,
+        "repeated image_number (I=) and d=N must remain ordered without coalescing"
+    );
+
+    let (mirror2, sink2) = make_mirror();
+    let _v2 = mirror2.view();
+    send_all(&mirror2, &sink2, &mut q2);
+    let surviving = mirror2.viewport_snapshot();
+    assert_eq!(
+        surviving.image_placements().len(),
+        1,
+        "deleting newest I=5 must leave the earlier distinct I=5 image rendered"
+    );
+    assert_eq!(
+        (
+            surviving.image_placements()[0].grid_cols,
+            surviving.image_placements()[0].grid_rows,
+        ),
+        (2, 1),
+        "surviving placement must be the first 2x1 I=5 image, not the deleted 3x2 newest"
+    );
+
+    // 3. Lowercase `d=i,i=7` across an intervening `d=A`:
+    //    `a=t,i=7` -> `a=p,i=7` -> `d=A` -> `d=i,i=7` -> `a=p,i=7`.
+    //    `d=i` must stay ordered (never coalescing away the first `a=p`), so `d=A` frees
+    //    visible `i=7` and the final `a=p,i=7` cannot revive the deleted photo.
+    let mut q3 = Queue {
+        graphics: true,
+        ..Queue::default()
+    };
+    let png_7 = make_test_png(2, 2, 31);
+    q3.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 2,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 7,
+                    image_number: 0,
+                    width: 2,
+                    height: 2,
+                    png: png_7.into(),
+                    placement: None,
+                },
+            },
+        },
+        t0,
+    );
+    q3.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 3,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Place {
+                    image_id: 7,
+                    image_number: 0,
+                    placement: TerminalImagePlacement {
+                        columns: 2,
+                        rows: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+        },
+        t0,
+    );
+    q3.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 4,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::All,
+                    free_data: true,
+                },
+            },
+        },
+        t0,
+    );
+    q3.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 5,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::ById {
+                        image_id: 7,
+                        placement_id: 0,
+                    },
+                    free_data: false,
+                },
+            },
+        },
+        t0,
+    );
+    q3.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 6,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Place {
+                    image_id: 7,
+                    image_number: 0,
+                    placement: TerminalImagePlacement {
+                        columns: 2,
+                        rows: 1,
+                        ..Default::default()
+                    },
+                },
+            },
+        },
+        t0,
+    );
+    assert_eq!(
+        q3.frames.len(),
+        5,
+        "lowercase d=i must remain ordered and never coalesce an earlier Place across d=A"
+    );
+    let (mirror3, sink3) = make_mirror();
+    let _v3 = mirror3.view();
+    send_all(&mirror3, &sink3, &mut q3);
+    assert!(
+        mirror3.viewport_snapshot().image_placements().is_empty(),
+        "d=A must have freed i=7 while visible so final a=p,i=7 stays empty"
+    );
+
+    // 4. `d=R,y=7` (zero/omitted lower bound) deletes unplaced IDs 1..=7 while preserving ID 8.
+    let mut q4 = Queue {
+        graphics: true,
+        ..Queue::default()
+    };
+    let png_r = make_test_png(2, 2, 41);
+    for (seq, id) in [(2u64, 1u32), (3, 7), (4, 8)] {
+        q4.push_frame_at(
+            TerminalFrame::Graphics {
+                seq,
+                graphics: StaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: StaticGraphicsOp::PutImage {
+                        image_id: id,
+                        image_number: 0,
+                        width: 2,
+                        height: 2,
+                        png: png_r.clone().into(),
+                        placement: None,
+                    },
+                },
+            },
+            t0,
+        );
+    }
+    q4.push_frame_at(
+        TerminalFrame::Graphics {
+            seq: 5,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::IdRange { first: 0, last: 7 },
+                    free_data: true,
+                },
+            },
+        },
+        t0,
+    );
+    for (seq, id) in [(6u64, 1u32), (7, 7), (8, 8)] {
+        q4.push_frame_at(
+            TerminalFrame::Graphics {
+                seq,
+                graphics: StaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: StaticGraphicsOp::Place {
+                        image_id: id,
+                        image_number: 0,
+                        placement: TerminalImagePlacement {
+                            columns: 2,
+                            rows: 1,
+                            ..Default::default()
+                        },
+                    },
+                },
+            },
+            t0,
+        );
+    }
+    let (mirror4, sink4) = make_mirror();
+    let _v4 = mirror4.view();
+    send_all(&mirror4, &sink4, &mut q4);
+    let snap4 = mirror4.viewport_snapshot();
+    assert_eq!(snap4.image_placements().len(), 1);
+    assert_eq!(
+        snap4.image_placements()[0].image_id,
+        8,
+        "d=R,y=7 (first=0,last=7) must free unplaced IDs 1..=7 and keep ID 8"
+    );
 }

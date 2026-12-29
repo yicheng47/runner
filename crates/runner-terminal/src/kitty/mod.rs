@@ -1,12 +1,15 @@
 //! Streaming Kitty command boundaries and local graphics routing.
 
+pub mod remote;
 mod routing;
 pub mod scanner;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod transport;
 
-pub use routing::GraphicsBatch;
+pub(crate) use remote::{encode_safe_static_kitty, RemoteGraphicsExtractor};
+pub use remote::{valid_delete_selector, validate_and_encode_static_graphics, validate_remote_png};
 pub(crate) use routing::GraphicsRouting;
+pub use routing::{GraphicsBatch, RemoteBatchItem};
 pub use scanner::{strip_graphics_commands, ScanItem, ScanOutput, Scanner, MAX_COMMAND_BYTES};
 
 /// Ghostty's default storage limit per screen on the owning mirror.

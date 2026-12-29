@@ -10560,6 +10560,7 @@ mod tests {
                     subscriber_id: (n + 1) as u64,
                     snapshot: TerminalSnapshot {
                         graphics_owner: false,
+                        remote_graphics: false,
                         seq: (n + 1) as u64,
                         format: SnapshotFormat::Vt,
                         unavailable: false,
@@ -11719,6 +11720,336 @@ mod tests {
         assert_eq!(
             visual.cx.opened_url().as_deref(),
             Some("https://example.org/async-ok")
+        );
+    }
+
+    #[test]
+    fn remote_terminal_mirror_paints_replaces_deletes_and_releases_static_graphics() {
+        use super::super::graphics::{
+            enable_paint_trace, take_paint_trace, PaintEvent, TerminalTextureCache,
+        };
+        use runner_core::companion::{
+            TerminalGraphicsDelete, TerminalImagePlacement, TerminalScreen,
+        };
+        use runner_core::protocol::{
+            terminal::{
+                FrameSink, SnapshotFormat, StaticGraphicsFrame, StaticGraphicsOp,
+                TerminalAttachment, TerminalFrame, TerminalSnapshot, TerminalSubscription,
+            },
+            ClientError, DaemonClient, EventError, EventSubscription, Request, Response, Transport,
+        };
+        use std::time::{Duration, Instant};
+
+        struct ClosedEvents;
+        impl EventSubscription for ClosedEvents {
+            fn recv(
+                &mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                runner_core::protocol::ClientEvent,
+                                EventError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Err(EventError::Closed) })
+            }
+        }
+        type SharedSink = Arc<Mutex<Option<FrameSink>>>;
+        struct PushSub(SharedSink);
+        impl TerminalSubscription for PushSub {
+            fn recv(&mut self) -> std::result::Result<TerminalFrame, ClientError> {
+                Err(ClientError::msg("push only"))
+            }
+            fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+                Arc::new(|| {})
+            }
+            fn install_sink(&mut self, sink: FrameSink) -> bool {
+                *self.0.lock().unwrap() = Some(sink);
+                true
+            }
+        }
+        struct RemoteTransport {
+            snapshots: Mutex<std::collections::VecDeque<TerminalSnapshot>>,
+            sinks: Mutex<Vec<SharedSink>>,
+        }
+        impl Transport for RemoteTransport {
+            fn call(&self, _request: Request) -> std::result::Result<Response, ClientError> {
+                Err(ClientError::msg("unused"))
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(ClosedEvents)
+            }
+            fn attach(&self, _id: &str) -> std::result::Result<TerminalAttachment, ClientError> {
+                let snapshot = self.snapshots.lock().unwrap().pop_front().unwrap();
+                let slot: SharedSink = Arc::default();
+                self.sinks.lock().unwrap().push(Arc::clone(&slot));
+                Ok(TerminalAttachment {
+                    subscriber_id: self.sinks.lock().unwrap().len() as u64,
+                    snapshot,
+                    frames: Box::new(PushSub(slot)),
+                })
+            }
+        }
+
+        let make_png = |rgba: [u8; 4]| -> runner_core::protocol::terminal::SharedBytes {
+            let mut pixels = Vec::with_capacity(4 * 4 * 4);
+            for _ in 0..16 {
+                pixels.extend_from_slice(&rgba);
+            }
+            let frame = runner_terminal::kitty::validate_and_encode_static_graphics(
+                runner_core::protocol::terminal::RawStaticGraphicsFrame {
+                    screen: TerminalScreen::Primary,
+                    op: runner_core::protocol::terminal::RawStaticGraphicsOp::Image {
+                        image_id: 1,
+                        image_number: 0,
+                        format: runner_core::protocol::terminal::RawStaticImageFormat::Rgba,
+                        width: 4,
+                        height: 4,
+                        compression: runner_core::protocol::terminal::RawStaticCompression::None,
+                        data: pixels.into(),
+                        placement: None,
+                    },
+                },
+            )
+            .unwrap();
+            let StaticGraphicsOp::PutImage { png, .. } = frame.op else {
+                unreachable!();
+            };
+            png
+        };
+
+        let transport = Arc::new(RemoteTransport {
+            snapshots: Mutex::new(std::collections::VecDeque::from([
+                TerminalSnapshot {
+                    graphics_owner: false,
+                    remote_graphics: true,
+                    seq: 1,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 12,
+                    cell_width: 10,
+                    cell_height: 20,
+                    bytes: Vec::new(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+                TerminalSnapshot {
+                    graphics_owner: false,
+                    remote_graphics: true,
+                    seq: 20,
+                    format: SnapshotFormat::Vt,
+                    unavailable: false,
+                    cols: 40,
+                    rows: 12,
+                    cell_width: 10,
+                    cell_height: 20,
+                    bytes: b"FRESH".to_vec(),
+                    title_stack: Vec::new(),
+                    stream: None,
+                    unfinished_len: 0,
+                    preceding_char: None,
+                    activity: None,
+                    controller: Default::default(),
+                },
+            ])),
+            sinks: Mutex::default(),
+        });
+
+        let terminal = TerminalMirror::attach_remote(
+            DaemonClient::new(transport.clone()),
+            "remote-paint".into(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let _view_lease = terminal.view();
+
+        let mut cx = TestAppContext::single();
+        cx.background_executor.allow_parking();
+        let pane = wheel_pane(&mut cx, &terminal);
+        let window = cx.add_window(|_, _| CaptureHost {
+            pane,
+            captured: Arc::new(Mutex::new(None)),
+            pad_x: 0.,
+            pad_y: 0.,
+            pane_w: 600.,
+            pane_h: 360.,
+            font_size: 15.,
+            line_height_factor: 1.4,
+            find: None,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(600.), px(360.)));
+        let store = visual.update(|_, cx| TerminalTextureCache::attach_mirror(&terminal, cx));
+        let mirror_id = terminal.mirror_id();
+
+        let send = |frame: TerminalFrame| {
+            let guard = transport.sinks.lock().unwrap();
+            let slot = guard.last().unwrap().lock().unwrap();
+            assert!(slot.as_ref().unwrap()(Some(frame)));
+        };
+        let wait_seq = |expected: u64| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while terminal.output_activity().last_seq < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for seq {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Paint remote static image in chosen cells (`row 2, col 3`, `6x3`).
+        send(TerminalFrame::Output {
+            seq: 2,
+            bytes: b"\x1b[3;4H".to_vec().into(),
+        });
+        send(TerminalFrame::Graphics {
+            seq: 3,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 49408,
+                    image_number: 0,
+                    width: 4,
+                    height: 4,
+                    png: make_png([255, 0, 0, 255]),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 6,
+                        rows: 3,
+                        ..Default::default()
+                    }),
+                },
+            },
+        });
+        wait_seq(3);
+
+        visual.update(|_, cx| enable_paint_trace(cx));
+        paint_window(&mut visual, window);
+        visual.run_until_parked();
+        paint_window(&mut visual, window);
+        let events = visual.update(|_, cx| take_paint_trace(cx));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PaintEvent::Image { image_id: 49408, .. })),
+            "remote static graphics must paint through TerminalElement + TextureStore; events={events:?}"
+        );
+        assert_eq!(store.cached_count(mirror_id), 1);
+
+        // 2. Replace image 49408 with a new generation -> old texture is released and new one paints.
+        let released_before_replace = store.released_count();
+        send(TerminalFrame::Graphics {
+            seq: 4,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 49408,
+                    image_number: 0,
+                    width: 4,
+                    height: 4,
+                    png: make_png([0, 0, 255, 255]),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 6,
+                        rows: 3,
+                        ..Default::default()
+                    }),
+                },
+            },
+        });
+        wait_seq(4);
+        terminal.flush();
+        paint_window(&mut visual, window);
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_count(mirror_id) == 1
+                    && store.released_count() > released_before_replace
+            },
+            "replacing remote image must release previous texture generation",
+        );
+
+        // 3. Delete (`free_data: true`) removes painted image and releases cached texture.
+        let released_before_del = store.released_count();
+        send(TerminalFrame::Graphics {
+            seq: 5,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::Delete {
+                    selector: TerminalGraphicsDelete::ById {
+                        image_id: 49408,
+                        placement_id: 0,
+                    },
+                    free_data: true,
+                },
+            },
+        });
+        wait_seq(5);
+        terminal.flush();
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || store.cached_count(mirror_id) == 0 && store.released_count() > released_before_del,
+            "deleting remote image must release its cached texture",
+        );
+
+        // 4. Put another image, then resync with fresh snapshot -> must release cached texture cleanly.
+        send(TerminalFrame::Graphics {
+            seq: 6,
+            graphics: StaticGraphicsFrame {
+                screen: TerminalScreen::Primary,
+                op: StaticGraphicsOp::PutImage {
+                    image_id: 49409,
+                    image_number: 0,
+                    width: 4,
+                    height: 4,
+                    png: make_png([0, 255, 0, 255]),
+                    placement: Some(TerminalImagePlacement {
+                        columns: 4,
+                        rows: 2,
+                        ..Default::default()
+                    }),
+                },
+            },
+        });
+        wait_seq(6);
+        terminal.flush();
+        paint_window(&mut visual, window);
+        visual.run_until_parked();
+        assert_eq!(store.cached_count(mirror_id), 1);
+
+        let released_before_resync = store.released_count();
+        {
+            let guard = transport.sinks.lock().unwrap();
+            let slot = guard.last().unwrap().lock().unwrap();
+            let _ = slot.as_ref().unwrap()(Some(TerminalFrame::Resync));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while terminal.visible_lines()[0] != "FRESH" {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for fresh snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        terminal.flush();
+        wait_for_texture_state(
+            &mut visual,
+            &store,
+            || {
+                store.cached_count(mirror_id) == 0
+                    && store.released_count() > released_before_resync
+            },
+            "fresh remote snapshot must release cached remote textures",
         );
     }
 }

@@ -297,7 +297,9 @@ fn output_until(
             match incoming.recv().unwrap() {
                 TerminalFrame::Output { bytes, .. } => output.extend_from_slice(&bytes),
                 TerminalFrame::Resized { .. } => (),
-                TerminalFrame::GraphicsSync { .. } => panic!("unexpected graphics fence"),
+                TerminalFrame::GraphicsSync { .. }
+                | TerminalFrame::Graphics { .. }
+                | TerminalFrame::RawStaticGraphics { .. } => panic!("unexpected graphics frame"),
                 TerminalFrame::Resync => panic!("unexpected lag"),
             }
             if output.windows(marker.len()).any(|chunk| chunk == marker) {
