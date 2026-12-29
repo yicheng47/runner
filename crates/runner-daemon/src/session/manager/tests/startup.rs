@@ -3480,32 +3480,55 @@ fn pending_first_turn_deadline_releases_at_60s_after_first_output_with_one_warni
         assert_eq!(mission_warnings(&fixture.log).len(), 1);
     }
 
-    // 5. Direct chat report gates (both for_trusted_reports and untrusted for_reports) with
-    // pending_turn = true release silently at 60s after first output (not at 59s), while
-    // pending_turn = false keeps holding an untrusted startup prompt indefinitely.
+    // 5. Direct chat report gates: trusted direct chats (`for_trusted_reports`) with
+    // pending_turn = true release silently at 60s after first output (not at 59s) and through
+    // `release_stalled_first_turn`, while untrusted direct chats (`for_reports`) stay held past
+    // 60s and through `release_stalled_first_turn` regardless of `pending_turn`.
     {
         let app_data = tempfile::tempdir().unwrap();
         let pool = pool_with_schema();
         let mut oc_role = role("opencode", &[]);
         oc_role.runtime = Runtime::OpenCode.key().into();
         insert_role_row(&pool.get().unwrap(), &oc_role);
-        let mut codex_role = role("codex", &[]);
-        codex_role.id = ulid::Ulid::new().to_string();
-        codex_role.handle = "codex-tester".into();
-        codex_role.runtime = Runtime::Codex.key().into();
-        let codex_home = tempfile::tempdir().unwrap();
-        codex_role.env.insert(
+
+        let mut untrusted_codex_role = role("codex", &[]);
+        untrusted_codex_role.id = ulid::Ulid::new().to_string();
+        untrusted_codex_role.handle = "codex-untrusted".into();
+        untrusted_codex_role.runtime = Runtime::Codex.key().into();
+        let untrusted_codex_home = tempfile::tempdir().unwrap();
+        untrusted_codex_role.env.insert(
             "CODEX_HOME".into(),
-            codex_home.path().to_str().unwrap().into(),
+            untrusted_codex_home.path().to_str().unwrap().into(),
         );
-        insert_role_row(&pool.get().unwrap(), &codex_role);
+        insert_role_row(&pool.get().unwrap(), &untrusted_codex_role);
+
+        let mut trusted_codex_role = role("codex", &[]);
+        trusted_codex_role.id = ulid::Ulid::new().to_string();
+        trusted_codex_role.handle = "codex-trusted".into();
+        trusted_codex_role.runtime = Runtime::Codex.key().into();
+        let trusted_codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            trusted_codex_home.path().join("config.toml"),
+            format!(
+                "[projects.{:?}]\ntrust_level = \"trusted\"\n",
+                std::fs::canonicalize(app_data.path()).unwrap()
+            ),
+        )
+        .unwrap();
+        trusted_codex_role.env.insert(
+            "CODEX_HOME".into(),
+            trusted_codex_home.path().to_str().unwrap().into(),
+        );
+        insert_role_row(&pool.get().unwrap(), &trusted_codex_role);
+
         let fake = fake_runtime();
         let manager = mgr_with_fake(None, fake.clone());
 
         for (agent_role, first_turn, expect_release_at_60s) in [
             (&oc_role, Some("Wait for @codex."), true),
-            (&codex_role, Some("Wait for @codex."), true),
-            (&codex_role, None, false),
+            (&trusted_codex_role, Some("Wait for @codex."), true),
+            (&untrusted_codex_role, Some("Wait for @codex."), false),
+            (&untrusted_codex_role, None, false),
         ] {
             let direct = manager
                 .spawn_direct(
@@ -3542,8 +3565,8 @@ fn pending_first_turn_deadline_releases_at_60s_after_first_output_with_one_warni
             assert_eq!(
                 manager.report_readiness(&direct),
                 crate::router::DeliveryReadiness::Starting,
-                "runtime={} first_turn={first_turn:?} at 59s",
-                agent_role.runtime
+                "handle={} first_turn={first_turn:?} at 59s",
+                agent_role.handle
             );
             manager.release_settled_startup(&direct, &stop, now + Duration::from_secs(60));
             let expected = if expect_release_at_60s {
@@ -3554,11 +3577,361 @@ fn pending_first_turn_deadline_releases_at_60s_after_first_output_with_one_warni
             assert_eq!(
                 manager.report_readiness(&direct),
                 expected,
-                "runtime={} first_turn={first_turn:?} at 60s",
-                agent_role.runtime
+                "handle={} first_turn={first_turn:?} at 60s",
+                agent_role.handle
             );
+            if !expect_release_at_60s {
+                assert!(
+                    !manager.release_stalled_first_turn(
+                        &direct,
+                        &stop,
+                        super::super::startup::StartupTimeoutReason::WindowsPaste(
+                            Duration::from_secs(30),
+                        ),
+                    ),
+                    "handle={} first_turn={first_turn:?} must stay held on release_stalled_first_turn",
+                    agent_role.handle
+                );
+                assert_eq!(
+                    manager.report_readiness(&direct),
+                    crate::router::DeliveryReadiness::Starting
+                );
+                assert!(manager.last_startup_timeout(&direct).is_none());
+            }
             manager.kill(&direct).unwrap();
         }
+
+        // Trusted direct chat with pending_turn also releases via release_stalled_first_turn.
+        let trusted_paste = manager
+            .spawn_direct(
+                &trusted_codex_role,
+                DirectLaunch {
+                    cwd: Some(app_data.path().to_str().unwrap().into()),
+                    initial_prompt: Some("Wait for @codex.".into()),
+                    ..Default::default()
+                },
+                app_data.path(),
+                pool.clone(),
+                capture(),
+            )
+            .unwrap()
+            .id;
+        manager.note_forwarder_transition(
+            &trusted_paste,
+            SessionActivityState::Idle,
+            StatusSource::Forwarder,
+        );
+        let trusted_stop = manager
+            .session_state(&trusted_paste)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .handle
+            .as_ref()
+            .unwrap()
+            .stop
+            .clone();
+        assert!(manager.release_stalled_first_turn(
+            &trusted_paste,
+            &trusted_stop,
+            super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(30)),
+        ));
+        assert_eq!(
+            manager.report_readiness(&trusted_paste),
+            crate::router::DeliveryReadiness::Ready { idle: true }
+        );
+        manager.kill(&trusted_paste).unwrap();
+    }
+}
+
+#[test]
+fn untrusted_pending_first_turn_holds_past_deadline_and_reanchors_after_trust_clears() {
+    use runner_terminal::program_status::{Report, State as P, Update};
+
+    // Install handles directly (like `StartupFixture::launch`) so no background output thread
+    // ticks `release_settled_startup` on real wall-clock time while this test advances synthetic
+    // timestamps past 60s.
+    let spawn_untrusted = |now: Instant| {
+        let fake = fake_runtime();
+        let manager = mgr_with_fake(None, fake.clone());
+        let id = "untrusted-direct";
+        let (runtime_session, output) = fake
+            .spawn(SpawnSpec {
+                session_id: id.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let stop = output.stop_flag();
+        manager.install_handle_with_size_persistence(
+            id,
+            SessionHandle {
+                startup: Some(super::super::startup::StartupDelivery::for_reports(
+                    Runtime::Codex.key(),
+                    true,
+                    now,
+                )),
+                pending_first_turn: None,
+                id: id.into(),
+                mission_id: None,
+                role_id: None,
+                runtime_session,
+                rollout_capture: None,
+                forwarder: None,
+                input: Default::default(),
+                system_prompt_path: None,
+                started_at: None,
+                stop: stop.clone(),
+            },
+            None,
+            Some(DEFAULT_PTY_SIZE),
+            |_, _| false,
+            &Capture::default(),
+        );
+        manager.note_forwarder_transition(id, SessionActivityState::Idle, StatusSource::Forwarder);
+        (manager, id, stop, output)
+    };
+
+    // 1. Trust prompt sits >60s; once ProgramSessionStarted clears trust, immediate ticks do NOT
+    // time out against the stale trust-prompt `first_output`, and normal first-turn completion
+    // delivers cleanly without any timeout diagnostic.
+    {
+        let now = Instant::now();
+        let (manager, id, stop, _output) = spawn_untrusted(now);
+        manager.startup_output(
+            id,
+            &stop,
+            b"Do you trust the contents of this directory?",
+            now,
+        );
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(90));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting
+        );
+        assert!(manager.last_startup_timeout(id).is_none());
+
+        manager.publish_agent_event(
+            id,
+            AgentEvent::ProgramSessionStarted {
+                conversation_changed: false,
+                compacted: false,
+            },
+            &Capture::default(),
+        );
+        // Tick immediately after trust clears (before post-trust output or UserPromptSubmit):
+        // must NOT fire against the 90s-old trust-prompt first_output.
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(90));
+        manager.startup_output(id, &stop, b"> Reply ACK", now + Duration::from_secs(91));
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(91));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting
+        );
+        assert!(manager.last_startup_timeout(id).is_none());
+
+        // First turn runs and finishes cleanly.
+        manager.publish_agent_event(
+            id,
+            AgentEvent::ProgramTurnConfirmed {
+                conversation_changed: false,
+                prompt: None,
+            },
+            &Capture::default(),
+        );
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(200));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting
+        );
+        manager.publish_agent_event(id, AgentEvent::ProgramTurnFinished, &Capture::default());
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Ready { idle: true }
+        );
+        assert!(manager.last_startup_timeout(id).is_none());
+    }
+
+    // 2. If a chat stalls AFTER trust clears (tested both with and without post-trust output),
+    // the 60s deadline counts from post-trust activity/tick rather than the stale trust screen,
+    // and repeated ProgramSessionStarted hooks cannot push back the deadline.
+    for emit_post_trust_output in [true, false] {
+        let now = Instant::now();
+        let (manager, id, stop, _output) = spawn_untrusted(now);
+        manager.startup_output(
+            id,
+            &stop,
+            b"Do you trust the contents of this directory?",
+            now,
+        );
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(90));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting
+        );
+
+        manager.publish_agent_event(
+            id,
+            AgentEvent::ProgramSessionStarted {
+                conversation_changed: false,
+                compacted: false,
+            },
+            &Capture::default(),
+        );
+        let anchor = now + Duration::from_secs(91);
+        if emit_post_trust_output {
+            manager.startup_output(id, &stop, b"> Reply ACK", anchor);
+        }
+        manager.release_settled_startup(id, &stop, anchor);
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting,
+            "emit_post_trust_output={emit_post_trust_output}: immediate post-trust tick must stay held"
+        );
+
+        // A second ProgramSessionStarted after trust already cleared must not reset the anchor.
+        manager.publish_agent_event(
+            id,
+            AgentEvent::ProgramSessionStarted {
+                conversation_changed: false,
+                compacted: false,
+            },
+            &Capture::default(),
+        );
+        manager.release_settled_startup(id, &stop, anchor + Duration::from_secs(59));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting,
+            "emit_post_trust_output={emit_post_trust_output}: 59s post-trust must stay held"
+        );
+        assert!(manager.last_startup_timeout(id).is_none());
+
+        manager.release_settled_startup(id, &stop, anchor + Duration::from_secs(60));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Ready { idle: true },
+            "emit_post_trust_output={emit_post_trust_output}: 60s post-trust must release"
+        );
+        assert!(manager.last_startup_timeout(id).is_some());
+    }
+
+    // 3. Trust clearing via OSC 7501 Idle (without SessionStart, e.g. --disable hooks):
+    // OSC Blocked keeps trust uncleared past 60s, OSC Idle clears trust without immediate timeout,
+    // and OSC Working -> Done releases cleanly.
+    {
+        let now = Instant::now();
+        let (manager, id, stop, _output) = spawn_untrusted(now);
+        let mut seq = 0u64;
+        let mut emit_osc = |state: P, kind: Option<&str>| {
+            seq += 1;
+            let report = Report {
+                id: String::new(),
+                state,
+                app: Some("codex".into()),
+                kind: kind.map(str::to_owned),
+                message: None,
+                progress: None,
+                title: None,
+            };
+            manager.publish_model_event(
+                id,
+                SessionEvent::ProgramStatus {
+                    seq,
+                    subseq: 0,
+                    update: Box::new(Update {
+                        current: Some(report.clone()),
+                        root: Some(report.clone()),
+                        active_children: Vec::new(),
+                        trigger: Some(report),
+                    }),
+                    live: true,
+                },
+                &Capture::default(),
+            );
+        };
+
+        manager.startup_output(id, &stop, b"Do you trust?", now);
+        emit_osc(P::Blocked, Some("permission"));
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(90));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting
+        );
+        assert!(manager.last_startup_timeout(id).is_none());
+
+        emit_osc(P::Idle, None);
+        manager.release_settled_startup(id, &stop, now + Duration::from_secs(91));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Starting
+        );
+        assert!(manager.last_startup_timeout(id).is_none());
+
+        emit_osc(P::Working, None);
+        emit_osc(P::Done, None);
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Ready { idle: true }
+        );
+        assert!(manager.last_startup_timeout(id).is_none());
+    }
+
+    // 4. Unit checks for StartupDelivery edge cases:
+    // - Copilot hook-driven untrusted pending_turn stays held past 60s before hooks arrive; a
+    //   Ready hook clears trust and re-anchors the 60s fallback without immediate timeout.
+    // - Trust clearing before any PTY output preserves slow-boot protection until first output.
+    {
+        let now = Instant::now();
+        let mut gate =
+            super::super::startup::StartupDelivery::for_reports(Runtime::Copilot.key(), true, now);
+        gate.output(b"Trust folder?", now);
+        assert!(!gate.first_turn_timed_out(now + Duration::from_secs(90)));
+        assert!(!gate.observation(&AgentObservation {
+            activity: Activity::Ready,
+            source: ObservationSource::Hook,
+            ..Default::default()
+        }));
+        let post_trust = now + Duration::from_secs(91);
+        assert!(!gate.first_turn_timed_out(post_trust));
+        assert!(!gate.first_turn_timed_out(post_trust + Duration::from_secs(59)));
+        assert!(gate.first_turn_timed_out(post_trust + Duration::from_secs(60)));
+
+        let mut slow_boot =
+            super::super::startup::StartupDelivery::for_reports(Runtime::Codex.key(), true, now);
+        slow_boot.program_session_started();
+        assert!(!slow_boot.first_turn_timed_out(now + Duration::from_secs(90)));
+        let first_byte = now + Duration::from_secs(91);
+        slow_boot.output(b"> Reply ACK", first_byte);
+        assert!(!slow_boot.first_turn_timed_out(first_byte + Duration::from_secs(59)));
+        assert!(slow_boot.first_turn_timed_out(first_byte + Duration::from_secs(60)));
+    }
+
+    // 5. Once trust clears on a previously untrusted direct chat, release_stalled_first_turn
+    // is permitted to release a stalled Windows paste turn.
+    {
+        let now = Instant::now();
+        let (manager, id, stop, _output) = spawn_untrusted(now);
+        assert!(!manager.release_stalled_first_turn(
+            id,
+            &stop,
+            super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(30)),
+        ));
+        manager.publish_agent_event(
+            id,
+            AgentEvent::ProgramSessionStarted {
+                conversation_changed: false,
+                compacted: false,
+            },
+            &Capture::default(),
+        );
+        assert!(manager.release_stalled_first_turn(
+            id,
+            &stop,
+            super::super::startup::StartupTimeoutReason::WindowsPaste(Duration::from_secs(30)),
+        ));
+        assert_eq!(
+            manager.report_readiness(id),
+            crate::router::DeliveryReadiness::Ready { idle: true }
+        );
     }
 }
 

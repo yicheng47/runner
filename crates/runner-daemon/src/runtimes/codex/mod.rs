@@ -11,12 +11,10 @@ use super::helpers::*;
 use super::*;
 #[cfg(test)]
 use crate::golden::config_home as capture_home;
-#[cfg(test)]
-use crate::golden::config_var_os as capture_var_os;
 #[cfg(not(test))]
 use runner_core::app_paths::home_dir as capture_home;
-#[cfg(not(test))]
-use std::env::var_os as capture_var_os;
+
+const CODEX_HOME_VAR: &str = "CODEX_HOME";
 
 fn capture_sessions_root(
     env: &std::collections::BTreeMap<String, String>,
@@ -36,7 +34,9 @@ fn probe_home(ctx: &ProbeContext<'_>) -> Option<PathBuf> {
         return codex_home_for_target(&env, ctx.cwd.map(Path::new), Some(wsl));
     }
     #[cfg(test)]
-    if !ctx.role_env.contains_key("CODEX_HOME") && crate::runtimes::test_home().is_none() {
+    if spawned_codex_home_for_os(ctx.role_env, cfg!(windows)).is_none()
+        && crate::runtimes::test_home().is_none()
+    {
         return None;
     }
     let env = ctx
@@ -65,20 +65,45 @@ pub(crate) fn codex_home_for_target(
     codex_home(env, cwd)
 }
 
-/// The Codex home a session spawned with `env` in `cwd` reads.
-fn codex_home(
+fn spawned_codex_home_for_os<'a>(
+    env: impl IntoIterator<Item = (&'a String, &'a String)>,
+    fold_case: bool,
+) -> Option<&'a str> {
+    env.into_iter()
+        .filter(|(name, _)| {
+            if fold_case {
+                name.eq_ignore_ascii_case(CODEX_HOME_VAR)
+            } else {
+                *name == CODEX_HOME_VAR
+            }
+        })
+        .max_by_key(|(name, _)| *name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn inherited_codex_home() -> Option<std::ffi::OsString> {
+    #[cfg(not(test))]
+    let inherited = portable_pty::CommandBuilder::new("codex")
+        .get_env(CODEX_HOME_VAR)
+        .map(ToOwned::to_owned);
+    // Tests must not depend on the developer's own Codex home (#1159).
+    #[cfg(test)]
+    let inherited = crate::golden::injected_config_var(CODEX_HOME_VAR);
+    inherited
+}
+
+fn codex_home_for_os(
     env: &std::collections::BTreeMap<String, String>,
     cwd: Option<&Path>,
+    fold_case: bool,
 ) -> Option<PathBuf> {
-    let home = env
-        .get("CODEX_HOME")
-        .filter(|value| !value.trim().is_empty())
+    // An explicit key in `env` overwrites the inherited value even when empty/blank,
+    // so resolve the winning spawn value first before filtering blank values to default.
+    let home = spawned_codex_home_for_os(env, fold_case)
+        .map(std::ffi::OsString::from)
+        .or_else(inherited_codex_home)
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            capture_var_os("CODEX_HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
         .or_else(|| capture_home().map(|home| home.join(".codex")))?;
     let home = if home.is_absolute() {
         home
@@ -88,6 +113,57 @@ fn codex_home(
             .join(home)
     };
     Some(home)
+}
+
+/// The Codex home a session spawned with `env` in `cwd` reads.
+fn codex_home(
+    env: &std::collections::BTreeMap<String, String>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    codex_home_for_os(env, cwd, cfg!(windows))
+}
+
+fn starts_trusted_for_os(
+    cwd: Option<&Path>,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    fold_case: bool,
+) -> bool {
+    !overrides_trust_lookup(args)
+        && cwd
+            .zip(codex_home_for_os(env, cwd, fold_case))
+            .is_some_and(|(cwd, home)| codex_trust::trust_decided(cwd, &home.join("config.toml")))
+}
+
+fn seed_trust_for_os(
+    session_id: &str,
+    cwd: Option<&Path>,
+    env: &std::collections::BTreeMap<String, String>,
+    fold_case: bool,
+) -> crate::error::Result<()> {
+    #[cfg(test)]
+    let Some(home) = crate::runtimes::test_home() else {
+        // SessionManager tests use mocked runtimes and must not mutate the developer's
+        // Codex config or auto-seed deliberately untrusted temp CODEX_HOME fixtures.
+        return Ok(());
+    };
+    #[cfg(not(test))]
+    let home = runner_core::app_paths::home_dir();
+    let Some(codex_home) = codex_home_for_os(env, cwd, fold_case) else {
+        return Err(crate::error::Error::msg(
+            "Codex home directory is not available",
+        ));
+    };
+    let config_path = codex_home.join("config.toml");
+    let hook_server = codex_trust::seed_hook_server_at(&config_path);
+    if let Some(cwd) = trust_cwd(session_id, Runtime::Codex, cwd) {
+        #[cfg(test)]
+        let broad_root_home = Some(home.as_path());
+        #[cfg(not(test))]
+        let broad_root_home = home.as_deref();
+        codex_trust::seed_project_trust_at_with_home(cwd, &config_path, broad_root_home)?;
+    }
+    hook_server
 }
 
 /// Whether `args` move Codex to another folder (`-C`/`--cd`) or override its project
@@ -348,10 +424,7 @@ impl RuntimeAdapter for Codex {
         args: &[String],
         env: &std::collections::BTreeMap<String, String>,
     ) -> bool {
-        !overrides_trust_lookup(args)
-            && cwd.zip(codex_home(env, cwd)).is_some_and(|(cwd, home)| {
-                codex_trust::trust_decided(cwd, &home.join("config.toml"))
-            })
+        starts_trusted_for_os(cwd, args, env, cfg!(windows))
     }
     fn starts_trusted_for_target(
         &self,
@@ -399,13 +472,9 @@ impl RuntimeAdapter for Codex {
         cwd: Option<&Path>,
         _copilot_home: Option<&str>,
         _claude_config_dir: Option<&str>,
-        _env: &std::collections::BTreeMap<String, String>,
+        env: &std::collections::BTreeMap<String, String>,
     ) -> crate::error::Result<()> {
-        let hook_server = codex_trust::seed_hook_server();
-        if let Some(cwd) = trust_cwd(session_id, Runtime::Codex, cwd) {
-            codex_trust::seed_project_trust(cwd)?;
-        }
-        hook_server
+        seed_trust_for_os(session_id, cwd, env, cfg!(windows))
     }
     fn seed_trust_for_target(
         &self,

@@ -56,6 +56,9 @@ pub(super) struct StartupDelivery {
     pending_turn: bool,
     started: Instant,
     first_output: Option<Instant>,
+    // Anchors the 60s first-turn deadline window so waiting >60s on a folder-trust
+    // prompt never triggers an immediate timeout against stale pre-trust output.
+    first_turn_deadline_start: Option<Instant>,
     last_output: Option<Instant>,
     working: bool,
     active_working: bool,
@@ -97,6 +100,7 @@ impl StartupDelivery {
             pending_turn,
             started: now,
             first_output: None,
+            first_turn_deadline_start: None,
             last_output: None,
             working: false,
             active_working: false,
@@ -183,9 +187,16 @@ impl StartupDelivery {
         self.active_working = false;
     }
 
+    fn clear_trust(&mut self) {
+        if !self.trust_cleared {
+            self.trust_cleared = true;
+            self.first_turn_deadline_start = None;
+        }
+    }
+
     pub(super) fn program_session_started(&mut self) {
         self.seen_hook = true;
-        self.trust_cleared = true;
+        self.clear_trust();
         if !self.pending_turn {
             self.waits_for_program_status = false;
         }
@@ -194,6 +205,7 @@ impl StartupDelivery {
     pub(super) fn program_turn_confirmed(&mut self) {
         self.seen_hook = true;
         self.seen_hook_turn = true;
+        self.clear_trust();
     }
 
     pub(super) fn record_program_status_received(&mut self) {
@@ -202,8 +214,8 @@ impl StartupDelivery {
 
     pub(super) fn program_turn_finished(&mut self) -> bool {
         self.seen_hook = true;
+        self.clear_trust();
         if !self.hooks && !self.program_status && !self.working {
-            self.trust_cleared = true;
             self.waits_for_program_status = false;
             return true;
         }
@@ -212,8 +224,8 @@ impl StartupDelivery {
 
     pub(super) fn program_root_session_finished(&mut self) -> bool {
         self.seen_hook = true;
+        self.clear_trust();
         if !self.hooks && !self.active_working {
-            self.trust_cleared = true;
             self.waits_for_program_status = false;
             return true;
         }
@@ -241,6 +253,9 @@ impl StartupDelivery {
         }
         if observation.source == ObservationSource::Hook {
             self.seen_hook = true;
+            if !observation.needs_you() {
+                self.clear_trust();
+            }
             if self.reports_only {
                 self.hooks = true;
             }
@@ -268,6 +283,9 @@ impl StartupDelivery {
                 self.program_status = true;
                 self.seen_program_status = true;
             }
+            if !observation.needs_you() {
+                self.clear_trust();
+            }
             if observation.activity == Activity::Working {
                 self.seen_working = true;
             }
@@ -288,6 +306,9 @@ impl StartupDelivery {
     pub(super) fn output(&mut self, bytes: &[u8], now: Instant) {
         if !bytes.is_empty() {
             self.first_output.get_or_insert(now);
+            if self.trust_cleared {
+                self.first_turn_deadline_start.get_or_insert(now);
+            }
             self.last_output = Some(now);
         }
     }
@@ -309,12 +330,15 @@ impl StartupDelivery {
         self.seen_working || self.seen_hook_turn || self.seen_outcome
     }
 
-    pub(super) fn first_turn_timed_out(&self, now: Instant) -> bool {
-        self.pending_turn
-            && !self.first_turn_started()
-            && self.first_output.is_some_and(|first| {
-                now.saturating_duration_since(first) >= FIRST_TURN_START_DEADLINE
-            })
+    pub(super) fn first_turn_timed_out(&mut self, now: Instant) -> bool {
+        if !self.trust_cleared || !self.pending_turn || self.first_turn_started() {
+            return false;
+        }
+        if self.first_output.is_none() {
+            return false;
+        }
+        let deadline_start = *self.first_turn_deadline_start.get_or_insert(now);
+        now.saturating_duration_since(deadline_start) >= FIRST_TURN_START_DEADLINE
     }
 
     fn timed_out_info(&self, reason: StartupTimeoutReason) -> TimedOutStartup {
@@ -373,12 +397,18 @@ impl SessionManager {
             else {
                 return;
             };
-            let outcome = match handle.startup.as_ref() {
-                Some(startup) if startup.output_settled(now) => Some(None),
-                Some(startup) if startup.first_turn_timed_out(now) => Some(Some(
-                    startup.timed_out_info(StartupTimeoutReason::FirstTurnDeadline),
-                )),
-                _ => None,
+            let outcome = if let Some(startup) = handle.startup.as_mut() {
+                if startup.output_settled(now) {
+                    Some(None)
+                } else if startup.first_turn_timed_out(now) {
+                    Some(Some(
+                        startup.timed_out_info(StartupTimeoutReason::FirstTurnDeadline),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
             };
             match outcome {
                 Some(timed_out) => {
@@ -425,11 +455,9 @@ impl SessionManager {
             else {
                 return false;
             };
-            let Some(startup) = handle
-                .startup
-                .as_ref()
-                .filter(|startup| startup.pending_turn && !startup.first_turn_started())
-            else {
+            let Some(startup) = handle.startup.as_ref().filter(|startup| {
+                startup.trust_cleared && startup.pending_turn && !startup.first_turn_started()
+            }) else {
                 return false;
             };
             let info = startup.timed_out_info(reason);

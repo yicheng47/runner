@@ -2,7 +2,7 @@
   {
     "runtime": "codex",
     "files": {
-      ".codex/config.toml": "[projects.\"<TMP>/project\"]\ntrust_level = \"trusted\"\n"
+      ".codex/config.toml": "# Runner's status hooks: Runner enables this per session.\n[mcp_servers.runner_hooks]\ncommand = \"runner\"\nargs = [\"hook\", \"serve\"]\nenabled = false\n\n[projects.\"<TMP>/project\"]\ntrust_level = \"trusted\"\n"
     }
   },
   {
