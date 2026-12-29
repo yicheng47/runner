@@ -657,6 +657,7 @@ pub(super) fn remote_event(mission: &str, entry: &FeedEntry) -> Option<Event> {
             text,
             attachment_count,
             attachments,
+            ..
         } => {
             let mut payload = serde_json::json!({"text":text});
             if *attachment_count > 0 {

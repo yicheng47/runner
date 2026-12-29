@@ -4235,6 +4235,7 @@ impl Client {
             result,
             features,
             supports_remote_session_launch: true,
+            supports_remote_mission_extensions: true,
         })
     }
     pub async fn remote_terminal_paste_files(

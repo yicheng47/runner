@@ -68,9 +68,11 @@ pub(crate) fn offload_cleanup(f: impl FnOnce() + Send + 'static) {
 pub const FEATURES: &[&str] = &[
     "overview",
     "feed",
+    FEED_INCLUDE_ALL_FEATURE,
     "follow",
     "unfollow",
     "answer",
+    ANSWER_NOTE_FEATURE,
     "dismissQuestion",
     "reopenQuestion",
     "post",

@@ -150,12 +150,32 @@ impl ClientMessage {
             "hello" => decode!(Hello, versions: Vec<u32> => "an array of unsigned 32-bit integers",
                 client: String => "a string", build: String => "a string"),
             "overview" => decode!(Overview),
-            "feed" => decode!(Feed, mission: String => "a string",
-                before: Option<String> => "a string or null", limit: u32 => "an unsigned 32-bit integer"),
+            "feed" => {
+                if let Some(include_all) = value.get("includeAll") {
+                    if !include_all.is_boolean() {
+                        return Err(Self::bad_request(
+                            id,
+                            "feed: field includeAll must be a boolean.",
+                        ));
+                    }
+                }
+                decode!(Feed, mission: String => "a string",
+                    before: Option<String> => "a string or null", limit: u32 => "an unsigned 32-bit integer")
+            }
             "follow" => decode!(Follow, mission: String => "a string"),
             "unfollow" => decode!(Unfollow, mission: String => "a string"),
-            "answer" => decode!(Answer, mission: String => "a string",
-                question: String => "a string", text: String => "a string"),
+            "answer" => {
+                if let Some(note) = value.get("note") {
+                    if !note.is_null() && !note.is_string() {
+                        return Err(Self::bad_request(
+                            id,
+                            "answer: field note must be a string or null.",
+                        ));
+                    }
+                }
+                decode!(Answer, mission: String => "a string",
+                    question: String => "a string", text: String => "a string")
+            }
             "post" => {
                 if let Some(uploads) = value.get("uploads") {
                     if serde_json::from_value::<Vec<String>>(uploads.clone()).is_err() {
@@ -369,6 +389,8 @@ pub struct FeedRequest {
     pub mission: String,
     pub before: Option<String>,
     pub limit: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_all: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -385,6 +407,8 @@ pub struct AnswerRequest {
     pub mission: String,
     pub question: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -722,6 +746,8 @@ pub enum FeedContent {
         attachment_count: usize,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<FeedAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<String>,
     },
     Ask {
         question: String,

@@ -5551,11 +5551,26 @@ async fn node_flag_parsing_sanitization_guardrails_and_local_passthrough() {
             "ok?",
         ],
         vec!["runner", "--node", "studio", "mission", "wait", "m1"],
+        vec!["runner", "--node", "studio", "mission", "unarchive", "m1"],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        assert_eq!(err.code, 2, "{argv:?}: {err:?}");
+    }
+
+    // Remote mission feed, question, and organization commands accept `--node` outside a mission,
+    // and refuse remote `--node` inside a mission.
+    let mission_ctx = BusContext::Mission(MissionEnv {
+        crew_id: Some("crew-1".into()),
+        mission_id: "01M00000000000000000000000".into(),
+        handle: "coder".into(),
+        event_log: PathBuf::from("/tmp/events.ndjson"),
+    });
+    for argv in [
         vec!["runner", "--node", "studio", "mission", "feed", "m1"],
         vec![
             "runner", "--node", "studio", "mission", "answer", "m1", "q1", "yes",
         ],
-        vec!["runner", "--node", "studio", "mission", "unarchive", "m1"],
         vec![
             "runner", "--node", "studio", "mission", "rename", "m1", "New",
         ],
@@ -5584,17 +5599,12 @@ async fn node_flag_parsing_sanitization_guardrails_and_local_passthrough() {
         ],
     ] {
         let cli = Cli::try_parse_from(&argv).unwrap();
-        let err = validate_remote(&cli, &BusContext::OffBus).unwrap_err();
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+        let err = validate_remote(&cli, &mission_ctx).unwrap_err();
         assert_eq!(err.code, 2, "{argv:?}: {err:?}");
     }
 
     // Inside a mission, `--node <remote>` is refused with exit 2 while `--node local` passes through.
-    let mission_ctx = BusContext::Mission(MissionEnv {
-        crew_id: Some("crew-1".into()),
-        mission_id: "01M00000000000000000000000".into(),
-        handle: "coder".into(),
-        event_log: PathBuf::from("/tmp/events.ndjson"),
-    });
     let remote_in_mission =
         Cli::try_parse_from(["runner", "--node", "studio", "mission", "list"]).unwrap();
     let err = validate_remote(&remote_in_mission, &mission_ctx).unwrap_err();
@@ -5828,6 +5838,221 @@ async fn mission_link_and_unlink_preserve_local_passthrough_and_isolate_remote_c
         validate_remote(&cli, &BusContext::OffBus).unwrap();
         let caller = PassthroughCaller::new();
         let err = run_connected(&caller, &cli, &BusContext::OffBus, Some("01S_CALLER"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 2, "{argv:?}: {err:?}");
+        assert_eq!(*caller.remote_requests.lock().unwrap(), 0, "{argv:?}");
+        assert!(caller.local_calls.lock().unwrap().is_empty(), "{argv:?}");
+    }
+}
+
+#[tokio::test]
+async fn remote_mission_1806_preserves_local_passthrough_and_rejects_remote_watch_flags() {
+    use runner_core::remote::{Computer, HostInfo, RemoteStatus, RemoteTrust};
+
+    struct LocalPassthroughCaller {
+        local_calls: Mutex<Vec<(String, Value)>>,
+        remote_requests: Mutex<usize>,
+    }
+
+    impl LocalPassthroughCaller {
+        fn new() -> Self {
+            Self {
+                local_calls: Mutex::new(Vec::new()),
+                remote_requests: Mutex::new(0),
+            }
+        }
+    }
+
+    impl Caller for LocalPassthroughCaller {
+        async fn call(&self, name: &str, arguments: Value) -> Result<ToolResponse, CliError> {
+            self.local_calls
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), arguments));
+            match name {
+                "mission_list" => response(json!([{"id": "01M00000000000000000000000"}])),
+                "project_list" => response(json!([{"id": "proj-1", "name": "Repo"}])),
+                "mission_feed" => response(json!({"events": [], "skipped": [], "next_offset": 0})),
+                "mission_signal" => response(json!({"id": "01EV1"})),
+                "mission_rename" | "mission_pin" | "mission_set_project" => {
+                    response(json!({"id": "01M00000000000000000000000", "title": "Local"}))
+                }
+                other => panic!("unexpected local call {other}"),
+            }
+        }
+        async fn remote_status(&self) -> Result<RemoteStatus, CliError> {
+            Ok(RemoteStatus {
+                host_name: Some("Client Mac".into()),
+                fingerprint: Some("1111 2222 3333 4444 5555".into()),
+                ..RemoteStatus::default()
+            })
+        }
+        async fn remote_trust(&self) -> Result<RemoteTrust, CliError> {
+            Ok(RemoteTrust {
+                fingerprint: Some("1111 2222 3333 4444 5555".into()),
+                ..RemoteTrust::default()
+            })
+        }
+        async fn remote_computers(&self) -> Result<Vec<Computer>, CliError> {
+            Ok(vec![
+                Computer {
+                    id: "1111 2222 3333 4444 5555".into(),
+                    fingerprint: "1111 2222 3333 4444 5555".into(),
+                    name: "Client Mac".into(),
+                    info: HostInfo::normalized(
+                        "Client Mac",
+                        "macos",
+                        "arm64",
+                        "macOS 15",
+                        "0.23.0",
+                    ),
+                    online: true,
+                    paired: true,
+                    is_self: true,
+                    ..Default::default()
+                },
+                Computer {
+                    id: "a1b2 c3d4 e5f6 7890 abcd".into(),
+                    fingerprint: "a1b2 c3d4 e5f6 7890 abcd".into(),
+                    name: "Studio".into(),
+                    info: HostInfo::normalized("Studio", "macos", "arm64", "macOS 15", "0.23.0"),
+                    online: true,
+                    paired: true,
+                    ..Default::default()
+                },
+            ])
+        }
+        async fn remote_request(
+            &self,
+            _computer: &str,
+            _request: runner_core::companion::ClientMessage,
+        ) -> Result<runner_core::remote::RemoteResult, RemoteRequestError> {
+            *self.remote_requests.lock().unwrap() += 1;
+            panic!("should not contact remote host");
+        }
+    }
+
+    // `--node local` and `--node <current-computer-name>` keep local commands and flags intact.
+    for target in ["local", "Client Mac"] {
+        for (argv, expected_tool) in [
+            (
+                vec![
+                    "runner",
+                    "--node",
+                    target,
+                    "mission",
+                    "feed",
+                    "01M",
+                    "--since",
+                    "0",
+                    "--oldest-first",
+                ],
+                "mission_feed",
+            ),
+            (
+                vec![
+                    "runner", "--node", target, "mission", "answer", "01M", "q1", "yes", "--note",
+                    "Only dev",
+                ],
+                "mission_signal",
+            ),
+            (
+                vec![
+                    "runner",
+                    "--node",
+                    target,
+                    "mission",
+                    "dismiss-question",
+                    "01M",
+                    "q1",
+                ],
+                "mission_signal",
+            ),
+            (
+                vec![
+                    "runner",
+                    "--node",
+                    target,
+                    "mission",
+                    "reopen-question",
+                    "01M",
+                    "q1",
+                ],
+                "mission_signal",
+            ),
+            (
+                vec![
+                    "runner", "--node", target, "mission", "rename", "01M", "New",
+                ],
+                "mission_rename",
+            ),
+            (
+                vec!["runner", "--node", target, "mission", "pin", "01M"],
+                "mission_pin",
+            ),
+            (
+                vec!["runner", "--node", target, "mission", "unpin", "01M"],
+                "mission_pin",
+            ),
+            (
+                vec![
+                    "runner",
+                    "--node",
+                    target,
+                    "mission",
+                    "move",
+                    "01M",
+                    "--project",
+                    "Repo",
+                ],
+                "mission_set_project",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            validate_remote(&cli, &BusContext::OffBus).unwrap();
+            let caller = LocalPassthroughCaller::new();
+            run_connected(&caller, &cli, &BusContext::OffBus, None)
+                .await
+                .unwrap();
+            assert_eq!(*caller.remote_requests.lock().unwrap(), 0, "{argv:?}");
+            assert!(
+                caller
+                    .local_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(tool, _)| tool == expected_tool),
+                "{argv:?}"
+            );
+        }
+    }
+
+    // Remote `--watch`, `--follow`, `--since`, `--oldest-first` exit 2 without touching local or remote host.
+    for argv in [
+        vec![
+            "runner", "--node", "Studio", "mission", "feed", "01M", "--watch",
+        ],
+        vec![
+            "runner", "--node", "Studio", "mission", "feed", "01M", "--follow",
+        ],
+        vec![
+            "runner", "--node", "Studio", "mission", "feed", "01M", "--since", "5",
+        ],
+        vec![
+            "runner",
+            "--node",
+            "Studio",
+            "mission",
+            "feed",
+            "01M",
+            "--oldest-first",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(&argv).unwrap();
+        validate_remote(&cli, &BusContext::OffBus).unwrap();
+        let caller = LocalPassthroughCaller::new();
+        let err = run_connected(&caller, &cli, &BusContext::OffBus, None)
             .await
             .unwrap_err();
         assert_eq!(err.code, 2, "{argv:?}: {err:?}");

@@ -47,6 +47,14 @@ struct TestDaemonNode {
 
 impl TestDaemonNode {
     async fn start(label: &str, host_name: &str) -> Self {
+        Self::start_with_features(label, host_name, None).await
+    }
+
+    async fn start_with_features(
+        label: &str,
+        host_name: &str,
+        features: Option<Vec<&'static str>>,
+    ) -> Self {
         #[cfg(unix)]
         let root = tempfile::Builder::new()
             .prefix(&format!("1537-{label}-"))
@@ -134,10 +142,11 @@ impl TestDaemonNode {
             #[cfg(unix)]
             env_guard.vars.insert("SHELL".into(), "/bin/sh".into());
         }
-        core.remote = runner_daemon::remote::spawn_loopback_for_test(
+        core.remote = runner_daemon::remote::spawn_loopback_for_test_with_features(
             app_data_dir.clone(),
             core.events.clone(),
             Some(host_name.to_owned()),
+            features,
         );
         let companion_core = Arc::new(core.clone());
         core.remote
@@ -234,7 +243,14 @@ impl TestDaemonNode {
         panic!("failed to bind loopback LAN listener after retries");
     }
 
-    fn cli(&self, cwd: &Path, args: &[&str], inside_mission: Option<&Path>) -> Output {
+    fn cli_with_stdin(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        inside_mission: Option<&Path>,
+        stdin_bytes: Option<&[u8]>,
+    ) -> Output {
+        use std::io::Write as _;
         let mut cmd = Command::new(&self.cli_bin);
         apply_isolated_home_env(&mut cmd, &self.home);
         cmd.current_dir(cwd)
@@ -244,7 +260,13 @@ impl TestDaemonNode {
             .env("SSH_CONNECTION", "test")
             .env("RUNNER_TEST_DAEMON_ENDPOINT", &self.endpoint.0)
             .env("RUNNER_TEST_MCP_ENDPOINT", &self.mcp_endpoint.0)
-            .stdin(Stdio::null());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
         for var in [
             "RUNNER_CREW_ID",
             "RUNNER_MISSION_ID",
@@ -261,7 +283,15 @@ impl TestDaemonNode {
                 .env("RUNNER_HANDLE", "coder")
                 .env("RUNNER_EVENT_LOG", event_log);
         }
-        cmd.output().unwrap()
+        let mut child = cmd.spawn().unwrap();
+        if let Some(bytes) = stdin_bytes {
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn cli(&self, cwd: &Path, args: &[&str], inside_mission: Option<&Path>) -> Output {
+        self.cli_with_stdin(cwd, args, inside_mission, None)
     }
 
     fn cli_ok(&self, cwd: &Path, args: &[&str]) -> String {
@@ -1286,6 +1316,725 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
         // Unrelated missions and worktrees remain intact!
         assert!(expected_host_wt.is_dir());
 
+        // 8d. Remote mission feed, question lifecycle, and mission organization (#1806).
+        // Seed a local mission on client to verify target isolation across every remote action.
+        client.cli_ok(
+            &client_cwd,
+            &["role", "create", "coder", "--runtime", "codex"],
+        );
+        client.cli_ok(&client_cwd, &["crew", "create", "LocalCrew"]);
+        client.cli_ok(&client_cwd, &["crew", "add", "LocalCrew", "coder"]);
+        let local_started: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "mission",
+                "start",
+                "--crew",
+                "LocalCrew",
+                "--title",
+                "Client Local Mission",
+                "--cwd",
+                client_cwd.to_str().unwrap(),
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let local_mission_id = local_started["mission"]["id"].as_str().unwrap().to_owned();
+
+        // Seed host mission feed events: message with attachment, routine status, failed status,
+        // inbox_read, and two asks from `impl`.
+        let host_attachment = host.root_canon.join("private-host-report.txt");
+        std::fs::write(&host_attachment, "host attachment contents").unwrap();
+        let host_mission_row = {
+            let conn = host.core.db.get().unwrap();
+            runner_daemon::ops::mission::get(&conn, &crew_mission_id).unwrap()
+        };
+        let host_mission_dir = runner_core::event_log::mission_dir(
+            &host.core.app_data_dir,
+            host_mission_row.crew_id.as_deref(),
+            &crew_mission_id,
+        );
+        let host_log = runner_core::event_log::EventLog::open(&host_mission_dir).unwrap();
+        host_log
+            .append(runner_core::model::EventDraft {
+                crew_id: host_mission_row.crew_id.clone(),
+                mission_id: crew_mission_id.clone(),
+                kind: runner_core::model::EventKind::Message,
+                from: "impl".into(),
+                to: runner_core::Recipients::new(vec!["human".into()]),
+                signal_type: None,
+                payload: serde_json::json!({
+                    "text": "Host report ready",
+                    "attachments": [{
+                        "kind": "file",
+                        "name": "private-host-report.txt",
+                        "path": host_attachment.to_string_lossy(),
+                        "bytes": 24,
+                    }],
+                }),
+            })
+            .unwrap();
+        host_log
+            .append(runner_core::model::EventDraft::signal(
+                host_mission_row.crew_id.as_deref(),
+                &crew_mission_id,
+                "impl",
+                runner_core::SignalKind::SessionStatus,
+                serde_json::json!({"state": "busy", "status": {"lifecycle": "running"}}),
+            ))
+            .unwrap();
+        host_log
+            .append(runner_core::model::EventDraft::signal(
+                host_mission_row.crew_id.as_deref(),
+                &crew_mission_id,
+                "impl",
+                runner_core::SignalKind::SessionStatus,
+                serde_json::json!({"state": "idle", "status": {"lifecycle": "error"}}),
+            ))
+            .unwrap();
+        host_log
+            .append(runner_core::model::EventDraft::signal(
+                host_mission_row.crew_id.as_deref(),
+                &crew_mission_id,
+                "impl",
+                runner_core::SignalKind::InboxRead,
+                serde_json::json!({"through_id": "01DUMMY"}),
+            ))
+            .unwrap();
+        let ask1 = runner_daemon::ops::mission::mission_signal_impl(
+            &host.core,
+            runner_core::protocol::PostSignalInput {
+                mission_id: crew_mission_id.clone(),
+                from: Some("impl".into()),
+                signal_type: runner_core::SignalKind::Ask.as_str().into(),
+                payload: serde_json::json!({
+                    "prompt": "Approve remote release?",
+                    "choices": ["yes", "no"],
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let ask1_id = ask1.id.clone();
+
+        // Feed checks: plain text hides routine status and inbox_read, retains failed status + attachment summary without host path, omits next_offset.
+        let plain_feed_text = client.cli_ok(
+            &client_cwd,
+            &["--node", "Studio Host", "mission", "feed", crew_prefix],
+        );
+        assert!(
+            plain_feed_text.contains("Host report ready [1 attachment]"),
+            "{plain_feed_text}"
+        );
+        assert!(
+            plain_feed_text.contains("Approve remote release?"),
+            "{plain_feed_text}"
+        );
+        assert!(
+            plain_feed_text.contains("session_status"),
+            "failed session_status must stay visible:\n{plain_feed_text}"
+        );
+        assert!(
+            !plain_feed_text.contains("inbox_read"),
+            "inbox_read must stay hidden in plain output:\n{plain_feed_text}"
+        );
+        assert!(
+            !plain_feed_text.contains("next_offset"),
+            "unavailable log offset must be omitted:\n{plain_feed_text}"
+        );
+        assert!(
+            !plain_feed_text.contains("private-host-report.txt")
+                && !plain_feed_text.contains(&host_attachment.to_string_lossy().to_string()),
+            "private attachment path/filename must not leak in plain feed:\n{plain_feed_text}"
+        );
+
+        let ask_only_json: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                crew_prefix,
+                "--types",
+                "ask",
+                "--from",
+                "impl",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert!(ask_only_json.get("next_offset").is_none());
+        let ask_events = ask_only_json["events"].as_array().unwrap();
+        assert_eq!(ask_events.len(), 1);
+        assert_eq!(ask_events[0]["event"]["id"], ask1_id);
+        assert_eq!(
+            ask_events[0]["event"]["payload"]["prompt"],
+            "Approve remote release?"
+        );
+
+        let all_feed_json: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                crew_prefix,
+                "--all",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let all_events = all_feed_json["events"].as_array().unwrap();
+        assert!(all_events
+            .iter()
+            .any(|e| e["event"]["type"] == "inbox_read"));
+        let msg_ev = all_events
+            .iter()
+            .find(|e| e["event"]["payload"]["text"] == "Host report ready")
+            .unwrap();
+        assert_eq!(
+            msg_ev["event"]["payload"]["attachments"][0]["name"],
+            "private-host-report.txt"
+        );
+        assert!(msg_ev["event"]["payload"]["attachments"][0]
+            .get("path")
+            .is_none());
+
+        let zero_feed: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                crew_prefix,
+                "--limit",
+                "0",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(zero_feed["events"], serde_json::json!([]));
+
+        let quiet_feed = client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                crew_prefix,
+                "--types",
+                "ask",
+                "-q",
+            ],
+        );
+        assert_eq!(quiet_feed.trim(), ask1_id);
+
+        // Dismiss -> verify host dismissed & no reply -> reopen -> answer with caller-side note file.
+        let dismissed_q: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "dismiss-question",
+                crew_prefix,
+                &ask1_id,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(dismissed_q["question_id"], ask1_id);
+        let status_after_dismiss =
+            runner_daemon::ops::mission::feed::mission_status(&host.core, &crew_mission_id)
+                .unwrap();
+        assert!(status_after_dismiss.pending_asks.is_empty());
+        assert_eq!(status_after_dismiss.dismissed_asks.len(), 1);
+        assert_eq!(status_after_dismiss.dismissed_asks[0].question_id, ask1_id);
+
+        let reopened_q = client
+            .cli_ok(
+                &client_cwd,
+                &[
+                    "--node",
+                    "Studio Host",
+                    "mission",
+                    "reopen-question",
+                    crew_prefix,
+                    &ask1_id,
+                    "-q",
+                ],
+            )
+            .trim()
+            .to_owned();
+        assert_eq!(reopened_q, ask1_id);
+        let status_after_reopen =
+            runner_daemon::ops::mission::feed::mission_status(&host.core, &crew_mission_id)
+                .unwrap();
+        assert_eq!(status_after_reopen.pending_asks.len(), 1);
+        assert_eq!(status_after_reopen.pending_asks[0].question_id, ask1_id);
+
+        let client_note_file = client.root_canon.join("client-only-answer-note.txt");
+        std::fs::write(&client_note_file, "  Use dev profile only.  \n").unwrap();
+        let answered: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "answer",
+                crew_prefix,
+                &ask1_id,
+                "yes",
+                "--note-file",
+                client_note_file.to_str().unwrap(),
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(answered["question_id"], ask1_id);
+        assert_eq!(answered["choice"], "yes");
+        assert_eq!(answered["note"], "Use dev profile only.");
+
+        let status_after_answer =
+            runner_daemon::ops::mission::feed::mission_status(&host.core, &crew_mission_id)
+                .unwrap();
+        assert!(status_after_answer.pending_asks.is_empty());
+
+        // Second attempt to answer same question must fail with exit 1 and record no duplicate reply.
+        let dup_out = client.cli(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "answer",
+                crew_prefix,
+                &ask1_id,
+                "no",
+            ],
+            None,
+        );
+        assert_eq!(dup_out.status.code(), Some(1));
+
+        // Wait for the host router's asynchronous inbox fanout to append the answer-copy message
+        // to the host event log before issuing the single remote feed verification read.
+        let copy_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (rows, _) = host_log.read_from_lossy(0).unwrap();
+            if rows.iter().any(|entry| {
+                entry.event.kind == runner_core::model::EventKind::Message
+                    && entry
+                        .event
+                        .payload
+                        .get("question_id")
+                        .and_then(Value::as_str)
+                        == Some(ask1_id.as_str())
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < copy_deadline,
+                "timed out waiting for host router to append answer copy for {ask1_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let feed_after_answer: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                crew_prefix,
+                "--all",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let respond_events: Vec<&Value> = feed_after_answer["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"]["type"] == "respond")
+            .collect();
+        assert_eq!(respond_events.len(), 1);
+        assert_eq!(
+            respond_events[0]["event"]["payload"]["question_id"],
+            ask1_id
+        );
+        assert_eq!(respond_events[0]["event"]["payload"]["choice"], "yes");
+        assert_eq!(
+            respond_events[0]["event"]["payload"]["note"],
+            "Use dev profile only."
+        );
+        let answer_copies: Vec<&Value> = feed_after_answer["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["event"]["kind"] == "message" && e["event"]["payload"]["question_id"] == ask1_id
+            })
+            .collect();
+        assert_eq!(answer_copies.len(), 1);
+        assert_eq!(answer_copies[0]["event"]["to"], "impl");
+        assert!(
+            answer_copies[0]["event"]["payload"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Use dev profile only.")),
+            "{:?}",
+            answer_copies[0]
+        );
+        // Plain feed hides the answer copy while showing question ID, choices on ask, and question ID + choice + note on respond.
+        let plain_after_answer = client.cli_ok(
+            &client_cwd,
+            &["--node", "Studio Host", "mission", "feed", crew_prefix],
+        );
+        assert!(
+            plain_after_answer.contains(&format!(
+                "question {ask1_id}: Approve remote release? [yes, no]"
+            )),
+            "{plain_after_answer}"
+        );
+        assert!(
+            plain_after_answer
+                .contains(&format!("question {ask1_id}: yes — Use dev profile only.")),
+            "{plain_after_answer}"
+        );
+        assert!(
+            !plain_after_answer.contains("Answer to \"Approve remote release?\""),
+            "answer copy should be hidden in plain feed:\n{plain_after_answer}"
+        );
+
+        // Second ask answered via `--note-file -` (stdin).
+        let ask2 = runner_daemon::ops::mission::mission_signal_impl(
+            &host.core,
+            runner_core::protocol::PostSignalInput {
+                mission_id: crew_mission_id.clone(),
+                from: Some("impl".into()),
+                signal_type: runner_core::SignalKind::Ask.as_str().into(),
+                payload: serde_json::json!({
+                    "prompt": "Second check?",
+                    "choices": ["go", "wait"],
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let stdin_answer_out = client.cli_with_stdin(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "answer",
+                crew_prefix,
+                &ask2.id,
+                "go",
+                "--note-file",
+                "-",
+                "--json",
+            ],
+            None,
+            Some(b"  From caller stdin  \n"),
+        );
+        assert!(
+            stdin_answer_out.status.success(),
+            "stdin note answer failed: {}",
+            String::from_utf8_lossy(&stdin_answer_out.stderr)
+        );
+        let stdin_answer: Value = serde_json::from_slice(&stdin_answer_out.stdout).unwrap();
+        assert_eq!(stdin_answer["note"], "From caller stdin");
+
+        // Mission organization: rename, pin, unpin, mixed-project move, pinned move, linked move, no-op move, unfile, ambiguous project.
+        let archive_proj: Value = serde_json::from_str(&host.cli_ok(
+            &host_repo,
+            &["project", "create", "MixedDest", "--path", ".", "--json"],
+        ))
+        .unwrap();
+        let archive_proj_id = archive_proj["id"].as_str().unwrap().to_owned();
+        host.cli_ok(&host_repo, &["project", "create", "DupName"]);
+        host.cli_ok(&host_repo, &["project", "create", "DupName"]);
+
+        // Seed MixedDest with one chat tab and one mission so it is a mixed project.
+        let dest_chat: Value = serde_json::from_str(&host.cli_ok(
+            &host_repo,
+            &[
+                "session",
+                "start",
+                "coder",
+                "--project",
+                "MixedDest",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let dest_chat_id = dest_chat["session_id"].as_str().unwrap().to_owned();
+        let dest_mission: Value = serde_json::from_str(&host.cli_ok(
+            &host_repo,
+            &[
+                "mission",
+                "start",
+                "--project",
+                "MixedDest",
+                "--title",
+                "Existing Dest Mission",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        let dest_mission_id = dest_mission["mission"]["id"].as_str().unwrap().to_owned();
+
+        let dest_unpinned_order = || -> Vec<(String, String)> {
+            let conn = host.core.db.get().unwrap();
+            let proj_node = runner_daemon::repo::node::find_by_ref(
+                &conn,
+                runner_daemon::repo::node::NodeType::Project,
+                &archive_proj_id,
+            )
+            .unwrap()
+            .unwrap();
+            let mut rows: Vec<_> = runner_daemon::repo::node::list(&conn)
+                .unwrap()
+                .into_iter()
+                .filter(|n| {
+                    n.parent_id.as_deref() == Some(&proj_node.id) && n.pinned_position.is_none()
+                })
+                .collect();
+            rows.sort_by_key(|n| n.position);
+            rows.into_iter()
+                .map(|n| (format!("{:?}", n.node_type), n.ref_id.unwrap_or(n.id)))
+                .collect()
+        };
+        let dest_order_before = dest_unpinned_order();
+        assert_eq!(dest_order_before.len(), 2);
+
+        // Rename remote mission.
+        let crew_cwd_before = host_mission_row.cwd.clone();
+        let renamed_m: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "rename",
+                crew_prefix,
+                "Renamed Remote Mission",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(renamed_m["title"], "Renamed Remote Mission");
+
+        // Pin unlinked mission, move while pinned into MixedDest (preserving pin, cwd, and MixedDest unpinned order), then unpin.
+        let pinned_m: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "pin",
+                crew_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(pinned_m["pinned"], true);
+
+        let moved_pinned: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "move",
+                crew_prefix,
+                "--project",
+                "MixedDest",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(moved_pinned["project_id"], archive_proj_id);
+        assert_eq!(moved_pinned["pinned"], true);
+        assert_eq!(moved_pinned["cwd"].as_str(), crew_cwd_before.as_deref());
+        assert_eq!(
+            dest_unpinned_order(),
+            dest_order_before,
+            "moving a pinned mission must leave destination unpinned order untouched"
+        );
+
+        let unpinned_m: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "unpin",
+                crew_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(unpinned_m["pinned"], false);
+
+        // Ambiguous project name exits 2 and leaves project untouched.
+        let amb_proj_out = client.cli(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "move",
+                crew_prefix,
+                "--project",
+                "DupName",
+            ],
+            None,
+        );
+        assert_eq!(amb_proj_out.status.code(), Some(2));
+        {
+            let conn = host.core.db.get().unwrap();
+            assert_eq!(
+                runner_daemon::ops::mission::get(&conn, &crew_mission_id)
+                    .unwrap()
+                    .project_id
+                    .as_deref(),
+                Some(archive_proj_id.as_str())
+            );
+        }
+
+        // Link wt_mission_id (in Repo) to chat_b_id (in Repo):
+        // - same-project move is a no-op (keeps link & order)
+        // - pin/unpin pins/unpins the linked chat's tab
+        // - cross-project move into MixedDest drops the link, preserves cwd, and appends after MixedDest's mixed rows
+        // - unfile returns it to Recents while preserving cwd.
+        client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "link",
+                wt_prefix,
+                "--chat",
+                chat_b_prefix,
+            ],
+        );
+        let noop_move: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "move",
+                wt_prefix,
+                "--project",
+                "Repo",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(noop_move["linked_chat"]["session_id"], chat_b_id);
+
+        let linked_pin: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "pin",
+                wt_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(linked_pin["pinned"], true);
+        let linked_unpin: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "unpin",
+                wt_prefix,
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(linked_unpin["pinned"], false);
+
+        let dest_order_before_wt = dest_unpinned_order();
+        let moved_linked: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "move",
+                wt_prefix,
+                "--project",
+                "MixedDest",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(moved_linked["project_id"], archive_proj_id);
+        assert_eq!(moved_linked["linked_chat"], Value::Null);
+        assert!(same_checkout_path(
+            Path::new(moved_linked["cwd"].as_str().unwrap()),
+            &expected_host_wt,
+        ));
+        let dest_order_after_wt = dest_unpinned_order();
+        assert_eq!(
+            &dest_order_after_wt[..dest_order_before_wt.len()],
+            dest_order_before_wt.as_slice(),
+            "existing mixed rows must keep their exact relative order"
+        );
+        assert_eq!(
+            dest_order_after_wt.last().unwrap().1,
+            wt_mission_id,
+            "moved unpinned mission must append at destination end"
+        );
+
+        let unfiled_wt: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &[
+                "--node",
+                "Studio Host",
+                "mission",
+                "move",
+                wt_prefix,
+                "--unfile",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(unfiled_wt["project_id"], Value::Null);
+        assert!(same_checkout_path(
+            Path::new(unfiled_wt["cwd"].as_str().unwrap()),
+            &expected_host_wt,
+        ));
+
+        // Clean up extra host fixtures so section 9's archive/list assertions stay exact.
+        host.cli_ok(&host_repo, &["mission", "archive", &dest_mission_id]);
+        host.cli_ok(&host_repo, &["session", "archive", &dest_chat_id]);
+
+        // Verify Client Mac's local mission stayed completely untouched!
+        let local_after: Value = serde_json::from_str(&client.cli_ok(
+            &client_cwd,
+            &["mission", "show", &local_mission_id, "--json"],
+        ))
+        .unwrap();
+        assert_eq!(local_after["mission"]["title"], "Client Local Mission");
+        assert_eq!(local_after["mission"]["project_id"], Value::Null);
+        assert_eq!(local_after["mission"]["pinned_at"], Value::Null);
+        client.cli_ok(&client_cwd, &["mission", "archive", &local_mission_id]);
+
         // 9. Remote lifecycle: `stop`, `resume`, and `archive`.
         let stopped: Value = serde_json::from_str(&client.cli_ok(
             &client_cwd,
@@ -1534,6 +2283,46 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
                 "--chat",
                 "  remote:host:s1 ",
             ],
+            vec![
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                &crew_mission_id,
+                "--watch",
+            ],
+            vec![
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                &crew_mission_id,
+                "--follow",
+            ],
+            vec![
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                &crew_mission_id,
+                "--since",
+                "0",
+            ],
+            vec![
+                "--node",
+                "Studio Host",
+                "mission",
+                "feed",
+                &crew_mission_id,
+                "--oldest-first",
+            ],
+            vec![
+                "--node",
+                "Studio Host",
+                "mission",
+                "unarchive",
+                &crew_mission_id,
+            ],
         ] {
             let out = client.cli(&client_cwd, &bad_args, None);
             assert_eq!(
@@ -1553,5 +2342,332 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
             "expected codex trust writes to land inside isolated sandbox home {}",
             expected_home.display()
         );
+    });
+}
+
+#[test]
+fn remote_mission_legacy_capability_fixture_verifies_feed_and_answer_note_independently_1806() {
+    if cfg!(all(windows, not(debug_assertions))) {
+        return;
+    }
+
+    if std::env::var_os(ISOLATED_CHILD_ENV).is_none() {
+        #[cfg(unix)]
+        let sandbox_root = tempfile::Builder::new()
+            .prefix("1806-legacy-sandbox-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        #[cfg(windows)]
+        let sandbox_root = tempfile::Builder::new()
+            .prefix("1806-legacy-sandbox-")
+            .tempdir()
+            .unwrap();
+        let sandbox_home = sandbox_root.path().canonicalize().unwrap().join("home");
+        for subdir in [
+            "",
+            ".config",
+            ".config/opencode",
+            ".local/share",
+            ".local/state",
+            ".cache",
+            ".codex",
+            ".claude",
+            ".copilot",
+            ".pi/agent",
+            ".gemini/antigravity",
+            "AppData/Roaming",
+            "AppData/Local",
+        ] {
+            std::fs::create_dir_all(sandbox_home.join(subdir)).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "remote_mission_legacy_capability_fixture_verifies_feed_and_answer_note_independently_1806",
+            "--nocapture",
+        ])
+        .env(ISOLATED_CHILD_ENV, "1")
+        .env(EXPECTED_SANDBOX_HOME_ENV, &sandbox_home)
+        .stdin(Stdio::null());
+        apply_isolated_home_env(&mut cmd, &sandbox_home);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "isolated legacy capability child failed (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let without_feed_all: Vec<&'static str> = runner_daemon::companion::FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != runner_core::companion::FEED_INCLUDE_ALL_FEATURE)
+            .collect();
+        let without_answer_note: Vec<&'static str> = runner_daemon::companion::FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != runner_core::companion::ANSWER_NOTE_FEATURE)
+            .collect();
+
+        let feed_legacy =
+            TestDaemonNode::start_with_features("fl", "Legacy Feed", Some(without_feed_all)).await;
+        let note_legacy =
+            TestDaemonNode::start_with_features("nl", "Legacy Note", Some(without_answer_note))
+                .await;
+        let client = TestDaemonNode::start("cl", "Client Mac").await;
+
+        async fn setup_host_mission(host: &TestDaemonNode) -> (String, String) {
+            let repo = host.root_canon.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            host.cli_ok(&repo, &["role", "create", "coder", "--runtime", "codex"]);
+            host.cli_ok(&repo, &["crew", "create", "Solo"]);
+            host.cli_ok(&repo, &["crew", "add", "Solo", "coder"]);
+            let started: Value = serde_json::from_str(&host.cli_ok(
+                &repo,
+                &[
+                    "mission",
+                    "start",
+                    "--crew",
+                    "Solo",
+                    "--title",
+                    "Legacy Target",
+                    "--cwd",
+                    repo.to_str().unwrap(),
+                    "--json",
+                ],
+            ))
+            .unwrap();
+            let mid = started["mission"]["id"].as_str().unwrap().to_owned();
+            let row = {
+                let conn = host.core.db.get().unwrap();
+                runner_daemon::ops::mission::get(&conn, &mid).unwrap()
+            };
+            let dir = runner_core::event_log::mission_dir(
+                &host.core.app_data_dir,
+                row.crew_id.as_deref(),
+                &mid,
+            );
+            let log = runner_core::event_log::EventLog::open(&dir).unwrap();
+            log.append(runner_core::model::EventDraft::message(
+                row.crew_id.as_deref(),
+                &mid,
+                "coder",
+                None,
+                "Visible hello",
+            ))
+            .unwrap();
+            log.append(runner_core::model::EventDraft::signal(
+                row.crew_id.as_deref(),
+                &mid,
+                "coder",
+                runner_core::SignalKind::InboxRead,
+                serde_json::json!({"through_id": "01A"}),
+            ))
+            .unwrap();
+            let ask = runner_daemon::ops::mission::mission_signal_impl(
+                &host.core,
+                runner_core::protocol::PostSignalInput {
+                    mission_id: mid.clone(),
+                    from: Some("coder".into()),
+                    signal_type: runner_core::SignalKind::Ask.as_str().into(),
+                    payload: serde_json::json!({"prompt": "Proceed?", "choices": ["yes", "no"]}),
+                },
+            )
+            .await
+            .unwrap();
+            (mid, ask.id)
+        }
+
+        let (feed_mid, feed_qid) = setup_host_mission(&feed_legacy).await;
+        let (note_mid, note_qid) = setup_host_mission(&note_legacy).await;
+
+        for host in [&feed_legacy, &note_legacy] {
+            host.enable_loopback_lan().await;
+            let opened = host.core.remote.open_pairing_window().await.unwrap();
+            let fp = opened.fingerprint.clone();
+            client.core.remote.pair_link(opened.link).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let computers = client.core.remote.computers().await.unwrap();
+                if computers
+                    .iter()
+                    .any(|c| c.fingerprint == fp && c.paired && c.online)
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for peer {fp}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let cwd = client.root_canon.clone();
+
+        // 1. Host lacking `feedIncludeAll` (but keeping `answerNote`):
+        //    - Plain feed and `--from` succeed.
+        //    - `--all`, unfiltered `--json`, `--types inbox_read`, `--types session_status` fail exit 1 with upgrade hint.
+        //    - Noted `mission answer` STILL succeeds!
+        let plain_legacy = client.cli_ok(
+            &cwd,
+            &["--node", "Legacy Feed", "mission", "feed", &feed_mid],
+        );
+        assert!(plain_legacy.contains("Visible hello"), "{plain_legacy}");
+        assert!(plain_legacy.contains("Proceed?"), "{plain_legacy}");
+        for bad_feed in [
+            vec![
+                "--node",
+                "Legacy Feed",
+                "mission",
+                "feed",
+                &feed_mid,
+                "--all",
+            ],
+            vec![
+                "--node",
+                "Legacy Feed",
+                "mission",
+                "feed",
+                &feed_mid,
+                "--json",
+            ],
+            vec![
+                "--node",
+                "Legacy Feed",
+                "mission",
+                "feed",
+                &feed_mid,
+                "--types",
+                "inbox_read",
+            ],
+            vec![
+                "--node",
+                "Legacy Feed",
+                "mission",
+                "feed",
+                &feed_mid,
+                "--types",
+                "session_status",
+            ],
+        ] {
+            let out = client.cli(&cwd, &bad_feed, None);
+            assert_eq!(out.status.code(), Some(1), "{bad_feed:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("newer Runner version"),
+                "{bad_feed:?}: {stderr}"
+            );
+        }
+        let noted_ok: Value = serde_json::from_str(&client.cli_ok(
+            &cwd,
+            &[
+                "--node",
+                "Legacy Feed",
+                "mission",
+                "answer",
+                &feed_mid,
+                &feed_qid,
+                "yes",
+                "--note",
+                "Independent note support",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(noted_ok["note"], "Independent note support");
+        assert!(
+            runner_daemon::ops::mission::feed::mission_status(&feed_legacy.core, &feed_mid)
+                .unwrap()
+                .pending_asks
+                .is_empty()
+        );
+
+        // 2. Host lacking `answerNote` (but keeping `feedIncludeAll`):
+        //    - `--all --json` STILL succeeds and returns `inbox_read`.
+        //    - Noted `mission answer` is refused BEFORE dispatch (question stays pending on host!).
+        //    - Unnoted `mission answer` STILL succeeds and resolves the question!
+        let full_ok: Value = serde_json::from_str(&client.cli_ok(
+            &cwd,
+            &[
+                "--node",
+                "Legacy Note",
+                "mission",
+                "feed",
+                &note_mid,
+                "--all",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert!(full_ok["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"]["type"] == "inbox_read"));
+
+        let noted_refused = client.cli(
+            &cwd,
+            &[
+                "--node",
+                "Legacy Note",
+                "mission",
+                "answer",
+                &note_mid,
+                &note_qid,
+                "yes",
+                "--note",
+                "Must never drop condition",
+            ],
+            None,
+        );
+        assert_eq!(noted_refused.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&noted_refused.stderr).contains("no answer was sent"),
+            "{}",
+            String::from_utf8_lossy(&noted_refused.stderr)
+        );
+        assert_eq!(
+            runner_daemon::ops::mission::feed::mission_status(&note_legacy.core, &note_mid)
+                .unwrap()
+                .pending_asks
+                .len(),
+            1,
+            "question must remain pending after capability refusal"
+        );
+
+        let plain_answer: Value = serde_json::from_str(&client.cli_ok(
+            &cwd,
+            &[
+                "--node",
+                "Legacy Note",
+                "mission",
+                "answer",
+                &note_mid,
+                &note_qid,
+                "yes",
+                "--json",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(plain_answer["choice"], "yes");
+        assert!(plain_answer.get("note").is_none());
+        assert!(
+            runner_daemon::ops::mission::feed::mission_status(&note_legacy.core, &note_mid)
+                .unwrap()
+                .pending_asks
+                .is_empty()
+        );
+
+        client.shutdown().await;
+        feed_legacy.shutdown().await;
+        note_legacy.shutdown().await;
     });
 }

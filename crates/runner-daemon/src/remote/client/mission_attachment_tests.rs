@@ -146,6 +146,7 @@ impl MissionHost {
             mission: mission.into(),
             before: None,
             limit: 50,
+            include_all: false,
         });
         let value = self
             .fixture

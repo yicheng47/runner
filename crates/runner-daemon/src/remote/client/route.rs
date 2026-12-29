@@ -2737,6 +2737,22 @@ fn required_feature_error(
         }
     }
     match message {
+        c::ClientMessage::Feed(feed)
+            if feed.include_all
+                && !["feed", c::FEED_INCLUDE_ALL_FEATURE]
+                    .iter()
+                    .all(|feature| features.contains(*feature)) =>
+        {
+            return Some(runner_core::remote::FEED_INCLUDE_ALL_UNSUPPORTED_ERROR);
+        }
+        c::ClientMessage::Answer(answer)
+            if answer.note.is_some()
+                && !["answer", c::ANSWER_NOTE_FEATURE]
+                    .iter()
+                    .all(|feature| features.contains(*feature)) =>
+        {
+            return Some(runner_core::remote::ANSWER_NOTE_UNSUPPORTED_ERROR);
+        }
         c::ClientMessage::UploadStart(_)
         | c::ClientMessage::UploadChunk(_)
         | c::ClientMessage::UploadCancel(_)
@@ -9125,6 +9141,7 @@ mod tests {
                 mission: "m1".into(),
                 question: "q1".into(),
                 text: "yes".into(),
+                note: None,
             }),
             c::ClientMessage::Post(c::PostRequest {
                 id: 2,
@@ -9182,6 +9199,7 @@ mod tests {
                 mission: "m1".into(),
                 before: None,
                 limit: 10,
+                include_all: false,
             }),
             c::ClientMessage::Follow(c::MissionRequest {
                 id: 12,

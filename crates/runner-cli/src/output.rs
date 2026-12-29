@@ -124,6 +124,15 @@ fn machine_lines(
                     .filter_map(|row| row.get("handle").and_then(Value::as_str).map(str::to_owned))
                     .collect()
             }
+            View::MissionFeed | View::AllMissionFeed if is_remote_mission_feed(&response.value) => {
+                sorted_feed_entries(&response.value)
+                    .into_iter()
+                    .filter_map(|entry| {
+                        let event = entry.get("event").unwrap_or(entry);
+                        event.get("id").and_then(Value::as_str).map(str::to_owned)
+                    })
+                    .collect()
+            }
             _ => ids(&response.value),
         })
     } else {
@@ -135,7 +144,7 @@ fn ids(value: &Value) -> Vec<String> {
     match value {
         Value::Array(values) => values.iter().flat_map(ids).collect(),
         Value::Object(map) => {
-            for key in ["id", "session_id", "mission_id", "slot_id"] {
+            for key in ["id", "question_id", "session_id", "mission_id", "slot_id"] {
                 if let Some(id) = map.get(key).and_then(Value::as_str) {
                     return vec![id.to_owned()];
                 }
@@ -994,11 +1003,17 @@ fn render_mission_feed(value: &Value, all: bool) -> Vec<String> {
     if skipped > 0 {
         lines.push(format!("skipped      {skipped}"));
     }
-    lines.push(format!("next_offset  {}", cell(value.get("next_offset"))));
+    if value.get("next_offset").is_some() {
+        lines.push(format!("next_offset  {}", cell(value.get("next_offset"))));
+    }
     lines
 }
 
-fn feed_event_lines(value: &Value, all: bool) -> Vec<String> {
+fn is_remote_mission_feed(value: &Value) -> bool {
+    value.get("node").is_some()
+}
+
+fn sorted_feed_entries(value: &Value) -> Vec<&Value> {
     let mut events = value
         .get("events")
         .and_then(Value::as_array)
@@ -1012,6 +1027,12 @@ fn feed_event_lines(value: &Value, all: bool) -> Vec<String> {
             .then_with(|| text(left.get("id")).cmp(&text(right.get("id"))))
     });
     events
+}
+
+fn feed_event_lines(value: &Value, all: bool) -> Vec<String> {
+    let remote = is_remote_mission_feed(value);
+    let sender_width = if remote { 32 } else { 20 };
+    sorted_feed_entries(value)
         .into_iter()
         .map(|entry| {
             let event = entry.get("event").unwrap_or(entry);
@@ -1019,7 +1040,7 @@ fn feed_event_lines(value: &Value, all: bool) -> Vec<String> {
             format!(
                 "{}  {} -> {}  {}  {}",
                 clock(event.get("ts")),
-                cell_width(event.get("from"), 20),
+                cell_width(event.get("from"), sender_width),
                 event
                     .get("to")
                     .filter(|value| !value.is_null())
@@ -1035,7 +1056,7 @@ fn feed_event_lines(value: &Value, all: bool) -> Vec<String> {
                     })
                     .unwrap_or_else(|| "all".to_owned()),
                 cell_width(kind, 24),
-                event_text(event, all),
+                event_text(event, all, remote),
             )
         })
         .collect()
@@ -1081,25 +1102,106 @@ pub fn write_feed_events(
 }
 
 pub fn attachment_summary(payload: &Value) -> String {
-    match payload["attachments"].as_array().map_or(0, Vec::len) {
+    let count = payload["attachments"]
+        .as_array()
+        .map(Vec::len)
+        .or_else(|| payload["attachment_count"].as_u64().map(|n| n as usize))
+        .unwrap_or(0);
+    match count {
         0 => String::new(),
         1 => " [1 attachment]".into(),
         count => format!(" [{count} attachments]"),
     }
 }
 
-fn event_text(event: &Value, all: bool) -> String {
+fn remote_ask_text(event: &Value, payload: &Value) -> String {
+    let qid = payload["question_id"]
+        .as_str()
+        .or_else(|| event["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prompt = payload
+        .get("prompt")
+        .or_else(|| payload.get("question"))
+        .and_then(Value::as_str)
+        .map(clean_single_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_owned());
+    let mut out = match qid {
+        Some(id) => format!("question {id}: {prompt}"),
+        None => prompt,
+    };
+    if let Some(items) = payload["choices"].as_array() {
+        let joined = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(clean_single_line)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !joined.is_empty() {
+            out.push_str(&format!(" [{joined}]"));
+        }
+    }
+    if let Some(old_id) = payload["replaces"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let why = payload["reason"]
+            .as_str()
+            .map(clean_single_line)
+            .filter(|s| !s.is_empty());
+        match why {
+            Some(why) => out.push_str(&format!(" (replaces {old_id} — {why})")),
+            None => out.push_str(&format!(" (replaces {old_id})")),
+        }
+    }
+    out
+}
+
+fn remote_respond_text(payload: &Value) -> String {
+    let qid = payload["question_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let choice = clean_single_line(payload["choice"].as_str().unwrap_or_default());
+    let note = payload["note"]
+        .as_str()
+        .map(clean_single_line)
+        .filter(|s| !s.is_empty());
+    let body = runner_core::model::format_respond_text(&choice, note.as_deref());
+    let body = if body.is_empty() {
+        "-".to_owned()
+    } else {
+        body
+    };
+    match qid {
+        Some(id) => format!("question {id}: {body}"),
+        None => body,
+    }
+}
+
+fn event_text(event: &Value, all: bool, remote: bool) -> String {
     let payload = event.get("payload").unwrap_or(&Value::Null);
     if event["kind"] == "signal" {
         use runner_core::SignalKind::*;
+        let signal_kind = event["type"]
+            .as_str()
+            .and_then(runner_core::SignalKind::from_name);
+        if remote {
+            if signal_kind == Some(Ask) {
+                return remote_ask_text(event, payload);
+            }
+            if signal_kind == Some(Respond) {
+                return remote_respond_text(payload);
+            }
+        }
         if all
-            && event["type"]
-                .as_str()
-                .and_then(runner_core::SignalKind::from_name)
-                .is_some_and(|kind| {
-                    matches!(kind, DismissQuestion | ReopenQuestion | WithdrawQuestion)
-                        || (kind == Ask && payload.get("replaces").is_some())
-                })
+            && signal_kind.is_some_and(|kind| {
+                matches!(kind, DismissQuestion | ReopenQuestion | WithdrawQuestion)
+                    || (kind == Ask && payload.get("replaces").is_some())
+            })
         {
             return payload.to_string();
         }
@@ -1107,10 +1209,7 @@ fn event_text(event: &Value, all: bool) -> String {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        match event["type"]
-            .as_str()
-            .and_then(runner_core::SignalKind::from_name)
-        {
+        match signal_kind {
             Some(DismissQuestion | ReopenQuestion) if event["from"] == "human" => {
                 if let Some(id) = payload["question_id"].as_str() {
                     return format!("question {id}");
@@ -1133,7 +1232,12 @@ fn event_text(event: &Value, all: bool) -> String {
             _ => {}
         }
     }
-    if event["kind"] == "message" && payload["attachments"].is_array() {
+    if event["kind"] == "message"
+        && (payload["attachments"].is_array()
+            || payload["attachment_count"]
+                .as_u64()
+                .is_some_and(|count| count > 0))
+    {
         let body = payload["text"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
@@ -1692,8 +1796,12 @@ fn text(value: Option<&Value>) -> String {
     }
 }
 
+fn clean_single_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn clean_and_truncate(value: &str, width: usize) -> String {
-    let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean_single_line(value);
     let clean = if clean.is_empty() { "-" } else { &clean };
     if clean.chars().count() <= width {
         return clean.to_owned();
@@ -1761,8 +1869,8 @@ mod tests {
                 "kind": "signal", "type": kind, "payload": payload,
                 "from": if matches!(kind, "ask" | "withdraw_question") { "qa" } else { "human" },
             });
-            assert_eq!(event_text(&event, false), expected);
-            assert_eq!(event_text(&event, true), payload.to_string());
+            assert_eq!(event_text(&event, false, false), expected);
+            assert_eq!(event_text(&event, true, false), payload.to_string());
         }
         let status = serde_json::json!({"dismissed_asks":[{"question_id":"ABC","asker":"qa","prompt":"Old?"}]});
         let lines = render_default(View::MissionShow, &status).join("\n");
@@ -2849,5 +2957,194 @@ mod role_change_tests {
             "expected truncated hostname keeping current suffix, got {name_col:?}"
         );
         assert_eq!(name_col.chars().count(), MAX_TABLE_CELL_WIDTH);
+    }
+
+    #[test]
+    fn remote_feed_omits_next_offset_supports_count_only_attachments_and_quiet_event_ids() {
+        let feed = serde_json::json!({
+            "node": "a1b2 c3d4 e5f6 7890 abcd",
+            "mission_id": "01M1",
+            "events": [
+                {"event": {"id": "01E2", "ts": "2026-09-18T10:20:31Z", "kind": "message", "from": "qa", "to": "coder", "payload": {"text": "Screens", "attachment_count": 2}}},
+                {"event": {"id": "01E1", "ts": "2026-09-18T10:20:30Z", "kind": "message", "from": "coder", "to": null, "payload": {"text": "", "attachment_count": 1}}}
+            ]
+        });
+        let lines = render_default(View::MissionFeed, &feed);
+        assert_eq!(
+            lines,
+            [
+                "10:20:30  coder -> all  message  [1 attachment]",
+                "10:20:31  qa -> coder  message  Screens [2 attachments]",
+            ]
+        );
+        let resp = ToolResponse {
+            raw_json: feed.to_string(),
+            value: feed,
+        };
+        assert_eq!(
+            machine_lines(&resp, false, true, View::MissionFeed).unwrap(),
+            vec!["01E1", "01E2"]
+        );
+
+        let empty = serde_json::json!({"node": "a1b2", "mission_id": "01M1", "events": []});
+        assert!(render_default(View::MissionFeed, &empty).is_empty());
+        let empty_resp = ToolResponse {
+            raw_json: empty.to_string(),
+            value: empty,
+        };
+        assert!(machine_lines(&empty_resp, false, true, View::MissionFeed)
+            .unwrap()
+            .is_empty());
+
+        // Local one-shot MissionFeed keeps returning `mission_id` for `-q` on both populated and empty feeds.
+        for local_feed in [
+            serde_json::json!({
+                "mission_id": "01M_LOCAL",
+                "events": [{"next_offset": 10, "event": {"id": "01E1", "ts": "2026-09-18T10:20:30Z", "kind": "message", "from": "coder", "to": null, "payload": {"text": "hi"}}}],
+                "next_offset": 10,
+                "skipped": []
+            }),
+            serde_json::json!({
+                "mission_id": "01M_LOCAL",
+                "events": [],
+                "next_offset": null,
+                "skipped": []
+            }),
+        ] {
+            let local_resp = ToolResponse {
+                raw_json: local_feed.to_string(),
+                value: local_feed,
+            };
+            assert_eq!(
+                machine_lines(&local_resp, false, true, View::MissionFeed).unwrap(),
+                vec!["01M_LOCAL"]
+            );
+            assert_eq!(
+                machine_lines(&local_resp, false, true, View::AllMissionFeed).unwrap(),
+                vec!["01M_LOCAL"]
+            );
+        }
+    }
+
+    #[test]
+    fn remote_feed_renders_actionable_ask_ids_choices_and_untruncated_conditions_without_changing_local_text(
+    ) {
+        let long_choice =
+            "Approve the release candidate after verifying the macOS and Windows bundles";
+        let long_note =
+            "Use the development profile only and hold merge until QA finishes all checks";
+        let long_sender_mac = "desktop-release-reviewer-mac";
+        let long_sender_win = "desktop-release-reviewer-win";
+        let events = serde_json::json!([
+            {
+                "event": {
+                    "id": "01Q2",
+                    "ts": "2026-09-18T10:20:31Z",
+                    "kind": "signal",
+                    "from": long_sender_mac,
+                    "to": null,
+                    "type": "ask",
+                    "payload": {
+                        "prompt": "Ship?",
+                        "choices": ["yes", "no"],
+                        "replaces": "01Q1",
+                        "reason": "Updated candidate"
+                    }
+                }
+            },
+            {
+                "event": {
+                    "id": "01M9",
+                    "ts": "2026-09-18T10:20:32Z",
+                    "kind": "message",
+                    "from": long_sender_win,
+                    "to": null,
+                    "payload": {
+                        "text": "Windows check green"
+                    }
+                }
+            },
+            {
+                "event": {
+                    "id": "01R1",
+                    "ts": "2026-09-18T10:20:33Z",
+                    "kind": "signal",
+                    "from": "human",
+                    "to": null,
+                    "type": "respond",
+                    "payload": {
+                        "question_id": "01Q2",
+                        "choice": long_choice,
+                        "note": long_note
+                    }
+                }
+            }
+        ]);
+
+        let remote_feed = serde_json::json!({
+            "node": "a1b2 c3d4 e5f6 7890 abcd",
+            "mission_id": "01M1",
+            "events": events,
+        });
+        for view in [View::MissionFeed, View::AllMissionFeed] {
+            let lines = render_default(view, &remote_feed);
+            assert_eq!(
+                lines,
+                [
+                    "10:20:31  desktop-release-reviewer-mac -> all  ask  question 01Q2: Ship? [yes, no] (replaces 01Q1 — Updated candidate)",
+                    "10:20:32  desktop-release-reviewer-win -> all  message  Windows check green",
+                    &format!("10:20:33  human -> all  respond  question 01Q2: {long_choice} — {long_note}"),
+                ],
+                "view={view:?}"
+            );
+        }
+
+        // Local feed preserves existing plain and `--all` formatting verbatim (including 20-char sender width).
+        let local_feed = serde_json::json!({
+            "mission_id": "01M1",
+            "events": events,
+            "next_offset": 42,
+            "skipped": []
+        });
+        let local_plain = render_default(View::MissionFeed, &local_feed);
+        assert_eq!(
+            local_plain[0],
+            "10:20:31  desktop-release-rev… -> all  ask  Ship? (replaces 01Q1 — Updated candidate)"
+        );
+        assert_eq!(
+            local_plain[1],
+            "10:20:32  desktop-release-rev… -> all  message  Windows check green"
+        );
+        assert!(local_plain[2].ends_with('…'), "{}", local_plain[2]);
+        assert_eq!(local_plain[3], "next_offset  42");
+        let local_all = render_default(View::AllMissionFeed, &local_feed);
+        assert!(
+            local_all[0].contains("\"replaces\":\"01Q1\""),
+            "{}",
+            local_all[0]
+        );
+    }
+
+    #[test]
+    fn question_confirmations_prefer_event_id_locally_and_question_id_remotely() {
+        assert_eq!(
+            render_default(
+                View::Confirmation("Answered question"),
+                &serde_json::json!({"id": "01EV_LOCAL", "payload": {"question_id": "01Q1"}}),
+            ),
+            ["Answered question 01EV_LOCAL"]
+        );
+        let remote = serde_json::json!({
+            "node": "a1b2",
+            "mission_id": "01M1",
+            "question_id": "01Q1",
+            "choice": "yes",
+            "note": "Only dev"
+        });
+        assert_eq!(
+            render_default(View::Confirmation("Answered question"), &remote),
+            ["Answered question 01Q1"]
+        );
+        assert_eq!(ids(&remote), ["01Q1"]);
     }
 }

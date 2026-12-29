@@ -111,6 +111,8 @@ fn format_error(node: &NodeSummary, action: &str, inspect: &str, outcome: Outcom
                     | remote::CREWLESS_MISSION_UNSUPPORTED_ERROR
                     | remote::START_CHAT_PROMPT_UNSUPPORTED_ERROR
                     | remote::CREATE_TAB_UNSUPPORTED_ERROR
+                    | remote::FEED_INCLUDE_ALL_UNSUPPORTED_ERROR
+                    | remote::ANSWER_NOTE_UNSUPPORTED_ERROR
                     | remote::SLEEPING_ERROR) => reason,
                 _ => "Check the connection and the host's supported features.",
             };

@@ -56,9 +56,11 @@ const CLIENT_FIXTURES: &[&str] = &[
     "remove_mission_role",
     "overview_request",
     "feed_request",
+    "feed_request_include_all",
     "follow",
     "unfollow",
     "answer",
+    "answer_note",
     "post",
     "post_everyone",
     "post_uploads",
@@ -102,6 +104,7 @@ const HOST_FIXTURES: &[&str] = &[
     "result_attachment_fetch",
     "result_overview",
     "result_feed",
+    "result_feed_include_all",
     "result_feed_start",
     "error_not_found",
     "error_bad_request",
@@ -1038,6 +1041,7 @@ fn action_fields_are_required_when_load_bearing_and_debug_keeps_bodies_private()
         result: json!({"text":"private-body-canary"}),
         features: vec![],
         supports_remote_session_launch: true,
+        supports_remote_mission_extensions: true,
     }));
     assert!(!format!("{response:?}").contains("private-body-canary"));
 }
@@ -2879,11 +2883,190 @@ fn remote_session_launch_fields_round_trip_omit_defaults_and_diagnose_invalid_ty
         result: json!({"tabs": []}),
         features: vec!["startChat".into(), CREATE_TAB_FEATURE.into()],
         supports_remote_session_launch: true,
+        supports_remote_mission_extensions: true,
     };
     let current_val = serde_json::to_value(&current_remote).unwrap();
     assert_eq!(current_val["supports_remote_session_launch"], true);
+    assert_eq!(current_val["supports_remote_mission_extensions"], true);
     let decoded_current: crate::remote::RemoteResult = serde_json::from_value(current_val).unwrap();
     assert!(decoded_current.supports_remote_session_launch);
+    assert!(decoded_current.supports_remote_mission_extensions);
+}
+
+#[test]
+fn feed_include_all_and_answer_note_extensions_preserve_legacy_wire_compatibility() {
+    // Legacy requests decode with opt-in extensions defaulted off and omit them on re-encode.
+    let ClientMessage::Feed(legacy_feed) = decode("feed_request") else {
+        panic!("expected feed");
+    };
+    assert!(!legacy_feed.include_all);
+    let legacy_feed_val = serde_json::to_value(ClientMessage::Feed(legacy_feed)).unwrap();
+    assert!(legacy_feed_val.get("includeAll").is_none());
+
+    let ClientMessage::Answer(legacy_answer) = decode("answer") else {
+        panic!("expected answer");
+    };
+    assert_eq!(legacy_answer.note, None);
+    let legacy_answer_val = serde_json::to_value(ClientMessage::Answer(legacy_answer)).unwrap();
+    assert!(legacy_answer_val.get("note").is_none());
+
+    // Explicit `"includeAll": false` and `"note": null` decode as defaults and omit on re-encode.
+    let explicit_false = ClientMessage::decode(
+        br#"{"type":"feed","id":20,"mission":"m1","before":null,"limit":50,"includeAll":false}"#,
+    )
+    .unwrap();
+    let ClientMessage::Feed(explicit_false_feed) = explicit_false else {
+        panic!("expected feed");
+    };
+    assert!(!explicit_false_feed.include_all);
+    assert!(
+        serde_json::to_value(ClientMessage::Feed(explicit_false_feed))
+            .unwrap()
+            .get("includeAll")
+            .is_none()
+    );
+
+    let explicit_null_note = ClientMessage::decode(
+        br#"{"type":"answer","id":21,"mission":"m1","question":"q1","text":"Yes","note":null}"#,
+    )
+    .unwrap();
+    let ClientMessage::Answer(explicit_null_answer) = explicit_null_note else {
+        panic!("expected answer");
+    };
+    assert_eq!(explicit_null_answer.note, None);
+    assert!(
+        serde_json::to_value(ClientMessage::Answer(explicit_null_answer))
+            .unwrap()
+            .get("note")
+            .is_none()
+    );
+
+    // New requests and feed entries round-trip with opt-in fields preserved.
+    let ClientMessage::Feed(full_feed) = decode("feed_request_include_all") else {
+        panic!("expected full feed");
+    };
+    assert!(full_feed.include_all);
+
+    let ClientMessage::Answer(noted_answer) = decode("answer_note") else {
+        panic!("expected noted answer");
+    };
+    assert_eq!(
+        noted_answer.note.as_deref(),
+        Some("Use the development profile only.")
+    );
+
+    let HostMessage::Result(res) = decode("result_feed_include_all") else {
+        panic!("expected result");
+    };
+    let page: FeedPage = serde_json::from_value(res.result).unwrap();
+    assert_eq!(page.entries.len(), 4);
+    assert!(matches!(
+        &page.entries[0].content,
+        FeedContent::Signal { signal, .. } if signal == "inbox_read"
+    ));
+    assert!(matches!(
+        &page.entries[1].content,
+        FeedContent::Message {
+            question: Some(q),
+            ..
+        } if q == "01MA0000000000000000000000"
+    ));
+    assert!(matches!(
+        &page.entries[2].content,
+        FeedContent::Answer {
+            note: Some(note),
+            text,
+            ..
+        } if note == "Use the development profile only." && text == "Yes"
+    ));
+    assert!(matches!(
+        &page.entries[3].content,
+        FeedContent::Signal { signal, .. } if signal == "session_status"
+    ));
+
+    // Legacy message entries decode with `question: None` and omit `"question"` on serialization.
+    let HostMessage::Result(legacy_res) = decode("result_feed") else {
+        panic!("expected result");
+    };
+    let legacy_page: FeedPage = serde_json::from_value(legacy_res.result).unwrap();
+    let FeedContent::Message { question, .. } = &legacy_page.entries[4].content else {
+        panic!("expected message");
+    };
+    assert_eq!(*question, None);
+    assert!(serde_json::to_value(&legacy_page.entries[4])
+        .unwrap()
+        .get("question")
+        .is_none());
+
+    // Malformed opt-in fields are rejected with BadRequest and preserve the request id.
+    for (bad, expected_id, expected_substring) in [
+        (
+            json!({
+                "type": "feed",
+                "id": 91,
+                "mission": "m1",
+                "before": null,
+                "limit": 50,
+                "includeAll": "true"
+            }),
+            Some(91),
+            "field includeAll must be a boolean",
+        ),
+        (
+            json!({
+                "type": "feed",
+                "id": 92,
+                "mission": "m1",
+                "before": null,
+                "limit": 50,
+                "includeAll": null
+            }),
+            Some(92),
+            "field includeAll must be a boolean",
+        ),
+        (
+            json!({
+                "type": "answer",
+                "id": 93,
+                "mission": "m1",
+                "question": "q1",
+                "text": "Yes",
+                "note": 42
+            }),
+            Some(93),
+            "field note must be a string or null",
+        ),
+        (
+            json!({
+                "type": "answer",
+                "id": 94,
+                "mission": "m1",
+                "question": "q1",
+                "text": "Yes",
+                "note": ["a"]
+            }),
+            Some(94),
+            "field note must be a string or null",
+        ),
+    ] {
+        let err = ClientMessage::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert_eq!(err.id, expected_id, "{bad}");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{bad}");
+        assert!(
+            err.message.contains(expected_substring),
+            "got {:?} for {bad}",
+            err.message
+        );
+    }
+
+    // Legacy RemoteResult omits `supports_remote_mission_extensions` and decodes as false.
+    let legacy_remote: crate::remote::RemoteResult =
+        serde_json::from_value(json!({"result": null, "features": ["feed", "answer"]})).unwrap();
+    assert!(!legacy_remote.supports_remote_mission_extensions);
+    assert!(serde_json::to_value(&legacy_remote)
+        .unwrap()
+        .get("supports_remote_mission_extensions")
+        .is_none());
 }
 
 #[test]

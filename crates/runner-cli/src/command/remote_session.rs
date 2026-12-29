@@ -2373,6 +2373,7 @@ mod tests {
                 result,
                 features: self.features.clone(),
                 supports_remote_session_launch: self.local_session_launch,
+                supports_remote_mission_extensions: true,
             })
         }
     }
