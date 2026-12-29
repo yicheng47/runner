@@ -2135,6 +2135,8 @@ fn dragging_the_tree_divider_beside_the_widest_file_keeps_the_panel_width() {
 #[test]
 fn a_reload_drops_find_results_for_the_old_text_before_they_draw_or_step() {
     let mut h = viewer(chat("in-project"));
+    // A late watch event for this write would reload the ASCII file over the simulated reply.
+    h.stop_real_watches();
     let ascii = format!("{}needle and more\n", "x".repeat(601));
     std::fs::write(h.repo.join("src/long.rs"), &ascii).unwrap();
     h.open("src/long.rs");
@@ -2168,11 +2170,10 @@ fn a_reload_drops_find_results_for_the_old_text_before_they_draw_or_step() {
     );
     assert_eq!(h.read(|view| view.find_state()), Some((None, None)));
     view.update(&mut h.visual, |view, cx| view.hold_search(false, cx));
-    h.settle();
-    assert_eq!(
-        h.read(|view| view.find_state()).unwrap().0.as_deref(),
-        Some("No results")
-    );
+    h.wait("no matches in the replacement text", |h| {
+        h.read(|view| view.find_state())
+            .is_some_and(|(count, _)| count.as_deref() == Some("No results"))
+    });
 }
 
 #[test]
