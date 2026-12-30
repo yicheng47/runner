@@ -132,6 +132,26 @@ fn replayed_or_progress_titles_keep_the_runner_name_until_a_new_title_arrives() 
                 ("\x1b]0;Trucks | yicheng47\x07", "Trucks", false),
             ],
         ),
+        (
+            "codex-no-project-progress",
+            "codex",
+            "/Users/jason/repos/yicheng47",
+            [
+                ("\x1b]0;⠙ renaming... ⠙\x07", "Cars", true),
+                ("\x1b]0;Cars\x07", "Cars", true),
+                ("\x1b]0;Trucks\x07", "Trucks", false),
+            ],
+        ),
+        (
+            "trae-progress",
+            "trae",
+            "/Users/jason/repos/yicheng47",
+            [
+                ("\x1b]0;⠙ renaming... ⠙ | yicheng47\x07", "Cars", true),
+                ("\x1b]0;Cars | yicheng47\x07", "Cars", true),
+                ("\x1b]0;Trucks | yicheng47\x07", "Trucks", false),
+            ],
+        ),
     ] {
         let mut row = SessionRowDb::new_running(id.into());
         row.agent_runtime = Some(runtime.into());
@@ -154,6 +174,271 @@ fn replayed_or_progress_titles_keep_the_runner_name_until_a_new_title_arrives() 
                 "{id} {data:?}"
             );
         }
+    }
+}
+
+#[test]
+fn codex_legacy_project_suffix_replay_keeps_manual_names_and_accepts_real_renames() {
+    use crate::repo::session::{self, SessionRowDb};
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let conn = core.db.get().unwrap();
+
+    // Two same-topic Codex chats in a nested repo directory with distinct manual names.
+    // Replaying the temporary project name (`demo`) before either `Review` (new Codex)
+    // or `Review | demo` (legacy Codex) must preserve both manual names.
+    for (id, manual_name) in [
+        ("codex-api", "API review"),
+        ("codex-ui", "UI review"),
+        ("codex-legacy-replay", "Legacy replay review"),
+    ] {
+        let mut row = SessionRowDb::new_running(id.into());
+        row.agent_runtime = Some("codex".into());
+        row.agent_command = Some("codex".into());
+        row.cwd = Some("/tmp/demo/api".into());
+        row.title = Some(manual_name.into());
+        row.live_title = Some("Review | demo".into());
+        session::insert(&conn, &row).unwrap();
+    }
+
+    let api_term =
+        TerminalSession::attach(core.clone(), "codex-api".into(), 80, 24, Arc::new(|| {})).unwrap();
+    let ui_term =
+        TerminalSession::attach(core.clone(), "codex-ui".into(), 80, 24, Arc::new(|| {})).unwrap();
+    let legacy_term = TerminalSession::attach(
+        core.clone(),
+        "codex-legacy-replay".into(),
+        80,
+        24,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+
+    for (seq, data) in [
+        (1, "\x1b]0;Starting\x07"),
+        (2, "\x1b]0;⠋\x07"),
+        (3, "\x1b]0;demo\x07"),
+        (4, "\x1b]0;⠋ demo\x07"),
+        (5, "\x1b]0;⠙ renaming... ⠙\x07"),
+    ] {
+        api_term.feed_output(&output(seq, data)).unwrap();
+        ui_term.feed_output(&output(seq, data)).unwrap();
+        legacy_term.feed_output(&output(seq, data)).unwrap();
+    }
+    flush_terminal_events(&api_term);
+    flush_terminal_events(&ui_term);
+    flush_terminal_events(&legacy_term);
+
+    for (id, term, manual_name) in [
+        ("codex-api", &api_term, "API review"),
+        ("codex-ui", &ui_term, "UI review"),
+        ("codex-legacy-replay", &legacy_term, "Legacy replay review"),
+    ] {
+        assert_eq!(term.title(), "Review | demo", "{id}");
+        let stored = session::get_row(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.live_title.as_deref(), Some("Review | demo"), "{id}");
+        assert_eq!(stored.title.as_deref(), Some(manual_name), "{id}");
+    }
+
+    for (seq, data) in [(6, "\x1b]0;Review\x07"), (7, "\x1b]0;⠋ Review\x07")] {
+        api_term.feed_output(&output(seq, data)).unwrap();
+        ui_term.feed_output(&output(seq, data)).unwrap();
+    }
+    legacy_term
+        .feed_output(&output(6, "\x1b]0;Review | demo\x07"))
+        .unwrap();
+    flush_terminal_events(&api_term);
+    flush_terminal_events(&ui_term);
+    flush_terminal_events(&legacy_term);
+
+    for (id, term, manual_name) in [
+        ("codex-api", &api_term, "API review"),
+        ("codex-ui", &ui_term, "UI review"),
+    ] {
+        assert_eq!(term.title(), "Review", "{id}");
+        let stored = session::get_row(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.live_title.as_deref(), Some("Review"), "{id}");
+        assert_eq!(stored.title.as_deref(), Some(manual_name), "{id}");
+    }
+    let legacy_stored = session::get_row(&conn, "codex-legacy-replay")
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_stored.live_title.as_deref(), Some("Review | demo"));
+    assert_eq!(legacy_stored.title.as_deref(), Some("Legacy replay review"));
+
+    // Immediate native `/rename` in one chat supersedes only that chat, and after
+    // normalization renaming to an ancestor word (`demo`) is not dropped.
+    api_term
+        .feed_output(&output(8, "\x1b]0;Billing review\x07"))
+        .unwrap();
+    ui_term.feed_output(&output(8, "\x1b]0;demo\x07")).unwrap();
+    flush_terminal_events(&api_term);
+    flush_terminal_events(&ui_term);
+    let api_stored = session::get_row(&conn, "codex-api").unwrap().unwrap();
+    assert_eq!(api_stored.live_title.as_deref(), Some("Billing review"));
+    assert_eq!(api_stored.title, None);
+    let ui_stored = session::get_row(&conn, "codex-ui").unwrap().unwrap();
+    assert_eq!(ui_stored.live_title.as_deref(), Some("demo"));
+    assert_eq!(ui_stored.title, None);
+
+    // Truncated long project name ignores a standalone truncated project label,
+    // preserves the manual name when the suffix disappears, then accepts a real rename.
+    let mut long_row = SessionRowDb::new_running("codex-long".into());
+    long_row.agent_runtime = Some("codex".into());
+    long_row.agent_command = Some("codex".into());
+    long_row.cwd = Some("/tmp/very-long-project-name-exceeding-limit/api".into());
+    long_row.title = Some("Long project chat".into());
+    long_row.live_title = Some("Review | very-long-project-nam...".into());
+    session::insert(&conn, &long_row).unwrap();
+    let long_term =
+        TerminalSession::attach(core.clone(), "codex-long".into(), 80, 24, Arc::new(|| {}))
+            .unwrap();
+    long_term
+        .feed_output(&output(1, "\x1b]0;very-long-project-nam...\x07"))
+        .unwrap();
+    long_term
+        .feed_output(&output(2, "\x1b]0;Review\x07"))
+        .unwrap();
+    flush_terminal_events(&long_term);
+    let long_stored = session::get_row(&conn, "codex-long").unwrap().unwrap();
+    assert_eq!(long_stored.live_title.as_deref(), Some("Review"));
+    assert_eq!(long_stored.title.as_deref(), Some("Long project chat"));
+    long_term
+        .feed_output(&output(3, "\x1b]0;Renamed topic\x07"))
+        .unwrap();
+    flush_terminal_events(&long_term);
+    let long_stored = session::get_row(&conn, "codex-long").unwrap().unwrap();
+    assert_eq!(long_stored.live_title.as_deref(), Some("Renamed topic"));
+    assert_eq!(long_stored.title, None);
+
+    // Under `/tmp/demo/packages/auth/src` (`auth` is an intermediate directory),
+    // legacy `Review | auth | demo` -> `Review | auth` preserves the manual name once,
+    // and immediately issuing `/rename Review` clears `title`.
+    let mut sep_row = SessionRowDb::new_running("codex-sep".into());
+    sep_row.agent_runtime = Some("codex".into());
+    sep_row.agent_command = Some("codex".into());
+    sep_row.cwd = Some("/tmp/demo/packages/auth/src".into());
+    sep_row.title = Some("Auth manual".into());
+    sep_row.live_title = Some("Review | auth | demo".into());
+    session::insert(&conn, &sep_row).unwrap();
+    let sep_term =
+        TerminalSession::attach(core.clone(), "codex-sep".into(), 80, 24, Arc::new(|| {})).unwrap();
+    sep_term.feed_output(&output(1, "\x1b]0;demo\x07")).unwrap();
+    sep_term
+        .feed_output(&output(2, "\x1b]0;Review | auth\x07"))
+        .unwrap();
+    flush_terminal_events(&sep_term);
+    let sep_stored = session::get_row(&conn, "codex-sep").unwrap().unwrap();
+    assert_eq!(sep_stored.live_title.as_deref(), Some("Review | auth"));
+    assert_eq!(sep_stored.title.as_deref(), Some("Auth manual"));
+    sep_term
+        .feed_output(&output(3, "\x1b]0;Review\x07"))
+        .unwrap();
+    flush_terminal_events(&sep_term);
+    let sep_stored = session::get_row(&conn, "codex-sep").unwrap().unwrap();
+    assert_eq!(sep_stored.live_title.as_deref(), Some("Review"));
+    assert_eq!(sep_stored.title, None);
+
+    // A brand-new Codex chat in `/tmp/demo/packages/auth/src` never receives the legacy
+    // exception: `Review | auth` -> manual rename -> `/rename Review` clears `title`.
+    let mut fresh_sep_row = SessionRowDb::new_running("codex-fresh-sep".into());
+    fresh_sep_row.agent_runtime = Some("codex".into());
+    fresh_sep_row.agent_command = Some("codex".into());
+    fresh_sep_row.cwd = Some("/tmp/demo/packages/auth/src".into());
+    session::insert(&conn, &fresh_sep_row).unwrap();
+    let fresh_sep_term = TerminalSession::attach(
+        core.clone(),
+        "codex-fresh-sep".into(),
+        80,
+        24,
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    fresh_sep_term
+        .feed_output(&output(1, "\x1b]0;Review | auth\x07"))
+        .unwrap();
+    flush_terminal_events(&fresh_sep_term);
+    session::set_title(&conn, "codex-fresh-sep", Some("Fresh auth manual")).unwrap();
+    fresh_sep_term
+        .feed_output(&output(2, "\x1b]0;Review\x07"))
+        .unwrap();
+    flush_terminal_events(&fresh_sep_term);
+    let fresh_sep_stored = session::get_row(&conn, "codex-fresh-sep").unwrap().unwrap();
+    assert_eq!(fresh_sep_stored.live_title.as_deref(), Some("Review"));
+    assert_eq!(fresh_sep_stored.title, None);
+
+    // Pre-upgrade titles whose topic contained a `cwd`-matching segment stay
+    // compatible across upgrade: unchanged replay normalizes and keeps the manual
+    // name, while a subsequent genuine `/rename` clears `title`.
+    for (id, cwd, pre_upgrade_raw, post_upgrade_raw, project_replay, expected_live) in [
+        (
+            "codex-api-sep",
+            "/tmp/demo/api",
+            "Review | api | demo",
+            "Review | api",
+            Some("demo"),
+            "Review",
+        ),
+        (
+            "codex-leading-api-pipe",
+            "/tmp/demo/api",
+            "api | Review | demo",
+            "api | Review",
+            Some("demo"),
+            "Review",
+        ),
+        (
+            "codex-leading-api-dash",
+            "/tmp/demo/api",
+            "api - Review | demo",
+            "api - Review",
+            Some("demo"),
+            "Review",
+        ),
+        (
+            "codex-root-dash-demo",
+            "/tmp/demo",
+            "Review - demo | demo",
+            "Review - demo",
+            None,
+            "Review",
+        ),
+    ] {
+        let pre_upgrade_stored = runner_core::protocol::session_title::osc_provider_title(
+            pre_upgrade_raw,
+            runner_core::protocol::Runtime::Codex,
+            Some(cwd),
+        )
+        .expect("pre-upgrade title parses");
+        let mut row = SessionRowDb::new_running(id.into());
+        row.agent_runtime = Some("codex".into());
+        row.agent_command = Some("codex".into());
+        row.cwd = Some(cwd.into());
+        row.title = Some("Pre-upgrade manual".into());
+        row.live_title = Some(pre_upgrade_stored);
+        session::insert(&conn, &row).unwrap();
+        let term =
+            TerminalSession::attach(core.clone(), id.into(), 80, 24, Arc::new(|| {})).unwrap();
+        let mut seq = 1;
+        if let Some(project) = project_replay {
+            term.feed_output(&output(seq, &format!("\x1b]0;{project}\x07")))
+                .unwrap();
+            seq += 1;
+        }
+        term.feed_output(&output(seq, &format!("\x1b]0;{post_upgrade_raw}\x07")))
+            .unwrap();
+        seq += 1;
+        flush_terminal_events(&term);
+        assert_eq!(term.title(), expected_live, "{id}");
+        let stored = session::get_row(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.live_title.as_deref(), Some(expected_live), "{id}");
+        assert_eq!(stored.title.as_deref(), Some("Pre-upgrade manual"), "{id}");
+        term.feed_output(&output(seq, "\x1b]0;Billing review\x07"))
+            .unwrap();
+        flush_terminal_events(&term);
+        let stored = session::get_row(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.live_title.as_deref(), Some("Billing review"), "{id}");
+        assert_eq!(stored.title, None, "{id}");
     }
 }
 

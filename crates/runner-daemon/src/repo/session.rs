@@ -1180,6 +1180,72 @@ pub fn set_live_title(
     )
 }
 
+/// Normalize a Codex session's saved legacy `topic | <project>` `live_title` to
+/// `title` without clearing the person's manual `title`. Only preserves `title`
+/// when the row is still a Codex session at `expected_started_at` holding
+/// `expected_legacy_title` and `title` matches the same topic without its
+/// project suffix; otherwise falls back to normal latest-name-wins semantics.
+pub fn set_live_title_from_legacy_codex(
+    conn: &Connection,
+    id: &str,
+    expected_legacy_title: &str,
+    title: &str,
+    expected_started_at: Option<&str>,
+) -> rusqlite::Result<usize> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let existing: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT COALESCE(agent_runtime, (SELECT runtime FROM roles WHERE id = role_id)),
+                    cwd,
+                    live_title
+               FROM sessions
+              WHERE id = ?1
+                AND started_at IS ?2",
+            rusqlite::params![id, expected_started_at],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((runtime, cwd, current_live)) = existing else {
+        return Ok(0);
+    };
+    let title_opt = (!title.is_empty()).then_some(title);
+    if runtime.as_deref().is_none_or(|rt| rt == "shell") || current_live.as_deref() == title_opt {
+        return Ok(0);
+    }
+    let preserve_manual_title = runtime.as_deref().and_then(crate::model::Runtime::parse)
+        == Some(crate::model::Runtime::Codex)
+        && current_live.as_deref() == Some(expected_legacy_title)
+        && title_opt.is_some_and(|incoming| {
+            runner_core::protocol::session_title::classify_legacy_codex_title(
+                expected_legacy_title,
+                incoming,
+                cwd.as_deref(),
+            ) == Some(runner_core::protocol::session_title::CodexLegacyTitleMatch::NormalizeSuffix)
+        });
+    let updated = tx.execute(
+        "UPDATE sessions
+            SET live_title = ?2,
+                title = CASE
+                    WHEN ?2 IS NOT NULL AND mission_id IS NULL AND NOT ?4 THEN NULL
+                    ELSE title
+                END
+          WHERE id = ?1
+            AND started_at IS ?3
+            AND live_title IS ?5
+            AND live_title IS NOT ?2
+            AND COALESCE(agent_runtime, (SELECT runtime FROM roles WHERE id = role_id)) != 'shell'",
+        rusqlite::params![
+            id,
+            title_opt,
+            expected_started_at,
+            preserve_manual_title,
+            current_live.as_deref()
+        ],
+    )?;
+    tx.commit()?;
+    Ok(updated)
+}
+
 pub fn set_pinned_at(
     conn: &Connection,
     id: &str,
@@ -1684,6 +1750,283 @@ mod tests {
             0
         );
         assert_eq!(get_row(&conn, &row.id).unwrap().unwrap().live_title, None);
+    }
+
+    #[test]
+    fn codex_legacy_project_suffix_transition_preserves_manual_names_and_keeps_real_renames() {
+        let pool = db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+        seed_role(&conn, "codex-role", "codex");
+        conn.execute(
+            "UPDATE roles SET runtime = 'codex' WHERE id = 'codex-role'",
+            [],
+        )
+        .unwrap();
+
+        let started = Utc::now();
+        let first_stamp = started.to_rfc3339();
+        let resumed = started + chrono::Duration::seconds(1);
+        let resumed_stamp = resumed.to_rfc3339();
+        let second_resumed = started + chrono::Duration::seconds(2);
+        let second_stamp = second_resumed.to_rfc3339();
+
+        // Two same-topic direct Codex chats in a nested repo directory with distinct manual names.
+        for (id, manual_name) in [("chat-api", "API review"), ("chat-ui", "UI review")] {
+            let mut row = SessionRowDb::new_running(id.into());
+            row.agent_runtime = Some("codex".into());
+            row.agent_command = Some("codex".into());
+            row.cwd = Some("/tmp/demo/api".into());
+            row.started_at = Some(started);
+            row.agent_session_key = Some(format!("key-{id}"));
+            row.title = Some(manual_name.into());
+            row.live_title = Some("Review | demo".into());
+            insert(&conn, &row).unwrap();
+            set_exit_status(&conn, id, SessionStatus::Stopped, started).unwrap();
+            resume_in_place(&conn, id, resumed, None, false, (80, 24), None).unwrap();
+        }
+
+        // Stale generation write from before resume must be ignored completely.
+        assert_eq!(
+            set_live_title_from_legacy_codex(
+                &conn,
+                "chat-api",
+                "Review | demo",
+                "Review",
+                Some(&first_stamp)
+            )
+            .unwrap(),
+            0
+        );
+        let stale_check = get_row(&conn, "chat-api").unwrap().unwrap();
+        assert_eq!(stale_check.live_title.as_deref(), Some("Review | demo"));
+        assert_eq!(stale_check.title.as_deref(), Some("API review"));
+
+        // First resume after upgrade normalizes `Review | demo` -> `Review` without clearing manual names.
+        for (id, manual_name) in [("chat-api", "API review"), ("chat-ui", "UI review")] {
+            assert_eq!(
+                set_live_title_from_legacy_codex(
+                    &conn,
+                    id,
+                    "Review | demo",
+                    "Review",
+                    Some(&resumed_stamp)
+                )
+                .unwrap(),
+                1
+            );
+            let row = get_row(&conn, id).unwrap().unwrap();
+            assert_eq!(row.live_title.as_deref(), Some("Review"));
+            assert_eq!(row.title.as_deref(), Some(manual_name));
+        }
+
+        // Repeated resume replays `Review` as a no-op and keeps both names distinct.
+        for (id, manual_name) in [("chat-api", "API review"), ("chat-ui", "UI review")] {
+            set_exit_status(&conn, id, SessionStatus::Stopped, resumed).unwrap();
+            resume_in_place(&conn, id, second_resumed, None, false, (80, 24), None).unwrap();
+            assert_eq!(
+                set_live_title(&conn, id, Some("Review"), Some(&second_stamp)).unwrap(),
+                0
+            );
+            let row = get_row(&conn, id).unwrap().unwrap();
+            assert_eq!(row.live_title.as_deref(), Some("Review"));
+            assert_eq!(row.title.as_deref(), Some(manual_name));
+        }
+
+        // A genuine `/rename` in one chat immediately supersedes only that chat's manual name.
+        assert_eq!(
+            set_live_title(
+                &conn,
+                "chat-api",
+                Some("Billing review"),
+                Some(&second_stamp)
+            )
+            .unwrap(),
+            1
+        );
+        let api_row = get_row(&conn, "chat-api").unwrap().unwrap();
+        assert_eq!(api_row.live_title.as_deref(), Some("Billing review"));
+        assert_eq!(api_row.title, None);
+        let ui_row = get_row(&conn, "chat-ui").unwrap().unwrap();
+        assert_eq!(ui_row.live_title.as_deref(), Some("Review"));
+        assert_eq!(ui_row.title.as_deref(), Some("UI review"));
+
+        // A later Runner rename takes precedence again until another new topic arrives.
+        set_title(&conn, "chat-api", Some("Billing v2")).unwrap();
+        assert_eq!(
+            set_live_title(
+                &conn,
+                "chat-api",
+                Some("Billing review"),
+                Some(&second_stamp)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            get_row(&conn, "chat-api")
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Billing v2")
+        );
+
+        // Plain `set_live_title` never applies the legacy exception, even when the suffix
+        // matches an intermediate directory like `auth` in `/tmp/demo/packages/auth/src`.
+        let mut strict_row = SessionRowDb::new_running("strict-plain".into());
+        strict_row.agent_runtime = Some("codex".into());
+        strict_row.cwd = Some("/tmp/demo/packages/auth/src".into());
+        strict_row.started_at = Some(started);
+        strict_row.title = Some("Auth manual".into());
+        strict_row.live_title = Some("Review | auth".into());
+        insert(&conn, &strict_row).unwrap();
+        assert_eq!(
+            set_live_title(&conn, "strict-plain", Some("Review"), Some(&first_stamp)).unwrap(),
+            1
+        );
+        let strict_after = get_row(&conn, "strict-plain").unwrap().unwrap();
+        assert_eq!(strict_after.live_title.as_deref(), Some("Review"));
+        assert_eq!(strict_after.title, None);
+
+        // Codex role chat (runtime resolved via role_id), truncated long project names,
+        // and meaningful separators via `set_live_title_from_legacy_codex`.
+        for (id, is_role, cwd, stored, expected_legacy, incoming, expected_title) in [
+            (
+                "role-nested",
+                true,
+                "/tmp/demo/api",
+                "Review | demo",
+                "Review | demo",
+                "Review",
+                Some("Role manual"),
+            ),
+            (
+                "long-root",
+                false,
+                "/tmp/very-long-project-name-exceeding-limit",
+                "Review | very-long-project-nam...",
+                "Review | very-long-project-nam...",
+                "Review",
+                Some("Long root manual"),
+            ),
+            (
+                "long-nested",
+                false,
+                "/tmp/very-long-project-name-exceeding-limit/api",
+                "Review | very-long-project-nam...",
+                "Review | very-long-project-nam...",
+                "Review",
+                Some("Long nested manual"),
+            ),
+            (
+                "meaningful-sep-kept",
+                false,
+                "/tmp/demo/packages/auth/src",
+                "Review | auth | demo",
+                "Review | auth | demo",
+                "Review | auth",
+                Some("Keep sep manual"),
+            ),
+            (
+                "api-sep-kept",
+                false,
+                "/tmp/demo/api",
+                "Review | api | demo",
+                "Review | api | demo",
+                "Review",
+                Some("Keep api sep manual"),
+            ),
+            (
+                "mismatched-expected-legacy-clears",
+                false,
+                "/tmp/demo/packages/auth/src",
+                "Review | auth",
+                "Review | auth | demo",
+                "Review",
+                None,
+            ),
+            (
+                "meaningful-sep-changed",
+                false,
+                "/tmp/demo/api",
+                "Review | auth",
+                "Review | auth",
+                "Review",
+                None,
+            ),
+            (
+                "arbitrary-prefix",
+                false,
+                "/tmp/demo/api",
+                "Review PR 12",
+                "Review PR 12",
+                "Review",
+                None,
+            ),
+            (
+                "os-container-not-project",
+                false,
+                "/tmp/demo/api",
+                "Review | tmp",
+                "Review | tmp",
+                "Review",
+                None,
+            ),
+        ] {
+            let mut row = SessionRowDb::new_running(id.into());
+            if is_role {
+                row.role_id = Some("codex-role".into());
+            } else {
+                row.agent_runtime = Some("codex".into());
+            }
+            row.cwd = Some(cwd.into());
+            row.started_at = Some(started);
+            row.title = Some(expected_title.unwrap_or("Manual").into());
+            row.live_title = Some(stored.into());
+            insert(&conn, &row).unwrap();
+            assert_eq!(
+                set_live_title_from_legacy_codex(
+                    &conn,
+                    id,
+                    expected_legacy,
+                    incoming,
+                    Some(&first_stamp)
+                )
+                .unwrap(),
+                1,
+                "{id}"
+            );
+            let after = get_row(&conn, id).unwrap().unwrap();
+            assert_eq!(after.live_title.as_deref(), Some(incoming), "{id}");
+            assert_eq!(after.title.as_deref(), expected_title, "{id}");
+        }
+
+        // Non-Codex runtimes do not apply Codex legacy project suffix preservation.
+        for runtime in ["trae", "claude-code", "pi"] {
+            let id = format!("other-{runtime}");
+            let mut row = SessionRowDb::new_running(id.clone());
+            row.agent_runtime = Some(runtime.into());
+            row.cwd = Some("/tmp/demo/api".into());
+            row.started_at = Some(started);
+            row.title = Some("Manual".into());
+            row.live_title = Some("Review | demo".into());
+            insert(&conn, &row).unwrap();
+            assert_eq!(
+                set_live_title_from_legacy_codex(
+                    &conn,
+                    &id,
+                    "Review | demo",
+                    "Review",
+                    Some(&first_stamp)
+                )
+                .unwrap(),
+                1,
+                "{runtime}"
+            );
+            let after = get_row(&conn, &id).unwrap().unwrap();
+            assert_eq!(after.live_title.as_deref(), Some("Review"), "{runtime}");
+            assert_eq!(after.title, None, "{runtime}");
+        }
     }
 
     #[test]

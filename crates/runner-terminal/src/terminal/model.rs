@@ -19,6 +19,14 @@ pub trait TerminalHost: Send + Sync + 'static {
     fn report_input_state(&self, session_id: &str, observation: InputObservation);
     fn live_cwd_changed(&self, _session_id: &str) {}
     fn set_live_title(&self, session_id: &str, title: &str) -> Result<()>;
+    fn set_live_title_from_legacy_codex(
+        &self,
+        session_id: &str,
+        _expected_legacy_title: &str,
+        title: &str,
+    ) -> Result<()> {
+        self.set_live_title(session_id, title)
+    }
     fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()>;
     fn is_local_host(&self, host: &str) -> bool;
     /// A clipboard write (OSC 52, OSC 1337 Copy, or OSC 5522) from the program
@@ -477,6 +485,11 @@ impl TerminalModel {
         };
         let is_shell = options.runtime.is_some_and(runner_core::Runtime::is_shell);
         let initial_cell = CellSize::normalized(options.cell_size.width, options.cell_size.height);
+        let mut pending_legacy_codex_title = initial_legacy_codex_title(
+            options.runtime,
+            &options.initial_title,
+            options.cwd.as_deref(),
+        );
         let shared = Arc::new(ModelShared {
             stopped: AtomicBool::new(false),
             resync_needed: AtomicBool::new(false),
@@ -530,6 +543,32 @@ impl TerminalModel {
                                 }
                                 _ => sanitize_title(raw.trim()),
                             };
+                            let legacy_transition =
+                                if let Some(legacy_stored) = pending_legacy_codex_title.as_deref() {
+                                    if legacy_stored == cleaned {
+                                        pending_legacy_codex_title = None;
+                                        None
+                                    } else {
+                                        match runner_core::protocol::session_title::classify_legacy_codex_title(
+                                            legacy_stored,
+                                            &cleaned,
+                                            fx_cwd.as_deref(),
+                                        ) {
+                                            Some(
+                                                runner_core::protocol::session_title::CodexLegacyTitleMatch::IgnoreProjectReplay,
+                                            ) => continue,
+                                            Some(
+                                                runner_core::protocol::session_title::CodexLegacyTitleMatch::NormalizeSuffix,
+                                            ) => pending_legacy_codex_title.take(),
+                                            None => {
+                                                pending_legacy_codex_title = None;
+                                                None
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                             let changed = {
                                 let mut held = fx_shared.title.lock().unwrap();
                                 let changed = *held != cleaned;
@@ -539,7 +578,16 @@ impl TerminalModel {
                                 changed
                             };
                             if changed {
-                                if let Err(error) = fx_host.set_live_title(&fx_session, &cleaned) {
+                                let result = match legacy_transition.as_deref() {
+                                    Some(expected_legacy) => fx_host
+                                        .set_live_title_from_legacy_codex(
+                                            &fx_session,
+                                            expected_legacy,
+                                            &cleaned,
+                                        ),
+                                    None => fx_host.set_live_title(&fx_session, &cleaned),
+                                };
+                                if let Err(error) = result {
                                     log::warn!("persist terminal title for {fx_session}: {error}");
                                 }
                             }
@@ -551,6 +599,11 @@ impl TerminalModel {
                             initial_title,
                             apply,
                         } => {
+                            pending_legacy_codex_title = initial_legacy_codex_title(
+                                fx_runtime,
+                                &initial_title,
+                                fx_cwd.as_deref(),
+                            );
                             *fx_shared.title.lock().unwrap() = initial_title;
                             apply();
                         }
@@ -2087,6 +2140,19 @@ impl TerminalModel {
     }
 }
 
+fn initial_legacy_codex_title(
+    runtime: Option<runner_core::Runtime>,
+    initial_title: &str,
+    cwd: Option<&str>,
+) -> Option<String> {
+    (runtime == Some(runner_core::Runtime::Codex)
+        && runner_core::protocol::session_title::has_legacy_codex_project_suffix(
+            initial_title,
+            cwd,
+        ))
+    .then(|| initial_title.to_owned())
+}
+
 #[cfg(test)]
 impl TerminalModel {
     fn unsent_notice(&self) -> bool {
@@ -2471,6 +2537,184 @@ mod delivery_tests {
         assert_eq!(model.title(), "Title C");
         assert_eq!(*host.persisted.lock().unwrap(), vec!["Title C"]);
 
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn codex_osc_titles_ignore_truncated_project_labels_and_forward_legacy_suffix_transition_once()
+    {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Write {
+            Normal(String),
+            Legacy { expected: String, next: String },
+        }
+        struct RecordingHost {
+            persisted: Mutex<Vec<Write>>,
+        }
+        impl TerminalHost for RecordingHost {
+            fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn report_input_state(&self, _: &str, _: InputObservation) {}
+            fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
+                self.persisted
+                    .lock()
+                    .unwrap()
+                    .push(Write::Normal(title.to_owned()));
+                Ok(())
+            }
+            fn set_live_title_from_legacy_codex(
+                &self,
+                _: &str,
+                expected_legacy_title: &str,
+                title: &str,
+            ) -> Result<()> {
+                self.persisted.lock().unwrap().push(Write::Legacy {
+                    expected: expected_legacy_title.to_owned(),
+                    next: title.to_owned(),
+                });
+                Ok(())
+            }
+            fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+                Ok(())
+            }
+            fn is_local_host(&self, _: &str) -> bool {
+                true
+            }
+            fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+        }
+
+        // 1. Legacy truncated project label + suffix normalization is one-shot;
+        // subsequent changes use normal set_live_title.
+        let host = Arc::new(RecordingHost {
+            persisted: Mutex::default(),
+        });
+        let model = TerminalModel::new(
+            host.clone(),
+            "codex-osc-transition".into(),
+            80,
+            4,
+            ModelOptions {
+                runtime: Some(runner_core::Runtime::Codex),
+                initial_title: "Review | very-long-project-nam...".into(),
+                cwd: Some("/tmp/very-long-project-name-exceeding-limit/api".into()),
+                ..ModelOptions::default()
+            },
+        )
+        .unwrap();
+
+        model.feed_output(1, b"\x1b]0;Starting\x07");
+        model.feed_output(2, "\x1b]0;⠋\x07".as_bytes());
+        model.feed_output(3, "\x1b]0;⠙ renaming... ⠙\x07".as_bytes());
+        model.feed_output(4, b"\x1b]0;very-long-project-nam...\x07");
+        model.feed_output(5, "\x1b]0;⠋ very-long-project-nam...\x07".as_bytes());
+        model.flush_events();
+        assert_eq!(model.title(), "Review | very-long-project-nam...");
+        assert!(host.persisted.lock().unwrap().is_empty());
+
+        model.feed_output(6, b"\x1b]0;Review\x07");
+        model.feed_output(7, "\x1b]0;⠋ Review\x07".as_bytes());
+        model.feed_output(8, b"\x1b]0;Review\x07");
+        model.feed_output(9, b"\x1b]0;Billing review\x07");
+        model.flush_events();
+
+        assert_eq!(model.title(), "Billing review");
+        assert_eq!(
+            *host.persisted.lock().unwrap(),
+            vec![
+                Write::Legacy {
+                    expected: "Review | very-long-project-nam...".into(),
+                    next: "Review".into(),
+                },
+                Write::Normal("Billing review".into()),
+            ]
+        );
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+
+        // 2. Temporary project replay (`demo`) is ignored while legacy state is armed,
+        // `Review | auth | demo` -> `Review | auth` consumes the one-shot legacy transition,
+        // and an immediate `/rename Review` in `/tmp/demo/packages/auth/src` uses normal write.
+        let host = Arc::new(RecordingHost {
+            persisted: Mutex::default(),
+        });
+        let model = TerminalModel::new(
+            host.clone(),
+            "codex-nested-auth".into(),
+            80,
+            4,
+            ModelOptions {
+                runtime: Some(runner_core::Runtime::Codex),
+                initial_title: "Review | auth | demo".into(),
+                cwd: Some("/tmp/demo/packages/auth/src".into()),
+                ..ModelOptions::default()
+            },
+        )
+        .unwrap();
+        model.feed_output(1, b"\x1b]0;demo\x07");
+        model.feed_output(2, "\x1b]0;⠋ demo\x07".as_bytes());
+        model.flush_events();
+        assert_eq!(model.title(), "Review | auth | demo");
+        assert!(host.persisted.lock().unwrap().is_empty());
+
+        model.feed_output(3, b"\x1b]0;Review | auth\x07");
+        model.feed_output(4, b"\x1b]0;Review\x07");
+        model.flush_events();
+        assert_eq!(model.title(), "Review");
+        assert_eq!(
+            *host.persisted.lock().unwrap(),
+            vec![
+                Write::Legacy {
+                    expected: "Review | auth | demo".into(),
+                    next: "Review | auth".into(),
+                },
+                Write::Normal("Review".into()),
+            ]
+        );
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+
+        // 3. `Review | api | demo` -> unchanged `Review | api` under `/tmp/demo/api`
+        // normalizes consistently with the cleaned incoming topic (`Review`) using the
+        // one-shot legacy transition, and a subsequent genuine rename uses normal write.
+        let host = Arc::new(RecordingHost {
+            persisted: Mutex::default(),
+        });
+        let model = TerminalModel::new(
+            host.clone(),
+            "codex-api-sep".into(),
+            80,
+            4,
+            ModelOptions {
+                runtime: Some(runner_core::Runtime::Codex),
+                initial_title: "Review | api | demo".into(),
+                cwd: Some("/tmp/demo/api".into()),
+                ..ModelOptions::default()
+            },
+        )
+        .unwrap();
+        model.feed_output(1, b"\x1b]0;demo\x07");
+        model.feed_output(2, b"\x1b]0;Review | api\x07");
+        model.feed_output(3, b"\x1b]0;Billing review\x07");
+        model.flush_events();
+        assert_eq!(model.title(), "Billing review");
+        assert_eq!(
+            *host.persisted.lock().unwrap(),
+            vec![
+                Write::Legacy {
+                    expected: "Review | api | demo".into(),
+                    next: "Review".into(),
+                },
+                Write::Normal("Billing review".into()),
+            ]
+        );
         for worker in model.stop_workers() {
             worker.join().unwrap();
         }

@@ -459,6 +459,134 @@ fn stop_resume_rebinds_reused_terminal_for_live_title_updates() {
 }
 
 #[test]
+fn codex_stop_resume_preserves_manual_name_across_legacy_suffix_and_accepts_immediate_rename() {
+    let data = tempfile::tempdir().unwrap();
+    let nested_cwd = data.path().join("demo/api");
+    std::fs::create_dir_all(&nested_cwd).unwrap();
+    let fake = fake_runtime();
+    let core = core_with_fake(data.path(), fake.clone());
+
+    let configured = runtime_direct_role("codex", Some("fake-agent"), None, None).unwrap();
+    let id = core
+        .sessions
+        .spawn_direct(
+            &configured,
+            DirectLaunch {
+                cwd: Some(nested_cwd.to_string_lossy().into_owned()),
+                cols: Some(80),
+                rows: Some(24),
+                runtime_direct: true,
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            core.db.clone(),
+            Arc::new(core.session_events()),
+        )
+        .unwrap()
+        .id;
+    let key = uuid::Uuid::new_v4().to_string();
+    let initial_started = (Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    core.db
+        .get()
+        .unwrap()
+        .execute(
+            "UPDATE sessions
+                SET agent_session_key = ?2,
+                    started_at = ?3,
+                    title = 'API review',
+                    live_title = 'Review | demo'
+              WHERE id = ?1",
+            params![id, key, initial_started],
+        )
+        .unwrap();
+
+    let mut attachment = core.sessions.attach_terminal(&id).unwrap();
+    session_stop(&core, &id).unwrap();
+    session_resume(&core, &id, None, None, false).unwrap();
+
+    // First resume after upgrade: temporary project label `demo` is ignored, then
+    // Codex omits ` | demo`; manual name survives and stored `live_title` normalizes
+    // to `Review`.
+    output(&core, &fake, &id, &mut attachment, 1, b"\x1b]0;demo\x07");
+    let after_project = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_project.title.as_deref(), Some("API review"));
+    assert_eq!(after_project.live_title.as_deref(), Some("Review | demo"));
+
+    output(&core, &fake, &id, &mut attachment, 2, b"\x1b]0;Review\x07");
+    let after_first = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_first.title.as_deref(), Some("API review"));
+    assert_eq!(after_first.live_title.as_deref(), Some("Review"));
+
+    // Second resume: repeated replay keeps the manual name.
+    let backdated = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+    core.db
+        .get()
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET started_at = ?2 WHERE id = ?1",
+            params![id, backdated],
+        )
+        .unwrap();
+    session_stop(&core, &id).unwrap();
+    session_resume(&core, &id, None, None, false).unwrap();
+    output(&core, &fake, &id, &mut attachment, 3, b"\x1b]0;Review\x07");
+    let after_second = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_second.title.as_deref(), Some("API review"));
+    assert_eq!(after_second.live_title.as_deref(), Some("Review"));
+
+    // Immediate `/rename` right after resume supersedes the manual name.
+    output(
+        &core,
+        &fake,
+        &id,
+        &mut attachment,
+        4,
+        b"\x1b]0;Billing review\x07",
+    );
+    let after_rename = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_rename.title, None);
+    assert_eq!(after_rename.live_title.as_deref(), Some("Billing review"));
+
+    // A later Runner rename survives another stop/resume replay.
+    crate::repo::session::set_title(&core.db.get().unwrap(), &id, Some("Billing v2")).unwrap();
+    let backdated = (Utc::now() - chrono::Duration::seconds(2)).to_rfc3339();
+    core.db
+        .get()
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET started_at = ?2 WHERE id = ?1",
+            params![id, backdated],
+        )
+        .unwrap();
+    session_stop(&core, &id).unwrap();
+    session_resume(&core, &id, None, None, false).unwrap();
+    output(
+        &core,
+        &fake,
+        &id,
+        &mut attachment,
+        5,
+        b"\x1b]0;Billing review\x07",
+    );
+    let after_third = crate::repo::session::get_row(&core.db.get().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_third.title.as_deref(), Some("Billing v2"));
+    assert_eq!(after_third.live_title.as_deref(), Some("Billing review"));
+
+    session_stop(&core, &id).unwrap();
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
 fn explicit_and_natural_shell_close_release_terminal_resources() {
     for natural in [false, true] {
         let data = tempfile::tempdir().unwrap();

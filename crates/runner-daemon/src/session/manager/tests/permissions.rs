@@ -458,7 +458,7 @@ fn trae_mission_resume_strips_conflicting_permission_mode() {
             "-c",
             "check_for_update_on_startup=false",
             "-c",
-            crate::runtimes::codex::CODEX_TERMINAL_TITLE,
+            crate::runtimes::trae::TRAE_TERMINAL_TITLE,
         ]
     );
     mgr.kill(&spawned.id).unwrap();

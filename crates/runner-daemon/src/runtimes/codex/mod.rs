@@ -707,8 +707,7 @@ impl StatusHooks for Hooks {
 mod tests;
 
 pub(crate) const CODEX_CONFIG_RELATIVE_PATH: &str = ".codex/config.toml";
-pub(crate) const CODEX_TERMINAL_TITLE: &str =
-    r#"tui.terminal_title=["activity","thread-title","project-name"]"#;
+pub(crate) const CODEX_TERMINAL_TITLE: &str = r#"tui.terminal_title=["activity","thread-title"]"#;
 pub(crate) fn config_path(home: &Path) -> PathBuf {
     home.join(CODEX_CONFIG_RELATIVE_PATH)
 }

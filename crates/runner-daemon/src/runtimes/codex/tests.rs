@@ -955,3 +955,42 @@ fn codex_seed_trust_respects_codex_home_broad_root_and_test_isolation() {
         assert!(Codex.starts_trusted(Some(&project), &[], &empty_env));
     });
 }
+
+#[test]
+fn codex_launch_args_request_activity_and_thread_title_without_project_name() {
+    assert_eq!(
+        CODEX_TERMINAL_TITLE,
+        r#"tui.terminal_title=["activity","thread-title"]"#
+    );
+    let env = std::collections::BTreeMap::new();
+    for resuming in [false, true] {
+        let args = Codex.launch_args(&LaunchContext {
+            default_model: None,
+            env: &env,
+            cwd: None,
+            role_args: &[],
+            app_data_dir: Path::new("/tmp/runner"),
+            session_id: "sess-1",
+            resuming,
+            mission: false,
+            model: None,
+            effort: None,
+            codex_speed: None,
+            codex_tui_workspace: false,
+            system_prompt: None,
+            system_prompt_body: None,
+            first_turn: Some("hello"),
+            windows_batch_shim: false,
+            target: None,
+        });
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", CODEX_TERMINAL_TITLE]),
+            "resuming={resuming}: {args:?}"
+        );
+        assert!(
+            args.iter().all(|arg| !arg.contains("project-name")),
+            "Codex must omit project-name (resuming={resuming}): {args:?}"
+        );
+    }
+}

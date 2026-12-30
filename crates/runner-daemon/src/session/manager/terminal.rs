@@ -897,6 +897,36 @@ impl TerminalHost for Host {
         });
         Ok(())
     }
+    fn set_live_title_from_legacy_codex(
+        &self,
+        id: &str,
+        expected_legacy_title: &str,
+        title: &str,
+    ) -> HostResult<()> {
+        if !self.agent {
+            self.events.terminal_metadata_changed(id);
+            return Ok(());
+        }
+        let expected_started_at = self.started_at.lock().unwrap().clone();
+        let conn = self.pool.get()?;
+        if crate::repo::session::set_live_title_from_legacy_codex(
+            &conn,
+            id,
+            expected_legacy_title,
+            title,
+            expected_started_at.as_deref(),
+        )? == 0
+        {
+            return Ok(());
+        }
+        let mission_id = crate::repo::session::get_row(&conn, id)?.and_then(|row| row.mission_id);
+        drop(conn);
+        self.events.updated(&SessionUpdatedEvent {
+            session_id: id.to_owned(),
+            mission_id,
+        });
+        Ok(())
+    }
     fn resize(&self, id: &str, cols: u16, rows: u16) -> HostResult<()> {
         if let Some(manager) = self.manager.upgrade() {
             manager.resize(id, cols, rows, &Arc::new(self.pool.clone()))?;

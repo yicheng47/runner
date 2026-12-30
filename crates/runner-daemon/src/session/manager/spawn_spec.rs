@@ -2285,6 +2285,7 @@ mod launch_preview_tests {
             "--sandbox danger-full-access",
             "--model <model>",
             "model_reasoning_effort=<effort>",
+            crate::runtimes::codex::CODEX_TERMINAL_TITLE,
             "features.remote_plugin=false",
             "features.tui_workspace=false",
             "hooks.<event>=[…] × 2",
@@ -2420,7 +2421,7 @@ mod launch_preview_tests {
                 "{trae_text}"
             );
             assert!(
-                trae_text.contains(crate::runtimes::codex::CODEX_TERMINAL_TITLE),
+                trae_text.contains(crate::runtimes::trae::TRAE_TERMINAL_TITLE),
                 "{trae_text}"
             );
             assert!(!trae_text.contains("hooks."), "{trae_text}");
