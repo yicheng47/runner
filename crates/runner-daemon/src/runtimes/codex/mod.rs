@@ -313,6 +313,61 @@ fn codex_launch_env(unix: bool) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+fn startup_text(output: &str) -> String {
+    let mut plain = String::with_capacity(output.len());
+    let mut chars = output.char_indices();
+    while let Some((start, ch)) = chars.next() {
+        if ch != '\x1b' {
+            if matches!(ch, '\r' | '\n') || !ch.is_control() {
+                plain.push(ch);
+            }
+            continue;
+        }
+        let Some((_, escape)) = chars.next() else {
+            break;
+        };
+        match escape {
+            '[' => {
+                let Some((end, _)) = chars.find(|(_, c)| ('@'..='~').contains(c)) else {
+                    break;
+                };
+                let csi = &output[start + 2..=end];
+                // Teardown can return to column one without a newline. Inline cursor
+                // moves must keep a prompt prefix attached to its text.
+                if matches!(csi, "?1049l" | "?2004l" | "2J" | "2K" | "H" | "G" | "1G")
+                    || csi
+                        .strip_suffix(";1H")
+                        .is_some_and(|row| row.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    plain.push('\n');
+                }
+            }
+            ']' | 'P' | '_' | '^' | 'X' => {
+                let mut escaped = false;
+                for (_, c) in chars.by_ref() {
+                    if (escape == ']' && c == '\x07') || (escaped && c == '\\') {
+                        break;
+                    }
+                    escaped = c == '\x1b';
+                }
+            }
+            ' '..='/' => {
+                chars.find(|(_, c)| ('0'..='~').contains(c));
+            }
+            _ => {}
+        }
+    }
+    plain
+}
+
+pub(crate) fn workspace_connection_error(output: &str) -> Option<String> {
+    let plain = startup_text(output);
+    let line = plain.trim_end().rsplit(['\r', '\n']).next()?.trim_start();
+    let cause = line.strip_prefix("Error: account/read failed: ")?;
+    let cause = cause.strip_prefix("account/read failed: ").unwrap_or(cause);
+    (cause == "workspace routing discovery failed (code -32603)").then(|| line.to_owned())
+}
+
 pub struct Codex;
 impl RuntimeAdapter for Codex {
     fn skill_roots_with_env(
@@ -683,6 +738,56 @@ static MCP: McpConfig = McpConfig {
 #[cfg(test)]
 mod startup_error_tests {
     use super::*;
+    #[test]
+    fn workspace_error_keeps_only_the_final_codex_diagnostic() {
+        for prefix in [
+            "account/read failed: ",
+            "account/read failed: account/read failed: ",
+        ] {
+            let error = format!("Error: {prefix}workspace routing discovery failed (code -32603)");
+            let output = format!(
+                "\x1b[?1049h› private prompt\x1b[?1049l\x1b[?25h\x1b[31mError:\x1b[0m {prefix}workspace routing discovery failed (code -32603)\r\n\x1b]0;private title\x07"
+            );
+            assert_eq!(workspace_connection_error(&output).as_ref(), Some(&error));
+            let inline = format!("› private prompt\x1b[?2004l\x1b[?25h{error}\r\n\x1b[?1049l");
+            assert_eq!(workspace_connection_error(&inline).as_ref(), Some(&error));
+            for teardown in [
+                "\x1b[2K\x1b[1G",
+                "\x1b[2J\x1b[H",
+                "\x1b[2;1H",
+                "\x1b[?1049l\x1b8",
+                "\x1b[G\x1b(B",
+            ] {
+                let output = format!("old frame{teardown}{error}\x07\r\n\x1b>\x1b=");
+                assert_eq!(
+                    workspace_connection_error(&output).as_ref(),
+                    Some(&error),
+                    "{teardown:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_error_rejects_prompt_text_and_unrelated_failures() {
+        let diagnostic =
+            "Error: account/read failed: workspace routing discovery failed (code -32603)";
+        for other in [
+            format!("› explain {diagnostic}"),
+            format!("› \x1b[1;3H{diagnostic}"),
+            format!("{diagnostic}\r\nError: unrelated failure"),
+            format!("\x1b]0;{diagnostic}\x07"),
+            diagnostic.replace("account/read", "thread/read"),
+            diagnostic.replace("workspace routing discovery", "authentication"),
+            diagnostic.replace("-32603", "-32000"),
+            "network unavailable (code -32603)".into(),
+            "Error: workspace routing discovery failed (code -32603)".into(),
+            "Error loading config.toml: invalid type".into(),
+        ] {
+            assert_eq!(workspace_connection_error(&other), None, "{other:?}");
+        }
+    }
+
     #[test]
     fn config_failure_is_classified_but_normal_output_is_not() {
         let adapter = crate::runtimes::adapter(Runtime::Codex);

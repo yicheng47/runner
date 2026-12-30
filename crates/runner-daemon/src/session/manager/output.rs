@@ -24,6 +24,7 @@ pub(crate) struct WriteAdmissionRevisions {
 
 // Match alacritty's read budget while bounding a single terminal-lock hold.
 const MAX_OUTPUT_BURST: usize = 1024 * 1024;
+const STARTUP_ERROR_WINDOW: Duration = Duration::from_secs(10);
 const EARLY_RESUME_EXIT: Duration = Duration::from_secs(3);
 
 /// Reports whether a resumed conversation still exists, as the runtime's
@@ -244,6 +245,15 @@ impl SessionManager {
     ) -> thread::JoinHandle<()> {
         // Only a terminal pane or drawer runs without a role.
         let role = role.into();
+        // Native program status can start a turn without a forwarder AgentEvent.
+        let codex_start_turn = (mission_id.is_none()
+            && role
+                .as_ref()
+                .is_some_and(|role| role.runtime == Runtime::Codex.key()))
+        .then(|| {
+            self.session_state(&session_id)
+                .map_or(0, |state| state.lock().unwrap().turn_started)
+        });
         let manager_t: Arc<SessionManager> = Arc::clone(self);
         let started_at = std::time::Instant::now();
         // Capture the cancellation flag before moving `output` into
@@ -322,7 +332,7 @@ impl SessionManager {
                             }
                         }
                         if role.is_some() {
-                            if started_at.elapsed() < Duration::from_secs(10) {
+                            if started_at.elapsed() < STARTUP_ERROR_WINDOW {
                                 startup_tail.extend_from_slice(&bytes);
                                 if startup_tail.len() > 8192 {
                                     startup_tail.drain(..startup_tail.len() - 8192);
@@ -659,12 +669,29 @@ impl SessionManager {
             if role.is_some()
                 && exit_code.is_some_and(|code| code != 0)
                 && !was_killed
-                && elapsed < Duration::from_secs(10)
+                && elapsed < STARTUP_ERROR_WINDOW
                 && !turn_started
             {
                 let output = String::from_utf8_lossy(&startup_tail);
                 let adapter = manager_t.runtime_adapter(runtime);
-                if let Some(error) = adapter.classify_startup_error(&output) {
+                if let Some(before) = codex_start_turn
+                    && let Some(diagnostic) =
+                        crate::runtimes::codex::workspace_connection_error(&output)
+                    && let Some(state) = manager_t.session_state(&session_id)
+                {
+                    let mut state = state.lock().unwrap();
+                    if state.turn_started == before {
+                        state.model.apply(
+                            SessionEvent::CodexWorkspaceError(
+                                runner_core::protocol::CodexWorkspaceError {
+                                    started_at: row_started_at,
+                                    diagnostic,
+                                },
+                            ),
+                            super::super::clock::state_now(),
+                        );
+                    }
+                } else if let Some(error) = adapter.classify_startup_error(&output) {
                     if adapter.catalog().is_some_and(|catalog| {
                         crate::runtime_status::withholds_below_minimum(&catalog)
                     }) {

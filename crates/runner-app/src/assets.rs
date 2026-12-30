@@ -125,6 +125,7 @@ const USERS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24
 const USER_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M20 8v6m-3-3h6"/></svg>"#;
 const USER_ROUND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>"#;
 const CLOUD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2A4.5 4.5 0 0 0 18 7.5h-1.3A7 7 0 1 0 4 16.3C5.1 17.4 6.6 18 8 18h10a4.5 4.5 0 0 0 2-1.8Z"/></svg>"#;
+const CLOUD_OFF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2l20 20M5.43 5.43A8 8 0 0 0 10 20h7a5 5 0 0 0 2.4-.6M9 4.06A8 8 0 0 1 17.75 10a5 5 0 0 1 4 7.2"/></svg>"#;
 const WIFI: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/></svg>"#;
 const WIFI_OFF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/><path d="M5 12.859a10 10 0 0 1 5.17-2.69"/><path d="M19 12.859a10 10 0 0 0-2.007-1.523"/><path d="M2 8.82a15 15 0 0 1 4.177-2.643"/><path d="M22 8.82a15 15 0 0 0-11.288-3.764"/><path d="m2 2 20 20"/></svg>"#;
 const ROUTE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>"#;
@@ -350,6 +351,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("user.svg", USER),
     ("user-round.svg", USER_ROUND),
     ("cloud.svg", CLOUD),
+    ("cloud-off.svg", CLOUD_OFF),
     ("network.svg", NETWORK),
     ("user-plus.svg", USER_PLUS),
     ("folder.svg", FOLDER),
@@ -576,6 +578,13 @@ mod tests {
         assert!(mark.contains(r#"viewBox="0 0 72 72""#));
         assert_eq!(mark.matches("<path ").count(), 3);
         assert!(mark.contains(r#"d="M44 22l14 14-14 14""#));
+    }
+
+    #[test]
+    fn connection_error_icons_are_registered() {
+        for icon in ["cloud-off.svg", "chevron-right.svg", "chevron-down.svg"] {
+            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
+        }
     }
 
     #[test]

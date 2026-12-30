@@ -1676,6 +1676,7 @@ mod tests {
             cwd: None,
             status: SessionStatus {
                 startup_error: None,
+                codex_workspace_error: None,
                 status,
                 reason: None,
                 unread: false,

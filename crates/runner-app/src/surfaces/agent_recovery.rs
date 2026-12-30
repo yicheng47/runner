@@ -39,6 +39,29 @@ pub(crate) struct WaitingSession {
 }
 
 impl NativeRoot {
+    pub(crate) fn codex_workspace_error(
+        &self,
+        session: &str,
+        cx: &App,
+    ) -> Option<runner_core::protocol::CodexWorkspaceError> {
+        if self.remote_client.is_local() {
+            self.app_store
+                .read(cx)
+                .session_statuses
+                .get(session)?
+                .codex_workspace_error
+                .clone()
+        } else {
+            self.remote_client
+                .overview(cx)?
+                .sessions
+                .get(session)?
+                .status
+                .codex_workspace_error
+                .clone()
+        }
+    }
+
     pub(crate) fn record_session_gate(
         &mut self,
         target: &FrontPageTarget,
@@ -356,7 +379,10 @@ impl NativeRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surfaces::start_chat::{tests::modal_harness, ChatMode};
+    use crate::surfaces::start_chat::{
+        tests::{modal_harness, ModalHarness},
+        ChatMode,
+    };
     use runner_core::protocol::{AgentStatus, Lifecycle, RuntimeVersionGate};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -367,7 +393,7 @@ mod tests {
         inner: runner_daemon::daemon::InProcessTransport,
         supported: Arc<AtomicBool>,
         unknown: bool,
-        startup: Option<runner_core::protocol::StartupError>,
+        startup: Option<AgentStatus>,
     }
     impl runner_core::protocol::Transport for Probe {
         fn call(
@@ -378,17 +404,9 @@ mod tests {
                 request,
                 runner_core::protocol::Request::session_status_snapshot { .. }
             ) {
-                if let Some(error) = &self.startup {
+                if let Some(status) = &self.startup {
                     return Ok(runner_core::protocol::Response::session_status_snapshot(
-                        Ok([(
-                            "failed-start".into(),
-                            AgentStatus {
-                                lifecycle: Lifecycle::Stopped,
-                                startup_error: Some(error.clone()),
-                                ..Default::default()
-                            },
-                        )]
-                        .into()),
+                        Ok([("failed-start".into(), status.clone())].into()),
                     ));
                 }
             }
@@ -510,38 +528,137 @@ mod tests {
         harness.read_root(|root, _| assert!(root.agent_tasks.gates.is_empty()));
     }
 
+    fn failed_chat(runtime: &str, row_status: &str, status: AgentStatus) -> ModalHarness {
+        let mut h = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        h.act(|root, _, cx| {
+            root.start_chat_modal = None;
+            let core = root.app_store.read(cx).test_core.clone();
+            root.app_store.update(cx, |store, _| {
+                store.client = runner_core::protocol::DaemonClient::new(Arc::new(Probe {
+                    inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+                    supported: Arc::new(AtomicBool::new(true)),
+                    unknown: false,
+                    startup: Some(status.clone()),
+                }));
+            });
+            core.db.get().unwrap().execute(
+                "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES ('failed-start', ?1, ?2, ?2)",
+                [row_status, runtime],
+            ).unwrap();
+            let mut layout = crate::PaneLayout::single(Some("failed-start"), &["failed-start".into()]);
+            layout.id = runner_core::event_log::UlidGen::new().next().unwrap();
+            root.front_page_client(cx).launcher_layout(&layout, None).unwrap();
+            root.refresh_sessions(cx);
+            root.reload_tabs(cx).unwrap();
+            root.tabs.activate_session("failed-start");
+            root.set_route(crate::AppRoute::Chat, cx);
+            root.agent_tasks.minimums.clear();
+            root.app_store.update(cx, |store, cx| {
+                store.session_statuses.insert("failed-start".into(), status);
+                cx.notify();
+            });
+            cx.notify();
+        });
+        h.wait(
+            |h| h.bounds("SESSION_ENDED_CARD").is_some(),
+            "stopped chat card",
+        );
+        h
+    }
+
     #[test]
     fn classified_stopped_cards_show_the_bounded_configuration_cause() {
         for output in [
             "Error loading config.toml: unknown variant `mcp_tool`, expected one of `command`, `prompt`, `agent` in `hooks`",
             "Error loading config.toml: invalid type: integer, expected a string in hooks.command",
         ] {
-            let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
             let error = runner_daemon::runtimes::adapter(Runtime::Codex).classify_startup_error(output).unwrap();
             let message = error.message.clone();
-            harness.act(|root, _, cx| {
-                root.start_chat_modal = None;
-                let core = root.app_store.read(cx).test_core.clone();
-                root.app_store.update(cx, |store, _| store.client = runner_core::protocol::DaemonClient::new(Arc::new(Probe {
-                    inner: runner_daemon::daemon::InProcessTransport(core.clone()), supported: Arc::new(AtomicBool::new(true)), unknown: false, startup: Some(error.clone()),
-                })));
-                core.db.get().unwrap().execute("INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES ('failed-start', 'stopped', 'codex', 'codex')", []).unwrap();
-                let mut layout = crate::PaneLayout::single(Some("failed-start"), &["failed-start".into()]);
-                layout.id = runner_core::event_log::UlidGen::new().next().unwrap();
-                root.front_page_client(cx).launcher_layout(&layout, None).unwrap();
-                root.refresh_sessions(cx);
-                root.reload_tabs(cx).unwrap();
-                root.tabs.activate_session("failed-start");
-                root.set_route(crate::AppRoute::Chat, cx);
-                root.agent_tasks.minimums.clear();
-                root.app_store.update(cx, |store, cx| {
-                    store.session_statuses.insert("failed-start".into(), AgentStatus { lifecycle: Lifecycle::Stopped, startup_error: Some(error), ..Default::default() });
-                    cx.notify();
-                });
-                cx.notify();
+            let mut h = failed_chat("codex", "stopped", AgentStatus {
+                lifecycle: Lifecycle::Stopped,
+                startup_error: Some(error),
+                ..Default::default()
             });
-            assert!(harness.bounds(&format!("AGENT_RECOVERY_CAUSE:{message}")).is_some(), "{message}");
-            assert!(harness.bounds("AGENT_RECOVERY_UPDATE:failed-start").is_some());
+            h.wait(|h| h.bounds(&format!("AGENT_RECOVERY_CAUSE:{message}")).is_some(), &message);
+            assert!(h.bounds("AGENT_RECOVERY_UPDATE:failed-start").is_some());
+        }
+    }
+
+    #[test]
+    fn codex_workspace_error_uses_the_stopped_pane_and_survives_version_refresh() {
+        use runner_core::protocol::{model::SessionStatus, CodexWorkspaceError};
+
+        let error = CodexWorkspaceError {
+            started_at: "2026-12-30T01:02:03Z".into(),
+            diagnostic:
+                "Error: account/read failed: workspace routing discovery failed (code -32603)"
+                    .into(),
+        };
+        let status = |lifecycle| AgentStatus {
+            lifecycle,
+            codex_workspace_error: Some(error.clone()),
+            ..Default::default()
+        };
+        let title = "CHAT_STOPPED_TITLE:Codex couldn’t connect";
+        let show = "CHAT_DETAILS:Show error details";
+        let hide = "CHAT_DETAILS:Hide error details";
+        let mut h = failed_chat("codex", "crashed", status(Lifecycle::Error));
+        h.wait(
+            |h| h.bounds(title).is_some() && h.bounds(show).is_some(),
+            "connection card",
+        );
+        assert!(h.bounds("CHAT_DIAGNOSTIC").is_none());
+        assert!(h.bounds("BUTTON:ended-failed-start-resume").is_some());
+        assert!(h.bounds("AGENT_RECOVERY_UPDATE:failed-start").is_none());
+        assert!(h
+            .bounds("AGENT_RECOVERY_OPEN_SETTINGS:failed-start")
+            .is_none());
+
+        for (toggle, next, expanded) in [(show, hide, true), (hide, show, false)] {
+            let button = h.bounds(toggle).unwrap();
+            h.visual.simulate_click(button.center(), Default::default());
+            h.wait(
+                |h| h.bounds(next).is_some() && h.bounds("CHAT_DIAGNOSTIC").is_some() == expanded,
+                next,
+            );
+            h.read_root(|root, cx| {
+                let leaf = root.tabs.active().unwrap().focused_leaf().unwrap();
+                assert_eq!(leaf.session_id.as_deref(), Some("failed-start"));
+                assert_eq!(
+                    root.front_page_session("failed-start", cx).unwrap().status,
+                    SessionStatus::Crashed
+                );
+                assert!(!root.chat_lifecycle.has_transition("failed-start"));
+            });
+            if expanded {
+                h.act(|root, _, cx| {
+                    root.retire_obsolete_startup_errors(
+                        &FrontPageTarget::Local,
+                        &[Runtime::Codex],
+                        cx,
+                    );
+                    assert_eq!(
+                        root.codex_workspace_error("failed-start", cx).as_ref(),
+                        Some(&error)
+                    );
+                });
+                h.wait(
+                    |h| h.bounds("CHAT_DIAGNOSTIC").is_some(),
+                    "details retained after version refresh",
+                );
+            }
+        }
+        for (runtime, row, lifecycle) in [
+            ("codex", "stopped", Lifecycle::Stopped),
+            ("pi", "crashed", Lifecycle::Error),
+        ] {
+            let mut h = failed_chat(runtime, row, status(lifecycle));
+            h.wait(
+                |h| h.bounds("CHAT_STOPPED_TITLE:Chat stopped").is_some(),
+                "ordinary stopped chat",
+            );
+            assert!(h.bounds(title).is_none());
+            assert!(h.bounds(show).is_none());
         }
     }
 

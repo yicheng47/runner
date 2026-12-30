@@ -588,6 +588,7 @@ pub(super) fn remote_mission_summary(
             crate::surfaces::remote_client::model::agent_status(
                 &runner_core::companion::SessionStatus {
                     startup_error: None,
+                    codex_workspace_error: None,
                     status: Status::NeedsYou,
                     reason: Some(runner_core::companion::NeedsYouReason::Answer),
                     unread: false,

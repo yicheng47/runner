@@ -993,6 +993,17 @@ impl NativeRoot {
                                             overlay
                                                 .title(crate::i18n::text("wsl.interrupted_title"))
                                         })
+                                        .when(
+                                            status == SessionStatus::Crashed
+                                                && wsl_interrupted.is_none()
+                                                && entry.identity.runtime == Runtime::Codex.key(),
+                                            |overlay| {
+                                                overlay.when_some(
+                                                    self.codex_workspace_error(&session_id, cx),
+                                                    SessionOverlay::codex_workspace_error,
+                                                )
+                                            },
+                                        )
                                         .when_some(
                                             start_action_shortcut(
                                                 "resume-session",

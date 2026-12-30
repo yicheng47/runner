@@ -71,6 +71,7 @@ fn make_remote_session(
     base.cwd = cwd.map(str::to_owned);
     base.status = CompanionSessionStatus {
         startup_error: None,
+        codex_workspace_error: None,
         status,
         reason: None,
         unread: false,

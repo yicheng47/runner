@@ -2816,6 +2816,7 @@ fn mission_paused_and_stopped_slot_copy_honestly_reflect_resume_support_and_loca
                         reason: None,
                         unread: false,
                         startup_error: None,
+                        codex_workspace_error: None,
                         error_acknowledged: false,
                         interrupted_since: None,
                     },

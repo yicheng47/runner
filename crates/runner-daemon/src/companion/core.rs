@@ -1075,6 +1075,7 @@ fn overview_with_cache(
                 .map(SessionStatus::from)
                 .unwrap_or(SessionStatus {
                     startup_error: None,
+                    codex_workspace_error: None,
                     status: Status::Idle,
                     reason: None,
                     unread: false,

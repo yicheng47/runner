@@ -581,3 +581,123 @@ fn only_an_early_failed_codex_config_exit_gets_startup_recovery() {
         );
     }
 }
+
+#[test]
+fn codex_workspace_failure_only_affects_early_direct_exits_and_preserves_history() {
+    use crate::session::state::agent::AgentEvent;
+    use runner_core::protocol::Lifecycle;
+
+    let diagnostic = "Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+    for case in [
+        "fresh",
+        "resume",
+        "mission",
+        "other runtime",
+        "turn",
+        "native turn",
+        "killed",
+        "success",
+    ] {
+        let pool = pool_with_schema();
+        let id = ulid::Ulid::new().to_string();
+        let mut row = crate::repo::session::SessionRowDb::new_running(id.clone());
+        row.started_at = Some(Utc::now());
+        row.agent_session_key = (case == "resume").then(|| uuid::Uuid::new_v4().to_string());
+        let started_at = row.started_at.unwrap().to_rfc3339();
+        crate::test_support::insert_session_row(&pool.get().unwrap(), &row).unwrap();
+
+        let fake = fake_runtime();
+        fake.set_status_exit_code(Some(i32::from(case != "success")));
+        let manager = mgr_with_fake(None, fake.clone());
+        let (session, stream) = fake
+            .spawn(SpawnSpec {
+                session_id: id.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        let state = manager.session_state_or_insert(&id);
+        state.lock().unwrap().killed = case == "killed";
+        if case == "native turn" {
+            install_test_session_handle(&manager, &id);
+            let events: Arc<dyn SessionEvents> = capture();
+            let terminal = manager
+                .create_terminal(&id, 80, 24, &pool, &events)
+                .unwrap();
+            let mut state = state.lock().unwrap();
+            state.handle.as_mut().unwrap().stop = stream.stop_flag();
+            state.model.set_program_status_authority(true);
+            state.terminal = Some(terminal);
+            fake.push_output(0, b"\x1b]7501;state=working:app=codex\x07");
+        } else if case == "turn" {
+            fake.spawns.lock().unwrap()[0]
+                .tx
+                .as_ref()
+                .unwrap()
+                .send(RuntimeOutput::AgentEvent {
+                    event: AgentEvent::TurnStarted,
+                    feedback: None,
+                })
+                .unwrap();
+        }
+        fake.push_output(0, b"\x1b[2Jprivate prompt\r\n\x1b[31m");
+        fake.push_output(0, diagnostic.as_bytes());
+        fake.push_output(0, b"\x1b[0m\r\n");
+        fake.close_spawn(0);
+        let mut role = role("agent", &[]);
+        role.runtime = if case == "other runtime" {
+            "pi"
+        } else {
+            "codex"
+        }
+        .into();
+        let check: Option<output::ConversationCheck> = row
+            .agent_session_key
+            .as_ref()
+            .map(|_| Box::new(|| Some(true)) as _);
+        manager
+            .start_forwarder_thread(
+                id.clone(),
+                started_at.clone(),
+                (case == "mission").then(|| "m".into()),
+                session,
+                stream,
+                pool.clone(),
+                capture(),
+                role,
+                check,
+                false,
+                None,
+            )
+            .join()
+            .unwrap();
+
+        let status = manager.agent_status(&id);
+        if case == "native turn" {
+            assert_eq!(state.lock().unwrap().turn_started, 1);
+        }
+        assert!(status.startup_error.is_none(), "{case}");
+        if matches!(case, "fresh" | "resume") {
+            assert_eq!(status.lifecycle, Lifecycle::Error);
+            let error = status.codex_workspace_error.unwrap();
+            assert_eq!(error.diagnostic, diagnostic);
+            assert_eq!(error.started_at, started_at);
+            let saved = crate::repo::session::get_row(&pool.get().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.agent_session_key, row.agent_session_key);
+            state.lock().unwrap().model.apply(
+                SessionEvent::ClearStartupError,
+                crate::session::clock::state_now(),
+            );
+            assert_eq!(manager.agent_status(&id).codex_workspace_error, Some(error));
+            state
+                .lock()
+                .unwrap()
+                .model
+                .apply(SessionEvent::Attached, crate::session::clock::state_now());
+            assert!(manager.agent_status(&id).codex_workspace_error.is_none());
+        } else {
+            assert!(status.codex_workspace_error.is_none(), "{case}");
+        }
+    }
+}

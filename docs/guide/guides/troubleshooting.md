@@ -68,6 +68,8 @@ Exit code `5` means the calling sandbox blocked access to Runner's local service
 
 Check **Settings → General → Resume running agents on launch**: only agents that were running at shutdown recover automatically; manually stopped chats wait for **Resume**.
 
+If a direct chat shows **Codex couldn’t connect**, Codex failed to reach its workspace service during startup. Choose **Show error details** to see the Codex message and error code. Check your internet connection or VPN, then click **Resume**. Runner waits for you to retry and reopens the saved conversation when available.
+
 Read any error in the terminal and check `runnerd.log` for `resume of` and the session ID if the agent exits immediately on resume (remove private text before sharing logs). For a mission slot, **Restart** intentionally starts a fresh conversation—use **Resume** to continue history, and restore archived work from **Settings → Archived** first.
 
 ## The mission looks idle or the feed watch ended
