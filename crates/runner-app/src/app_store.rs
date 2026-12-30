@@ -580,7 +580,7 @@ impl AppStore {
         trust: runner_core::remote::RemoteTrust,
         live: bool,
     ) {
-        let _ = self.apply_remote_update(RemoteUpdate::Trust(trust), live);
+        self.apply_remote_update(RemoteUpdate::Trust(trust), live);
     }
 
     pub(crate) fn remote_reset_seq(&self) -> u64 {
@@ -604,7 +604,7 @@ impl AppStore {
         }
         self.last_applied_reset_fingerprint = trust.fingerprint.clone();
         self.remote_reset_seq = self.remote_reset_seq.wrapping_add(1);
-        let _ = self.apply_remote_update(RemoteUpdate::Trust(trust), false);
+        self.apply_remote_update(RemoteUpdate::Trust(trust), false);
         self.clear_remote_device_matches(true);
         self.remote_clients.update(cx, |clients, cx| {
             clients.clear_for_reset(cx);
@@ -743,18 +743,17 @@ impl AppStore {
             .retain(|computer_id, _| paired_counts.get(computer_id.as_str()).copied() == Some(1));
     }
 
-    fn apply_remote_update(&mut self, update: RemoteUpdate, live: bool) -> bool {
+    fn apply_remote_update(&mut self, update: RemoteUpdate, live: bool) {
         let was_signed_in = self.remote_signed_in();
-        let mut reset_detected = false;
         let warning = match update {
-            RemoteUpdate::Paired(_) | RemoteUpdate::IdentityReset(_) => return false,
+            RemoteUpdate::Paired(_) | RemoteUpdate::IdentityReset(_) => return,
             RemoteUpdate::DeviceMatches {
                 connection_epoch,
                 clear_seq,
                 matches,
             } => {
                 self.apply_remote_device_matches(connection_epoch, clear_seq, matches);
-                return false;
+                return;
             }
             RemoteUpdate::ClearDeviceMatches {
                 connection_epoch,
@@ -774,7 +773,7 @@ impl AppStore {
                         self.remote_trust_generation = self.remote_trust_generation.wrapping_add(1);
                     }
                 }
-                return false;
+                return;
             }
             RemoteUpdate::Status(status) => {
                 let status = *status;
@@ -820,8 +819,6 @@ impl AppStore {
                 .then_some(RemoteWarning::PinLocked);
                 if host_identity_changed {
                     self.clear_remote_device_matches(true);
-                    reset_detected =
-                        live && trust.fingerprint.is_some() && trust.devices.is_empty();
                 } else {
                     retain_live_trust_matches(&mut self.remote_device_matches, &trust);
                 }
@@ -837,7 +834,6 @@ impl AppStore {
             self.remote_warning = Some(warning);
             self.revisions.remote_notice = self.revisions.remote_notice.wrapping_add(1);
         }
-        reset_detected
     }
 
     /// Pre-subscribes daemon event streams, attaches live terminals, probes the
@@ -1491,15 +1487,7 @@ impl AppStore {
                             RemoteUpdate::IdentityReset(trust) => {
                                 let _ = store.apply_remote_identity_reset(trust, cx);
                             }
-                            RemoteUpdate::Trust(trust) => {
-                                let replacement = trust.clone();
-                                if store.apply_remote_update(RemoteUpdate::Trust(trust), live) {
-                                    let _ = store.apply_remote_identity_reset(replacement, cx);
-                                }
-                            }
-                            update => {
-                                let _ = store.apply_remote_update(update, live);
-                            }
+                            update => store.apply_remote_update(update, live),
                         }
                         cx.notify();
                     })

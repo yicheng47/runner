@@ -288,6 +288,7 @@ struct RemoteRequests {
     revoke_installation_blocked: std::sync::atomic::AtomicBool,
     fail_trust: std::sync::atomic::AtomicBool,
     fail_status: std::sync::atomic::AtomicBool,
+    fail_computers: std::sync::atomic::AtomicBool,
     fail_device_matches: std::sync::atomic::AtomicBool,
     fail_reset: std::sync::atomic::AtomicBool,
     next_reset_fingerprint: std::sync::Mutex<Option<String>>,
@@ -661,7 +662,16 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 Response::remote_reset_identity(Ok(trust.clone()))
             }
             Request::remote_computers {} => {
-                Response::remote_computers(Ok(self.computers.lock().unwrap().clone()))
+                if self
+                    .fail_computers
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    Response::remote_computers(Err(runner_core::protocol::ClientError::msg(
+                        "Remote access reset did not finish; retry reset to clear old credentials.",
+                    )))
+                } else {
+                    Response::remote_computers(Ok(self.computers.lock().unwrap().clone()))
+                }
             }
             Request::remote_set_lan { enabled, port } => {
                 calls.push("set lan");
@@ -8205,10 +8215,22 @@ fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_tr
             }],
         };
 
+        let store_weak = store.downgrade();
+        let requests_client = DaemonClient::new(requests.clone());
+        store.update(&mut cx, |store, cx| {
+            store.client = requests_client.clone();
+            store.remote_clients = cx.new(|cx| {
+                crate::surfaces::remote_client::model::ClientState::new(
+                    requests_client.clone(),
+                    store_weak,
+                    cx,
+                )
+            });
+            cx.notify();
+        });
         let window = switch_window(&mut cx, &store, temp.path(), "delayed-revoke-and-reset");
         cx.run_until_parked();
         store.update(&mut cx, |store, cx| {
-            store.client = DaemonClient::new(requests.clone());
             store.remote_status = Some(status.clone());
             store.remote_trust = Some(trust_both.clone());
             store
@@ -8394,6 +8416,14 @@ fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_tr
             ..Default::default()
         };
         *requests.trust.lock().unwrap() = trust_keep.clone();
+        *requests.computers.lock().unwrap() = vec![runner_core::remote::Computer {
+            id: comp_keep.clone(),
+            fingerprint: comp_keep.clone(),
+            name: "Surviving Peer".into(),
+            paired: true,
+            online: true,
+            ..Default::default()
+        }];
         *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
             revision: 3,
             matches: vec![runner_core::remote::RemoteDeviceMatch {
@@ -8851,6 +8881,91 @@ fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_tr
                 .find(|c| c.id == new_peer_id)
                 .is_some_and(|c| c.is_turned_off())),
             "ordinary page close without reset must still apply completed route update"
+        );
+
+        // 3I: Pending reset cleanup publishes `remote/trust` with the replacement fingerprint and
+        // empty devices while `remote_computers` still fails (`directory_error == true`). That
+        // non-completion trust event must NOT consume completion deduplication: when the retry
+        // succeeds with the SAME replacement fingerprint, `remote/identity_reset` clears
+        // `directory_error` and stale rows without manual Refresh, and a subsequent duplicate
+        // `remote/identity_reset` with that same fingerprint leaves a newly paired computer alone!
+        let fp_pending_retry = "5555 6666 7777 8888 0000".to_owned();
+        requests
+            .fail_computers
+            .store(true, std::sync::atomic::Ordering::Release);
+        let reset_seq_before_pending = store.read_with(&cx, |s, _| s.remote_reset_seq());
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                "remote/trust",
+                &RemoteTrust {
+                    fingerprint: Some(fp_pending_retry.clone()),
+                    ..Default::default()
+                },
+            );
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.remote_client.refresh_computers(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, _| s.remote_reset_seq()),
+            reset_seq_before_pending,
+            "changed remote/trust while reset is pending must not mark reset completion applied"
+        );
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).directory_error),
+            "precondition: directory_error is active while reset cleanup is still pending"
+        );
+        // Retry succeeds reusing the EXACT same `fp_pending_retry` and empty directory!
+        requests
+            .fail_computers
+            .store(false, std::sync::atomic::Ordering::Release);
+        *requests.computers.lock().unwrap() = vec![];
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some(fp_pending_retry.clone()),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, _| s.remote_reset_seq()),
+            reset_seq_before_pending + 1,
+            "same-fingerprint retry completion must process reset cleanup"
+        );
+        assert!(
+            store.read_with(&cx, |s, cx| !s.remote_clients.read(cx).directory_error),
+            "completed retry must clear directory_error without manual Refresh"
+        );
+        assert!(store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()));
+
+        // A subsequent duplicate completion for the SAME fingerprint must leave a new pairing alone!
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                cx.notify();
+            });
+        });
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some(fp_pending_retry),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.len()),
+            1,
+            "duplicate reset completion with the same fingerprint must leave a new pairing intact"
         );
     });
 }
