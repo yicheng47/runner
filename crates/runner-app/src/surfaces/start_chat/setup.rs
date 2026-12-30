@@ -79,6 +79,20 @@ pub(crate) fn setup_row_installed(runtime: &RuntimeExecutableStatus) -> bool {
     )
 }
 
+pub(crate) fn setup_installed_count(
+    runtimes: &[RuntimeExecutableStatus],
+    tasks: &[RuntimeUpdateTask],
+) -> usize {
+    runtimes
+        .iter()
+        .filter(|runtime| {
+            setup_row_installed(runtime)
+                && (agent_install::runtime_uses_wsl(runtime)
+                    || agent_install::pending_install(tasks, runtime.name).is_none())
+        })
+        .count()
+}
+
 fn setup_row_version(runtime: &RuntimeExecutableStatus) -> Option<&str> {
     if agent_install::runtime_uses_wsl(runtime) {
         runtime.wsl.as_ref()?.installed_version.as_deref()
@@ -104,19 +118,13 @@ fn starter_crew_args(settings: &AppSettings) -> CreateStarterCrewArgs {
     }
 }
 
-fn active_setup_install_task<'a>(
-    task: Option<&'a RuntimeUpdateTask>,
-    runtime: &RuntimeExecutableStatus,
-) -> Option<&'a RuntimeUpdateTask> {
+fn active_setup_install_task(
+    task: Option<&RuntimeUpdateTask>,
+    installed: bool,
+) -> Option<&RuntimeUpdateTask> {
     task.filter(|task| {
-        let verified_after_recheck = task.state == RuntimeUpdateState::Failed
-            && task.exit_code == Some(0)
-            && task.installed_version.is_none()
-            && runtime.installed_version.is_some()
-            && !runtime.below_minimum;
         task.kind == RuntimeTaskKind::Install
-            && !(setup_row_installed(runtime)
-                && (task.state == RuntimeUpdateState::Succeeded || verified_after_recheck))
+            && (!installed || task.state != RuntimeUpdateState::Succeeded)
     })
 }
 
@@ -715,14 +723,7 @@ impl SetupState {
             || status.is_some_and(|s| s.shell.checking)
             || (self.loading && status.is_none());
         let runtimes = status.map(|s| s.runtimes.as_slice()).unwrap_or(&[]);
-        let installed_count = runtimes
-            .iter()
-            .filter(|runtime| {
-                setup_row_installed(runtime)
-                    && (agent_install::runtime_uses_wsl(runtime)
-                        || agent_install::pending_install(tasks, runtime.name).is_none())
-            })
-            .count();
+        let installed_count = setup_installed_count(runtimes, tasks);
         let count_label = if installed_count > 0 {
             crate::i18n::tf(
                 "onboarding.agents_found",
@@ -1186,7 +1187,7 @@ impl SetupState {
             windows: wsl.is_some(),
         };
         let uses_wsl = agent_install::runtime_uses_wsl(runtime);
-        let install_task = active_setup_install_task(task.filter(|_| !uses_wsl), runtime);
+        let install_task = active_setup_install_task(task.filter(|_| !uses_wsl), installed);
         let (dot_color, badge_text, badge_color, detail_text, detail_mono, right_actions): (
             Option<gpui::Hsla>,
             Option<String>,

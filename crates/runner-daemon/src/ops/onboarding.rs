@@ -48,6 +48,17 @@ pub(crate) fn mark_completed_on_activity(core: &AppCore) -> Result<()> {
     Ok(())
 }
 
+fn pending_native_installs(core: &AppCore) -> HashSet<Runtime> {
+    crate::ops::runtime_tasks::list(core)
+        .into_iter()
+        .filter(|task| {
+            task.kind == runner_core::protocol::RuntimeTaskKind::Install
+                && task.state != runner_core::protocol::RuntimeUpdateState::Succeeded
+        })
+        .map(|task| task.runtime)
+        .collect()
+}
+
 pub fn starter_crew_proposal(
     core: &AppCore,
     args: CreateStarterCrewArgs,
@@ -55,21 +66,26 @@ pub fn starter_crew_proposal(
     // Query runtime status before checking out a DB connection so the
     // connection pool (max_size = 1 in unit tests) never deadlocks.
     let status_list = crate::ops::runtime::runtime_status_list(core)?;
+    let pending_installs = pending_native_installs(core);
     let conn = core.db.get()?;
     let existing_crews = repo::crew::list_with_role_count(&conn)?
         .into_iter()
         .map(|(crew, _)| crew.name)
         .collect::<Vec<_>>();
-    Ok(build_proposal(
+    Ok(build_proposal_with_pending_installs(
         &status_list.runtimes,
         &args,
         &existing_crews,
+        &pending_installs,
     ))
 }
 
 pub fn create_starter_crew(core: &AppCore, args: CreateStarterCrewArgs) -> Result<Option<Crew>> {
     let status_list = crate::ops::runtime::runtime_status_list(core)?;
-    let Some((coder, reviewer)) = pick_starter_pair(&status_list.runtimes, &args) else {
+    let pending_installs = pending_native_installs(core);
+    let Some((coder, reviewer)) =
+        pick_starter_pair_with_pending_installs(&status_list.runtimes, &args, &pending_installs)
+    else {
         return Ok(None);
     };
 
@@ -170,6 +186,7 @@ pub fn create_starter_crew(core: &AppCore, args: CreateStarterCrewArgs) -> Resul
 fn eligible_ranked_runtimes<'a>(
     statuses: &'a [RuntimeExecutableStatus],
     args: &CreateStarterCrewArgs,
+    pending_native_installs: &HashSet<Runtime>,
 ) -> Vec<&'a RuntimeExecutableStatus> {
     let mut eligible = statuses
         .iter()
@@ -186,6 +203,7 @@ fn eligible_ranked_runtimes<'a>(
                     entry.state,
                     RuntimeRowState::Detected | RuntimeRowState::Override
                 ) && !entry.below_minimum
+                    && !pending_native_installs.contains(&entry.name)
             };
             ready
                 && args
@@ -205,11 +223,12 @@ fn eligible_ranked_runtimes<'a>(
     eligible
 }
 
-fn pick_starter_pair<'a>(
+fn pick_starter_pair_with_pending_installs<'a>(
     statuses: &'a [RuntimeExecutableStatus],
     args: &CreateStarterCrewArgs,
+    pending_native_installs: &HashSet<Runtime>,
 ) -> Option<(&'a RuntimeExecutableStatus, &'a RuntimeExecutableStatus)> {
-    let ranked = eligible_ranked_runtimes(statuses, args);
+    let ranked = eligible_ranked_runtimes(statuses, args, pending_native_installs);
     let coder = *ranked.first()?;
     let reviewer = ranked
         .iter()
@@ -219,27 +238,38 @@ fn pick_starter_pair<'a>(
     Some((coder, reviewer))
 }
 
+#[cfg(test)]
 fn build_proposal(
     statuses: &[RuntimeExecutableStatus],
     args: &CreateStarterCrewArgs,
     existing_crews: &[String],
 ) -> StarterCrewProposal {
+    build_proposal_with_pending_installs(statuses, args, existing_crews, &HashSet::new())
+}
+
+fn build_proposal_with_pending_installs(
+    statuses: &[RuntimeExecutableStatus],
+    args: &CreateStarterCrewArgs,
+    existing_crews: &[String],
+    pending_native_installs: &HashSet<Runtime>,
+) -> StarterCrewProposal {
     let name = next_unique_crew_name(existing_crews);
-    let slots = match pick_starter_pair(statuses, args) {
-        Some((coder, reviewer)) => vec![
-            StarterCrewSlotProposal {
-                handle: "coder".to_string(),
-                display_name: "Coder".to_string(),
-                runtime: coder.name,
-            },
-            StarterCrewSlotProposal {
-                handle: "reviewer".to_string(),
-                display_name: "Reviewer".to_string(),
-                runtime: reviewer.name,
-            },
-        ],
-        None => Vec::new(),
-    };
+    let slots =
+        match pick_starter_pair_with_pending_installs(statuses, args, pending_native_installs) {
+            Some((coder, reviewer)) => vec![
+                StarterCrewSlotProposal {
+                    handle: "coder".to_string(),
+                    display_name: "Coder".to_string(),
+                    runtime: coder.name,
+                },
+                StarterCrewSlotProposal {
+                    handle: "reviewer".to_string(),
+                    display_name: "Reviewer".to_string(),
+                    runtime: reviewer.name,
+                },
+            ],
+            None => Vec::new(),
+        };
     StarterCrewProposal { name, slots }
 }
 
