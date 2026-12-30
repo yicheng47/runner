@@ -69,7 +69,7 @@ Runner reuses each installation's host key to recognize that installation in bot
 
 Upgrading either computer never requires pairing again—saved keys keep working immediately across mixed versions. Once both peers support installation verification, the host verifies and records the pairing's installation in the background during a normal authenticated connection with no prompt or second pairing notification. While one side is still on an older version, or until an upgraded peer reconnects as a client, its incoming and outgoing entries stay separate rows instead of combining into **Both ways**.
 
-Forgetting a host removes only this computer's outgoing key and does not revoke reverse access or delete the host's incoming record. Pairing the same installation again creates a fresh client key while preserving earlier incoming grants, so each incoming key keeps its own row and individual **Revoke incoming access** action; revoking extra keys until one verified incoming key remains combines the pair back into **Both ways**.
+Forgetting a host removes only this computer's outgoing key and does not revoke reverse access or delete the host's incoming record. Pairing the same installation again creates a fresh client key while preserving earlier incoming grants, so each incoming key keeps its own row and individual **Revoke incoming access** action. Keeping separate entries is safe and existing grants continue working normally—use **Revoke incoming access** only for a grant you intentionally want to end (if one verified incoming key remains afterward, Runner combines the unique pair back into **Both ways**).
 
 ## Firewall and network checklist
 

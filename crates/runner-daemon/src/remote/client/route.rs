@@ -2608,6 +2608,7 @@ struct PendingCommit {
 struct PendingInstallationProof {
     id: u64,
     initiator: channel::InstallationProofInitiator,
+    identity_generation: u64,
     deadline: Instant,
 }
 struct FollowerOverview {
@@ -2813,6 +2814,7 @@ pub(super) struct Session {
     pending: HashMap<u64, Pending>,
     pending_commits: HashMap<u64, PendingCommit>,
     pending_proof: Option<PendingInstallationProof>,
+    identity_requester: Option<super::super::ClientIdentityRequester>,
     active_writes: Arc<AtomicUsize>,
     active_writes_notify: Arc<tokio::sync::Notify>,
     outgoing_bytes_tx: watch::Sender<usize>,
@@ -3087,13 +3089,20 @@ impl Session {
                 }
                 Some(OutgoingGuard::InstallationProof(id)) => {
                     let id = *id;
-                    let live = self
-                        .pending_proof
-                        .as_ref()
-                        .is_some_and(|proof| proof.id == id && Instant::now() < proof.deadline);
+                    let live = !self.session_closed.is_cancelled()
+                        && self.pending_proof.as_ref().is_some_and(|proof| {
+                            proof.id == id
+                                && Instant::now() < proof.deadline
+                                && self.identity_requester.as_ref().is_none_or(|requester| {
+                                    requester.is_generation_current(proof.identity_generation)
+                                })
+                        });
                     if !live {
                         let removed = self.outgoing.pop_front().unwrap();
                         self.queued -= removed.bytes.len();
+                        if self.pending_proof.as_ref().is_some_and(|p| p.id == id) {
+                            self.pending_proof = None;
+                        }
                         self.publish_outgoing_bytes();
                         continue;
                     }
@@ -5302,10 +5311,11 @@ async fn run(
             pending: HashMap::new(),
             pending_commits: HashMap::new(),
             pending_proof: None,
+            identity_requester: client.identity_requester(),
             active_writes: Arc::new(AtomicUsize::new(0)),
             active_writes_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
-            session_closed: CancellationToken::new(),
+            session_closed: handle.cancel.child_token(),
             dispatched_priority: None,
             latency: Latency::new(Instant::now()),
             echo: Echo::default(),
@@ -5436,6 +5446,9 @@ async fn run(
                     if snap.sleeping || snap.last_sleep_gen > applied_sleep_gen {
                         return SessionOutcome::Power(snap);
                     }
+                }
+                if handle.cancel.is_cancelled() {
+                    return SessionOutcome::Lost(RouteError::protocol("Remote channel closed"));
                 }
                 while let Ok((target, sent)) = session.writer.sent.try_recv() {
                     session.echo.input(&target, sent);
@@ -5962,7 +5975,17 @@ async fn run(
                         }
                     }, if proof_identity_fut.is_some() => {
                         proof_identity_fut = None;
-                        if let Some((host_key, _identity_gen)) = identity_res {
+                        if let Some((host_key, identity_gen)) = identity_res {
+                            if handle.cancel.is_cancelled()
+                                || !client.is_installation_identity_current(identity_gen)
+                            {
+                                #[cfg(test)]
+                                client.notify_installation_proof_finished(Err(
+                                    "installation proof cancelled or stale identity generation"
+                                        .into(),
+                                ));
+                                continue;
+                            }
                             match channel::InstallationProofInitiator::start(
                                 NoiseKeys {
                                     private: &host_key.private,
@@ -5982,6 +6005,7 @@ async fn run(
                                         id,
                                         message,
                                         initiator,
+                                        identity_gen,
                                         Instant::now() + INSTALLATION_PROOF_REPLY_TIMEOUT,
                                     ) {
                                         #[cfg(test)]
@@ -7079,6 +7103,7 @@ mod tests {
                 pending: HashMap::new(),
                 pending_commits: HashMap::new(),
                 pending_proof: None,
+                identity_requester: None,
                 active_writes: Arc::new(AtomicUsize::new(0)),
                 active_writes_notify: Arc::new(tokio::sync::Notify::new()),
                 outgoing_bytes_tx: watch::channel(0).0,
@@ -13381,6 +13406,7 @@ mod tests {
             pending: HashMap::new(),
             pending_commits: HashMap::new(),
             pending_proof: None,
+            identity_requester: None,
             active_writes: Arc::new(AtomicUsize::new(0)),
             active_writes_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
@@ -14612,7 +14638,7 @@ mod tests {
         });
         assert!(!delays_route_upgrade(&proof_msg));
         let deadline = Instant::now() + Duration::from_secs(5);
-        assert!(session.queue_installation_proof(proof_id, proof_msg, initiator, deadline));
+        assert!(session.queue_installation_proof(proof_id, proof_msg, initiator, 1, deadline));
         assert!(
             session.shareable_overview.is_some(),
             "InstallationProof must not clear shareable_overview"
@@ -14653,5 +14679,74 @@ mod tests {
             session.overviews.contains_key(&ov_id),
             "expiring optional proof must leave unrelated requests untouched"
         );
+
+        // Drain the earlier overview frame so only freshly queued proofs are in `outgoing`.
+        while session.frame().unwrap().is_some() {}
+
+        // Stale identity generation drops a queued InstallationProof inside `Session::frame()`
+        // without flushing any wire frame!
+        let gen_atomic = Arc::new(std::sync::atomic::AtomicU64::new(10));
+        let (req_tx, _req_rx) = mpsc::channel(1);
+        session.identity_requester = Some(crate::remote::ClientIdentityRequester::new(
+            req_tx,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            crate::remote::ResetGate::new(),
+            gen_atomic.clone(),
+        ));
+        let (init_stale, proof_stale) = channel::InstallationProofInitiator::start(
+            channel::NoiseKeys {
+                private: &install_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let stale_id = handle.next_id();
+        assert!(session.queue_installation_proof(
+            stale_id,
+            c::ClientMessage::InstallationProof(c::InstallationProofRequest {
+                id: stale_id,
+                proof: c::ProofBytes(proof_stale),
+            }),
+            init_stale,
+            10,
+            Instant::now() + Duration::from_secs(5),
+        ));
+        // Advance identity generation (e.g. reset) before `session.frame()` flushes!
+        gen_atomic.store(11, Ordering::Release);
+        assert!(
+            session.frame().unwrap().is_none(),
+            "stale identity generation must drop queued InstallationProof without flushing"
+        );
+        assert!(session.pending_proof.is_none());
+
+        // Cancelling the route handle (linked via child_token to session_closed) drops a queued
+        // InstallationProof inside `Session::frame()` without flushing!
+        session.session_closed = handle.cancel.child_token();
+        let (init_cancel, proof_cancel) = channel::InstallationProofInitiator::start(
+            channel::NoiseKeys {
+                private: &install_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let cancel_id = handle.next_id();
+        assert!(session.queue_installation_proof(
+            cancel_id,
+            c::ClientMessage::InstallationProof(c::InstallationProofRequest {
+                id: cancel_id,
+                proof: c::ProofBytes(proof_cancel),
+            }),
+            init_cancel,
+            11,
+            Instant::now() + Duration::from_secs(5),
+        ));
+        handle.cancel.cancel();
+        assert!(
+            session.frame().unwrap().is_none(),
+            "cancelling route handle must drop queued InstallationProof without flushing"
+        );
+        assert!(session.pending_proof.is_none());
     }
 }

@@ -752,6 +752,17 @@ impl Client {
             .collect())
     }
 
+    pub(super) fn identity_requester(&self) -> Option<super::ClientIdentityRequester> {
+        self.0.identity_requester.clone()
+    }
+
+    pub(super) fn is_installation_identity_current(&self, identity_generation: u64) -> bool {
+        self.0
+            .identity_requester
+            .as_ref()
+            .is_some_and(|requester| requester.is_generation_current(identity_generation))
+    }
+
     pub(super) async fn request_installation_identity(
         &self,
         timeout: Duration,

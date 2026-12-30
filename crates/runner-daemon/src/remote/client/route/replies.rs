@@ -150,6 +150,7 @@ impl Session {
         id: u64,
         message: c::ClientMessage,
         initiator: channel::InstallationProofInitiator,
+        identity_generation: u64,
         deadline: Instant,
     ) -> bool {
         if self
@@ -161,6 +162,7 @@ impl Session {
         self.pending_proof = Some(PendingInstallationProof {
             id,
             initiator,
+            identity_generation,
             deadline,
         });
         true

@@ -10359,3 +10359,374 @@ async fn device_matches_and_revoke_coverage_verify_one_to_one_matching_private_i
     host_a.shutdown().await;
     host_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_and_reset_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ReleaseGateOnDrop(Arc<TestGate>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    // 1. Client proof cancellation on Forget while identity creation is gated + clean retry on
+    //    reconnect, plus stale identity_generation invalidation on reset!
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Proof Cancel Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_port = free_local_port();
+    host.set_lan(true, Some(lan_port)).await.unwrap();
+    let host_identity = store::Identity::load(host_store.as_ref()).unwrap().unwrap();
+    let host_key = host_identity.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+
+    let pair_key_1 = remote::HostKey::generate().unwrap();
+    let pair_pub_1 = remote::encode_key(&pair_key_1.public);
+    host.record_paired(pair_key_1.public.to_vec(), "Cancelling Client".into())
+        .await
+        .unwrap();
+
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_key_1.private)),
+            public: host_key.public.clone(),
+            name: "Proof Cancel Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(client_store.as_ref()).unwrap();
+    std::fs::write(
+        client_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Proof Cancel Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let id_gate = TestGate::new();
+    let _id_gate_guard = ReleaseGateOnDrop(id_gate.clone());
+    let client_hooks = TestHooks::default();
+    *client_hooks.identity_save_gate.lock().unwrap() = Some(id_gate.clone());
+    let client = spawn_with_signal_and_options(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Cancelling Client".into()),
+        None,
+        client_hooks,
+    );
+    client.wait_ready().await;
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_sent
+        .lock()
+        .unwrap() = Some(sent_tx);
+
+    // Connect and open overview -> background proof hits id_gate!
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), id_gate.entered())
+        .await
+        .expect("background proof must reach client identity creation gate");
+
+    // Forget cancels handle.cancel BEFORE identity creation returns!
+    client.forget(host_fp.clone()).await.unwrap();
+    id_gate.release();
+    // Wait until client finishes creating identity and drops the cancelled proof without sending.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store::Identity::load(client_store.as_ref())
+        .unwrap()
+        .is_none()
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+    assert!(
+        sent_rx.try_recv().is_err(),
+        "Forget must cancel pending installation proof before sending on the wire"
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_pub_1),
+        trust::InstallationBindingLookup::Unknown,
+        "host must not record a binding for a forgotten/cancelled client route"
+    );
+
+    // Re-pair cleanly -> fresh connection retries proof and succeeds!
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_tx);
+    let opened = host.open_pairing_window().await.unwrap();
+    let _ = client.pair_link(opened.link).await.unwrap();
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    let learned = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+        .await
+        .expect("reconnected client must complete installation proof")
+        .unwrap();
+    assert!(learned.is_ok(), "expected clean retry Ok, got {learned:?}");
+    let client_inst_pub = remote::encode_key(
+        &store::Identity::load(client_store.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    let new_pair_key = host
+        .trust()
+        .devices
+        .iter()
+        .find(|d| d.public_key != pair_pub_1)
+        .unwrap()
+        .public_key
+        .clone();
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &new_pair_key),
+        trust::InstallationBindingLookup::Known(client_inst_pub)
+    );
+
+    // Verify stale identity_generation becomes non-current immediately on reset_identity!
+    let (_, old_gen) = client
+        .request_client_identity(Duration::from_secs(5))
+        .await
+        .expect("client must have identity");
+    assert!(client
+        .client
+        .as_ref()
+        .unwrap()
+        .is_installation_identity_current(old_gen));
+    let _ = client.reset_identity().await.unwrap();
+    assert!(
+        !client
+            .client
+            .as_ref()
+            .unwrap()
+            .is_installation_identity_current(old_gen),
+        "reset_identity must invalidate previous identity_generation immediately"
+    );
+    client.shutdown().await;
+    host.shutdown().await;
+
+    // 2. Delayed startup with existing verified match (early fetch returns empty -> startup emits
+    //    `remote/device_matches_changed` -> refetch returns verified match) AND failed reset
+    //    rollback emits `remote/device_matches_changed` and restores the verified match!
+    struct GateFirstGetAndFailIdentityPutStore {
+        memory: store::MemoryStore,
+        startup_entered: Arc<tokio::sync::Notify>,
+        startup_release: Arc<tokio::sync::Notify>,
+        gate_first_identity_get: AtomicBool,
+        fail_identity_put: AtomicBool,
+    }
+    impl store::SecretStore for GateFirstGetAndFailIdentityPutStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            if name == store::IDENTITY_NAME
+                && self.gate_first_identity_get.swap(false, Ordering::AcqRel)
+            {
+                self.startup_entered.notify_waiters();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.block_on(self.startup_release.notified());
+                } else {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(self.startup_release.notified());
+                }
+            }
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            if name == store::IDENTITY_NAME && self.fail_identity_put.load(Ordering::Acquire) {
+                return Err("Simulated identity save failure for reset rollback");
+            }
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.memory.delete(name)
+        }
+    }
+
+    let delayed_root = tempfile::tempdir().unwrap();
+    let local_id = store::Identity::generate().unwrap();
+    let local_host_key = local_id.host_key().unwrap();
+    let local_host_pub = remote::encode_key(&local_host_key.public);
+
+    let peer_inst = remote::HostKey::generate().unwrap();
+    let peer_inst_pub = remote::encode_key(&peer_inst.public);
+    let peer_fp = remote::fingerprint(&peer_inst.public);
+    let peer_incoming_pair = remote::HostKey::generate().unwrap();
+    let peer_incoming_pub = remote::encode_key(&peer_incoming_pair.public);
+    let peer_incoming_fp = remote::fingerprint(&peer_incoming_pair.public);
+    let local_outgoing_pair = remote::HostKey::generate().unwrap();
+
+    let mut persisted_trust = trust::Trust::default();
+    persisted_trust
+        .record_paired_for_host(
+            Some(&local_host_pub),
+            &peer_incoming_pair.public,
+            "Peer Incoming".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        persisted_trust
+            .learn_installation_binding(&local_host_pub, &peer_incoming_pub, &peer_inst_pub)
+            .unwrap(),
+        trust::LearnOutcome::Inserted
+    );
+    persisted_trust.save(delayed_root.path()).unwrap();
+
+    let delayed_store = Arc::new(GateFirstGetAndFailIdentityPutStore {
+        memory: store::MemoryStore::default(),
+        startup_entered: Arc::new(tokio::sync::Notify::new()),
+        startup_release: Arc::new(tokio::sync::Notify::new()),
+        gate_first_identity_get: AtomicBool::new(true),
+        fail_identity_put: AtomicBool::new(false),
+    });
+    local_id.save(&delayed_store.memory).unwrap();
+    let mut delayed_ckeys = store::ClientKeys::default();
+    delayed_ckeys.0.insert(
+        peer_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&local_outgoing_pair.private)),
+            public: peer_inst.public.clone(),
+            name: "Peer Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    delayed_ckeys.save(&delayed_store.memory).unwrap();
+
+    let events = crate::events::EventChannel::new();
+    let mut events_rx = events.subscribe();
+    let delayed_handle = spawn_with_signal_and_options(
+        delayed_root.path().into(),
+        delayed_store.clone(),
+        events,
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Delayed Startup Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    // Wait until startup restore is parked on `host-identity` read.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        delayed_store.startup_entered.notified(),
+    )
+    .await
+    .expect("startup restore must block on gated host-identity read");
+    // Early desktop fetch before startup finishes returns empty!
+    let early = delayed_handle.device_matches().await.unwrap();
+    assert!(early.matches.is_empty());
+
+    // Release startup -> daemon reconciles disk trust, publishes, and emits
+    // `remote/device_matches_changed` so desktop refetches the verified 1:1 match!
+    delayed_store.startup_release.notify_waiters();
+    delayed_handle.wait_ready().await;
+    let startup_rev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT {
+                break ev.payload["revision"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("startup completion must emit remote/device_matches_changed");
+    assert!(startup_rev > early.revision);
+    let after_startup = delayed_handle.device_matches().await.unwrap();
+    assert_eq!(
+        after_startup.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: peer_fp.clone(),
+            device_fingerprint: peer_incoming_fp.clone(),
+        }]
+    );
+
+    // 3C: Failed reset_identity rollback emits `remote/device_matches_changed` and preserves match!
+    while events_rx.try_recv().is_ok() {}
+    delayed_store
+        .fail_identity_put
+        .store(true, Ordering::Release);
+    let reset_err = delayed_handle
+        .reset_identity()
+        .await
+        .expect_err("failed identity save during reset must return Err");
+    assert!(reset_err.contains("Simulated identity save failure"));
+    let rollback_rev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT {
+                break ev.payload["revision"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("reset rollback must emit remote/device_matches_changed");
+    assert!(rollback_rev > startup_rev);
+    let after_rollback = delayed_handle.device_matches().await.unwrap();
+    assert_eq!(
+        after_rollback.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: peer_fp,
+            device_fingerprint: peer_incoming_fp,
+        }]
+    );
+
+    delayed_handle.shutdown().await;
+}

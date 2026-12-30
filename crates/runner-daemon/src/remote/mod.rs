@@ -537,6 +537,7 @@ pub(in crate::remote) struct ClientIdentityRequester {
     tx: mpsc::Sender<ClientIdentityRequest>,
     actor_ready: Arc<std::sync::atomic::AtomicBool>,
     reset_gate: Arc<ResetGate>,
+    identity_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ClientIdentityRequester {
@@ -544,12 +545,22 @@ impl ClientIdentityRequester {
         tx: mpsc::Sender<ClientIdentityRequest>,
         actor_ready: Arc<std::sync::atomic::AtomicBool>,
         reset_gate: Arc<ResetGate>,
+        identity_generation: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
             tx,
             actor_ready,
             reset_gate,
+            identity_generation,
         }
+    }
+
+    pub(in crate::remote) fn is_generation_current(&self, identity_generation: u64) -> bool {
+        !self.reset_gate.is_blocked()
+            && self
+                .identity_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == identity_generation
     }
 
     pub(in crate::remote) async fn request(
@@ -604,6 +615,7 @@ struct Inbox {
     actor_ready: Arc<std::sync::atomic::AtomicBool>,
     actor_ready_tx: watch::Sender<bool>,
     reset_gate: Arc<ResetGate>,
+    identity_generation: Arc<std::sync::atomic::AtomicU64>,
     match_revision: Arc<std::sync::atomic::AtomicU64>,
     client: std::sync::OnceLock<client::Client>,
     watcher: Mutex<liveness::Watcher>,
@@ -1495,6 +1507,7 @@ fn spawn_with_signal_and_options(
     let status_tx = Snapshots {
         status: status_tx,
         trust: trust_tx,
+        match_revision: match_revision.clone(),
     };
     let companion = Arc::new(std::sync::OnceLock::new());
     let route_usage_recorder = Arc::new(std::sync::OnceLock::new());
@@ -1570,6 +1583,7 @@ fn spawn_with_signal_and_options(
     };
     #[cfg(test)]
     let handle_direct_listener = Some(direct_listener_handle.clone());
+    let identity_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let trust_writes = Arc::new(channels::TrustWrites::default());
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
@@ -1579,6 +1593,7 @@ fn spawn_with_signal_and_options(
         actor_ready: actor_ready.clone(),
         actor_ready_tx,
         reset_gate: reset_gate.clone(),
+        identity_generation: identity_generation.clone(),
         match_revision: match_revision.clone(),
         client: std::sync::OnceLock::new(),
         watcher: Mutex::new(watcher),
@@ -1609,6 +1624,7 @@ fn spawn_with_signal_and_options(
         identity_req_tx.clone(),
         actor_ready.clone(),
         reset_gate.clone(),
+        identity_generation.clone(),
     );
     let client = client::Client::new_with_routes_and_reset_gate(
         client_root,
@@ -1894,6 +1910,7 @@ async fn handle_coordinator_sleep(
 struct Snapshots {
     status: watch::Sender<RemoteStatus>,
     trust: watch::Sender<RemoteTrust>,
+    match_revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -2778,8 +2795,13 @@ async fn run(
     machine.status.lan = initial_direct_status.lan;
     machine.status.tailscale = initial_direct_status.tailscale;
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
+    inbox.identity_generation.store(
+        machine.identity_generation,
+        std::sync::atomic::Ordering::Release,
+    );
     machine.status.pairing_window = inbox.pairing_window.status();
     publish(&machine, &events, &status_tx);
+    emit_device_matches_changed(&events, &inbox.match_revision);
     while let Ok(req) = identity_requests.try_recv() {
         let _ = req.reply.send(None);
     }
@@ -3256,7 +3278,7 @@ async fn run(
             }
             Wake::Trust(completion) => {
                 let completion = *completion;
-                trust_writes.complete_in_pools(
+                let outcome = trust_writes.complete_in_pools(
                     completion,
                     channels.as_mut(),
                     direct_channels.as_mut(),
@@ -3268,17 +3290,23 @@ async fn run(
                 channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
                 machine.status.pairing_window = inbox.pairing_window.status();
                 publish(&machine, &events, &status_tx);
+                if outcome.private_match_changed {
+                    emit_device_matches_changed(&events, &inbox.match_revision);
+                }
                 continue;
             }
             Wake::TrustReceipt(receipt) => {
                 let receipt = *receipt;
-                if trust_writes.reconcile_receipt(&receipt, &mut machine) {
+                let outcome = trust_writes.reconcile_receipt(&receipt, &mut machine);
+                if outcome.changed {
                     channels::sync_devices(
                         &mut machine,
                         channels.as_ref(),
                         direct_channels.as_ref(),
                     );
                     publish(&machine, &events, &status_tx);
+                }
+                if outcome.private_match_changed {
                     emit_device_matches_changed(&events, &inbox.match_revision);
                 }
                 continue;
@@ -3606,6 +3634,10 @@ async fn run(
                 // Step 1: advance generation, close channels, invalidate pending trust writes,
                 // and perform existing Relay sign-out while keeping stored identity/trust/client intact.
                 machine.advance_identity_generation();
+                inbox.identity_generation.store(
+                    machine.identity_generation,
+                    std::sync::atomic::Ordering::Release,
+                );
                 match trust_writes
                     .invalidate_pending(
                         &machine,
@@ -3781,8 +3813,13 @@ async fn run(
                     if let Some(guard) = reset_guard {
                         guard.rollback();
                     }
+                    inbox.identity_generation.store(
+                        machine.identity_generation,
+                        std::sync::atomic::Ordering::Release,
+                    );
                     machine.status.last_error = Some(err.into());
                     publish(&machine, &events, &status_tx);
+                    emit_device_matches_changed(&events, &inbox.match_revision);
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(err.into()));
                     }
@@ -5331,7 +5368,10 @@ async fn perform(
                 let trust = machine.trust.clone();
                 let root = root.to_path_buf();
                 let receipt = trust_writes.save_for_machine(machine, trust, root).await?;
-                trust_writes.reconcile_receipt(&receipt, machine);
+                let outcome = trust_writes.reconcile_receipt(&receipt, machine);
+                if outcome.private_match_changed {
+                    emit_device_matches_changed(events, &tx.match_revision);
+                }
                 None
             }
             Effect::SaveIdentity => {

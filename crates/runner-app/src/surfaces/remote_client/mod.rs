@@ -791,15 +791,132 @@ pub(crate) fn settings_peers<'a>(
         .collect()
 }
 
-pub(super) fn revoke_error_toast(error: &runner_core::protocol::ClientError) -> String {
+pub(super) fn revoke_error_toast(
+    error: &runner_core::protocol::ClientError,
+    trust_refreshed: bool,
+) -> String {
     if error.message.to_ascii_lowercase().contains("timed out") {
-        "Revoking access timed out. The result is unknown; the device list has been refreshed before retrying."
-            .into()
+        if trust_refreshed {
+            crate::i18n::text("remote.revoke_timeout_refreshed").to_string()
+        } else {
+            crate::i18n::text("remote.revoke_timeout_refresh_failed").to_string()
+        }
     } else if !error.message.trim().is_empty() {
         error.message.clone()
     } else {
         crate::i18n::text("client.action_failed").to_string()
     }
+}
+
+pub(super) fn spawn_guarded_trust_and_matches_refresh(
+    store: Entity<crate::app_store::AppStore>,
+    client: DaemonClient,
+    cx: &mut Context<NativeRoot>,
+) {
+    let token = store.read(cx).begin_remote_matches_fetch();
+    let task = cx.background_spawn(async move {
+        (
+            client.remote_trust().ok(),
+            client.remote_device_matches().ok(),
+        )
+    });
+    cx.spawn(async move |weak, cx| {
+        let (trust, matches) = task.await;
+        let _ = weak.update(cx, |_root, cx| {
+            store.update(cx, |store, cx| {
+                store.apply_guarded_remote_refresh(token, trust, matches);
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+pub(crate) fn spawn_revoke_incoming_device(
+    store: Entity<crate::app_store::AppStore>,
+    client: DaemonClient,
+    computer_id: Option<&str>,
+    target_fp: String,
+    page_gen: Option<u64>,
+    cx: &mut Context<NativeRoot>,
+) -> bool {
+    if !verify_revoke_target(store.read(cx), computer_id, &target_fp) {
+        spawn_guarded_trust_and_matches_refresh(store, client, cx);
+        return false;
+    }
+    #[cfg(test)]
+    let revoke_reply_gate = store.update(cx, |store, _| store.revoke_reply_gate.take());
+    store.update(cx, |store, cx| {
+        store.clear_remote_device_match_for_device(&target_fp);
+        cx.notify();
+    });
+    let token = store.read(cx).begin_remote_matches_fetch();
+    let task = cx.background_spawn(async move {
+        match client.remote_revoke_device_with_coverage(target_fp) {
+            Ok(result) => {
+                let matches = client.remote_device_matches().ok();
+                Ok((result, matches))
+            }
+            Err(error) => {
+                let trust = client.remote_trust().ok();
+                let matches = client.remote_device_matches().ok();
+                Err((error, trust, matches))
+            }
+        }
+    });
+    cx.spawn(async move |weak, cx| {
+        let result = task.await;
+        #[cfg(test)]
+        let _gate_ack = if let Some(gate) = revoke_reply_gate {
+            Some(gate.wait().await)
+        } else {
+            None
+        };
+        let _ = weak.update(cx, |root, cx| {
+            if let Some(page_gen) = page_gen {
+                if let Some(page) = root
+                    .remote_client
+                    .ui
+                    .computer_page
+                    .as_mut()
+                    .filter(|p| p.generation == page_gen)
+                {
+                    page.revoking_incoming = false;
+                }
+            }
+            match result {
+                Ok((revoked, matches)) => {
+                    let installation_blocked = revoked.installation_blocked;
+                    store.update(cx, |store, cx| {
+                        store.apply_guarded_remote_refresh(token, Some(revoked.trust), matches);
+                        cx.notify();
+                    });
+                    if !installation_blocked {
+                        root.show_toast(
+                            crate::i18n::text("remote.revoke_key_only_notice"),
+                            crate::toast::ToastTone::Info,
+                            cx,
+                        );
+                    }
+                }
+                Err((error, trust, matches)) => {
+                    let trust_refreshed = trust.is_some();
+                    store.update(cx, |store, cx| {
+                        store.apply_guarded_remote_refresh(token, trust, matches);
+                        cx.notify();
+                    });
+                    root.show_toast(
+                        revoke_error_toast(&error, trust_refreshed),
+                        crate::toast::ToastTone::Error,
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+    true
 }
 
 pub(super) fn verify_revoke_target(
@@ -1001,108 +1118,15 @@ impl RemoteClient {
                                             return;
                                         };
                                         let store = root.app_store.clone();
-                                        let target_valid = verify_revoke_target(
-                                            store.read(cx),
-                                            target_computer_id.as_deref(),
-                                            &target_fp,
-                                        );
                                         let client = root.core(cx).clone();
-                                        let req_epoch =
-                                            store.read(cx).remote_matches_connection_epoch();
-                                        if !target_valid {
-                                            let task = cx.background_spawn(async move {
-                                                (
-                                                    client.remote_trust().ok(),
-                                                    client.remote_device_matches().ok(),
-                                                )
-                                            });
-                                            cx.spawn(async move |weak, cx| {
-                                                let (trust, matches) = task.await;
-                                                let _ = weak.update(cx, |_root, cx| {
-                                                    store.update(cx, |store, cx| {
-                                                        if let Some(trust) = trust {
-                                                            store.apply_remote_trust(trust, false);
-                                                        }
-                                                        match matches {
-                                                            Some(matches) => store
-                                                                .apply_remote_device_matches(
-                                                                    req_epoch, matches,
-                                                                ),
-                                                            None => store
-                                                                .clear_remote_device_matches(false),
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                });
-                                            })
-                                            .detach();
-                                            return;
-                                        }
-                                        store.update(cx, |store, cx| {
-                                            store.clear_remote_device_match_for_device(&target_fp);
-                                            cx.notify();
-                                        });
-                                        let task = cx.background_spawn(async move {
-                                            match client
-                                                .remote_revoke_device_with_coverage(target_fp)
-                                            {
-                                                Ok(result) => {
-                                                    let matches =
-                                                        client.remote_device_matches().ok();
-                                                    Ok((result, matches))
-                                                }
-                                                Err(error) => {
-                                                    let trust = client.remote_trust().ok();
-                                                    let matches =
-                                                        client.remote_device_matches().ok();
-                                                    Err((error, trust, matches))
-                                                }
-                                            }
-                                        });
-                                        cx.spawn(async move |weak, cx| {
-                                            let result = task.await;
-                                            let _ = weak.update(cx, |root, cx| match result {
-                                                Ok((revoked, matches)) => {
-                                                    store.update(cx, |store, cx| {
-                                                        store.apply_remote_trust(
-                                                            revoked.trust,
-                                                            false,
-                                                        );
-                                                        match matches {
-                                                            Some(matches) => store
-                                                                .apply_remote_device_matches(
-                                                                    req_epoch, matches,
-                                                                ),
-                                                            None => store
-                                                                .clear_remote_device_matches(false),
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                }
-                                                Err((error, trust, matches)) => {
-                                                    store.update(cx, |store, cx| {
-                                                        if let Some(trust) = trust {
-                                                            store.apply_remote_trust(trust, false);
-                                                        }
-                                                        match matches {
-                                                            Some(matches) => store
-                                                                .apply_remote_device_matches(
-                                                                    req_epoch, matches,
-                                                                ),
-                                                            None => store
-                                                                .clear_remote_device_matches(false),
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                    root.show_toast(
-                                                        revoke_error_toast(&error),
-                                                        crate::toast::ToastTone::Error,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        })
-                                        .detach();
+                                        let _ = spawn_revoke_incoming_device(
+                                            store,
+                                            client,
+                                            target_computer_id.as_deref(),
+                                            target_fp,
+                                            None,
+                                            cx,
+                                        );
                                     }
                                     ComputerMenuAction::Forget => {
                                         if let Some(computer) = &outgoing {

@@ -69,6 +69,7 @@ impl Relay {
         let tx = super::super::Snapshots {
             status: tokio::sync::watch::channel(self.machine.status.clone()).0,
             trust: tokio::sync::watch::channel(self.machine.trust()).0,
+            match_revision: Arc::new(AtomicU64::new(0)),
         };
         let host_gate = super::super::HostSleepGate::new();
         let (_, mut power_rx) =
@@ -5143,7 +5144,77 @@ async fn reversed_save_receipts_and_concurrent_binding_or_metadata_saves_preserv
         super::super::trust::InstallationBindingLookup::Known(inst_2_pub.clone())
     );
 
-    // Part B: Reversed receipt delivery (newer revoke reconciled BEFORE older save receipt)
+    // Part B: Deterministic out-of-order receipt delivery: learn a third binding WITHOUT
+    // reconciling its receipt yet, then run a later metadata save carrying the merged binding
+    // and reconcile THAT newer metadata receipt first -> MUST report `private_match_changed == true`
+    // so the actor emits `remote/device_matches_changed` even when the binding's own receipt
+    // arrives later!
+    let dev_c = remote::HostKey::generate().unwrap();
+    let inst_3 = remote::HostKey::generate().unwrap();
+    let key_c = remote::encode_key(&dev_c.public);
+    let inst_3_pub = remote::encode_key(&inst_3.public);
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_c.public,
+            "Dev C".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let pair_c_receipt = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay
+        .writes
+        .reconcile_receipt(&pair_c_receipt, &mut relay.machine);
+    let (out3, rec3) = relay
+        .writes
+        .learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            key_c.clone(),
+            inst_3_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out3, LearnOutcome::Inserted);
+    let bind_c_receipt = rec3.unwrap();
+    let later_meta_receipt = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(later_meta_receipt.revision > bind_c_receipt.revision);
+    let meta_outcome = relay
+        .writes
+        .reconcile_receipt(&later_meta_receipt, &mut relay.machine);
+    assert!(
+        meta_outcome.private_match_changed,
+        "newer metadata receipt adopting an earlier unreconciled binding must report private_match_changed"
+    );
+    assert!(
+        !relay
+            .writes
+            .reconcile_receipt(&bind_c_receipt, &mut relay.machine)
+            .changed,
+        "older binding receipt arriving after newer metadata receipt is already reconciled"
+    );
+
+    // Part C: Reversed receipt delivery (newer revoke reconciled BEFORE older save receipt)
     // must NOT overwrite newer revocations or bindings in machine.trust.
     let older_receipt = rec1.unwrap();
     relay
@@ -5175,9 +5246,12 @@ async fn reversed_save_receipts_and_concurrent_binding_or_metadata_saves_preserv
     assert!(revoke_receipt.revision > older_receipt.revision);
 
     // Deliver older receipt AFTER revoke_receipt was reconciled (including via complete_in_pools):
-    assert!(!relay
-        .writes
-        .reconcile_receipt(&older_receipt, &mut relay.machine));
+    assert!(
+        !relay
+            .writes
+            .reconcile_receipt(&older_receipt, &mut relay.machine)
+            .changed
+    );
     assert!(
         relay.machine.trust.is_key_revoked(&host_pub, &key_a),
         "stale older receipt must never overwrite newer revocations"
@@ -5283,6 +5357,7 @@ async fn recovered_bindings_restore_admission_block_and_writer_debug_is_redacted
         host_generation: 1,
         revision: 7,
         wrote_disk: true,
+        private_match_changed: false,
         durable_revoked_keys: revoked_set,
         updated_revocations: Some(loaded.revocations.clone()),
         updated_bindings: Some(loaded.installation_bindings.clone()),
@@ -5994,12 +6069,20 @@ async fn installation_proof_host_protocol_cap_invalid_proof_non_advertised_and_d
     let (t4, ctx4) = bc4.accept_with_context(&accept4).unwrap();
     let mut b4 = Records::new(t4);
     let _ = relay.hello(4, &mut b4).await;
-    // Drain the Event::Authenticated save receipt before arming the save gate for proof.
-    let _ = tokio::time::timeout(Duration::from_secs(5), relay.writes.next_receipt())
+    // Drain ALL prior Event::Authenticated metadata saves before arming the save gate for proof
+    // so an earlier metadata write cannot steal the shared gate.
+    tokio::time::timeout(Duration::from_secs(5), relay.writes.wait_idle())
         .await
-        .expect("authenticated last_seen save must complete before arming proof gate");
+        .expect("all prior authenticated last_seen saves must settle before arming proof gate");
 
+    struct ReleaseGateOnDrop(Arc<super::super::TestGate>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
     let save_gate = super::super::TestGate::new();
+    let _gate_guard = ReleaseGateOnDrop(save_gate.clone());
     relay.writes.set_test_save_gate(Some(save_gate.clone()));
     let (initiator4, proof4) = channel::InstallationProofInitiator::start(
         NoiseKeys {
@@ -6031,10 +6114,6 @@ async fn installation_proof_host_protocol_cap_invalid_proof_non_advertised_and_d
     let mut gate_entered = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !(got_pong && gate_entered) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for Pong ({got_pong}) and save_gate ({gate_entered})"
-        );
         let writes = relay.writes.clone();
         let routes = relay.routes.as_mut().unwrap();
         let gate_fut = async {
@@ -6045,6 +6124,11 @@ async fn installation_proof_host_protocol_cap_invalid_proof_non_advertised_and_d
             }
         };
         tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!(
+                    "timed out waiting for Pong ({got_pong}) and save_gate ({gate_entered})"
+                );
+            }
             _ = gate_fut => {
                 gate_entered = true;
             }
@@ -6145,4 +6229,452 @@ async fn installation_proof_host_protocol_cap_invalid_proof_non_advertised_and_d
         recv_msg(&mut relay, 4, &mut b4).await,
         companion::HostMessage::Pong(p) if p.id == 43
     ));
+}
+
+#[tokio::test]
+async fn installation_proof_sync_evidence_on_immediate_revoke_saturated_slots_sibling_coverage_and_cancel_gate(
+) {
+    struct ReleaseGateOnDrop(Arc<super::super::TestGate>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    async fn send_msg(
+        relay: &mut Relay,
+        ch: u32,
+        browser: &mut Records,
+        msg: &companion::ClientMessage,
+    ) {
+        browser.queue(serde_json::to_vec(msg).unwrap()).unwrap();
+        while let Some(frame) = browser.next_frame().unwrap() {
+            relay.feed(ch, &frame);
+        }
+    }
+
+    async fn recv_msg(relay: &mut Relay, ch: u32, browser: &mut Records) -> companion::HostMessage {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, relay.frame(ch))
+                .await
+                .expect("timed out waiting for host companion message");
+            if let Some(plain) = browser.receive(&frame).unwrap() {
+                browser.handled();
+                return serde_json::from_slice(&plain).unwrap();
+            }
+        }
+    }
+
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+
+    let pair_sat = remote::HostKey::generate().unwrap();
+    let inst_sat = remote::HostKey::generate().unwrap();
+    let pair_sat_pub = remote::encode_key(&pair_sat.public);
+    let inst_sat_pub = remote::encode_key(&inst_sat.public);
+
+    let pair_imm = remote::HostKey::generate().unwrap();
+    let inst_imm = remote::HostKey::generate().unwrap();
+    let pair_imm_pub = remote::encode_key(&pair_imm.public);
+    let inst_imm_pub = remote::encode_key(&inst_imm.public);
+
+    let pair_sib_rev = remote::HostKey::generate().unwrap();
+    let inst_sib_rev = remote::HostKey::generate().unwrap();
+    let pair_sib_rev_pub = remote::encode_key(&pair_sib_rev.public);
+    let inst_sib_rev_pub = remote::encode_key(&inst_sib_rev.public);
+
+    let pair_sib_learn = remote::HostKey::generate().unwrap();
+    let inst_sib_learn = remote::HostKey::generate().unwrap();
+    let pair_sib_learn_pub = remote::encode_key(&pair_sib_learn.public);
+    let inst_sib_learn_pub = remote::encode_key(&inst_sib_learn.public);
+
+    let pair_cancel = remote::HostKey::generate().unwrap();
+    let inst_cancel = remote::HostKey::generate().unwrap();
+    let pair_cancel_pub = remote::encode_key(&pair_cancel.public);
+    let inst_cancel_pub = remote::encode_key(&inst_cancel.public);
+
+    for (key, name) in [
+        (&pair_sat, "Saturated Peer"),
+        (&pair_imm, "Immediate Revoke Peer"),
+        (&pair_sib_rev, "Sibling Revoke Peer"),
+        (&pair_sib_learn, "Sibling Learn Peer"),
+        (&pair_cancel, "Cancelled Proof Peer"),
+    ] {
+        relay
+            .machine
+            .trust
+            .record_paired_for_host(
+                Some(&host_pub),
+                &key.public,
+                name.into(),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+    }
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    // 1A-i. Saturated writer slots: proof fails with "busy", yet verified evidence was recorded
+    //       synchronously so an immediate Revoke still blocks the installation durably across restart!
+    relay.open(1);
+    let (bc1, first1) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_sat.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(1, &first1);
+    let accept1 = relay.frame(1).await;
+    let (t1, ctx1) = bc1.accept_with_context(&accept1).unwrap();
+    let mut b1 = Records::new(t1);
+    let _ = relay.hello(1, &mut b1).await;
+    relay.writes.wait_idle().await;
+
+    let held_permits = tokio::time::timeout(
+        Duration::from_secs(5),
+        relay.writes.slots.clone().acquire_many_owned(16),
+    )
+    .await
+    .expect("timed out acquiring all 16 trust writer slots")
+    .expect("trust writer semaphore must remain open");
+    let (_, proof_sat) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_sat.private,
+            fixed_ephemeral: None,
+        },
+        &ctx1,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        1,
+        &mut b1,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 101,
+            proof: companion::ProofBytes(proof_sat),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 1, &mut b1).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(101));
+            assert_eq!(err.code, companion::ErrorCode::Failed);
+        }
+        other => panic!("expected busy error when writer slots saturated, got {other:?}"),
+    }
+    drop(held_permits);
+    // Evidence was captured synchronously before slot check -> Revoke blocks inst_sat durably!
+    assert_eq!(
+        relay.writes.known_binding(&host_pub, &pair_sat_pub),
+        Some(inst_sat_pub.clone())
+    );
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        pair_sat_pub.clone(),
+        remote::fingerprint(&pair_sat.public),
+        None,
+    );
+    let (rev_rec_sat, cov_sat) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_sat_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cov_sat.installation_blocked,
+        "Revoke after saturated proof must block the verified installation"
+    );
+    relay
+        .writes
+        .reconcile_receipt(&rev_rec_sat, &mut relay.machine);
+
+    // 1A-ii. Immediate same-turn Revoke right after Channels::handle verifies Event::InstallationProof,
+    //        BEFORE the spawned task ever gets a chance to poll!
+    relay.open(2);
+    let (bc2, first2) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_imm.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(2, &first2);
+    let accept2 = relay.frame(2).await;
+    let (t2, ctx2) = bc2.accept_with_context(&accept2).unwrap();
+    let mut b2 = Records::new(t2);
+    let _ = relay.hello(2, &mut b2).await;
+    relay.writes.wait_idle().await;
+
+    let (_, proof_imm) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_imm.private,
+            fixed_ephemeral: None,
+        },
+        &ctx2,
+    )
+    .unwrap();
+    let (imm_reply_tx, imm_reply_rx) = oneshot::channel();
+    let imm_cancel = CancellationToken::new();
+    let routes = relay.routes.as_mut().unwrap();
+    let ch2_instance = routes.entries.get(&2).unwrap().instance;
+    routes.handle(
+        Event::InstallationProof {
+            channel: 2,
+            instance: ch2_instance,
+            context: ctx2,
+            proof: proof_imm,
+            cancel: imm_cancel,
+            deadline: std::time::Instant::now() + HOST_INSTALLATION_PROOF_DEADLINE,
+            reply: imm_reply_tx,
+        },
+        &mut relay.machine,
+        &relay.pairing_window,
+        relay.root.path(),
+        &Clock::default(),
+        &relay.events,
+    );
+    // SAME TURN (no `.await` yield before register_pending_revoke!):
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        pair_imm_pub.clone(),
+        remote::fingerprint(&pair_imm.public),
+        None,
+    );
+    // Spawned proof task must now fail with KeyRevoked, while commit_pending_revoke blocks inst_imm!
+    assert!(imm_reply_rx.await.unwrap().is_err());
+    let (rev_rec_imm, cov_imm) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_imm_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cov_imm.installation_blocked,
+        "immediate same-turn Revoke must block the synchronously recorded verified installation"
+    );
+    relay
+        .writes
+        .reconcile_receipt(&rev_rec_imm, &mut relay.machine);
+
+    // Verify both installation blocks survive a full TrustWrites restart from disk.
+    let mut restarted_trust = Trust::load(relay.root.path()).unwrap();
+    let restarted_writes = Arc::new(TrustWrites::default());
+    restarted_writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut restarted_trust,
+    );
+    assert_eq!(
+        restarted_writes.check_installation_admission(&host_pub, &inst_sat_pub, &restarted_trust),
+        InstallationAdmissionCheck::Blocked
+    );
+    assert_eq!(
+        restarted_writes.check_installation_admission(&host_pub, &inst_imm_pub, &restarted_trust),
+        InstallationAdmissionCheck::Blocked
+    );
+
+    // 1B. Concurrent sibling binding save commits and pops pending revoke first -> target
+    //     commit_pending_revoke still resolves exact durable `installation_blocked == true`!
+    relay
+        .writes
+        .record_in_memory_binding(&host_pub, &pair_sib_rev_pub, &inst_sib_rev_pub)
+        .unwrap();
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        pair_sib_rev_pub.clone(),
+        remote::fingerprint(&pair_sib_rev.public),
+        Some(inst_sib_rev_pub.clone()),
+    );
+    let (sib_outcome, sib_receipt) = relay
+        .writes
+        .learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_sib_learn_pub.clone(),
+            inst_sib_learn_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sib_outcome, LearnOutcome::Inserted);
+    assert!(sib_receipt.is_some());
+    // Pending revoke for pair_sib_rev was ALREADY committed & popped by the sibling binding save!
+    let (sib_rev_receipt, sib_cov) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_sib_rev_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        sib_cov.installation_blocked,
+        "commit_pending_revoke must resolve exact durable coverage even when a sibling save committed it first"
+    );
+    relay
+        .writes
+        .reconcile_receipt(&sib_rev_receipt, &mut relay.machine);
+
+    // 2A. Host proof cancellation: gate proof before `saved` lock, close channel before releasing
+    //     gate -> must NOT write or publish durable binding, while keeping evidence for Revoke
+    //     and allowing clean retry on a new channel!
+    relay.open(5);
+    let (bc5, first5) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(5, &first5);
+    let accept5 = relay.frame(5).await;
+    let (t5, ctx5) = bc5.accept_with_context(&accept5).unwrap();
+    let mut b5 = Records::new(t5);
+    let _ = relay.hello(5, &mut b5).await;
+    relay.writes.wait_idle().await;
+
+    let cancel_gate = super::super::TestGate::new();
+    let _cancel_gate_guard = ReleaseGateOnDrop(cancel_gate.clone());
+    relay.writes.set_test_save_gate(Some(cancel_gate.clone()));
+    let (_, proof_cancel) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &ctx5,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        5,
+        &mut b5,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 501,
+            proof: companion::ProofBytes(proof_cancel),
+        }),
+    )
+    .await;
+    // Drive relay until the proof save hits cancel_gate.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let routes = relay.routes.as_mut().unwrap();
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!("timed out waiting for cancelled proof to enter save gate");
+            }
+            _ = cancel_gate.entered() => break,
+            event = routes.next() => {
+                let _ = routes.handle(
+                    event,
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &Clock::default(),
+                    &relay.events,
+                );
+            }
+        }
+    }
+    // Close channel 5 BEFORE releasing cancel_gate!
+    relay.routes.as_mut().unwrap().closed(5);
+    cancel_gate.release();
+    relay.writes.wait_idle().await;
+
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_cancel_pub),
+        super::super::trust::InstallationBindingLookup::Unknown,
+        "proof cancelled by channel close must NOT persist binding to disk"
+    );
+    assert!(
+        !relay
+            .writes
+            .durable_bindings_for_host(&host_pub)
+            .contains_key(&pair_cancel_pub),
+        "proof cancelled by channel close must NOT publish durable binding"
+    );
+    assert_eq!(
+        relay.writes.known_binding(&host_pub, &pair_cancel_pub),
+        Some(inst_cancel_pub.clone()),
+        "verified evidence must remain available in memory for concurrent Revoke"
+    );
+
+    // Clean retry on a fresh channel 6 succeeds and persists durably!
+    relay.open(6);
+    let (bc6, first6) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(6, &first6);
+    let accept6 = relay.frame(6).await;
+    let (t6, ctx6) = bc6.accept_with_context(&accept6).unwrap();
+    let mut b6 = Records::new(t6);
+    let _ = relay.hello(6, &mut b6).await;
+    relay.writes.wait_idle().await;
+    let (init6, proof6) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &ctx6,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        6,
+        &mut b6,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 601,
+            proof: companion::ProofBytes(proof6),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 6, &mut b6).await {
+        companion::HostMessage::Result(res) => {
+            assert_eq!(res.id, 601);
+            let parsed = companion::InstallationProofResult::decode_value(&res.result).unwrap();
+            init6.finish(&parsed.reply.0).unwrap();
+        }
+        other => panic!("expected clean retry proof Result on channel 6, got {other:?}"),
+    }
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_cancel_pub),
+        super::super::trust::InstallationBindingLookup::Known(inst_cancel_pub)
+    );
 }

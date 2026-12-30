@@ -782,7 +782,8 @@ mod tests {
     }
     #[test]
     fn os_store_identity_migration_restart_and_reset_cleanup_marker_round_trip() {
-        let root = tempfile::tempdir().unwrap();
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
         let ns_primary = format!("com.wycstudios.runner.remote.test.{}", uuid::Uuid::new_v4());
         let ns_legacy = format!("com.wycstudios.runner.remote.test.{}", uuid::Uuid::new_v4());
         let origin = "https://os-store-upgrade-test.invalid";
@@ -797,7 +798,7 @@ mod tests {
         }
 
         // 1. Missing read, first write, restart reread, reset cleanup marker, and denied read wrapper.
-        let store_a = OsStore::named(root.path(), &ns_primary);
+        let store_a = OsStore::named(root_a.path(), &ns_primary);
         let _cleanup_a = Cleanup(&store_a, origin);
         let (missing_id, missing_sec) = restore(&store_a, None, None).unwrap();
         assert!(missing_id.is_none() && missing_sec.is_none());
@@ -808,7 +809,7 @@ mod tests {
 
         let created = Identity::load_or_create(&store_a)
             .expect("isolated test-namespace OS store write must succeed");
-        let restart_a = OsStore::named(root.path(), &ns_primary);
+        let restart_a = OsStore::named(root_a.path(), &ns_primary);
         let reloaded = Identity::load_or_create(&restart_a).unwrap();
         assert_eq!(
             reloaded.host_key().unwrap().public,
@@ -819,7 +820,7 @@ mod tests {
         let mut pending_reset = Identity::generate().unwrap();
         pending_reset.reset_cleanup_pending = true;
         pending_reset.save(&store_a).unwrap();
-        let restart_pending = OsStore::named(root.path(), &ns_primary);
+        let restart_pending = OsStore::named(root_a.path(), &ns_primary);
         assert_eq!(
             Identity::check_reset_cleanup_marker(&restart_pending),
             ResetCleanupMarker::Pending
@@ -832,7 +833,7 @@ mod tests {
         // Clear marker and verify Clean across restart.
         pending_reset.reset_cleanup_pending = false;
         pending_reset.save(&restart_pending).unwrap();
-        let restart_clear = OsStore::named(root.path(), &ns_primary);
+        let restart_clear = OsStore::named(root_a.path(), &ns_primary);
         assert_eq!(
             Identity::check_reset_cleanup_marker(&restart_clear),
             ResetCleanupMarker::Clear
@@ -871,7 +872,7 @@ mod tests {
         );
 
         // 2. Legacy v1 Relay enrollment adoption on real OS store adapter + restart verification.
-        let store_b = OsStore::named(root.path(), &ns_legacy);
+        let store_b = OsStore::named(root_b.path(), &ns_legacy);
         let _cleanup_b = Cleanup(&store_b, origin);
         let legacy = Identity::generate().unwrap();
         let legacy_fp = runner_core::remote::fingerprint(&legacy.host_key().unwrap().public);
@@ -893,7 +894,7 @@ mod tests {
         );
         assert_eq!(enrollment.unwrap().v, 2);
 
-        let restart_b = OsStore::named(root.path(), &ns_legacy);
+        let restart_b = OsStore::named(root_b.path(), &ns_legacy);
         let (again, enrollment_again) =
             restore(&restart_b, Some(origin), Some(&legacy_fp)).unwrap();
         assert_eq!(

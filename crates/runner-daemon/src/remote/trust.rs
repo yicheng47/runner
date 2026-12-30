@@ -63,6 +63,7 @@ pub enum LearnBindingError {
     DeviceNotTrusted,
     KeyRevoked,
     ConflictingBinding,
+    Cancelled,
     Unreadable(&'static str),
 }
 

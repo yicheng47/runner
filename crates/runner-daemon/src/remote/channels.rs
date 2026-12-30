@@ -29,8 +29,33 @@ use tokio::{
     time::{Duration, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_CHANNELS: usize = 16;
+const HOST_INSTALLATION_PROOF_DEADLINE: Duration = Duration::from_secs(10);
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ProofLiveness {
+    channel: CancellationToken,
+    request: CancellationToken,
+    deadline: std::time::Instant,
+}
+
+impl ProofLiveness {
+    fn is_live(&self) -> bool {
+        !self.channel.is_cancelled()
+            && !self.request.is_cancelled()
+            && std::time::Instant::now() < self.deadline
+    }
+}
 
 pub(super) type DirectEndpointProvider =
     Arc<dyn Fn() -> (Option<DirectEndpoint>, Option<DirectEndpoint>) + Send + Sync>;
@@ -99,6 +124,8 @@ pub(super) enum Event {
         instance: u64,
         context: HandshakeContext,
         proof: [u8; channel::INSTALLATION_PROOF_REQUEST_LEN],
+        cancel: CancellationToken,
+        deadline: std::time::Instant,
         reply: oneshot::Sender<InstallationProofReply>,
     },
     Send {
@@ -169,6 +196,7 @@ struct Entry {
     route: RouteKind,
     input: Option<mpsc::UnboundedSender<QueuedFrame>>,
     closing: Option<oneshot::Sender<companion::ClosingReason>>,
+    alive: CancelOnDrop,
     budget: Arc<Semaphore>,
     abort: AbortHandle,
     pair: Option<ActivePair>,
@@ -225,10 +253,17 @@ pub(super) struct SaveReceipt {
     pub host_generation: u64,
     pub revision: u64,
     pub wrote_disk: bool,
+    pub private_match_changed: bool,
     pub durable_revoked_keys: BTreeSet<String>,
     pub updated_revocations: Option<Option<serde_json::Value>>,
     pub updated_bindings: Option<Option<serde_json::Value>>,
     pub updated_extra: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReconcileOutcome {
+    pub changed: bool,
+    pub private_match_changed: bool,
 }
 
 impl fmt::Debug for SaveReceipt {
@@ -253,6 +288,7 @@ impl SaveReceipt {
             host_generation,
             revision,
             wrote_disk: false,
+            private_match_changed: false,
             durable_revoked_keys: BTreeSet::new(),
             updated_revocations: None,
             updated_bindings: None,
@@ -282,6 +318,7 @@ struct TrustPolicyState {
     pending_revokes: HashMap<(String, String), PendingRevoke>,
     durable_revoked_keys: HashSet<(String, String)>,
     durable_blocked_installations: HashSet<(String, String)>,
+    durable_revoke_installations: HashMap<(String, String), String>,
     known_bindings: HashMap<(String, String), String>,
     durable_bindings: HashMap<(String, String), String>,
 }
@@ -313,6 +350,9 @@ impl PersistError {
             Self::Binding(LearnBindingError::ConflictingBinding) => {
                 "Paired device is already bound to a different installation"
             }
+            Self::Binding(LearnBindingError::Cancelled) => {
+                "Installation proof was cancelled before saving"
+            }
         }
     }
 }
@@ -326,6 +366,7 @@ struct SaveRequest {
     require_revocations_writable: bool,
     target_revoke_key: Option<String>,
     binding_change: Option<(String, String)>,
+    binding_liveness: Option<ProofLiveness>,
     #[cfg(test)]
     allow_test_gate: bool,
 }
@@ -415,6 +456,21 @@ impl TrustWrites {
         );
     }
 
+    #[cfg(test)]
+    pub(super) async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight_writes.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+        let mut rx = self.receipt_rx.lock().await;
+        while rx.try_recv().is_ok() {}
+    }
+
     pub(super) fn set_host_identity(&self, host_generation: u64, host_public_key: &str) {
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
@@ -436,6 +492,9 @@ impl TrustWrites {
             policy
                 .durable_blocked_installations
                 .retain(|(host, _)| host == host_public_key);
+            policy
+                .durable_revoke_installations
+                .retain(|(host, _), _| host == host_public_key);
             policy
                 .known_bindings
                 .retain(|(host, _), _| host == host_public_key);
@@ -464,6 +523,7 @@ impl TrustWrites {
         policy.pending_revokes.clear();
         policy.durable_revoked_keys.clear();
         policy.durable_blocked_installations.clear();
+        policy.durable_revoke_installations.clear();
         policy.known_bindings.clear();
         policy.durable_bindings.clear();
         self.unconfirmed
@@ -525,6 +585,9 @@ impl TrustWrites {
             policy
                 .durable_blocked_installations
                 .retain(|(host, _)| host == host_public_key);
+            policy
+                .durable_revoke_installations
+                .retain(|(host, _), _| host == host_public_key);
             policy
                 .known_bindings
                 .retain(|(host, _), _| host == host_public_key);
@@ -599,6 +662,14 @@ impl TrustWrites {
                         policy
                             .durable_blocked_installations
                             .insert((host_public_key.to_owned(), installation_key.clone()));
+                        if matches!(
+                            &parsed_revocations,
+                            FieldState::Valid(rev) if rev.blocked_installations.contains(&installation_key)
+                        ) {
+                            policy
+                                .durable_revoke_installations
+                                .insert(key.clone(), installation_key.clone());
+                        }
                     }
                     if let Some(pending) = policy.pending_revokes.get_mut(&key) {
                         if pending.installation_public_key.is_none() {
@@ -831,12 +902,13 @@ impl TrustWrites {
             .lock()
             .map_err(|_| PersistError::Io("Trust writer failed"))?;
         let mut snapshot = req.trust;
-        let mut included_revokes: Vec<(String, Option<String>, u64)> = Vec::new();
+        let mut included_revokes: Vec<(String, Option<String>, bool, u64)> = Vec::new();
         let mut stripped_revoked_keys: Vec<String> = Vec::new();
         let mut coverage = RevokeCoverage::default();
         let mut revocations_unreadable = false;
         let mut binding_outcome = None;
         let is_binding_only = !req.is_reset && req.binding_change.is_some();
+        let mut target_revoke_applied_here = false;
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation < policy.host_generation {
@@ -845,6 +917,13 @@ impl TrustWrites {
                     coverage,
                     None,
                 ));
+            }
+            if req
+                .binding_liveness
+                .as_ref()
+                .is_some_and(|liveness| !liveness.is_live())
+            {
+                return Err(PersistError::Binding(LearnBindingError::Cancelled));
             }
             let same_host_durable = saved.has_durable_state
                 && saved.host_public_key.is_some()
@@ -855,6 +934,53 @@ impl TrustWrites {
                 && (revision <= saved.public_issue_revision
                     || revision < policy.latest_restrictive_revision)
             {
+                if let (Some(target_key), Some(host_pub)) = (
+                    req.target_revoke_key.as_deref(),
+                    req.host_public_key.as_deref(),
+                ) {
+                    let key = (host_pub.to_owned(), target_key.to_owned());
+                    if same_host_durable
+                        && policy.durable_revoked_keys.contains(&key)
+                        && !policy.pending_revokes.contains_key(&key)
+                    {
+                        if let Some(ref latest) = saved.last_durable_trust {
+                            if !latest.devices.iter().any(|d| d.public_key == target_key) {
+                                if let FieldState::Valid(ref rev) =
+                                    latest.parse_revocations(host_pub)
+                                {
+                                    if rev.revoked_keys.contains(target_key) {
+                                        coverage.installation_blocked = policy
+                                            .durable_revoke_installations
+                                            .get(&key)
+                                            .is_some_and(|inst| {
+                                                rev.blocked_installations.contains(inst)
+                                            });
+                                        let mut durable_revoked_keys = BTreeSet::new();
+                                        durable_revoked_keys.insert(target_key.to_owned());
+                                        return Ok((
+                                            SaveReceipt {
+                                                host_generation: req.host_generation,
+                                                revision: saved.commit_revision,
+                                                wrote_disk: true,
+                                                private_match_changed: false,
+                                                durable_revoked_keys,
+                                                updated_revocations: Some(
+                                                    saved.revocations.clone(),
+                                                ),
+                                                updated_bindings: Some(
+                                                    saved.installation_bindings.clone(),
+                                                ),
+                                                updated_extra: Some(saved.extra.clone()),
+                                            },
+                                            coverage,
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 return Ok((
                     SaveReceipt::skipped(req.host_generation, saved.commit_revision),
                     coverage,
@@ -977,6 +1103,7 @@ impl TrustWrites {
                                     if req.target_revoke_key.as_deref()
                                         == Some(pending.pairing_public_key.as_str())
                                     {
+                                        target_revoke_applied_here = true;
                                         coverage.installation_blocked =
                                             mutation.installation_blocked;
                                     }
@@ -985,8 +1112,31 @@ impl TrustWrites {
                                         mutation
                                             .blocked_installation
                                             .or(pending.installation_public_key),
+                                        mutation.installation_blocked,
                                         pending.restrictive_revision,
                                     ));
+                                }
+                            }
+                        }
+                    }
+                    if !target_revoke_applied_here {
+                        if let Some(target_key) = req.target_revoke_key.as_deref() {
+                            let key = (host_pub.to_owned(), target_key.to_owned());
+                            if policy.durable_revoked_keys.contains(&key)
+                                && !policy.pending_revokes.contains_key(&key)
+                                && !snapshot.devices.iter().any(|d| d.public_key == target_key)
+                            {
+                                if let FieldState::Valid(ref rev) =
+                                    snapshot.parse_revocations(host_pub)
+                                {
+                                    if rev.revoked_keys.contains(target_key) {
+                                        coverage.installation_blocked = policy
+                                            .durable_revoke_installations
+                                            .get(&key)
+                                            .is_some_and(|inst| {
+                                                rev.blocked_installations.contains(inst)
+                                            });
+                                    }
                                 }
                             }
                         }
@@ -1014,6 +1164,7 @@ impl TrustWrites {
 
         let mut durable_revoked_keys: BTreeSet<String> =
             stripped_revoked_keys.into_iter().collect();
+        let mut private_match_changed = req.is_reset;
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation >= policy.host_generation {
@@ -1022,16 +1173,34 @@ impl TrustWrites {
                     policy.pending_revokes.clear();
                     policy.durable_revoked_keys.clear();
                     policy.durable_blocked_installations.clear();
+                    policy.durable_revoke_installations.clear();
                     policy.known_bindings.clear();
                     policy.durable_bindings.clear();
                 } else if let Some(host_pub) = req.host_public_key.as_deref() {
-                    for (pairing_key, included_inst, rev) in included_revokes {
+                    let prev_durable_bindings: BTreeMap<String, String> = policy
+                        .durable_bindings
+                        .iter()
+                        .filter(|((host, _), _)| host == host_pub)
+                        .map(|((_, pairing), inst)| (pairing.clone(), inst.clone()))
+                        .collect();
+                    let prev_durable_revoked: BTreeSet<String> = policy
+                        .durable_revoked_keys
+                        .iter()
+                        .filter(|(host, _)| host == host_pub)
+                        .map(|(_, pairing)| pairing.clone())
+                        .collect();
+                    for (pairing_key, included_inst, blocked_durably, rev) in included_revokes {
                         let key = (host_pub.to_owned(), pairing_key.clone());
                         policy.durable_revoked_keys.insert(key.clone());
                         if let Some(ref inst) = included_inst {
                             policy
                                 .durable_blocked_installations
                                 .insert((host_pub.to_owned(), inst.clone()));
+                            if blocked_durably {
+                                policy
+                                    .durable_revoke_installations
+                                    .insert(key.clone(), inst.clone());
+                            }
                         }
                         let satisfied = policy.pending_revokes.get(&key).is_some_and(|current| {
                             current.restrictive_revision <= rev
@@ -1090,6 +1259,20 @@ impl TrustWrites {
                             }
                         }
                     }
+                    let next_durable_bindings: BTreeMap<String, String> = policy
+                        .durable_bindings
+                        .iter()
+                        .filter(|((host, _), _)| host == host_pub)
+                        .map(|((_, pairing), inst)| (pairing.clone(), inst.clone()))
+                        .collect();
+                    let next_durable_revoked: BTreeSet<String> = policy
+                        .durable_revoked_keys
+                        .iter()
+                        .filter(|(host, _)| host == host_pub)
+                        .map(|(_, pairing)| pairing.clone())
+                        .collect();
+                    private_match_changed = prev_durable_bindings != next_durable_bindings
+                        || prev_durable_revoked != next_durable_revoked;
                 }
             }
         }
@@ -1097,6 +1280,7 @@ impl TrustWrites {
             host_generation: req.host_generation,
             revision: commit_revision,
             wrote_disk: true,
+            private_match_changed,
             durable_revoked_keys,
             updated_revocations: Some(snapshot.revocations),
             updated_bindings: Some(snapshot.installation_bindings),
@@ -1123,6 +1307,7 @@ impl TrustWrites {
                 require_revocations_writable: false,
                 target_revoke_key: None,
                 binding_change: None,
+                binding_liveness: None,
                 #[cfg(test)]
                 allow_test_gate: true,
             },
@@ -1155,6 +1340,7 @@ impl TrustWrites {
                     require_revocations_writable: false,
                     target_revoke_key: None,
                     binding_change: None,
+                    binding_liveness: None,
                     allow_test_gate: false,
                 },
             )
@@ -1179,6 +1365,7 @@ impl TrustWrites {
                     require_revocations_writable: false,
                     target_revoke_key: None,
                     binding_change: None,
+                    binding_liveness: None,
                     allow_test_gate: true,
                 },
                 false,
@@ -1220,6 +1407,7 @@ impl TrustWrites {
                     require_revocations_writable: false,
                     target_revoke_key: None,
                     binding_change: None,
+                    binding_liveness: None,
                     #[cfg(test)]
                     allow_test_gate: false,
                 },
@@ -1250,6 +1438,7 @@ impl TrustWrites {
                     require_revocations_writable: true,
                     target_revoke_key: Some(pairing_public_key),
                     binding_change: None,
+                    binding_liveness: None,
                     #[cfg(test)]
                     allow_test_gate: false,
                 },
@@ -1264,6 +1453,7 @@ impl TrustWrites {
         Ok((receipt, coverage))
     }
 
+    #[cfg(test)]
     pub async fn learn_installation_binding(
         self: &Arc<Self>,
         host_generation: u64,
@@ -1272,6 +1462,29 @@ impl TrustWrites {
         installation_public_key: String,
         trust: Trust,
         root: PathBuf,
+    ) -> Result<(LearnOutcome, Option<SaveReceipt>), LearnBindingError> {
+        self.learn_installation_binding_with_liveness(
+            host_generation,
+            host_public_key,
+            pairing_public_key,
+            installation_public_key,
+            trust,
+            root,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn learn_installation_binding_with_liveness(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        pairing_public_key: String,
+        installation_public_key: String,
+        trust: Trust,
+        root: PathBuf,
+        liveness: Option<ProofLiveness>,
     ) -> Result<(LearnOutcome, Option<SaveReceipt>), LearnBindingError> {
         if self.is_key_restricted(&host_public_key, &pairing_public_key) {
             return Err(LearnBindingError::KeyRevoked);
@@ -1297,6 +1510,12 @@ impl TrustWrites {
             &pairing_public_key,
             &installation_public_key,
         )?;
+        if liveness
+            .as_ref()
+            .is_some_and(|liveness| !liveness.is_live())
+        {
+            return Err(LearnBindingError::Cancelled);
+        }
         let (receipt, _, outcome) = self
             .enqueue_save(
                 SaveRequest {
@@ -1311,6 +1530,7 @@ impl TrustWrites {
                         pairing_public_key.clone(),
                         installation_public_key.clone(),
                     )),
+                    binding_liveness: liveness,
                     #[cfg(test)]
                     allow_test_gate: true,
                 },
@@ -1339,11 +1559,16 @@ impl TrustWrites {
         }
     }
 
-    pub(super) fn reconcile_receipt(&self, receipt: &SaveReceipt, machine: &mut Machine) -> bool {
+    pub(super) fn reconcile_receipt(
+        &self,
+        receipt: &SaveReceipt,
+        machine: &mut Machine,
+    ) -> ReconcileOutcome {
         if !receipt.wrote_disk || receipt.host_generation != machine.identity_generation {
-            return false;
+            return ReconcileOutcome::default();
         }
         let mut changed = false;
+        let mut private_match_changed = false;
         if !receipt.durable_revoked_keys.is_empty() {
             let before = machine.trust.devices.len();
             machine
@@ -1352,20 +1577,26 @@ impl TrustWrites {
                 .retain(|d| !receipt.durable_revoked_keys.contains(&d.public_key));
             if machine.trust.devices.len() != before {
                 changed = true;
+                private_match_changed = true;
             }
         }
         if receipt.revision >= machine.trust_reconciled_revision {
             machine.trust_reconciled_revision = receipt.revision;
+            if receipt.private_match_changed {
+                private_match_changed = true;
+            }
             if let Some(ref revocations) = receipt.updated_revocations {
                 if machine.trust.revocations != *revocations {
                     machine.trust.revocations = revocations.clone();
                     changed = true;
+                    private_match_changed = true;
                 }
             }
             if let Some(ref bindings) = receipt.updated_bindings {
                 if machine.trust.installation_bindings != *bindings {
                     machine.trust.installation_bindings = bindings.clone();
                     changed = true;
+                    private_match_changed = true;
                 }
             }
             if let Some(ref extra) = receipt.updated_extra {
@@ -1384,10 +1615,14 @@ impl TrustWrites {
                     .retain(|d| !rev.revoked_keys.contains(&d.public_key));
                 if machine.trust.devices.len() != before {
                     changed = true;
+                    private_match_changed = true;
                 }
             }
         }
-        changed
+        ReconcileOutcome {
+            changed,
+            private_match_changed,
+        }
     }
 
     pub async fn invalidate_pending(
@@ -1498,10 +1733,12 @@ impl TrustWrites {
         pairing_window: &PairingWindow,
         root: &Path,
         events: &crate::events::EventChannel,
-    ) {
-        if let Some(ref receipt) = completion.receipt {
-            self.reconcile_receipt(receipt, machine);
-        }
+    ) -> ReconcileOutcome {
+        let outcome = completion
+            .receipt
+            .as_ref()
+            .map(|receipt| self.reconcile_receipt(receipt, machine))
+            .unwrap_or_default();
         let Completion {
             channel, instance, ..
         } = completion;
@@ -1599,7 +1836,7 @@ impl TrustWrites {
                 })
             });
         let Some(routes) = owner else {
-            return;
+            return outcome;
         };
         let linger = routes.linger.clone();
         let decision = match completion.result {
@@ -1636,6 +1873,7 @@ impl TrustWrites {
             }
         };
         let _ = completion.reply.send(decision);
+        outcome
     }
 }
 impl Drop for Channels {
@@ -1784,6 +2022,7 @@ impl Channels {
                 route: RouteKind::Relay,
                 input: Some(input),
                 closing: Some(closing),
+                alive: CancelOnDrop(CancellationToken::new()),
                 budget,
                 abort: task.abort_handle(),
                 pair: None,
@@ -1904,6 +2143,7 @@ impl Channels {
                 route,
                 input: None,
                 closing: Some(closing),
+                alive: CancelOnDrop(CancellationToken::new()),
                 budget,
                 abort: task.abort_handle(),
                 pair: None,
@@ -1936,6 +2176,7 @@ impl Channels {
         let mut pending = std::collections::HashSet::new();
         for (&id, entry) in &mut self.entries {
             if routes.contains(&entry.route) {
+                entry.alive.0.cancel();
                 if let Some(tx) = entry.closing.take() {
                     if tx.send(reason.clone()).is_ok() {
                         pending.insert(id);
@@ -2135,6 +2376,8 @@ impl Channels {
                 instance,
                 context,
                 proof,
+                cancel,
+                deadline,
                 reply,
             } => {
                 let Some(entry) = self
@@ -2147,6 +2390,11 @@ impl Channels {
                         "Installation proof is no longer valid for this channel.",
                     )));
                     return None;
+                };
+                let liveness = ProofLiveness {
+                    channel: entry.alive.0.clone(),
+                    request: cancel,
+                    deadline,
                 };
                 let Some(pairing_key) = entry.public_key.clone() else {
                     let _ = reply.send(Err((
@@ -2209,6 +2457,29 @@ impl Channels {
                 };
                 let installation_pub = remote::encode_key(verified.installation_public_key());
                 let reply_bytes = *verified.reply();
+                // Record verified, non-conflicting evidence synchronously before yielding or
+                // checking writer slot capacity so an immediate same-turn Revoke or saturated
+                // writer still preserves the verified installation block.
+                if let Err(err) =
+                    self.writes
+                        .record_in_memory_binding(&host_pub, &pairing_key, &installation_pub)
+                {
+                    let msg = match err {
+                        LearnBindingError::ConflictingBinding => {
+                            "Installation proof conflicts with an earlier binding."
+                        }
+                        _ => "Could not record installation identity.",
+                    };
+                    let _ = reply.send(Err((companion::ErrorCode::Failed, msg)));
+                    return None;
+                }
+                if !liveness.is_live() {
+                    let _ = reply.send(Err((
+                        companion::ErrorCode::Failed,
+                        "Installation proof was cancelled.",
+                    )));
+                    return None;
+                }
                 let Ok(permit) = self.writes.slots.clone().try_acquire_owned() else {
                     let _ = reply.send(Err((
                         companion::ErrorCode::Failed,
@@ -2223,13 +2494,14 @@ impl Channels {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let outcome = writes
-                        .learn_installation_binding(
+                        .learn_installation_binding_with_liveness(
                             host_generation,
                             host_pub,
                             pairing_key,
                             installation_pub,
                             trust_snapshot,
                             save_root,
+                            Some(liveness),
                         )
                         .await;
                     match outcome {
@@ -2780,7 +3052,12 @@ async fn serve(
     let mut ending = false;
     let mut closing_closed = false;
     let mut proof_attempted = false;
-    let mut pending_proof: Option<(u64, oneshot::Receiver<InstallationProofReply>)> = None;
+    let mut pending_proof: Option<(
+        u64,
+        oneshot::Receiver<InstallationProofReply>,
+        CancelOnDrop,
+        Instant,
+    )> = None;
     let supports_installation_proof = welcome
         .features
         .iter()
@@ -2822,6 +3099,7 @@ async fn serve(
         if ending && !records.sending() && pending.is_empty() {
             return Ok(());
         }
+        let proof_deadline = pending_proof.as_ref().map(|(_, _, _, d)| *d);
         let incoming = tokio::select! {
             biased;
             reason = &mut closing_rx, if !ending && !closing_closed => {
@@ -2851,11 +3129,11 @@ async fn serve(
             }
             proof_done = async {
                 match pending_proof.as_mut() {
-                    Some((_, rx)) => rx.await,
+                    Some((_, rx, _, _)) => rx.await,
                     None => std::future::pending().await,
                 }
             }, if !ending && pending_proof.is_some() => {
-                let (req_id, _) = pending_proof.take().unwrap();
+                let (req_id, _, _cancel_guard, _) = pending_proof.take().unwrap();
                 let message = match proof_done {
                     Ok(Ok(reply_bytes)) => {
                         match serde_json::to_value(companion::InstallationProofResult {
@@ -2883,6 +3161,22 @@ async fn serve(
                     // Optional proof replies must never close an active session if the output
                     // queue is momentarily saturated.
                     let _ = adapter.push(message);
+                }
+                None
+            }
+            _ = async {
+                match proof_deadline {
+                    Some(proof_deadline) => tokio::time::sleep_until(proof_deadline).await,
+                    None => std::future::pending().await,
+                }
+            }, if !ending && proof_deadline.is_some() => {
+                let (req_id, _, _cancel_guard, _) = pending_proof.take().unwrap();
+                if let Some(adapter) = &mut adapter {
+                    let _ = adapter.push(proof_error_message(
+                        req_id,
+                        companion::ErrorCode::Failed,
+                        "Installation proof timed out.",
+                    ));
                 }
                 None
             }
@@ -2977,15 +3271,26 @@ async fn serve(
                         } else {
                             proof_attempted = true;
                             let (reply_tx, reply_rx) = oneshot::channel();
+                            let proof_cancel = CancellationToken::new();
+                            let proof_deadline_std =
+                                std::time::Instant::now() + HOST_INSTALLATION_PROOF_DEADLINE;
+                            let proof_deadline = Instant::now() + HOST_INSTALLATION_PROOF_DEADLINE;
                             match tx.try_send(Event::InstallationProof {
                                 channel: id,
                                 instance,
                                 context: handshake_context.clone(),
                                 proof: req.proof.0,
+                                cancel: proof_cancel.clone(),
+                                deadline: proof_deadline_std,
                                 reply: reply_tx,
                             }) {
                                 Ok(()) => {
-                                    pending_proof = Some((req.id, reply_rx));
+                                    pending_proof = Some((
+                                        req.id,
+                                        reply_rx,
+                                        CancelOnDrop(proof_cancel),
+                                        proof_deadline,
+                                    ));
                                     None
                                 }
                                 Err(_) => Some(proof_error_message(

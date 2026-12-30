@@ -2219,98 +2219,25 @@ impl RemoteClient {
         let page_gen = page.generation;
         let computer_id = page.computer_id.clone();
         let store = self.app_store.clone();
-        let req_epoch = store.read(cx).remote_matches_connection_epoch();
-        if !super::verify_revoke_target(store.read(cx), Some(&computer_id), &fingerprint) {
-            let client = self.core(cx).clone();
-            let task = cx.background_spawn(async move {
-                (
-                    client.remote_trust().ok(),
-                    client.remote_device_matches().ok(),
-                )
-            });
-            cx.spawn(async move |weak, cx| {
-                let (trust, matches) = task.await;
-                let _ = weak.update(cx, |_root, cx| {
-                    store.update(cx, |store, cx| {
-                        if let Some(trust) = trust {
-                            store.apply_remote_trust(trust, false);
-                        }
-                        match matches {
-                            Some(matches) => store.apply_remote_device_matches(req_epoch, matches),
-                            None => store.clear_remote_device_matches(false),
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
-            return;
-        }
-        page.revoking_incoming = true;
-        store.update(cx, |store, cx| {
-            store.clear_remote_device_match_for_device(&fingerprint);
-            cx.notify();
-        });
         let client = self.core(cx).clone();
-        let task = cx.background_spawn(async move {
-            match client.remote_revoke_device_with_coverage(fingerprint) {
-                Ok(result) => {
-                    let matches = client.remote_device_matches().ok();
-                    Ok((result, matches))
-                }
-                Err(error) => {
-                    let trust = client.remote_trust().ok();
-                    let matches = client.remote_device_matches().ok();
-                    Err((error, trust, matches))
-                }
+        if super::spawn_revoke_incoming_device(
+            store,
+            client,
+            Some(&computer_id),
+            fingerprint,
+            Some(page_gen),
+            cx,
+        ) {
+            if let Some(page) = self
+                .ui
+                .computer_page
+                .as_mut()
+                .filter(|p| p.generation == page_gen)
+            {
+                page.revoking_incoming = true;
             }
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |root, cx| {
-                if let Some(page) = root
-                    .remote_client
-                    .ui
-                    .computer_page
-                    .as_mut()
-                    .filter(|p| p.generation == page_gen)
-                {
-                    page.revoking_incoming = false;
-                }
-                match result {
-                    Ok((revoked, matches)) => store.update(cx, |store, cx| {
-                        store.apply_remote_trust(revoked.trust, false);
-                        match matches {
-                            Some(matches) => store.apply_remote_device_matches(req_epoch, matches),
-                            None => store.clear_remote_device_matches(false),
-                        }
-                        cx.notify();
-                    }),
-                    Err((error, trust, matches)) => {
-                        store.update(cx, |store, cx| {
-                            if let Some(trust) = trust {
-                                store.apply_remote_trust(trust, false);
-                            }
-                            match matches {
-                                Some(matches) => {
-                                    store.apply_remote_device_matches(req_epoch, matches)
-                                }
-                                None => store.clear_remote_device_matches(false),
-                            }
-                            cx.notify();
-                        });
-                        root.show_toast(
-                            super::revoke_error_toast(&error),
-                            crate::toast::ToastTone::Error,
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            cx.notify();
+        }
     }
 
     pub(crate) fn forget_selected_computer(

@@ -966,24 +966,69 @@ impl NativeRoot {
         let reset = self.settings_page.remote.reset_identity;
         self.settings_page.remote.confirm = false;
         self.settings_page.remote.reset_identity = false;
-        if reset {
-            self.app_store.update(cx, |store, cx| {
-                store.clear_remote_device_matches(true);
+        if !reset {
+            self.remote_request(
+                false,
+                move |client| {
+                    client.remote_logout()?;
+                    client.remote_status()
+                },
+                cx,
+            );
+            return;
+        }
+        self.app_store.update(cx, |store, cx| {
+            store.clear_remote_device_matches(true);
+            cx.notify();
+        });
+        let store = self.app_store.clone();
+        let refresh_token = store.read(cx).begin_remote_matches_fetch();
+        self.settings_page.remote.busy = true;
+        self.settings_page.remote.opening = false;
+        self.settings_page.remote.request_generation += 1;
+        let generation = self.settings_page.remote.request_generation;
+        self.settings_page.remote.error = None;
+        let client = self.core(cx).clone();
+        let task = cx.background_spawn(async move {
+            match client
+                .remote_reset_identity()
+                .and_then(|_| client.remote_status())
+            {
+                Ok(status) => Ok(status),
+                Err(error) => {
+                    let trust = client.remote_trust().ok();
+                    let matches = client.remote_device_matches().ok();
+                    Err((error, trust, matches))
+                }
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |root, cx| {
+                if root.settings_page.remote.request_generation != generation {
+                    return;
+                }
+                root.settings_page.remote.busy = false;
+                match result {
+                    Ok(status) => {
+                        root.app_store.update(cx, |store, cx| {
+                            store.apply_remote_status(status, true);
+                            cx.notify();
+                        });
+                    }
+                    Err((error, trust, matches)) => {
+                        root.settings_page.remote.error = Some(error.message);
+                        store.update(cx, |store, cx| {
+                            store.apply_guarded_remote_refresh(refresh_token, trust, matches);
+                            cx.notify();
+                        });
+                    }
+                }
                 cx.notify();
             });
-        }
-        self.remote_request(
-            false,
-            move |client| {
-                if reset {
-                    client.remote_reset_identity()?;
-                } else {
-                    client.remote_logout()?;
-                }
-                client.remote_status()
-            },
-            cx,
-        );
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn remote_confirm_overlay(

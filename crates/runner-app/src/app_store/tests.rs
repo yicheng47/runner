@@ -4041,6 +4041,7 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
         fail_matches: AtomicBool,
         match_calls: AtomicUsize,
         computer_calls: AtomicUsize,
+        computers: Mutex<Vec<Computer>>,
         trust: Mutex<RemoteTrust>,
         tx: tokio::sync::broadcast::Sender<TestEvent>,
     }
@@ -4083,7 +4084,7 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
                 }
                 Request::remote_computers {} => {
                     self.computer_calls.fetch_add(1, Ordering::SeqCst);
-                    Response::remote_computers(Ok(Vec::new()))
+                    Response::remote_computers(Ok(self.computers.lock().unwrap().clone()))
                 }
                 _ => return Err(ClientError::msg("unused in remote match test")),
             })
@@ -4121,6 +4122,12 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
         fail_matches: AtomicBool::new(false),
         match_calls: AtomicUsize::new(0),
         computer_calls: AtomicUsize::new(0),
+        computers: Mutex::new(vec![Computer {
+            id: comp_id.clone(),
+            fingerprint: comp_id.clone(),
+            paired: true,
+            ..Default::default()
+        }]),
         trust: Mutex::new(initial_trust.clone()),
         tx: tx.clone(),
     });
@@ -4132,11 +4139,13 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
         store.remote_trust = Some(initial_trust.clone());
     });
 
-    // 1. Stale revision and stale connection epoch replies are discarded.
-    let epoch_1 = store.read_with(&cx, |s, _| s.remote_matches_connection_epoch());
+    // 1. Stale revision, stale connection epoch, notified revision, and pre-clear equal-revision
+    //    replies are all discarded.
+    let tok_1 = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
     store.update(&mut cx, |store, _| {
         store.apply_remote_device_matches(
-            epoch_1,
+            tok_1.connection_epoch,
+            tok_1.clear_seq,
             RemoteDeviceMatches {
                 revision: 5,
                 matches: vec![RemoteDeviceMatch {
@@ -4153,7 +4162,8 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
     // Earlier revision (4 < 5) must NOT overwrite revision 5.
     store.update(&mut cx, |store, _| {
         store.apply_remote_device_matches(
-            epoch_1,
+            tok_1.connection_epoch,
+            tok_1.clear_seq,
             RemoteDeviceMatches {
                 revision: 4,
                 matches: Vec::new(),
@@ -4164,11 +4174,86 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
         store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
         Some(dev_fp.clone())
     );
-    // Advancing epoch (disconnect/reset) clears matches and discards replies from epoch_1!
+    // Targeted clear (Forget/Revoke) must reject pre-clear equal-revision replies!
     store.update(&mut cx, |store, _| {
+        store.clear_remote_device_match_for_computer(&comp_id);
+        store.apply_remote_device_matches(
+            tok_1.connection_epoch,
+            tok_1.clear_seq,
+            RemoteDeviceMatches {
+                revision: 5,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: dev_fp.clone(),
+                }],
+            },
+        );
+    });
+    assert!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()),
+        "pre-clear equal-revision reply must not restore match after Forget/targeted clear"
+    );
+    // Guarded refresh after newer live trust / Forget must discard stale trust, stale matches,
+    // AND stale failed-fetch clears!
+    let tok_stale = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    let dev_fp_new = "7777 8888 9999 0000 1111".to_owned();
+    let newer_trust = RemoteTrust {
+        fingerprint: initial_trust.fingerprint.clone(),
+        devices: vec![PairedDevice {
+            fingerprint: dev_fp_new.clone(),
+            name: "Newer Device".into(),
+            public_key: "pub-new".into(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: false,
+            connected_route: None,
+            kind: runner_core::remote::DeviceKind::Computer,
+        }],
+        ..Default::default()
+    };
+    store.update(&mut cx, |store, _| {
+        store.apply_remote_trust(newer_trust.clone(), true);
+        let tok_now = store.begin_remote_matches_fetch();
+        store.apply_remote_device_matches(
+            tok_now.connection_epoch,
+            tok_now.clear_seq,
+            RemoteDeviceMatches {
+                revision: 6,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: dev_fp_new.clone(),
+                }],
+            },
+        );
+        // Delayed stale callback with old trust (missing Newer Device, still having old dev_fp)
+        // AND failed matches (None) must NOT restore old trust or wipe newer matches!
+        store.apply_guarded_remote_refresh(tok_stale, Some(initial_trust.clone()), None);
+    });
+    assert_eq!(
+        store.read_with(&cx, |s, _| s
+            .remote_trust
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|d| d.fingerprint.clone())
+            .collect::<Vec<_>>()),
+        vec![dev_fp_new.clone()],
+        "delayed callback must not overwrite newer trust"
+    );
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp_new),
+        "delayed failed-fetch callback must not clear newer matches"
+    );
+
+    // Advancing epoch (disconnect/reset) clears matches and discards replies from old epoch!
+    store.update(&mut cx, |store, _| {
+        store.apply_remote_trust(initial_trust.clone(), false);
         store.clear_remote_device_matches(true);
         store.apply_remote_device_matches(
-            epoch_1,
+            tok_1.connection_epoch,
+            tok_1.clear_seq,
             RemoteDeviceMatches {
                 revision: 99,
                 matches: vec![RemoteDeviceMatch {
@@ -4180,10 +4265,11 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
     });
     assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
     // New epoch accepts fresh revision starting at 1.
-    let epoch_2 = store.read_with(&cx, |s, _| s.remote_matches_connection_epoch());
+    let tok_2 = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
     store.update(&mut cx, |store, _| {
         store.apply_remote_device_matches(
-            epoch_2,
+            tok_2.connection_epoch,
+            tok_2.clear_seq,
             RemoteDeviceMatches {
                 revision: 1,
                 matches: vec![RemoteDeviceMatch {
@@ -4210,9 +4296,11 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
     assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
 
     // Restore match and verify Trust update with changed host fingerprint clears all.
+    let tok_3 = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
     store.update(&mut cx, |store, _| {
         store.apply_remote_device_matches(
-            epoch_2,
+            tok_3.connection_epoch,
+            tok_3.clear_seq,
             RemoteDeviceMatches {
                 revision: 2,
                 matches: vec![RemoteDeviceMatch {
@@ -4228,7 +4316,8 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
     assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
 
     // 3. Live remote event subscription on private invalidation (unchanged public RemoteTrust),
-    //    daemon/disconnected, daemon/reconnected, EventError::Lagged, and failed refresh!
+    //    notified revision floor, daemon/disconnected, daemon/reconnected, EventError::Lagged,
+    //    and failed refresh!
     let core = store.read_with(&cx, |s, _| s.test_core.clone());
     let client = DaemonClient::new(fixture.clone());
     let prepared = AppStore::prepare_initial(client.clone(), temp.path());
@@ -4257,10 +4346,9 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
     );
 
     // Private invalidation with STRICTLY unchanged public RemoteTrust refreshes matches
-    // (no remote/trust event emitted!).
+    // (no remote/trust event emitted!) AND enforces notified revision floor!
     let dev_fp2 = "2222 3333 4444 5555 6666".to_owned();
     {
-        // Both devices were already present in public trust before private binding arrived.
         let mut trust = fixture.trust.lock().unwrap();
         trust.devices.push(PairedDevice {
             fingerprint: dev_fp2.clone(),
@@ -4277,6 +4365,7 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
         live_store.update(&mut cx, |s, _| {
             s.remote_trust = Some(updated_trust);
         });
+        // Fixture still returns stale revision 4 when event notifies revision 7 -> must be ignored!
         *fixture.matches.lock().unwrap() = RemoteDeviceMatches {
             revision: 4,
             matches: vec![RemoteDeviceMatch {
@@ -4287,7 +4376,19 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
     }
     let _ = tx.send(TestEvent::Event(ClientEvent {
         name: runner_core::remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT.into(),
-        payload: serde_json::json!({ "revision": 4 }),
+        payload: serde_json::json!({ "revision": 7 }),
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        live_store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp.clone()),
+        "reply below notified revision (4 < 7) must be discarded"
+    );
+    // Now fixture serves revision 7 -> accepted!
+    fixture.matches.lock().unwrap().revision = 7;
+    let _ = tx.send(TestEvent::Event(ClientEvent {
+        name: runner_core::remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT.into(),
+        payload: serde_json::json!({ "revision": 7 }),
     }));
     cx.run_until_parked();
     assert_eq!(
@@ -4299,6 +4400,31 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
         0,
         "private match invalidation must not call remote_computers / Relay"
     );
+
+    // Pre-lag equal-revision token captured before EventError::Lagged must be discarded after lag!
+    let pre_lag_tok = live_store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    fixture.fail_matches.store(true, Ordering::Release);
+    let _ = tx.send(TestEvent::Lagged(3));
+    cx.run_until_parked();
+    assert!(live_store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+    live_store.update(&mut cx, |s, _| {
+        s.apply_remote_device_matches(
+            pre_lag_tok.connection_epoch,
+            pre_lag_tok.clear_seq,
+            RemoteDeviceMatches {
+                revision: 7,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: dev_fp2.clone(),
+                }],
+            },
+        );
+    });
+    assert!(
+        live_store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()),
+        "pre-lag equal-revision reply must not restore matches cleared by EventError::Lagged"
+    );
+    fixture.fail_matches.store(false, Ordering::Release);
 
     // daemon/disconnected clears all matches immediately without extra fetches.
     let calls_before_disconnect = fixture.match_calls.load(Ordering::SeqCst);
@@ -4328,15 +4454,5 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
     assert_eq!(
         fixture.match_calls.load(Ordering::SeqCst),
         calls_before_disconnect + 1
-    );
-
-    // EventError::Lagged + failed match refresh clears matches even when ClientState refreshes!
-    fixture.fail_matches.store(true, Ordering::Release);
-    let _ = tx.send(TestEvent::Lagged(3));
-    cx.run_until_parked();
-    assert!(live_store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
-    assert_eq!(
-        fixture.match_calls.load(Ordering::SeqCst),
-        calls_before_disconnect + 2
     );
 }
