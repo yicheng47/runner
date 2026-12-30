@@ -67,7 +67,140 @@ pub fn osc_provider_title(raw: &str, runtime: Runtime, cwd: Option<&str>) -> Opt
     } else {
         clean.as_str()
     };
-    provider_title_clean(clean, cwd, runtime_decorations(runtime))
+    let title = provider_title_clean(clean, cwd, runtime_decorations(runtime))?;
+    if runtime == Runtime::Codex && is_codex_truncated_project_title(&title, cwd) {
+        return None;
+    }
+    Some(title)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexLegacyTitleMatch {
+    /// Incoming title is a temporary project-only replay matching the stored
+    /// legacy title's project suffix (e.g. stored `Review | demo`, incoming
+    /// `demo`). Ignore it without mutating the held title or database row.
+    IgnoreProjectReplay,
+    /// Incoming title is the exact same topic with the stored legacy project
+    /// suffix removed (e.g. stored `Review | demo`, incoming `Review`).
+    NormalizeSuffix,
+}
+
+const CODEX_TRUNCATED_PROJECT_MIN_PREFIX_CHARS: usize = 12;
+
+fn is_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_leading_os_container(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "users"
+            | "home"
+            | "tmp"
+            | "var"
+            | "private"
+            | "volumes"
+            | "mnt"
+            | "opt"
+            | "usr"
+            | "etc"
+            | "srv"
+            | "windows"
+            | "program files"
+            | "program files (x86)"
+    )
+}
+
+fn codex_project_candidates(cwd: &str) -> Vec<&str> {
+    let trimmed = cwd.trim_end_matches(['/', '\\']);
+    let trimmed = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+        .unwrap_or(trimmed);
+    let segments: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|segment| {
+            !segment.is_empty()
+                && *segment != "."
+                && *segment != ".."
+                && !is_windows_drive_prefix(segment)
+        })
+        .collect();
+    if segments.len() <= 1 {
+        return segments;
+    }
+    let start = if segments.len() > 2
+        && segments[0].eq_ignore_ascii_case("private")
+        && matches!(segments[1].to_ascii_lowercase().as_str(), "tmp" | "var")
+    {
+        2
+    } else if is_leading_os_container(segments[0]) {
+        1
+    } else {
+        0
+    };
+    segments[start..].to_vec()
+}
+
+fn is_codex_truncated_component(text: &str, component: &str) -> bool {
+    let Some(prefix) = text.strip_suffix("...").or_else(|| text.strip_suffix('…')) else {
+        return false;
+    };
+    prefix.chars().count() >= CODEX_TRUNCATED_PROJECT_MIN_PREFIX_CHARS
+        && component.starts_with(prefix)
+        && component.chars().count() > text.chars().count()
+}
+
+fn is_codex_truncated_project_title(text: &str, cwd: Option<&str>) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    codex_project_candidates(cwd)
+        .into_iter()
+        .any(|component| is_codex_truncated_component(text, component))
+}
+
+fn is_codex_project_suffix(suffix: &str, cwd: Option<&str>) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    codex_project_candidates(cwd)
+        .into_iter()
+        .any(|component| suffix == component || is_codex_truncated_component(suffix, component))
+}
+
+/// True when `stored` ends with Codex's former ` | <project-name>` suffix for `cwd`.
+pub fn has_legacy_codex_project_suffix(stored: &str, cwd: Option<&str>) -> bool {
+    let Some((topic, suffix)) = stored.rsplit_once(" | ") else {
+        return false;
+    };
+    !topic.is_empty() && is_codex_project_suffix(suffix, cwd)
+}
+
+/// Classifies an incoming Codex topic against a saved legacy `topic | <project>`
+/// `live_title` carried into the current generation.
+pub fn classify_legacy_codex_title(
+    stored: &str,
+    incoming: &str,
+    cwd: Option<&str>,
+) -> Option<CodexLegacyTitleMatch> {
+    if incoming.is_empty() {
+        return None;
+    }
+    let (topic, suffix) = stored.rsplit_once(" | ")?;
+    if topic.is_empty() || !is_codex_project_suffix(suffix, cwd) {
+        return None;
+    }
+    if incoming == suffix {
+        return Some(CodexLegacyTitleMatch::IgnoreProjectReplay);
+    }
+    if incoming == topic
+        || provider_title_for_runtime(topic, Runtime::Codex, cwd).as_deref() == Some(incoming)
+    {
+        return Some(CodexLegacyTitleMatch::NormalizeSuffix);
+    }
+    None
 }
 
 /// Codex titles a thread `[<frame> ]renaming... <frame>[ | <project>]` while it names it.
@@ -103,7 +236,11 @@ pub fn provider_title_for_runtime(
     } else {
         clean.as_str()
     };
-    provider_title_clean(clean, cwd, runtime_decorations(runtime))
+    let title = provider_title_clean(clean, cwd, runtime_decorations(runtime))?;
+    if runtime == Runtime::Codex && is_codex_truncated_project_title(&title, cwd) {
+        return None;
+    }
+    Some(title)
 }
 
 pub fn provider_title_with_decorations(
@@ -489,6 +626,14 @@ mod tests {
             );
         }
         assert_eq!(
+            osc_provider_title("Discuss cars | runner", Runtime::Trae, cwd).as_deref(),
+            Some("Discuss cars")
+        );
+        assert_eq!(
+            osc_provider_title("Discuss cars", Runtime::Codex, cwd).as_deref(),
+            Some("Discuss cars")
+        );
+        assert_eq!(
             osc_provider_title("Discuss cars | runner", Runtime::Codex, cwd).as_deref(),
             Some("Discuss cars")
         );
@@ -515,8 +660,14 @@ mod tests {
             }
         }
         for (raw, runtime, expected) in [
+            ("Renaming", Runtime::Codex, "Renaming"),
             ("Renaming | yicheng47", Runtime::Codex, "Renaming"),
             ("Renaming | yicheng47", Runtime::Trae, "Renaming"),
+            (
+                "renaming... the parser",
+                Runtime::Codex,
+                "renaming... the parser",
+            ),
             (
                 "renaming... the parser | yicheng47",
                 Runtime::Codex,
@@ -765,6 +916,298 @@ mod tests {
         assert_eq!(
             osc_provider_title("π > 3", Runtime::Codex, cwd).as_deref(),
             Some("π > 3")
+        );
+    }
+
+    #[test]
+    fn codex_titles_without_project_name_drop_chrome_and_truncated_project_labels() {
+        let nested_cwd = Some("/tmp/demo/api");
+        let long_cwd = Some("/tmp/very-long-project-name-exceeding-limit/api");
+        for raw in [
+            "",
+            "⠋",
+            "⠙",
+            "Starting",
+            "019fa1b9-a133-7841-b4dd-730d376ab1d1",
+            "⠋ 019fa1b9-a133-7841-b4dd-730d376ab1d1",
+            "⠙ renaming... ⠙",
+            "renaming... ⠸",
+            "[ ! ] Action Required",
+            "[ . ] Action Required",
+            "[ ! ] Action Required | api",
+            "api",
+        ] {
+            assert_eq!(
+                osc_provider_title(raw, Runtime::Codex, nested_cwd),
+                None,
+                "{raw:?}"
+            );
+        }
+        for (raw, expected) in [
+            ("Review", "Review"),
+            ("⠋ Review", "Review"),
+            ("[ ! ] Action Required | Review", "Review"),
+            ("[ . ] Action Required | Review", "Review"),
+            ("Review | auth", "Review | auth"),
+            ("⠋ Review | auth", "Review | auth"),
+            ("Review | api", "Review"),
+            ("⠋ Review | api", "Review"),
+            ("[ ! ] Action Required | Review | api", "Review"),
+            ("api | Review", "Review"),
+            ("api - Review", "Review"),
+            ("Review | api | demo", "Review | api | demo"),
+            ("Review | demo", "Review | demo"),
+            ("demo", "demo"),
+        ] {
+            assert_eq!(
+                osc_provider_title(raw, Runtime::Codex, nested_cwd).as_deref(),
+                Some(expected),
+                "{raw:?}"
+            );
+            assert_eq!(
+                provider_title_for_runtime(raw, Runtime::Codex, nested_cwd).as_deref(),
+                Some(expected),
+                "{raw:?}"
+            );
+        }
+
+        // Truncated project labels are ignored for Codex only.
+        for raw in [
+            "very-long-project-nam...",
+            "⠋ very-long-project-nam...",
+            "[ ! ] Action Required | very-long-project-nam...",
+            "very-long-project-name…",
+        ] {
+            assert_eq!(
+                osc_provider_title(raw, Runtime::Codex, long_cwd),
+                None,
+                "{raw:?}"
+            );
+            assert_eq!(
+                provider_title_for_runtime(raw, Runtime::Codex, long_cwd),
+                None,
+                "{raw:?}"
+            );
+        }
+        // Non-Codex runtimes do not drop Codex's truncated project labels.
+        assert_eq!(
+            osc_provider_title("very-long-project-nam...", Runtime::Trae, long_cwd).as_deref(),
+            Some("very-long-project-nam...")
+        );
+        assert_eq!(
+            osc_provider_title("very-long-project-nam...", Runtime::ClaudeCode, long_cwd)
+                .as_deref(),
+            Some("very-long-project-nam...")
+        );
+        // Short ellipsis labels are not treated as truncated project names.
+        assert_eq!(
+            osc_provider_title("very-long...", Runtime::Codex, long_cwd).as_deref(),
+            Some("very-long...")
+        );
+    }
+
+    #[test]
+    fn legacy_codex_project_suffix_matching_handles_nested_and_truncated_projects_without_overmatching(
+    ) {
+        // Nested working directories (Unix, macOS /private/tmp, Windows, extended Windows).
+        for cwd in [
+            "/tmp/demo/api",
+            "/private/tmp/demo/api",
+            "/Users/jason/repos/demo/packages/api",
+            r"C:\Users\jason\repos\demo\api",
+            r"\\?\C:\repos\demo\api",
+        ] {
+            assert!(has_legacy_codex_project_suffix("Review | demo", Some(cwd)));
+            assert_eq!(
+                classify_legacy_codex_title("Review | demo", "demo", Some(cwd)),
+                Some(CodexLegacyTitleMatch::IgnoreProjectReplay),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | demo", "Review", Some(cwd)),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | api | demo", "demo", Some(cwd)),
+                Some(CodexLegacyTitleMatch::IgnoreProjectReplay),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | api | demo", "Review | api", Some(cwd)),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | api", "Review", Some(cwd)),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | auth | demo", "Review | auth", Some(cwd)),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | api | demo", "Review", Some(cwd)),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review - api | demo", "Review", Some(cwd)),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            // Meaningful separators and arbitrary prefixes must NOT match.
+            assert_eq!(
+                classify_legacy_codex_title("Review | auth", "Review", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | auth", "auth", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | auth | demo", "Review", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | demo | demo", "Review", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review - demo", "Review", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review PR 12", "Review", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | demo", "", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+        }
+
+        // Long project names truncated by Codex (at repo root and nested).
+        for cwd in [
+            "/tmp/very-long-project-name-exceeding-limit",
+            "/tmp/very-long-project-name-exceeding-limit/api",
+            r"C:\repos\very-long-project-name-exceeding-limit\api",
+        ] {
+            assert_eq!(
+                classify_legacy_codex_title(
+                    "Review | very-long-project-nam...",
+                    "very-long-project-nam...",
+                    Some(cwd)
+                ),
+                Some(CodexLegacyTitleMatch::IgnoreProjectReplay),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title(
+                    "Review | very-long-project-nam...",
+                    "Review",
+                    Some(cwd)
+                ),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title(
+                    "Review | very-long-project-name…",
+                    "Review",
+                    Some(cwd)
+                ),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title(
+                    "Review | auth | very-long-project-nam...",
+                    "Review | auth",
+                    Some(cwd)
+                ),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            // Too-short prefix or unrelated truncated suffix must NOT match.
+            assert_eq!(
+                classify_legacy_codex_title("Review | very-long...", "Review", Some(cwd)),
+                None,
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title(
+                    "Review | another-long-project-...",
+                    "Review",
+                    Some(cwd)
+                ),
+                None,
+                "{cwd}"
+            );
+        }
+
+        // Leading OS container roots do not match as strict ancestors, while a
+        // basename or a real deeper repo with the same name still matches.
+        assert_eq!(
+            classify_legacy_codex_title("Review | tmp", "Review", Some("/tmp/demo/api")),
+            None
+        );
+        assert_eq!(
+            classify_legacy_codex_title(
+                "Review | private",
+                "Review",
+                Some("/private/tmp/demo/api")
+            ),
+            None
+        );
+        assert_eq!(
+            classify_legacy_codex_title("Review | tmp", "Review", Some("/private/tmp/demo/api")),
+            None
+        );
+        assert_eq!(
+            classify_legacy_codex_title(
+                "Review | Users",
+                "Review",
+                Some("/Users/jason/repos/demo/api")
+            ),
+            None
+        );
+        assert_eq!(
+            classify_legacy_codex_title("Review | tmp", "Review", Some("/tmp")),
+            Some(CodexLegacyTitleMatch::NormalizeSuffix)
+        );
+        for cwd in ["/tmp/home/api", "/private/tmp/home/api"] {
+            assert_eq!(
+                classify_legacy_codex_title("Review | home", "Review", Some(cwd)),
+                Some(CodexLegacyTitleMatch::NormalizeSuffix),
+                "{cwd}"
+            );
+            assert_eq!(
+                classify_legacy_codex_title("Review | home", "home", Some(cwd)),
+                Some(CodexLegacyTitleMatch::IgnoreProjectReplay),
+                "{cwd}"
+            );
+        }
+        assert_eq!(
+            classify_legacy_codex_title(
+                "Review | users",
+                "Review",
+                Some("/Users/jason/repos/users/api")
+            ),
+            Some(CodexLegacyTitleMatch::NormalizeSuffix)
+        );
+        assert_eq!(
+            classify_legacy_codex_title("Review | demo", "Review", None),
+            None
         );
     }
 }

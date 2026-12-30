@@ -314,7 +314,7 @@ impl RuntimeAdapter for Trae {
         let mut out = Vec::new();
         out.extend(self.model_effort_args(ctx.model, ctx.effort));
         out.extend(strings(&["-c", "check_for_update_on_startup=false"]));
-        out.extend(strings(&["-c", super::codex::CODEX_TERMINAL_TITLE]));
+        out.extend(strings(&["-c", TRAE_TERMINAL_TITLE]));
         out.extend(self.first_turn_argv(if ctx.resuming { None } else { ctx.first_turn }));
         out
     }
@@ -324,6 +324,8 @@ impl RuntimeAdapter for Trae {
 mod tests;
 
 pub(crate) const TRAE_CONFIG_RELATIVE_PATH: &str = ".trae/traecli.toml";
+pub(crate) const TRAE_TERMINAL_TITLE: &str =
+    r#"tui.terminal_title=["activity","thread-title","project-name"]"#;
 pub(crate) fn config_path(home: &Path) -> PathBuf {
     home.join(TRAE_CONFIG_RELATIVE_PATH)
 }

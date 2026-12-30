@@ -183,6 +183,12 @@ struct CodexTitleHint {
     classifier: CodexTitleClassifier,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexRenameTransition {
+    WithSuffix { suffix: String, completed: bool },
+    Bare { cleared: bool },
+}
+
 #[derive(Default)]
 struct CodexTitleClassifier {
     confirmed: bool,
@@ -190,8 +196,7 @@ struct CodexTitleClassifier {
     activity: Option<SessionActivityState>,
     working_payload: Option<String>,
     idle_title: Option<String>,
-    rename_suffix: Option<String>,
-    rename_completed: bool,
+    rename: Option<CodexRenameTransition>,
 }
 
 impl CodexTitleHint {
@@ -200,6 +205,7 @@ impl CodexTitleHint {
         for event in self.parser.advance(bytes) {
             match event {
                 TitleEvent::Set(title) => self.classifier.observe(&title),
+                TitleEvent::Clear => self.classifier.observe(""),
                 TitleEvent::Reset => self.classifier.clear_authority(),
             }
         }
@@ -224,8 +230,7 @@ impl CodexTitleClassifier {
                     });
             self.candidate = Some((frame, payload.to_owned()));
             self.idle_title = None;
-            self.rename_suffix = None;
-            self.rename_completed = false;
+            self.rename = None;
             if confirmed {
                 self.confirmed = true;
                 self.activity = Some(SessionActivityState::Busy);
@@ -246,8 +251,7 @@ impl CodexTitleClassifier {
         {
             self.activity = Some(SessionActivityState::Idle);
             self.idle_title = Some(title.to_owned());
-            self.rename_suffix = codex_rename_suffix(title).map(str::to_owned);
-            self.rename_completed = false;
+            self.rename = codex_rename_transition(title);
             self.candidate = None;
             return;
         }
@@ -262,24 +266,38 @@ impl CodexTitleClassifier {
             return;
         }
 
-        if self.activity == Some(SessionActivityState::Idle)
-            && self.rename_suffix.as_deref() == Some(title)
-        {
-            self.rename_completed = true;
-            self.idle_title = Some(title.to_owned());
-            return;
-        }
-
-        if self.activity == Some(SessionActivityState::Idle)
-            && self.rename_completed
-            && self.rename_suffix.as_deref().is_some_and(|suffix| {
-                title
-                    .strip_suffix(suffix)
-                    .is_some_and(|prefix| !prefix.is_empty() && prefix.ends_with(" | "))
-            })
-        {
-            self.idle_title = Some(title.to_owned());
-            return;
+        if self.activity == Some(SessionActivityState::Idle) {
+            match &mut self.rename {
+                Some(CodexRenameTransition::WithSuffix { suffix, completed }) => {
+                    if !*completed && suffix == title {
+                        *completed = true;
+                        self.idle_title = Some(title.to_owned());
+                        return;
+                    }
+                    if *completed
+                        && title
+                            .strip_suffix(suffix.as_str())
+                            .is_some_and(|prefix| !prefix.is_empty() && prefix.ends_with(" | "))
+                    {
+                        self.idle_title = Some(title.to_owned());
+                        self.rename = None;
+                        return;
+                    }
+                }
+                Some(CodexRenameTransition::Bare { cleared }) => {
+                    if !*cleared && (title.is_empty() || uuid::Uuid::try_parse(title).is_ok()) {
+                        *cleared = true;
+                        self.idle_title = Some(title.to_owned());
+                        return;
+                    }
+                    if !title.is_empty() {
+                        self.idle_title = Some(title.to_owned());
+                        self.rename = None;
+                        return;
+                    }
+                }
+                None => {}
+            }
         }
 
         self.clear_authority();
@@ -290,19 +308,24 @@ impl CodexTitleClassifier {
         self.activity = None;
         self.working_payload = None;
         self.idle_title = None;
-        self.rename_suffix = None;
-        self.rename_completed = false;
+        self.rename = None;
     }
 }
 
 fn codex_working_title(title: &str) -> Option<(char, &str)> {
     let mut chars = title.chars();
     let frame = chars.next()?;
-    if !CODEX_TITLE_SPINNER_FRAMES.contains(&frame) || chars.next() != Some(' ') {
+    if !CODEX_TITLE_SPINNER_FRAMES.contains(&frame) {
         return None;
     }
-    let payload = chars.as_str();
-    (!payload.is_empty()).then_some((frame, payload))
+    match chars.next() {
+        None => Some((frame, "")),
+        Some(' ') => {
+            let payload = chars.as_str();
+            (!payload.is_empty()).then_some((frame, payload))
+        }
+        Some(_) => None,
+    }
 }
 
 fn same_codex_spinner_shape(left: &str, right: &str) -> bool {
@@ -320,14 +343,21 @@ fn same_codex_spinner_shape(left: &str, right: &str) -> bool {
     }
 }
 
-fn codex_rename_suffix(title: &str) -> Option<&str> {
+fn codex_rename_transition(title: &str) -> Option<CodexRenameTransition> {
     let mut rest = title.strip_prefix("renaming... ")?.chars();
     let frame = rest.next()?;
     if !CODEX_TITLE_SPINNER_FRAMES.contains(&frame) {
         return None;
     }
-    let suffix = rest.as_str().strip_prefix(" | ")?;
-    (!suffix.is_empty()).then_some(suffix)
+    let tail = rest.as_str();
+    if tail.is_empty() {
+        return Some(CodexRenameTransition::Bare { cleared: false });
+    }
+    let suffix = tail.strip_prefix(" | ")?;
+    (!suffix.is_empty()).then(|| CodexRenameTransition::WithSuffix {
+        suffix: suffix.to_owned(),
+        completed: false,
+    })
 }
 
 #[cfg(test)]
@@ -481,5 +511,114 @@ mod tests {
 
         let mut resumed = CodexTitleHint::default();
         assert_eq!(resumed.observe(&osc_title("project")), None);
+    }
+
+    #[test]
+    fn codex_title_hint_handles_activity_and_thread_title_without_project_name() {
+        // Bare spinner while thread title is absent clears to empty OSC 0 on Idle,
+        // while RIS still clears authority.
+        let mut bare = CodexTitleHint::default();
+        assert_eq!(bare.observe(&osc_title("⠙")), None);
+        assert_eq!(
+            bare.observe(&osc_title("⠹")),
+            Some(SessionActivityState::Busy)
+        );
+        assert_eq!(
+            bare.observe(b"\x1b]0;\x07"),
+            Some(SessionActivityState::Idle)
+        );
+        assert_eq!(
+            bare.observe(b"\x1b]0;\x07"),
+            Some(SessionActivityState::Idle)
+        );
+        assert_eq!(
+            bare.observe(&osc_title("⠙")),
+            Some(SessionActivityState::Busy)
+        );
+        assert_eq!(bare.observe(b"\x1bc"), None);
+        assert_eq!(bare.observe(b"\x1b]0;\x07"), None);
+
+        // Named thread title without project suffix.
+        let mut named = CodexTitleHint::default();
+        assert_eq!(named.observe(&osc_title("⠙ Review")), None);
+        assert_eq!(
+            named.observe(&osc_title("⠹ Review")),
+            Some(SessionActivityState::Busy)
+        );
+        assert_eq!(
+            named.observe(&osc_title("Review")),
+            Some(SessionActivityState::Idle)
+        );
+        assert_eq!(
+            named.observe(&osc_title("⠸ Review")),
+            Some(SessionActivityState::Busy)
+        );
+
+        // Bare spinner upgrading mid-turn to `renaming... <frame>`, then finishing
+        // directly to the generated topic without ` | <project>`.
+        let mut direct_rename = CodexTitleHint::default();
+        assert_eq!(direct_rename.observe(&osc_title("⠙")), None);
+        assert_eq!(
+            direct_rename.observe(&osc_title("⠹")),
+            Some(SessionActivityState::Busy)
+        );
+        assert_eq!(
+            direct_rename.observe(&osc_title("⠸ renaming... ⠸")),
+            Some(SessionActivityState::Busy)
+        );
+        assert_eq!(
+            direct_rename.observe(&osc_title("renaming... ⠼")),
+            Some(SessionActivityState::Idle)
+        );
+        assert_eq!(
+            direct_rename.observe(&osc_title("renaming... ⠴")),
+            Some(SessionActivityState::Idle)
+        );
+        assert_eq!(
+            direct_rename.observe(&osc_title("Generated topic")),
+            Some(SessionActivityState::Idle)
+        );
+        // Only one post-rename topic is absorbed; a later unrelated title drops authority.
+        assert_eq!(direct_rename.observe(&osc_title("Unrelated change")), None);
+        assert_eq!(
+            direct_rename.observe(&osc_title("⠙ Unrelated change")),
+            Some(SessionActivityState::Busy)
+        );
+
+        // Bare rename finishing via an empty clear or temporary UUID before the final topic.
+        for intermediate in [
+            b"\x1b]0;\x07".to_vec(),
+            osc_title("019fa1b9-a133-7841-b4dd-730d376ab1d1"),
+        ] {
+            let mut hint = CodexTitleHint::default();
+            assert_eq!(hint.observe(&osc_title("⠙ renaming... ⠙")), None);
+            assert_eq!(
+                hint.observe(&osc_title("⠹ renaming... ⠹")),
+                Some(SessionActivityState::Busy)
+            );
+            assert_eq!(
+                hint.observe(&osc_title("renaming... ⠸")),
+                Some(SessionActivityState::Idle)
+            );
+            assert_eq!(
+                hint.observe(&intermediate),
+                Some(SessionActivityState::Idle)
+            );
+            assert_eq!(
+                hint.observe(&osc_title("Generated topic")),
+                Some(SessionActivityState::Idle)
+            );
+            assert_eq!(
+                hint.observe(&osc_title("Generated topic")),
+                Some(SessionActivityState::Idle)
+            );
+            assert_eq!(hint.observe(&osc_title("Another topic")), None);
+        }
+
+        // Non-Codex bare spinner glyph (e.g. Claude) and trailing space are rejected.
+        for invalid in ["⠂", "⠙ ", "⠙topic"] {
+            let mut hint = CodexTitleHint::default();
+            assert_eq!(hint.observe(&osc_title(invalid)), None, "{invalid:?}");
+        }
     }
 }

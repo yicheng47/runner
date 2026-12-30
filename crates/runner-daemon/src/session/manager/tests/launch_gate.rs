@@ -257,7 +257,7 @@ fn spawn_argv_injects_runtime_settings_for_fresh_and_resume() {
         .any(|args| args == ["-c", "check_for_update_on_startup=false"]));
     assert!(trae_fresh
         .windows(2)
-        .any(|args| args == ["-c", crate::runtimes::codex::CODEX_TERMINAL_TITLE]));
+        .any(|args| args == ["-c", crate::runtimes::trae::TRAE_TERMINAL_TITLE]));
     assert!(!trae_fresh
         .iter()
         .any(|arg| arg.contains("features.tui_workspace")));
@@ -273,7 +273,7 @@ fn spawn_argv_injects_runtime_settings_for_fresh_and_resume() {
         .any(|args| args == ["-c", "check_for_update_on_startup=false"]));
     assert!(trae_resumed
         .windows(2)
-        .any(|args| args == ["-c", crate::runtimes::codex::CODEX_TERMINAL_TITLE]));
+        .any(|args| args == ["-c", crate::runtimes::trae::TRAE_TERMINAL_TITLE]));
     assert!(!trae_resumed
         .iter()
         .any(|arg| arg.contains("features.tui_workspace")));

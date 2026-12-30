@@ -16,6 +16,7 @@ use crate::vt::{Terminal, TerminalConfig, TerminalEffect};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TitleEvent {
     Set(String),
+    Clear,
     Reset,
 }
 
@@ -62,7 +63,7 @@ fn worker_tx() -> &'static Sender<WorkerCmd> {
                                 match effect {
                                     TerminalEffect::TitleChanged(title) => {
                                         if title.is_empty() {
-                                            events.push(TitleEvent::Reset);
+                                            events.push(TitleEvent::Clear);
                                         } else {
                                             events.push(TitleEvent::Set(title));
                                         }
@@ -184,9 +185,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_ris_emit_reset_and_invalid_utf8_is_ignored() {
+    fn empty_emits_clear_ris_emits_reset_and_invalid_utf8_is_ignored() {
         let mut parser = TitleParser::new();
-        assert_eq!(parser.advance(b"\x1b]0;\x07"), vec![TitleEvent::Reset]);
+        assert_eq!(parser.advance(b"\x1b]0;\x07"), vec![TitleEvent::Clear]);
         // Ghostty validates UTF-8 before dispatching `window_title` and ignores
         // invalid UTF-8 titles without disturbing title authority.
         assert_eq!(parser.advance(b"\x1b]2;\xff\xfe\x07"), Vec::new());

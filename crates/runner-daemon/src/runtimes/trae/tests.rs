@@ -115,7 +115,7 @@ fn trae_launch_args_and_mission_dir_args() {
             "-c",
             "check_for_update_on_startup=false",
             "-c",
-            super::super::codex::CODEX_TERMINAL_TITLE,
+            TRAE_TERMINAL_TITLE,
             "hello",
         ]
     );
