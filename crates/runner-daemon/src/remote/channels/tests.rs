@@ -40,7 +40,7 @@ impl Relay {
                 | Command::ResetIdentity(_)
                 | Command::Shutdown
         );
-        let writes = std::sync::OnceLock::from(self.writes.clone());
+        let writes = self.writes.clone();
         let clock = Clock::default();
         let effects = super::super::apply_input(
             &mut self.machine,
@@ -408,7 +408,7 @@ async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load()
             } else {
                 next_cfg.set_tailscale(false, None).unwrap();
             }
-            let writes = std::sync::OnceLock::from(relay.writes.clone());
+            let writes = relay.writes.clone();
             let cancel = tokio_util::sync::CancellationToken::new();
             super::super::shutdown_direct_routes_for_config_change(
                 &prev_cfg,
@@ -502,9 +502,10 @@ fn assert_fresh_load_refuses_pending_pair(
             &Clock::default(),
             &mut None,
             &writes.unconfirmed.lock().unwrap(),
+            &writes,
         );
         if allowed {
-            assert!(matches!(result, Ok((Some(_), _, _))));
+            assert!(matches!(result, Ok((Some(_), _, _, _))));
         } else {
             assert!(matches!(result, Err(Reject::UnknownDevice)));
         }
@@ -619,6 +620,7 @@ async fn pending_pairing_cannot_finish_after_regenerate_close_pause_or_identity_
             &Clock::default(),
             &mut paired,
             &HashMap::new(),
+            &relay.writes,
         );
         assert!(
             matches!(result, Err(reason) if reason == expected),
@@ -2721,10 +2723,11 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
     assert_eq!(relay.message(4, &mut dev_b_again).await["type"], "snapshot");
     assert_eq!(relay.message(4, &mut dev_b_again).await["type"], "resized");
 
-    // Even if Device A re-pairs with the exact same static key, its pre-revoke lingering stream is gone.
+    // Re-pairing the exact revoked static key &[1; 32] must be rejected; a fresh key &[5; 32]
+    // pairs cleanly and has no pre-revoke lingering stream.
     let re_pair_secret = relay.open_window();
     relay.open(5);
-    let (browser_pair, pair_msg) = BrowserPair::start_link(
+    let (revoked_pair, revoked_msg) = BrowserPair::start_link(
         NoiseKeys {
             private: &[1; 32],
             fixed_ephemeral: None,
@@ -2734,22 +2737,40 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
         [9; 32],
     )
     .unwrap();
-    relay.feed(5, &pair_msg);
-    let pair_reply = relay.frame(5).await;
+    relay.feed(5, &revoked_msg);
+    let revoked_reply = relay.frame(5).await;
+    let (_, revoked_finish, _) = revoked_pair.finish(&revoked_reply, "test browser").unwrap();
+    relay.feed(5, &revoked_finish);
+    assert_eq!(relay.frame(5).await, Reject::BadHandshake.frame());
+    let _ = relay.output().await; // CloseChannel for rejected channel 5
+
+    let fresh_secret = relay.open_window();
+    relay.open(7);
+    let (browser_pair, pair_msg) = BrowserPair::start_link(
+        NoiseKeys {
+            private: &[5; 32],
+            fixed_ephemeral: None,
+        },
+        &fresh_secret,
+        [7; 16],
+        [9; 32],
+    )
+    .unwrap();
+    relay.feed(7, &pair_msg);
+    let pair_reply = relay.frame(7).await;
     let (transport, finish, _) = browser_pair.finish(&pair_reply, "test browser").unwrap();
-    relay.feed(5, &finish);
+    relay.feed(7, &finish);
     let mut dev_a_again = Records::new(transport);
-    assert_eq!(relay.hello(5, &mut dev_a_again).await["type"], "welcome");
-    assert_eq!(
-        relay
-            .routes
-            .as_ref()
-            .unwrap()
-            .entries
-            .get(&5)
-            .and_then(|e| e.fingerprint.as_deref()),
-        Some(fp_a.as_str())
-    );
+    assert_eq!(relay.hello(7, &mut dev_a_again).await["type"], "welcome");
+    let fp_a_new = relay
+        .routes
+        .as_ref()
+        .unwrap()
+        .entries
+        .get(&7)
+        .and_then(|e| e.fingerprint.clone())
+        .unwrap();
+    assert_ne!(fp_a_new, fp_a);
     let resume_req = serde_json::json!({
         "type": "attach", "id": 14, "session": "s1", "cols": 80, "rows": 24,
         "control": "ifFree", "history": null, "resume": seq_a
@@ -2757,22 +2778,22 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
     dev_a_again
         .queue(serde_json::to_vec(&resume_req).unwrap())
         .unwrap();
-    relay.flush(5, &mut dev_a_again);
+    relay.flush(7, &mut dev_a_again);
     assert_eq!(
-        relay.message(5, &mut dev_a_again).await,
+        relay.message(7, &mut dev_a_again).await,
         serde_json::json!({"type":"result","id":14,"result":null})
     );
-    assert_eq!(relay.message(5, &mut dev_a_again).await["type"], "snapshot");
-    assert_eq!(relay.message(5, &mut dev_a_again).await["type"], "resized");
+    assert_eq!(relay.message(7, &mut dev_a_again).await["type"], "snapshot");
+    assert_eq!(relay.message(7, &mut dev_a_again).await["type"], "resized");
 
     // 2. Revoking an OPEN channel must not let its unwinding Adapter::drop park into LingerStore,
     //    while unrelated live Device C still stays usable and resumable on a later drop.
-    relay.command(Command::RevokeDevice(fp_a.clone()));
+    relay.command(Command::RevokeDevice(fp_a_new.clone()));
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
     assert_eq!(relay.linger.len(), 0);
-    assert!(!relay.linger.contains(&fp_a, "s1"));
+    assert!(!relay.linger.contains(&fp_a_new, "s1"));
 
     relay.routes.as_mut().unwrap().closed(3);
     while !relay.linger.contains(&fp_c, "s1") {
@@ -4307,7 +4328,7 @@ async fn tailscale_direct_refuses_pin_advertises_welcome_tailscale_and_closes_in
     prev_cfg.set_tailscale(true, Some(41920)).unwrap();
     let mut next_cfg = prev_cfg.clone();
     next_cfg.set_tailscale(false, None).unwrap();
-    let writes_cell = std::sync::OnceLock::from(writes.clone());
+    let writes_cell = writes.clone();
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut direct_opt = Some(direct_channels);
     super::super::shutdown_direct_routes_for_config_change(
@@ -4547,7 +4568,7 @@ async fn disabling_tailscale_with_enabled_but_unavailable_lan_sends_paused_and_c
     prev_cfg.set_tailscale(true, Some(41920)).unwrap();
     let mut next_cfg = prev_cfg.clone();
     next_cfg.set_tailscale(false, None).unwrap();
-    let writes_cell = std::sync::OnceLock::from(writes.clone());
+    let writes_cell = writes.clone();
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut direct_opt = Some(direct_channels);
     super::super::shutdown_direct_routes_for_config_change(

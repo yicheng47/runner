@@ -1594,8 +1594,13 @@ async fn trust_commands_persist_without_exposing_secrets_and_reset_signs_out() {
         .unwrap();
     assert!(revoked.devices.is_empty());
     assert!(trust::Trust::load(root.path()).unwrap().devices.is_empty());
-    handle
+    // Re-pairing the exact revoked key is rejected; a fresh key succeeds.
+    assert!(handle
         .record_paired(vec![3; 32], "Browser".into())
+        .await
+        .is_err());
+    handle
+        .record_paired(vec![4; 32], "Browser".into())
         .await
         .unwrap();
     handle
@@ -6306,7 +6311,7 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
 async fn pairing_window_reconciles_routes_and_closes_when_last_route_drops() {
     let root = tempfile::tempdir().unwrap();
     let pairing_window = pairing_window::PairingWindow::new();
-    let writes = std::sync::OnceLock::new();
+    let writes = Arc::new(channels::TrustWrites::default());
     let mut machine = Machine::default();
     machine.set_identity(Some(store::Identity::generate().unwrap()));
     let mut direct_config = direct_config::DirectConfig::default();
@@ -7491,4 +7496,312 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
     assert_eq!(retried3.fingerprint.as_deref(), Some(replacement_fp3.as_str()));
     assert!(!Identity::load(store3.as_ref()).unwrap().unwrap().reset_cleanup_pending);
     handle3.shutdown().await;
+}
+
+#[tokio::test]
+async fn offline_revoke_delayed_save_failed_revoke_and_actor_restart_preserve_restrictions() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let host_id = Identity::generate().unwrap();
+    let host_pub = remote::encode_key(&host_id.host_key().unwrap().public);
+    host_id.save(store.as_ref()).unwrap();
+
+    let inst = remote::HostKey::generate().unwrap();
+    let inst_pub = remote::encode_key(&inst.public);
+    let dev_a = remote::HostKey::generate().unwrap();
+    let dev_b = remote::HostKey::generate().unwrap();
+    let dev_c = remote::HostKey::generate().unwrap();
+    let key_a = remote::encode_key(&dev_a.public);
+    let key_b = remote::encode_key(&dev_b.public);
+    let fp_a = remote::fingerprint(&dev_a.public);
+    let fp_b = remote::fingerprint(&dev_b.public);
+
+    let mut initial = trust::Trust::default();
+    initial
+        .record_paired_for_host(Some(&host_pub), &dev_a.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    initial
+        .record_paired_for_host(Some(&host_pub), &dev_b.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    initial
+        .learn_installation_binding(&host_pub, &key_a, &inst_pub)
+        .unwrap();
+    initial.save(root.path()).unwrap();
+
+    // 1. Offline revoke BEFORE any incoming channel opens uses eager TrustWrites.
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    assert_eq!(handle.trust().devices.len(), 2);
+    assert_eq!(
+        handle
+            .trust_writes
+            .durable_bindings_for_host(&host_pub)
+            .get(&key_a)
+            .map(String::as_str),
+        Some(inst_pub.as_str())
+    );
+
+    // Delay an older background save while a newer revoke fails, then release the older save.
+    let older_gate = TestGate::new();
+    handle.trust_writes.set_test_save_gate(Some(older_gate.clone()));
+    let writes_for_older = handle.trust_writes.clone();
+    let older_trust = trust::Trust::load(root.path()).unwrap();
+    let older_root = root.path().to_path_buf();
+    let older_save = tokio::spawn(async move { writes_for_older.save(older_trust, older_root).await });
+    tokio::time::timeout(Duration::from_secs(5), older_gate.entered())
+        .await
+        .expect("older save must pause at test_save_gate");
+
+    // Fail the newer revoke for dev_a: must restrict immediately, keep row visible, warn restart.
+    handle.trust_writes.set_fail_next_save(true);
+    let err = handle.revoke_device(fp_a.clone()).await.unwrap_err();
+    assert!(err.contains("full daemon restart"));
+    assert!(
+        handle.trust_writes.is_key_restricted(&host_pub, &key_a),
+        "failed revoke must restrict the key immediately"
+    );
+    assert!(
+        handle.trust().devices.iter().any(|d| d.public_key == key_a),
+        "failed revoke must keep row visible for retry"
+    );
+    assert!(
+        handle
+            .trust_writes
+            .durable_bindings_for_host(&host_pub)
+            .get(&key_a)
+            .is_none(),
+        "pending revoked key must be omitted from durable matches immediately"
+    );
+    assert_eq!(
+        handle.trust_writes.check_installation_admission(
+            &host_pub,
+            &inst_pub,
+            &trust::Trust::load(root.path()).unwrap()
+        ),
+        trust::InstallationAdmissionCheck::Blocked
+    );
+
+    // Release the older save: it MUST be skipped because rev < latest_restrictive_revision.
+    older_gate.release();
+    older_save.await.unwrap().unwrap();
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_a));
+
+    // A later durable save (e.g., pairing dev_c) applies the pending revoke atomically and removes
+    // the row once the receipt reconciles!
+    handle
+        .record_paired(dev_c.public.to_vec(), "New Peer".into())
+        .await
+        .unwrap();
+    assert!(!handle.trust_writes.is_key_restricted(&host_pub, &key_a));
+    assert!(!handle.trust().devices.iter().any(|d| d.public_key == key_a));
+    let on_disk = trust::Trust::load(root.path()).unwrap();
+    assert!(!on_disk.devices.iter().any(|d| d.public_key == key_a));
+    assert!(on_disk.is_key_revoked(&host_pub, &key_a));
+    assert!(on_disk.devices.iter().any(|d| d.public_key == key_b));
+    assert_eq!(
+        on_disk.check_installation_admission(&host_pub, &inst_pub),
+        trust::InstallationAdmissionCheck::Blocked
+    );
+
+    // 2. Pending revoke with installation known ONLY in memory survives `reconcile_on_startup`
+    //    (simulating actor restart with the same Inbox::trust_writes).
+    let inst2 = remote::HostKey::generate().unwrap();
+    let inst2_pub = remote::encode_key(&inst2.public);
+    handle
+        .trust_writes
+        .record_in_memory_binding(&host_pub, &key_b, &inst2_pub)
+        .unwrap();
+    handle.trust_writes.set_fail_next_save(true);
+    assert!(handle.revoke_device(fp_b.clone()).await.is_err());
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_b));
+    let mut restarted_trust = trust::Trust::load(root.path()).unwrap();
+    handle
+        .trust_writes
+        .reconcile_on_startup(0, &host_pub, &mut restarted_trust);
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_b));
+    assert_eq!(
+        handle.trust_writes.known_binding(&host_pub, &key_b).as_deref(),
+        Some(inst2_pub.as_str())
+    );
+    // Retry revoke now that disk writes succeed: persists BOTH exact key_b and in-memory inst2!
+    let final_trust = handle.revoke_device(fp_b.clone()).await.unwrap();
+    assert!(!final_trust.devices.iter().any(|d| d.public_key == key_b));
+    let persisted = trust::Trust::load(root.path()).unwrap();
+    assert!(persisted.is_key_revoked(&host_pub, &key_b));
+    assert_eq!(
+        persisted.check_installation_admission(&host_pub, &inst2_pub),
+        trust::InstallationAdmissionCheck::Blocked
+    );
+
+    // 3. After `begin_reset` advances host_generation, a stale prior-generation save is excluded.
+    let new_host = remote::HostKey::generate().unwrap();
+    let new_host_pub = remote::encode_key(&new_host.public);
+    handle.trust_writes.begin_reset(u64::MAX - 1, &new_host_pub);
+    let mut stale_machine = Machine::default();
+    stale_machine.identity_generation = 1;
+    let stale_receipt = handle
+        .trust_writes
+        .save_for_machine(&stale_machine, trust::Trust::default(), root.path().into())
+        .await
+        .unwrap();
+    assert!(!stale_receipt.wrote_disk);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreadable_bindings_and_unreadable_revocations_survive_revoke_and_restart() {
+    use runner_core::companion::channel::{self, BrowserConnect, NoiseKeys};
+
+    // 1. Unreadable bindings + writable revocations: revoke succeeds, preserves raw bindings,
+    //    survives daemon restart, and rejects revoked key on reconnect & explicit pairing.
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let host_id = Identity::generate().unwrap();
+    let host_key = host_id.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    host_id.save(store.as_ref()).unwrap();
+
+    let dev1 = remote::HostKey::generate().unwrap();
+    let dev2 = remote::HostKey::generate().unwrap();
+    let k1 = remote::encode_key(&dev1.public);
+    let fp1 = remote::fingerprint(&dev1.public);
+    let raw_bindings = serde_json::json!({"version": 99, "host_public_key": &host_pub, "future": true});
+    let mut t = trust::Trust::default();
+    t.record_paired_for_host(Some(&host_pub), &dev1.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    t.record_paired_for_host(Some(&host_pub), &dev2.public, "Other".into(), Utc::now())
+        .unwrap();
+    t.installation_bindings = Some(raw_bindings.clone());
+    t.save(root.path()).unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    let updated = handle.revoke_device(fp1.clone()).await.unwrap();
+    assert_eq!(updated.devices.len(), 1);
+    handle.shutdown().await;
+
+    // Restart daemon and confirm raw bindings survived and dev1 is rejected on reconnect & pairing.
+    let restarted = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    restarted.wait_ready().await;
+    let disk = trust::Trust::load(root.path()).unwrap();
+    assert_eq!(disk.installation_bindings.as_ref(), Some(&raw_bindings));
+    assert!(disk.is_key_revoked(&host_pub, &k1));
+    assert!(restarted
+        .record_paired(dev1.public.to_vec(), "Re-pair".into())
+        .await
+        .is_err());
+    // Reconnect attempt with dev1 is rejected, while dev2 is still allowed.
+    let (_, connect1) = BrowserConnect::start(
+        NoiseKeys {
+            private: &dev1.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    assert!(channel::connect(
+        NoiseKeys {
+            private: &host_key.private,
+            fixed_ephemeral: None,
+        },
+        &connect1,
+        |key| {
+            let enc = remote::encode_key(key);
+            !disk.is_key_revoked(&host_pub, &enc)
+                && disk.devices.iter().any(|d| d.public_key == enc)
+        }
+    )
+    .is_err());
+    restarted.shutdown().await;
+
+    // 2. Unreadable revocations: revoke restricts immediately, fails visibly, keeps row visible,
+    //    preserves raw revocations, keeps unrelated dev2 usable; restoring readable state allows
+    //    retry and survives restart.
+    let root2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(store::MemoryStore::default());
+    host_id.save(store2.as_ref()).unwrap();
+    let raw_rev = serde_json::json!({"version": 77, "host_public_key": &host_pub});
+    let mut t2 = trust::Trust::default();
+    t2.record_paired_for_host(Some(&host_pub), &dev1.public, "Target".into(), Utc::now())
+        .unwrap();
+    t2.record_paired_for_host(Some(&host_pub), &dev2.public, "Unrelated".into(), Utc::now())
+        .unwrap();
+    t2.revocations = Some(raw_rev.clone());
+    t2.save(root2.path()).unwrap();
+
+    let h2 = spawn_with_clock(
+        root2.path().into(),
+        store2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    h2.wait_ready().await;
+    let err = h2.revoke_device(fp1.clone()).await.unwrap_err();
+    assert!(err.contains("full daemon restart"));
+    // Row remains visible, raw revocations untouched, dev1 restricted, dev2 NOT restricted!
+    assert_eq!(h2.trust().devices.len(), 2);
+    assert!(h2.trust_writes.is_key_restricted(&host_pub, &k1));
+    assert!(!h2
+        .trust_writes
+        .is_key_restricted(&host_pub, &remote::encode_key(&dev2.public)));
+    assert_eq!(
+        trust::Trust::load(root2.path()).unwrap().revocations.as_ref(),
+        Some(&raw_rev)
+    );
+    assert_eq!(trust::Trust::load(root2.path()).unwrap().devices.len(), 2);
+
+    // Restore readable state on disk, retry revoke, restart, verify dev1 stays revoked & dev2 lives.
+    let mut repaired = trust::Trust::load(root2.path()).unwrap();
+    repaired.revocations = None;
+    repaired.save(root2.path()).unwrap();
+    let after_retry = h2.revoke_device(fp1.clone()).await.unwrap();
+    assert_eq!(after_retry.devices.len(), 1);
+    assert_eq!(
+        after_retry.devices[0].public_key,
+        remote::encode_key(&dev2.public)
+    );
+    h2.shutdown().await;
+
+    let h2_restarted = spawn_with_clock(
+        root2.path().into(),
+        store2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    h2_restarted.wait_ready().await;
+    let disk2 = trust::Trust::load(root2.path()).unwrap();
+    assert!(disk2.is_key_revoked(&host_pub, &k1));
+    assert_eq!(disk2.devices.len(), 1);
+    assert_eq!(disk2.devices[0].public_key, remote::encode_key(&dev2.public));
+    h2_restarted.shutdown().await;
 }

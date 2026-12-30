@@ -152,6 +152,13 @@ impl Machine {
         self.fingerprint.take();
     }
 
+    pub fn host_public_key(&self) -> Option<String> {
+        self.identity
+            .as_ref()
+            .and_then(|identity| identity.host_key().ok())
+            .map(|key| encode_key(&key.public))
+    }
+
     pub fn advance_identity_generation(&mut self) -> u64 {
         self.identity_generation = next_identity_generation();
         self.pairing_generation = next_pairing_generation();
@@ -577,13 +584,24 @@ impl Machine {
                     self.invalidate_link_pairing();
                 }
                 Command::RevokeDevice(fingerprint) => {
-                    if !self.trust.revoke(&fingerprint) {
+                    let pairing_key = self.trust.resolve_unique_device_key(&fingerprint)?;
+                    if let Some(host_pub) = self.host_public_key() {
+                        self.trust
+                            .apply_revoke_key(&host_pub, &pairing_key, None)
+                            .map_err(str::to_owned)?;
+                    } else if !self.trust.revoke(&fingerprint) {
                         return Err(format!("No paired device has fingerprint {fingerprint}."));
                     }
                     effects.push(Effect::SaveTrust);
                 }
                 Command::RecordPaired { public_key, name } => {
-                    self.trust.record_paired(&public_key, name, now)?;
+                    let host_pub = self.host_public_key();
+                    self.trust.record_paired_for_host(
+                        host_pub.as_deref(),
+                        &public_key,
+                        name,
+                        now,
+                    )?;
                     effects.push(Effect::SaveTrust);
                 }
                 Command::Shutdown => {

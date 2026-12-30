@@ -2,7 +2,9 @@ use super::{
     direct_listener::{AcceptedDirect, HandshakeGuard},
     machine::Machine,
     pairing_window::{FinishGate, PairingWindow},
-    trust::Trust,
+    trust::{
+        FieldState, InstallationAdmissionCheck, LearnBindingError, LearnOutcome, Trust,
+    },
     Clock,
 };
 use futures_util::FutureExt;
@@ -14,9 +16,9 @@ use runner_core::{
     remote::{self, Control, DirectEndpoint, RouteKind},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     panic::AssertUnwindSafe,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -128,7 +130,9 @@ pub(super) struct Completion {
     reply: oneshot::Sender<Decision>,
     result: Authorized,
     saved: bool,
+    receipt: Option<SaveReceipt>,
     paired: Option<(remote::PairedDevice, Option<u64>)>,
+    host_generation: u64,
     pairing_generation: Option<u64>,
     pin_generation: Option<u64>,
     link_generation: Option<u64>,
@@ -159,6 +163,7 @@ struct Entry {
     abort: AbortHandle,
     pair: Option<ActivePair>,
     fingerprint: Option<String>,
+    public_key: Option<String>,
     ready: bool,
     deadline: Instant,
 }
@@ -177,14 +182,82 @@ pub(super) struct Channels {
     pub(super) features: Vec<&'static str>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingRevoke {
+    pub host_public_key: String,
+    pub pairing_public_key: String,
+    pub fingerprint: String,
+    pub installation_public_key: Option<String>,
+    pub restrictive_revision: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RevokeCoverage {
+    pub installation_blocked: bool,
+    pub tailscale_node_blocked: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SaveReceipt {
+    pub host_generation: u64,
+    pub revision: u64,
+    pub wrote_disk: bool,
+    pub durable_revoked_keys: BTreeSet<String>,
+    pub updated_revocations: Option<Option<serde_json::Value>>,
+    pub updated_bindings: Option<Option<serde_json::Value>>,
+}
+
+impl SaveReceipt {
+    fn skipped(host_generation: u64, revision: u64) -> Self {
+        Self {
+            host_generation,
+            revision,
+            wrote_disk: false,
+            durable_revoked_keys: BTreeSet::new(),
+            updated_revocations: None,
+            updated_bindings: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrustPolicyState {
+    host_generation: u64,
+    host_public_key: Option<String>,
+    latest_restrictive_revision: u64,
+    pending_revokes: HashMap<(String, String), PendingRevoke>,
+    known_bindings: HashMap<(String, String), String>,
+    durable_bindings: HashMap<(String, String), String>,
+}
+
+struct SaveRequest {
+    host_generation: u64,
+    host_public_key: Option<String>,
+    trust: Trust,
+    root: PathBuf,
+    is_reset: bool,
+    require_revocations_writable: bool,
+    target_revoke_key: Option<String>,
+    binding_change: Option<(String, String)>,
+    #[cfg(test)]
+    allow_test_gate: bool,
+}
+
 pub(super) struct TrustWrites {
     issued: AtomicU64,
     saved: Mutex<u64>,
     slots: Arc<Semaphore>,
     // Authorization and save completions must outlive relay loss and remote-task restarts.
     unconfirmed: Mutex<HashMap<String, PendingDevice>>,
+    policy: Mutex<TrustPolicyState>,
     tx: mpsc::Sender<Completion>,
     rx: tokio::sync::Mutex<mpsc::Receiver<Completion>>,
+    receipt_tx: mpsc::Sender<SaveReceipt>,
+    receipt_rx: tokio::sync::Mutex<mpsc::Receiver<SaveReceipt>>,
+    #[cfg(test)]
+    test_save_gate: Mutex<Option<Arc<super::TestGate>>>,
+    #[cfg(test)]
+    fail_next_save: std::sync::atomic::AtomicBool,
 }
 struct PendingDevice {
     instance: u64,
@@ -195,50 +268,732 @@ struct PendingDevice {
 impl Default for TrustWrites {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(16);
+        let (receipt_tx, receipt_rx) = mpsc::channel(64);
         Self {
             issued: AtomicU64::new(0),
             saved: Mutex::new(0),
             slots: Arc::new(Semaphore::new(16)),
             unconfirmed: Mutex::new(HashMap::new()),
+            policy: Mutex::new(TrustPolicyState::default()),
             tx,
             rx: tokio::sync::Mutex::new(rx),
+            receipt_tx,
+            receipt_rx: tokio::sync::Mutex::new(receipt_rx),
+            #[cfg(test)]
+            test_save_gate: Mutex::new(None),
+            #[cfg(test)]
+            fail_next_save: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 impl TrustWrites {
-    fn job(
-        self: &Arc<Self>,
-        trust: Trust,
-        root: std::path::PathBuf,
-    ) -> tokio::task::JoinHandle<Result<(), &'static str>> {
-        let generation = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
-        let writes = self.clone();
-        tokio::task::spawn_blocking(move || writes.persist(generation, &trust, &root))
+    #[cfg(test)]
+    pub(super) fn set_test_save_gate(&self, gate: Option<Arc<super::TestGate>>) {
+        *self.test_save_gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
     }
-    fn persist(&self, generation: u64, trust: &Trust, root: &Path) -> Result<(), &'static str> {
-        let mut saved = self.saved.lock().map_err(|_| "Trust writer failed")?;
-        // A delayed snapshot must never restore a device removed by a newer Revoke or Reset.
-        if generation > *saved {
-            trust.save(root)?;
-            *saved = generation;
+
+    #[cfg(test)]
+    pub(super) fn set_fail_next_save(&self, fail: bool) {
+        self.fail_next_save.store(fail, Ordering::Release);
+    }
+
+    pub(super) fn set_host_identity(&self, host_generation: u64, host_public_key: &str) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.host_generation = policy.host_generation.max(host_generation);
+        if policy.host_public_key.as_deref() != Some(host_public_key) {
+            policy
+                .pending_revokes
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .known_bindings
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_bindings
+                .retain(|(host, _), _| host == host_public_key);
+            policy.host_public_key = Some(host_public_key.to_owned());
+        }
+    }
+
+    pub(super) fn begin_reset(&self, new_host_generation: u64, new_host_public_key: &str) {
+        let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.host_generation = policy.host_generation.max(new_host_generation);
+        policy.host_public_key = Some(new_host_public_key.to_owned());
+        policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(revision);
+        policy.pending_revokes.clear();
+        policy.known_bindings.clear();
+        policy.durable_bindings.clear();
+        self.unconfirmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(super) fn reconcile_on_startup(
+        &self,
+        host_generation: u64,
+        host_public_key: &str,
+        trust: &mut Trust,
+    ) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.host_generation = policy.host_generation.max(host_generation);
+        if policy.host_public_key.as_deref() != Some(host_public_key) {
+            policy
+                .pending_revokes
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .known_bindings
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_bindings
+                .retain(|(host, _), _| host == host_public_key);
+            policy.host_public_key = Some(host_public_key.to_owned());
+        }
+        // Remove any pending revokes already durably satisfied on disk; keep unsaved ones restricted.
+        let parsed_revocations = trust.parse_revocations(host_public_key);
+        policy.pending_revokes.retain(|(host, pairing_key), pending| {
+            if host != host_public_key {
+                return false;
+            }
+            let absent_from_devices = !trust
+                .devices
+                .iter()
+                .any(|d| d.public_key == *pairing_key);
+            let durable_on_disk = matches!(
+                &parsed_revocations,
+                FieldState::Valid(rev)
+                    if rev.revoked_keys.contains(pairing_key)
+                        && pending
+                            .installation_public_key
+                            .as_ref()
+                            .is_none_or(|inst| rev.blocked_installations.contains(inst))
+            );
+            !(absent_from_devices && durable_on_disk)
+        });
+
+        // Rebuild durable bindings from disk while preserving in-memory known_bindings across actor restarts.
+        policy
+            .durable_bindings
+            .retain(|(host, _), _| host != host_public_key);
+        if let FieldState::Valid(bindings) = trust.parse_installation_bindings(host_public_key) {
+            for (pairing_key, installation_key) in bindings.bindings {
+                let key = (host_public_key.to_owned(), pairing_key.clone());
+                if !policy.pending_revokes.contains_key(&key)
+                    && !trust.is_key_revoked(host_public_key, &pairing_key)
+                {
+                    policy
+                        .durable_bindings
+                        .insert(key.clone(), installation_key.clone());
+                    policy
+                        .known_bindings
+                        .entry(key)
+                        .or_insert(installation_key);
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_key_restricted(&self, host_public_key: &str, pairing_public_key: &str) -> bool {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy
+            .pending_revokes
+            .contains_key(&(host_public_key.to_owned(), pairing_public_key.to_owned()))
+    }
+
+    pub(super) fn known_binding(
+        &self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+    ) -> Option<String> {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (host_public_key.to_owned(), pairing_public_key.to_owned());
+        policy
+            .pending_revokes
+            .get(&key)
+            .and_then(|pending| pending.installation_public_key.clone())
+            .or_else(|| policy.known_bindings.get(&key).cloned())
+            .or_else(|| policy.durable_bindings.get(&key).cloned())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn record_in_memory_binding(
+        &self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+        installation_public_key: &str,
+    ) -> Result<(), LearnBindingError> {
+        if installation_public_key == host_public_key {
+            return Err(LearnBindingError::SelfBinding);
+        }
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (host_public_key.to_owned(), pairing_public_key.to_owned());
+        if let Some(existing) = policy.known_bindings.get(&key) {
+            return if existing == installation_public_key {
+                Ok(())
+            } else {
+                Err(LearnBindingError::ConflictingBinding)
+            };
+        }
+        policy
+            .known_bindings
+            .insert(key.clone(), installation_public_key.to_owned());
+        if let Some(pending) = policy.pending_revokes.get_mut(&key) {
+            if pending.installation_public_key.is_none() {
+                pending.installation_public_key = Some(installation_public_key.to_owned());
+            }
         }
         Ok(())
     }
+
+    #[allow(dead_code)]
+    pub(super) fn durable_bindings_for_host(&self, host_public_key: &str) -> BTreeMap<String, String> {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy
+            .durable_bindings
+            .iter()
+            .filter(|((host, pairing), _)| {
+                host == host_public_key
+                    && !policy
+                        .pending_revokes
+                        .contains_key(&(host.clone(), pairing.clone()))
+            })
+            .map(|((_, pairing), installation)| (pairing.clone(), installation.clone()))
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn check_installation_admission(
+        &self,
+        host_public_key: &str,
+        installation_public_key: &str,
+        trust: &Trust,
+    ) -> InstallationAdmissionCheck {
+        let base = trust.check_installation_admission(host_public_key, installation_public_key);
+        if base != InstallationAdmissionCheck::Allowed {
+            return base;
+        }
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if policy.pending_revokes.values().any(|pending| {
+            pending.host_public_key == host_public_key
+                && pending.installation_public_key.as_deref() == Some(installation_public_key)
+        }) {
+            return InstallationAdmissionCheck::Blocked;
+        }
+        InstallationAdmissionCheck::Allowed
+    }
+
+    pub(super) fn register_pending_revoke(
+        &self,
+        host_generation: u64,
+        host_public_key: String,
+        pairing_public_key: String,
+        fingerprint: String,
+        installation_public_key: Option<String>,
+    ) -> u64 {
+        let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.host_generation = policy.host_generation.max(host_generation);
+        policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(revision);
+        let key = (host_public_key.clone(), pairing_public_key.clone());
+        let resolved_inst = installation_public_key
+            .or_else(|| {
+                policy
+                    .pending_revokes
+                    .get(&key)
+                    .and_then(|p| p.installation_public_key.clone())
+            })
+            .or_else(|| policy.known_bindings.get(&key).cloned())
+            .or_else(|| policy.durable_bindings.get(&key).cloned());
+        policy.pending_revokes.insert(
+            key.clone(),
+            PendingRevoke {
+                host_public_key,
+                pairing_public_key,
+                fingerprint,
+                installation_public_key: resolved_inst,
+                restrictive_revision: revision,
+            },
+        );
+        policy.durable_bindings.remove(&key);
+        revision
+    }
+
+    fn enqueue_save(
+        self: &Arc<Self>,
+        req: SaveRequest,
+        restrictive: bool,
+    ) -> tokio::task::JoinHandle<Result<(SaveReceipt, RevokeCoverage), &'static str>> {
+        let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        if restrictive {
+            let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(revision);
+        }
+        let writes = self.clone();
+        tokio::task::spawn_blocking(move || writes.persist_request(revision, req))
+    }
+
+    fn persist_request(
+        &self,
+        revision: u64,
+        req: SaveRequest,
+    ) -> Result<(SaveReceipt, RevokeCoverage), &'static str> {
+        #[cfg(test)]
+        if req.allow_test_gate {
+            let gate = self
+                .test_save_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                // Allow async tests to hold a blocking trust save before acquiring `saved`.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.block_on(gate.wait());
+                } else {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("test gate runtime");
+                    rt.block_on(gate.wait());
+                }
+            }
+        }
+        let mut saved = self.saved.lock().map_err(|_| "Trust writer failed")?;
+        let mut snapshot = req.trust;
+        let mut included_revokes: Vec<(String, Option<String>, u64)> = Vec::new();
+        let mut coverage = RevokeCoverage::default();
+        let mut revocations_unreadable = false;
+        {
+            let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            if req.host_generation < policy.host_generation {
+                return Ok((
+                    SaveReceipt::skipped(req.host_generation, revision),
+                    coverage,
+                ));
+            }
+            if !req.is_reset
+                && (revision <= *saved || revision < policy.latest_restrictive_revision)
+            {
+                return Ok((
+                    SaveReceipt::skipped(req.host_generation, revision),
+                    coverage,
+                ));
+            }
+            if !req.is_reset {
+                if let Some(host_pub) = req.host_public_key.as_deref() {
+                    let pending_for_host: Vec<PendingRevoke> = policy
+                        .pending_revokes
+                        .values()
+                        .filter(|pending| pending.host_public_key == host_pub)
+                        .cloned()
+                        .collect();
+                    if !pending_for_host.is_empty() {
+                        // If in-memory revocations were unreadable, check whether disk was repaired
+                        // before refusing a retry.
+                        if matches!(
+                            snapshot.parse_revocations(host_pub),
+                            FieldState::Unreadable(_)
+                        ) {
+                            if let Ok(disk_trust) = Trust::load(&req.root) {
+                                if !matches!(
+                                    disk_trust.parse_revocations(host_pub),
+                                    FieldState::Unreadable(_)
+                                ) {
+                                    let disk_bindings_readable = !matches!(
+                                        disk_trust.parse_installation_bindings(host_pub),
+                                        FieldState::Unreadable(_)
+                                    );
+                                    snapshot.revocations = disk_trust.revocations;
+                                    if matches!(
+                                        snapshot.parse_installation_bindings(host_pub),
+                                        FieldState::Unreadable(_)
+                                    ) && disk_bindings_readable
+                                    {
+                                        snapshot.installation_bindings =
+                                            disk_trust.installation_bindings;
+                                    }
+                                }
+                            }
+                        }
+                        match snapshot.parse_revocations(host_pub) {
+                            FieldState::Unreadable(reason) => {
+                                revocations_unreadable = true;
+                                if req.require_revocations_writable {
+                                    return Err(reason);
+                                }
+                            }
+                            FieldState::Absent | FieldState::Valid(_) => {
+                                for pending in pending_for_host {
+                                    let mutation = snapshot.apply_revoke_key(
+                                        host_pub,
+                                        &pending.pairing_public_key,
+                                        pending.installation_public_key.as_deref(),
+                                    )?;
+                                    if req.target_revoke_key.as_deref()
+                                        == Some(pending.pairing_public_key.as_str())
+                                    {
+                                        coverage.installation_blocked =
+                                            mutation.installation_blocked;
+                                    }
+                                    included_revokes.push((
+                                        pending.pairing_public_key,
+                                        pending.installation_public_key,
+                                        pending.restrictive_revision,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if self.fail_next_save.swap(false, Ordering::AcqRel) {
+            return Err("Simulated trust save failure");
+        }
+        snapshot.save(&req.root)?;
+        *saved = revision;
+
+        let mut durable_revoked_keys = BTreeSet::new();
+        {
+            let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            if req.host_generation >= policy.host_generation {
+                if req.is_reset {
+                    policy.pending_revokes.clear();
+                    policy.known_bindings.clear();
+                    policy.durable_bindings.clear();
+                } else if let Some(host_pub) = req.host_public_key.as_deref() {
+                    for (pairing_key, included_inst, rev) in included_revokes {
+                        let key = (host_pub.to_owned(), pairing_key.clone());
+                        let satisfied = policy.pending_revokes.get(&key).is_some_and(|current| {
+                            current.restrictive_revision <= rev
+                                && current.installation_public_key == included_inst
+                        });
+                        if satisfied {
+                            policy.pending_revokes.remove(&key);
+                        }
+                        policy.durable_bindings.remove(&key);
+                        policy.known_bindings.remove(&key);
+                        durable_revoked_keys.insert(pairing_key);
+                    }
+                    if let Some((ref pairing_key, ref inst_key)) = req.binding_change {
+                        let key = (host_pub.to_owned(), pairing_key.clone());
+                        if !revocations_unreadable
+                            && !policy.pending_revokes.contains_key(&key)
+                            && snapshot.devices.iter().any(|d| d.public_key == *pairing_key)
+                        {
+                            policy.durable_bindings.insert(key, inst_key.clone());
+                        }
+                    }
+                    if let FieldState::Valid(bindings) =
+                        snapshot.parse_installation_bindings(host_pub)
+                    {
+                        policy
+                            .durable_bindings
+                            .retain(|(host, _), _| host != host_pub);
+                        for (pairing_key, installation_key) in bindings.bindings {
+                            let key = (host_pub.to_owned(), pairing_key.clone());
+                            if !policy.pending_revokes.contains_key(&key)
+                                && !snapshot.is_key_revoked(host_pub, &pairing_key)
+                                && snapshot.devices.iter().any(|d| d.public_key == pairing_key)
+                            {
+                                policy.durable_bindings.insert(key, installation_key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((
+            SaveReceipt {
+                host_generation: req.host_generation,
+                revision,
+                wrote_disk: true,
+                durable_revoked_keys,
+                updated_revocations: Some(snapshot.revocations),
+                updated_bindings: Some(snapshot.installation_bindings),
+            },
+            coverage,
+        ))
+    }
+
+    fn job_for_machine(
+        self: &Arc<Self>,
+        machine: &Machine,
+        trust: Trust,
+        root: PathBuf,
+        restrictive: bool,
+    ) -> tokio::task::JoinHandle<Result<(SaveReceipt, RevokeCoverage), &'static str>> {
+        self.enqueue_save(
+            SaveRequest {
+                host_generation: machine.identity_generation,
+                host_public_key: machine.host_public_key(),
+                trust,
+                root,
+                is_reset: false,
+                require_revocations_writable: false,
+                target_revoke_key: None,
+                binding_change: None,
+                #[cfg(test)]
+                allow_test_gate: true,
+            },
+            restrictive,
+        )
+    }
+
+    #[cfg(test)]
+    fn persist(&self, generation: u64, trust: &Trust, root: &Path) -> Result<(), &'static str> {
+        let (host_generation, host_public_key) = {
+            let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            (policy.host_generation, policy.host_public_key.clone())
+        };
+        let _ = self.persist_request(
+            generation,
+            SaveRequest {
+                host_generation,
+                host_public_key,
+                trust: trust.clone(),
+                root: root.to_path_buf(),
+                is_reset: false,
+                require_revocations_writable: false,
+                target_revoke_key: None,
+                binding_change: None,
+                allow_test_gate: false,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub async fn save(
         self: &Arc<Self>,
         trust: Trust,
-        root: std::path::PathBuf,
+        root: PathBuf,
     ) -> Result<(), &'static str> {
-        self.job(trust, root)
+        let (host_generation, host_public_key) = {
+            let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            (policy.host_generation, policy.host_public_key.clone())
+        };
+        let _ = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key,
+                    trust,
+                    root,
+                    is_reset: false,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: None,
+                    allow_test_gate: true,
+                },
+                false,
+            )
             .await
-            .map_err(|_| "Trust writer failed")?
+            .map_err(|_| "Trust writer failed")??;
+        Ok(())
     }
+
+    pub async fn save_for_machine(
+        self: &Arc<Self>,
+        machine: &Machine,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<SaveReceipt, &'static str> {
+        let (receipt, _) = self
+            .job_for_machine(machine, trust, root, false)
+            .await
+            .map_err(|_| "Trust writer failed")??;
+        Ok(receipt)
+    }
+
+    pub async fn save_reset(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: Option<String>,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<SaveReceipt, &'static str> {
+        let (receipt, _) = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key,
+                    trust,
+                    root,
+                    is_reset: true,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: None,
+                    #[cfg(test)]
+                    allow_test_gate: false,
+                },
+                true,
+            )
+            .await
+            .map_err(|_| "Trust writer failed")??;
+        Ok(receipt)
+    }
+
+    pub async fn commit_pending_revoke(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        pairing_public_key: String,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<(SaveReceipt, RevokeCoverage), &'static str> {
+        let (receipt, coverage) = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key: Some(host_public_key),
+                    trust,
+                    root,
+                    is_reset: false,
+                    require_revocations_writable: true,
+                    target_revoke_key: Some(pairing_public_key),
+                    binding_change: None,
+                    #[cfg(test)]
+                    allow_test_gate: false,
+                },
+                true,
+            )
+            .await
+            .map_err(|_| "Trust writer failed")??;
+        if !receipt.wrote_disk {
+            return Err("Revocation was superseded before reaching disk");
+        }
+        Ok((receipt, coverage))
+    }
+
+    #[allow(dead_code)]
+    pub async fn learn_installation_binding(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        pairing_public_key: String,
+        installation_public_key: String,
+        mut trust: Trust,
+        root: PathBuf,
+    ) -> Result<(LearnOutcome, Option<SaveReceipt>), LearnBindingError> {
+        if self.is_key_restricted(&host_public_key, &pairing_public_key) {
+            return Err(LearnBindingError::KeyRevoked);
+        }
+        match trust.learn_installation_binding(
+            &host_public_key,
+            &pairing_public_key,
+            &installation_public_key,
+        ) {
+            Ok(LearnOutcome::AlreadyBound) => {
+                self.record_in_memory_binding(
+                    &host_public_key,
+                    &pairing_public_key,
+                    &installation_public_key,
+                )?;
+                let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+                let key = (host_public_key.clone(), pairing_public_key.clone());
+                if !policy.pending_revokes.contains_key(&key) {
+                    policy.durable_bindings.insert(key, installation_public_key);
+                }
+                Ok((LearnOutcome::AlreadyBound, None))
+            }
+            Ok(LearnOutcome::Inserted) => {
+                // Record in-memory evidence BEFORE awaiting disk so a concurrent Revoke still
+                // blocks this verified installation even if the binding write fails.
+                self.record_in_memory_binding(
+                    &host_public_key,
+                    &pairing_public_key,
+                    &installation_public_key,
+                )?;
+                let (receipt, _) = self
+                    .enqueue_save(
+                        SaveRequest {
+                            host_generation,
+                            host_public_key: Some(host_public_key.clone()),
+                            trust,
+                            root,
+                            is_reset: false,
+                            require_revocations_writable: false,
+                            target_revoke_key: None,
+                            binding_change: Some((
+                                pairing_public_key.clone(),
+                                installation_public_key.clone(),
+                            )),
+                            #[cfg(test)]
+                            allow_test_gate: true,
+                        },
+                        false,
+                    )
+                    .await
+                    .map_err(|_| LearnBindingError::Unreadable("Trust writer failed"))?
+                    .map_err(LearnBindingError::Unreadable)?;
+                if !receipt.wrote_disk
+                    || receipt.durable_revoked_keys.contains(&pairing_public_key)
+                    || self.is_key_restricted(&host_public_key, &pairing_public_key)
+                {
+                    return Err(LearnBindingError::KeyRevoked);
+                }
+                Ok((LearnOutcome::Inserted, Some(receipt)))
+            }
+            Err(LearnBindingError::Unreadable(reason)) => {
+                // Keep in-memory verified installation evidence for any future Revoke without
+                // modifying the unreadable on-disk field or publishing an unpersisted match.
+                let _ = self.record_in_memory_binding(
+                    &host_public_key,
+                    &pairing_public_key,
+                    &installation_public_key,
+                );
+                Err(LearnBindingError::Unreadable(reason))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn reconcile_receipt(
+        &self,
+        receipt: &SaveReceipt,
+        machine: &mut Machine,
+        last_reconciled_revision: &mut u64,
+    ) -> bool {
+        if !receipt.wrote_disk || receipt.host_generation != machine.identity_generation {
+            return false;
+        }
+        let mut changed = false;
+        if !receipt.durable_revoked_keys.is_empty() {
+            let before = machine.trust.devices.len();
+            machine
+                .trust
+                .devices
+                .retain(|d| !receipt.durable_revoked_keys.contains(&d.public_key));
+            if machine.trust.devices.len() != before {
+                changed = true;
+            }
+        }
+        if receipt.revision >= *last_reconciled_revision {
+            *last_reconciled_revision = receipt.revision;
+            if let Some(ref revocations) = receipt.updated_revocations {
+                if machine.trust.revocations != *revocations {
+                    machine.trust.revocations = revocations.clone();
+                    changed = true;
+                }
+            }
+            if let Some(ref bindings) = receipt.updated_bindings {
+                if machine.trust.installation_bindings != *bindings {
+                    machine.trust.installation_bindings = bindings.clone();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub async fn invalidate_pending(
         self: &Arc<Self>,
+        machine: &Machine,
         mut trust: Trust,
-        root: std::path::PathBuf,
+        root: PathBuf,
         scope: PendingScope,
-    ) -> Result<Vec<String>, &'static str> {
+    ) -> Result<(Vec<String>, SaveReceipt), &'static str> {
         let removed: Vec<_> = self
             .unconfirmed
             .lock()
@@ -252,19 +1007,23 @@ impl TrustWrites {
                         PendingScope::Link => !pending.by_pin,
                     }
             })
-            .map(|(fingerprint, _)| fingerprint.clone())
+            .map(|(public_key, _)| public_key.clone())
             .collect();
         trust
             .devices
-            .retain(|device| !removed.contains(&device.fingerprint));
-        // Also order any older rollback snapshots before the invalidating command can succeed.
-        self.save(trust, root).await?;
+            .retain(|device| !removed.contains(&device.public_key));
+        // Order any older rollback or metadata snapshots behind this restrictive invalidation.
+        let (receipt, _) = self
+            .job_for_machine(machine, trust, root, true)
+            .await
+            .map_err(|_| "Trust writer failed")??;
         self.unconfirmed
             .lock()
             .unwrap()
-            .retain(|fingerprint, _| !removed.contains(fingerprint));
-        Ok(removed)
+            .retain(|public_key, _| !removed.contains(public_key));
+        Ok((removed, receipt))
     }
+
     pub async fn next(&self) -> Completion {
         self.rx
             .lock()
@@ -273,6 +1032,16 @@ impl TrustWrites {
             .await
             .expect("trust writer owns sender")
     }
+
+    pub async fn next_receipt(&self) -> SaveReceipt {
+        self.receipt_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .expect("trust writer owns receipt sender")
+    }
+
     pub fn complete(
         self: &Arc<Self>,
         completion: Completion,
@@ -304,20 +1073,36 @@ impl TrustWrites {
         root: &Path,
         events: &crate::events::EventChannel,
     ) {
+        if let Some(ref receipt) = completion.receipt {
+            let mut dummy_rev = 0;
+            self.reconcile_receipt(receipt, machine, &mut dummy_rev);
+        }
         let Completion {
             channel, instance, ..
         } = completion;
+        let host_pub = machine.host_public_key();
         let present = match &completion.result {
-            Ok((Some(_), _, fingerprint)) => machine
-                .trust
-                .devices
-                .iter()
-                .any(|d| d.fingerprint == *fingerprint),
+            Ok((Some(_), _, _, public_key)) => {
+                let not_restricted = host_pub
+                    .as_deref()
+                    .is_none_or(|hp| !self.is_key_restricted(hp, public_key));
+                let not_revoked = host_pub
+                    .as_deref()
+                    .is_none_or(|hp| !machine.trust.is_key_revoked(hp, public_key));
+                not_restricted
+                    && not_revoked
+                    && machine
+                        .trust
+                        .devices
+                        .iter()
+                        .any(|d| d.public_key == *public_key)
+            }
             _ => true,
         };
-        let mut current = completion
-            .pairing_generation
-            .is_none_or(|generation| generation == machine.pairing_generation)
+        let mut current = completion.host_generation == machine.identity_generation
+            && completion
+                .pairing_generation
+                .is_none_or(|generation| generation == machine.pairing_generation)
             && completion
                 .pin_generation
                 .is_none_or(|generation| generation == machine.pin_generation)
@@ -327,7 +1112,7 @@ impl TrustWrites {
         if let Some((device, Some(token))) = &completion.paired {
             let mut unconfirmed = self.unconfirmed.lock().unwrap();
             let pending = unconfirmed
-                .get_mut(&device.fingerprint)
+                .get_mut(&device.public_key)
                 .filter(|p| p.instance == *token);
             current &= pending.is_some();
             let mut rollback = false;
@@ -339,14 +1124,27 @@ impl TrustWrites {
                 rollback = finished && !pending.confirmed;
             }
             if finished {
-                unconfirmed.remove(&device.fingerprint);
+                unconfirmed.remove(&device.public_key);
             }
             if rollback {
                 machine
                     .trust
                     .devices
-                    .retain(|d| d.fingerprint != device.fingerprint);
-                self.job(machine.trust.clone(), root.to_path_buf());
+                    .retain(|d| d.public_key != device.public_key);
+                let job = self.job_for_machine(
+                    machine,
+                    machine.trust.clone(),
+                    root.to_path_buf(),
+                    true,
+                );
+                let receipt_tx = self.receipt_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok((receipt, _))) = job.await {
+                        if receipt.wrote_disk {
+                            let _ = receipt_tx.try_send(receipt);
+                        }
+                    }
+                });
             }
         }
         if !completion.saved {
@@ -389,7 +1187,7 @@ impl TrustWrites {
         };
         let linger = routes.linger.clone();
         let decision = match completion.result {
-            Ok((Some(transport), response, fingerprint)) => {
+            Ok((Some(transport), response, fingerprint, public_key)) => {
                 let linger_token = linger.token(&fingerprint);
                 Decision::Open {
                     transport: Box::new(transport),
@@ -398,14 +1196,14 @@ impl TrustWrites {
                         .trust
                         .devices
                         .iter()
-                        .find(|device| device.fingerprint == fingerprint)
+                        .find(|device| device.public_key == public_key)
                         .map(|device| device.name.clone())
                         .unwrap_or_default(),
                     fingerprint,
                     linger_token,
                 }
             }
-            Ok((None, Some(response), _)) => Decision::Reply(response),
+            Ok((None, Some(response), _, _)) => Decision::Reply(response),
             Ok(_) => Decision::Reject(Reject::BadHandshake),
             Err(reason) => {
                 log::info!(
@@ -568,6 +1366,7 @@ impl Channels {
                 abort: task.abort_handle(),
                 pair: None,
                 fingerprint: None,
+                public_key: None,
                 ready: false,
                 deadline,
             },
@@ -687,6 +1486,7 @@ impl Channels {
                 abort: task.abort_handle(),
                 pair: None,
                 fingerprint: None,
+                public_key: None,
                 ready: false,
                 deadline,
             },
@@ -782,15 +1582,30 @@ impl Channels {
         sync_devices(machine, Some(self), None);
     }
 
-    pub fn active_route_for(&self, fingerprint: &str) -> Option<RouteKind> {
+    pub fn active_route_for_key(&self, public_key: &str) -> Option<RouteKind> {
         self.entries
             .values()
-            .find(|entry| entry.ready && entry.fingerprint.as_deref() == Some(fingerprint))
+            .find(|entry| entry.ready && entry.public_key.as_deref() == Some(public_key))
             .map(|entry| entry.route)
     }
 
     pub fn companion_core(&self) -> Option<Arc<dyn crate::companion::core::Core>> {
         self.companion.get().cloned()
+    }
+
+    pub fn revoke_key(&mut self, public_key: &str) -> Vec<Message> {
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.public_key.as_deref() == Some(public_key))
+            .map(|(id, e)| (*id, e.route))
+            .collect();
+        ids.into_iter()
+            .filter_map(|(id, route)| {
+                self.closed(id);
+                (route == RouteKind::Relay).then(|| close_message(id))
+            })
+            .collect()
     }
 
     pub fn revoke(&mut self, fingerprint: &str) -> Vec<Message> {
@@ -829,11 +1644,20 @@ impl Channels {
                     .filter(|entry| entry.instance == instance && !entry.ready)?;
                 let route = entry.route;
                 let fingerprint = entry.fingerprint.as_ref()?;
+                let public_key = entry.public_key.as_ref()?;
+                if let Some(host_pub) = machine.host_public_key() {
+                    if self.writes.is_key_restricted(&host_pub, public_key)
+                        || machine.trust.is_key_revoked(&host_pub, public_key)
+                    {
+                        self.closed(channel);
+                        return (route == RouteKind::Relay).then(|| close_message(channel));
+                    }
+                }
                 let device = machine
                     .trust
                     .devices
                     .iter_mut()
-                    .find(|device| &device.fingerprint == fingerprint)?;
+                    .find(|device| &device.public_key == public_key)?;
                 entry.ready = true;
                 device.last_seen_at = clock.now();
                 device.kind = kind;
@@ -841,11 +1665,22 @@ impl Channels {
                     (recorder)(route);
                 }
                 if let Ok(permit) = self.writes.slots.clone().try_acquire_owned() {
-                    let job = self.writes.job(machine.trust.clone(), root.to_path_buf());
+                    let job = self.writes.job_for_machine(
+                        machine,
+                        machine.trust.clone(),
+                        root.to_path_buf(),
+                        false,
+                    );
+                    let receipt_tx = self.writes.receipt_tx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if !matches!(job.await, Ok(Ok(()))) {
-                            log::warn!("remote channel: could not save last seen");
+                        match job.await {
+                            Ok(Ok((receipt, _))) => {
+                                if receipt.wrote_disk {
+                                    let _ = receipt_tx.try_send(receipt);
+                                }
+                            }
+                            _ => log::warn!("remote channel: could not save last seen"),
                         }
                     });
                 }
@@ -900,18 +1735,20 @@ impl Channels {
                     clock,
                     &mut paired,
                     &unconfirmed,
+                    &self.writes,
                 );
                 let mut pairing = None;
-                if let Ok((Some(_), _, fingerprint)) = &result {
+                if let Ok((Some(_), _, fingerprint, public_key)) = &result {
                     entry.fingerprint = Some(fingerprint.clone());
+                    entry.public_key = Some(public_key.clone());
                     if let Some(meta) = paired {
                         let token = if !previous
                             .devices
                             .iter()
-                            .any(|d| d.fingerprint == *fingerprint)
+                            .any(|d| d.public_key == *public_key)
                         {
                             unconfirmed.insert(
-                                fingerprint.clone(),
+                                public_key.clone(),
                                 PendingDevice {
                                     instance,
                                     count: 1,
@@ -921,7 +1758,7 @@ impl Channels {
                             );
                             Some(instance)
                         } else {
-                            unconfirmed.get_mut(fingerprint).map(|pending| {
+                            unconfirmed.get_mut(public_key).map(|pending| {
                                 pending.count += 1;
                                 pending.instance
                             })
@@ -930,7 +1767,7 @@ impl Channels {
                             .trust
                             .devices
                             .iter()
-                            .find(|d| d.fingerprint == *fingerprint)
+                            .find(|d| d.public_key == *public_key)
                             .unwrap();
                         pairing = Some((device.clone(), token));
                     }
@@ -946,7 +1783,9 @@ impl Channels {
                     reply,
                     result,
                     saved: !needs_save,
+                    receipt: None,
                     paired: pairing,
+                    host_generation: machine.identity_generation,
                     pairing_generation: paired.map(|_| machine.pairing_generation),
                     pin_generation: paired
                         .filter(|meta| meta.by_pin)
@@ -960,10 +1799,23 @@ impl Channels {
                 if needs_save {
                     if let Ok(permit) = self.writes.slots.clone().try_acquire_owned() {
                         completion._permit = Some(permit);
-                        let job = self.writes.job(machine.trust.clone(), root.to_path_buf());
+                        let job = self.writes.job_for_machine(
+                            machine,
+                            machine.trust.clone(),
+                            root.to_path_buf(),
+                            false,
+                        );
                         let tx = self.writes.tx.clone();
                         tokio::spawn(async move {
-                            completion.saved = matches!(job.await, Ok(Ok(())));
+                            match job.await {
+                                Ok(Ok((receipt, _))) => {
+                                    completion.saved = receipt.wrote_disk;
+                                    completion.receipt = Some(receipt);
+                                }
+                                _ => {
+                                    completion.saved = false;
+                                }
+                            }
                             let _ = tx.send(completion).await;
                         });
                         return None;
@@ -999,7 +1851,7 @@ fn random_cpace_scalar() -> [u8; 32] {
     scalar
 }
 
-type Authorized = Result<(Option<Transport>, Option<Vec<u8>>, String), Reject>;
+type Authorized = Result<(Option<Transport>, Option<Vec<u8>>, String, String), Reject>;
 #[allow(clippy::too_many_arguments)]
 fn authorize(
     entry: &mut Entry,
@@ -1009,6 +1861,7 @@ fn authorize(
     clock: &Clock,
     paired: &mut Option<PairedMeta>,
     unconfirmed: &HashMap<String, PendingDevice>,
+    writes: &TrustWrites,
 ) -> Authorized {
     if Instant::now() >= entry.deadline {
         return Err(Reject::BadHandshake);
@@ -1029,9 +1882,19 @@ fn authorize(
             }
             match pair.finish(frame) {
                 Ok((transport, device)) => {
+                    let host_pub = machine.host_public_key().ok_or(Reject::BadHandshake)?;
+                    let encoded = remote::encode_key(&device.public_key);
+                    if writes.is_key_restricted(&host_pub, &encoded) {
+                        return Err(Reject::BadHandshake);
+                    }
                     machine
                         .trust
-                        .record_paired_pin(&device.public_key, device.name, clock.now())
+                        .record_paired_pin_for_host(
+                            Some(&host_pub),
+                            &device.public_key,
+                            device.name,
+                            clock.now(),
+                        )
                         .map_err(|_| Reject::BadHandshake)?;
                     *paired = Some(PairedMeta {
                         by_pin: true,
@@ -1041,6 +1904,7 @@ fn authorize(
                         Some(transport),
                         None,
                         remote::fingerprint(&device.public_key),
+                        encoded,
                     ))
                 }
                 Err(Reject::WrongPin) => {
@@ -1072,10 +1936,20 @@ fn authorize(
             }
             match pair.finish(frame) {
                 Ok((transport, device)) => {
+                    let host_pub = machine.host_public_key().ok_or(Reject::BadHandshake)?;
+                    let encoded = remote::encode_key(&device.public_key);
+                    if writes.is_key_restricted(&host_pub, &encoded) {
+                        return Err(Reject::BadHandshake);
+                    }
                     pairing_window.begin_commit(win_gen)?;
                     if machine
                         .trust
-                        .record_paired(&device.public_key, device.name, clock.now())
+                        .record_paired_for_host(
+                            Some(&host_pub),
+                            &device.public_key,
+                            device.name,
+                            clock.now(),
+                        )
                         .is_err()
                     {
                         pairing_window.abort_commit(win_gen);
@@ -1089,6 +1963,7 @@ fn authorize(
                         Some(transport),
                         None,
                         remote::fingerprint(&device.public_key),
+                        encoded,
                     ))
                 }
                 Err(Reject::WrongPin) => {
@@ -1121,7 +1996,7 @@ fn authorize(
                     pairing_generation: machine.pairing_generation,
                     pin_generation: machine.pin_generation,
                 });
-                Ok((None, Some(reply), String::new()))
+                Ok((None, Some(reply), String::new(), String::new()))
             }
             // One-time link/QR opener (0x08): allowed on every route while a pairing window
             // is open, independent of PIN configuration or PIN lock state.
@@ -1141,23 +2016,28 @@ fn authorize(
                     link_generation: machine.link_generation,
                     window_generation: win_gen,
                 });
-                Ok((None, Some(reply), String::new()))
+                Ok((None, Some(reply), String::new(), String::new()))
             }
             Some(1) => {
                 let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
                 let key = identity.host_key().map_err(|_| Reject::BadHandshake)?;
+                let host_pub = remote::encode_key(&key.public);
                 let keys = NoiseKeys {
                     private: &key.private,
                     fixed_ephemeral: None,
                 };
-                let (transport, accept, public) = channel::connect(keys, frame, |key| {
-                    machine.trust.devices.iter().any(|d| {
-                        d.public_key == remote::encode_key(key)
-                            && unconfirmed.get(&d.fingerprint).is_none_or(|p| p.confirmed)
-                    })
+                let (transport, accept, public) = channel::connect(keys, frame, |client_key| {
+                    let encoded = remote::encode_key(client_key);
+                    !writes.is_key_restricted(&host_pub, &encoded)
+                        && !machine.trust.is_key_revoked(&host_pub, &encoded)
+                        && machine.trust.devices.iter().any(|d| {
+                            d.public_key == encoded
+                                && unconfirmed.get(&d.public_key).is_none_or(|p| p.confirmed)
+                        })
                 })?;
+                let encoded = remote::encode_key(&public);
                 let fingerprint = remote::fingerprint(&public);
-                Ok((Some(transport), Some(accept), fingerprint))
+                Ok((Some(transport), Some(accept), fingerprint, encoded))
             }
             _ => Err(Reject::BadHandshake),
         },
@@ -1179,8 +2059,8 @@ pub(super) fn sync_devices(
 ) {
     for device in &mut machine.trust.devices {
         let route = direct
-            .and_then(|pool| pool.active_route_for(&device.fingerprint))
-            .or_else(|| relay.and_then(|pool| pool.active_route_for(&device.fingerprint)));
+            .and_then(|pool| pool.active_route_for_key(&device.public_key))
+            .or_else(|| relay.and_then(|pool| pool.active_route_for_key(&device.public_key)));
         device.connected = route.is_some();
         device.connected_route = route;
     }
@@ -1192,6 +2072,16 @@ pub(super) fn transition(
     machine: &mut Machine,
     effects: &[super::machine::Effect],
     revoke: Option<&str>,
+) -> Vec<Message> {
+    transition_with_key(channels, linger, machine, effects, revoke.map(|fp| (fp, None)))
+}
+
+pub(super) fn transition_with_key(
+    channels: &mut Option<Channels>,
+    linger: &crate::companion::LingerStore,
+    machine: &mut Machine,
+    effects: &[super::machine::Effect],
+    revoke: Option<(&str, Option<&str>)>,
 ) -> Vec<Message> {
     let remote_off = machine.shutting_down
         || (matches!(
@@ -1207,7 +2097,7 @@ pub(super) fn transition(
     if remote_off {
         linger.drop_all();
     }
-    if let Some(fingerprint) = revoke {
+    if let Some((fingerprint, _)) = revoke {
         linger.revoke_device(fingerprint);
     }
     if effects.iter().any(|effect| {
@@ -1219,7 +2109,8 @@ pub(super) fn transition(
         *channels = None;
     }
     let frames = match (channels.as_mut(), revoke) {
-        (Some(routes), Some(fingerprint)) => routes.revoke(fingerprint),
+        (Some(routes), Some((_, Some(public_key)))) => routes.revoke_key(public_key),
+        (Some(routes), Some((fingerprint, None))) => routes.revoke(fingerprint),
         _ => Vec::new(),
     };
     sync_devices(machine, channels.as_ref(), None);

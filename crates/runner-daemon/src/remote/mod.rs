@@ -546,7 +546,7 @@ struct Inbox {
     reset_gate: Arc<ResetGate>,
     client: std::sync::OnceLock<client::Client>,
     watcher: Mutex<liveness::Watcher>,
-    trust_writes: std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: Arc<channels::TrustWrites>,
     pairing_window: pairing_window::PairingWindow,
     companion: Arc<std::sync::OnceLock<Arc<dyn crate::companion::core::Core>>>,
     route_usage_recorder: Arc<std::sync::OnceLock<channels::RouteUsageRecorder>>,
@@ -601,6 +601,8 @@ pub struct RemoteHandle {
     actor_ready_rx: watch::Receiver<bool>,
     #[cfg(test)]
     reset_gate: Arc<ResetGate>,
+    #[cfg(test)]
+    trust_writes: Arc<channels::TrustWrites>,
 }
 impl Default for RemoteHandle {
     fn default() -> Self {
@@ -641,6 +643,8 @@ impl Default for RemoteHandle {
             actor_ready_rx: watch::channel(false).1,
             #[cfg(test)]
             reset_gate: ResetGate::new(),
+            #[cfg(test)]
+            trust_writes: Arc::new(channels::TrustWrites::default()),
         }
     }
 }
@@ -1377,6 +1381,7 @@ fn spawn_with_signal_and_options(
     };
     #[cfg(test)]
     let handle_direct_listener = Some(direct_listener_handle.clone());
+    let trust_writes = Arc::new(channels::TrustWrites::default());
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
         route_usage_recorder: route_usage_recorder.clone(),
@@ -1387,7 +1392,7 @@ fn spawn_with_signal_and_options(
         reset_gate: reset_gate.clone(),
         client: std::sync::OnceLock::new(),
         watcher: Mutex::new(watcher),
-        trust_writes: std::sync::OnceLock::new(),
+        trust_writes: trust_writes.clone(),
         pairing_window: pairing_window.clone(),
         direct_listener: direct_listener_handle,
         direct_accepted: Mutex::new(direct_accepted_rx),
@@ -1577,6 +1582,8 @@ fn spawn_with_signal_and_options(
         actor_ready_rx,
         #[cfg(test)]
         reset_gate,
+        #[cfg(test)]
+        trust_writes,
     }
 }
 
@@ -1704,13 +1711,11 @@ async fn apply_input(
     input: Input,
     clock: &Clock,
     root: &std::path::Path,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
 ) -> Result<Vec<Effect>, ApplyError> {
     let generation = machine.pairing_generation;
     let pin_generation = machine.pin_generation;
     let link_generation = machine.link_generation;
-    // Reset may clear trust before its new identity is durably saved.
-    let previous = machine.trust.clone();
     let (effects, _) = machine
         .step(input, clock.now(), &mut rand::random)
         .map_err(ApplyError::Command)?;
@@ -1724,16 +1729,14 @@ async fn apply_input(
         None
     };
     if let Some(scope) = scope {
-        if let Some(writes) = trust_writes.get() {
-            let removed = writes
-                .invalidate_pending(previous, root.to_path_buf(), scope)
-                .await
-                .map_err(ApplyError::Persistence)?;
-            machine
-                .trust
-                .devices
-                .retain(|device| !removed.contains(&device.fingerprint));
-        }
+        let (removed, _receipt) = trust_writes
+            .invalidate_pending(machine, machine.trust.clone(), root.to_path_buf(), scope)
+            .await
+            .map_err(ApplyError::Persistence)?;
+        machine
+            .trust
+            .devices
+            .retain(|device| !removed.contains(&device.public_key));
     }
     Ok(effects)
 }
@@ -1777,22 +1780,21 @@ fn active_pairing_routes(
 async fn invalidate_pending_link_trust(
     machine: &mut Machine,
     root: &std::path::Path,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
 ) -> Result<(), &'static str> {
     machine.invalidate_link_pairing();
-    if let Some(writes) = trust_writes.get() {
-        let removed = writes
-            .invalidate_pending(
-                machine.trust.clone(),
-                root.to_path_buf(),
-                channels::PendingScope::Link,
-            )
-            .await?;
-        machine
-            .trust
-            .devices
-            .retain(|device| !removed.contains(&device.fingerprint));
-    }
+    let (removed, _receipt) = trust_writes
+        .invalidate_pending(
+            machine,
+            machine.trust.clone(),
+            root.to_path_buf(),
+            channels::PendingScope::Link,
+        )
+        .await?;
+    machine
+        .trust
+        .devices
+        .retain(|device| !removed.contains(&device.public_key));
     Ok(())
 }
 
@@ -1807,7 +1809,7 @@ async fn shutdown_direct_routes_for_config_change(
     root: &std::path::Path,
     clock: &Clock,
     events: &crate::events::EventChannel,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
     cancel: &CancellationToken,
 ) -> Result<(), &'static str> {
     let lan_turning_off = !next_config.lan_enabled && direct_config.lan_enabled;
@@ -1879,7 +1881,7 @@ async fn reconcile_pairing_window(
     direct_config: &direct_config::DirectConfig,
     pairing_window: &pairing_window::PairingWindow,
     root: &std::path::Path,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
 ) -> Result<(), &'static str> {
     let routes = active_pairing_routes(machine, direct_config);
     let closed = pairing_window.sync_routes(routes);
@@ -1961,6 +1963,7 @@ async fn ensure_host_identity(
     machine: &mut Machine,
     identity_state: &mut IdentityState,
     store: &Arc<dyn SecretStore>,
+    trust_writes: &Arc<channels::TrustWrites>,
     #[cfg(test)] hooks: &TestHooks,
 ) -> Result<remote::HostKey, String> {
     if let Some(error) = identity_state.unavailable_error() {
@@ -1981,6 +1984,10 @@ async fn ensure_host_identity(
             .map_err(String::from)?;
     let host_key = identity.host_key().map_err(String::from)?;
     machine.set_identity(Some(identity));
+    trust_writes.set_host_identity(
+        machine.identity_generation,
+        &remote::encode_key(&host_key.public),
+    );
     *identity_state = IdentityState::Ready;
     Ok(host_key)
 }
@@ -1997,10 +2004,17 @@ async fn finish_reset_cleanup(
     events: &crate::events::EventChannel,
     status_tx: &Snapshots,
     direct_status_rx: &mut watch::Receiver<direct_listener::DirectListenerStatus>,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
     reset_guard: client::ResetAttemptGuard,
     signout_warning: Option<String>,
 ) -> Result<RemoteTrust, String> {
+    let replacement_host_pub = replacement
+        .host_key()
+        .ok()
+        .map(|key| remote::encode_key(&key.public));
+    if let Some(ref host_pub) = replacement_host_pub {
+        trust_writes.begin_reset(machine.identity_generation, host_pub);
+    }
     // 1. Delete any leftover Relay enrollment state (idempotent across restart).
     let cleanup_root = root.to_path_buf();
     let cleanup_store = store.clone();
@@ -2028,19 +2042,16 @@ async fn finish_reset_cleanup(
                 {
                     return Err("Simulated trust save failure during reset".into());
                 }
-                let empty_trust = trust::Trust::default();
-                if let Some(writes) = trust_writes.get() {
-                    writes
-                        .save(empty_trust, root.to_path_buf())
-                        .await
-                        .map_err(String::from)
-                } else {
-                    let save_root = root.to_path_buf();
-                    tokio::task::spawn_blocking(move || empty_trust.save(&save_root))
-                        .await
-                        .map_err(|_| "Remote trust worker failed".to_owned())?
-                        .map_err(String::from)
-                }
+                trust_writes
+                    .save_reset(
+                        machine.identity_generation,
+                        replacement_host_pub.clone(),
+                        trust::Trust::default(),
+                        root.to_path_buf(),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(String::from)
             }
             .await;
             match trust_res {
@@ -2322,6 +2333,13 @@ async fn run(
                     Machine::restore_with_sleep(saved, secrets, clock.now(), initial_snap.sleeping);
                 machine.set_identity(Some(identity));
                 machine.trust = trust;
+                if let Some(host_pub) = machine.host_public_key() {
+                    trust_writes.reconcile_on_startup(
+                        machine.identity_generation,
+                        &host_pub,
+                        &mut machine.trust,
+                    );
+                }
                 (machine, direct_config, initial, IdentityState::Ready, None)
             }
             Prepared::EligibleForFirstUse {
@@ -2527,6 +2545,7 @@ async fn run(
     machine.status.lan = initial_direct_status.lan;
     machine.status.tailscale = initial_direct_status.tailscale;
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
+    let mut last_reconciled_revision: u64 = 0;
     machine.status.pairing_window = inbox.pairing_window.status();
     publish(&machine, &events, &status_tx);
     inbox
@@ -2630,6 +2649,7 @@ async fn run(
             DirectChannel(channels::Event),
             Probe,
             Trust(Box<channels::Completion>),
+            TrustReceipt(Box<channels::SaveReceipt>),
             Channel(channels::Event),
             Continue,
             Closed,
@@ -2696,9 +2716,8 @@ async fn run(
                 }
             },
             _ = async { match &writer { Some(tx) => { let _ = tx.reserve_many(CONTROL_HEADROOM + 1).await; }, None => std::future::pending().await } }, if !writer_ready => Wake::Continue,
-            completion = async {
-                match trust_writes.get() { Some(writes) => writes.next().await, None => std::future::pending().await }
-            } => Wake::Trust(Box::new(completion)),
+            completion = trust_writes.next() => Wake::Trust(Box::new(completion)),
+            receipt = trust_writes.next_receipt() => Wake::TrustReceipt(Box::new(receipt)),
             event = async {
                 match &mut channels { Some(routes) => routes.next().await, None => std::future::pending().await }
             }, if writer_ready => Wake::Channel(event),
@@ -2729,9 +2748,7 @@ async fn run(
                                         ];
                                         failure = send_frames(&socket, frames).err();
                                     } else {
-                                        let writes = trust_writes
-                                            .get_or_init(|| Arc::new(channels::TrustWrites::default()))
-                                            .clone();
+                                        let writes = trust_writes.clone();
                                         let routes = channels.get_or_insert_with(|| {
                                             let mut pool = channels::Channels::new(
                                                 writes,
@@ -2892,6 +2909,7 @@ async fn run(
                     &mut machine,
                     &mut identity_state,
                     &store,
+                    trust_writes,
                     #[cfg(test)]
                     &inbox.hooks,
                 )
@@ -2915,9 +2933,7 @@ async fn run(
                     && !conn.binding_cancel.is_cancelled()
                     && tokio::time::Instant::now() < conn.deadline
                 {
-                    let writes = trust_writes
-                        .get_or_init(|| Arc::new(channels::TrustWrites::default()))
-                        .clone();
+                    let writes = trust_writes.clone();
                     let routes = direct_channels.get_or_insert_with(|| {
                         let mut pool = channels::Channels::new(
                             writes,
@@ -2973,7 +2989,7 @@ async fn run(
             }
             Wake::Trust(completion) => {
                 let completion = *completion;
-                trust_writes.get().unwrap().complete_in_pools(
+                trust_writes.complete_in_pools(
                     completion,
                     channels.as_mut(),
                     direct_channels.as_mut(),
@@ -2985,6 +3001,22 @@ async fn run(
                 channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
                 machine.status.pairing_window = inbox.pairing_window.status();
                 publish(&machine, &events, &status_tx);
+                continue;
+            }
+            Wake::TrustReceipt(receipt) => {
+                let receipt = *receipt;
+                if trust_writes.reconcile_receipt(
+                    &receipt,
+                    &mut machine,
+                    &mut last_reconciled_revision,
+                ) {
+                    channels::sync_devices(
+                        &mut machine,
+                        channels.as_ref(),
+                        direct_channels.as_ref(),
+                    );
+                    publish(&machine, &events, &status_tx);
+                }
                 continue;
             }
             Wake::Channel(event) => {
@@ -3281,23 +3313,22 @@ async fn run(
                 // Step 1: advance generation, close channels, invalidate pending trust writes,
                 // and perform existing Relay sign-out while keeping stored identity/trust/client intact.
                 machine.advance_identity_generation();
-                if let Some(writes) = trust_writes.get() {
-                    if let Err(err) = writes
-                        .invalidate_pending(
-                            machine.trust.clone(),
-                            root.to_path_buf(),
-                            channels::PendingScope::All,
-                        )
-                        .await
-                    {
-                        if let Some(guard) = reset_guard {
-                            guard.rollback();
-                        }
-                        if let Some(reply) = reply {
-                            let _ = reply.send(Err(err.into()));
-                        }
-                        continue;
+                if let Err(err) = trust_writes
+                    .invalidate_pending(
+                        &machine,
+                        machine.trust.clone(),
+                        root.to_path_buf(),
+                        channels::PendingScope::All,
+                    )
+                    .await
+                {
+                    if let Some(guard) = reset_guard {
+                        guard.rollback();
                     }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(err.into()));
+                    }
+                    continue;
                 }
                 let mut signout_warning = None;
                 if machine.secrets.is_some() || machine.saved.is_some() {
@@ -3523,6 +3554,7 @@ async fn run(
                     &mut machine,
                     &mut identity_state,
                     &store,
+                    trust_writes,
                     #[cfg(test)]
                     &inbox.hooks,
                 )
@@ -3638,6 +3670,129 @@ async fn run(
             }
             continue;
         }
+        if let Input::Command(Command::RevokeDevice(fingerprint)) = input {
+            if let Some(err) = identity_state
+                .is_reset_pending()
+                .then(|| identity_state.unavailable_error())
+                .flatten()
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(err.to_owned()));
+                }
+                continue;
+            }
+            let pairing_key = match machine.trust.resolve_unique_device_key(&fingerprint) {
+                Ok(key) => key,
+                Err(err) => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(err));
+                    }
+                    continue;
+                }
+            };
+            let Some(host_pub) = machine.host_public_key() else {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err("Host identity is unavailable".into()));
+                }
+                continue;
+            };
+            let known_inst = match machine.trust.binding_for_key(&host_pub, &pairing_key) {
+                trust::InstallationBindingLookup::Known(inst) => Some(inst),
+                _ => trust_writes.known_binding(&host_pub, &pairing_key),
+            };
+            // 1. Restrict immediately across all routes before writing to disk.
+            trust_writes.register_pending_revoke(
+                machine.identity_generation,
+                host_pub.clone(),
+                pairing_key.clone(),
+                fingerprint.clone(),
+                known_inst,
+            );
+            if let Some(routes) = &mut direct_channels {
+                let _ = routes.revoke_key(&pairing_key);
+            }
+            let frames = channels::transition_with_key(
+                &mut channels,
+                &linger.0,
+                &mut machine,
+                &[],
+                Some((&fingerprint, Some(&pairing_key))),
+            );
+            channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
+            if !frames.is_empty() {
+                if let Err(failure) = send_frames(&socket, frames) {
+                    let snap = *power_rx.borrow();
+                    let power_closed = socket
+                        .as_ref()
+                        .is_some_and(|s| s.close_handle.sleep_gen() > applied_sleep_gen)
+                        || snap.sleeping
+                        || snap.last_sleep_gen > applied_sleep_gen;
+                    if !power_closed {
+                        invalidate_socket(&client, &socket);
+                        let fail_effects = apply_input(
+                            &mut machine,
+                            Input::Failure(failure),
+                            &clock,
+                            &root,
+                            trust_writes,
+                        )
+                        .await
+                        .map_err(|_| "Invalid remote transition")?;
+                        let _ = channels::transition(
+                            &mut channels,
+                            &linger.0,
+                            &mut machine,
+                            &fail_effects,
+                            None,
+                        );
+                    }
+                }
+            }
+            // 2. Commit atomic removal + exact key + verified installation block to disk.
+            #[cfg(test)]
+            if let Some(gate) = TestHooks::take(&inbox.hooks.save_trust_gate) {
+                gate.wait().await;
+            }
+            match trust_writes
+                .commit_pending_revoke(
+                    machine.identity_generation,
+                    host_pub,
+                    pairing_key,
+                    machine.trust.clone(),
+                    root.clone(),
+                )
+                .await
+            {
+                Ok((receipt, _coverage)) => {
+                    trust_writes.reconcile_receipt(
+                        &receipt,
+                        &mut machine,
+                        &mut last_reconciled_revision,
+                    );
+                    channels::sync_devices(
+                        &mut machine,
+                        channels.as_ref(),
+                        direct_channels.as_ref(),
+                    );
+                    publish(&machine, &events, &status_tx);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(Reply::Trust(machine.trust())));
+                    }
+                }
+                Err(err) => {
+                    // Fail visibly without crashing `remote::run`; keep row visible for retry while
+                    // pending restriction remains active in `TrustWrites`.
+                    publish(&machine, &events, &status_tx);
+                    let message = format!(
+                        "Could not save revocation ({err}). Access is restricted while Runner stays running, but a full daemon restart can lose this unsaved restriction. Retry revoking this device."
+                    );
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(message));
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(unavailable_err) = identity_state.unavailable_error() {
             let blocked_command = matches!(
                 &input,
@@ -3723,6 +3878,7 @@ async fn run(
                 &mut machine,
                 &mut identity_state,
                 &store,
+                trust_writes,
                 #[cfg(test)]
                 &inbox.hooks,
             )
@@ -4187,7 +4343,7 @@ async fn reconcile_power(
     events: &crate::events::EventChannel,
     status_tx: &Snapshots,
     clock: &Clock,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
     cancel: &CancellationToken,
     #[cfg(test)] hooks: &TestHooks,
 ) -> Result<bool, String> {
@@ -4387,7 +4543,7 @@ async fn step_power_input(
     events: &crate::events::EventChannel,
     status_tx: &Snapshots,
     clock: &Clock,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
     cancel: &CancellationToken,
     #[cfg(test)] hooks: &TestHooks,
 ) -> Result<bool, String> {
@@ -4515,7 +4671,7 @@ async fn perform(
     events: &crate::events::EventChannel,
     tx: &Snapshots,
     clock: &Clock,
-    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    trust_writes: &Arc<channels::TrustWrites>,
     host_gate: &HostSleepGate,
     power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
     wake_released_rx: &watch::Receiver<u64>,
@@ -4853,13 +5009,9 @@ async fn perform(
                 }
                 let trust = machine.trust.clone();
                 let root = root.to_path_buf();
-                if let Some(writes) = trust_writes.get() {
-                    writes.save(trust, root).await?;
-                } else {
-                    tokio::task::spawn_blocking(move || trust.save(&root))
-                        .await
-                        .map_err(|_| "Remote trust worker failed")??;
-                }
+                let receipt = trust_writes.save_for_machine(machine, trust, root).await?;
+                let mut dummy_rev = 0;
+                trust_writes.reconcile_receipt(&receipt, machine, &mut dummy_rev);
                 None
             }
             Effect::SaveIdentity => {
