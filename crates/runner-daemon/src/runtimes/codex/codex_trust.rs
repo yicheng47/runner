@@ -18,20 +18,6 @@ pub(crate) fn with_config_lock<T>(run: impl FnOnce() -> Result<T>) -> Result<T> 
     run()
 }
 
-#[cfg(not(test))]
-pub(crate) fn seed_project_trust(cwd: &Path) -> Result<()> {
-    let home = runner_core::app_paths::home_dir()
-        .ok_or_else(|| Error::msg("home directory is not available"))?;
-    let config_path = super::config_path(&home);
-    seed_project_trust_at_with_home(cwd, &config_path, Some(&home))
-}
-
-#[cfg(test)]
-pub(crate) fn seed_project_trust(_cwd: &Path) -> Result<()> {
-    // SessionManager tests use mocked runtimes and must not mutate the developer's Codex config.
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) fn seed_project_trust_at(cwd: &Path, config_path: &Path) -> Result<()> {
     seed_project_trust_at_with_home(cwd, config_path, None)
@@ -43,18 +29,6 @@ pub(crate) fn seed_project_trust_at(cwd: &Path, config_path: &Path) -> Result<()
 /// `-c mcp_servers.runner_hooks` loses its command there and the title is
 /// never generated. A disabled entry in config.toml gives it one; sessions
 /// re-enable the server through their own override.
-#[cfg(not(test))]
-pub(crate) fn seed_hook_server() -> Result<()> {
-    let home = runner_core::app_paths::home_dir()
-        .ok_or_else(|| Error::msg("home directory is not available"))?;
-    seed_hook_server_at(&super::config_path(&home))
-}
-
-#[cfg(test)]
-pub(crate) fn seed_hook_server() -> Result<()> {
-    Ok(())
-}
-
 pub(crate) fn seed_hook_server_at(config_path: &Path) -> Result<()> {
     let _guard = CONFIG_LOCK
         .lock()

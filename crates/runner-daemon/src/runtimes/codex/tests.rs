@@ -46,7 +46,17 @@ fn rollout_capture_resolves_spawn_home_then_runner_home_then_default() {
                 assert_eq!(resolved(&spec), Some(role_home.join("sessions")));
                 spec.env.insert("CODEX_HOME".into(), "relative-home".into());
                 assert_eq!(resolved(&spec), Some(cwd.join("relative-home/sessions")));
-                spec.env.insert("CODEX_HOME".into(), "   ".into());
+                // An explicit empty/blank CODEX_HOME overwrites the parent in the child
+                // process, so it falls back to default ~/.codex rather than runner_home.
+                for blank in ["", "   "] {
+                    spec.env.insert("CODEX_HOME".into(), blank.into());
+                    assert_eq!(
+                        resolved(&spec),
+                        Some(root.path().join(".codex/sessions")),
+                        "blank={blank:?}"
+                    );
+                }
+                spec.env.remove("CODEX_HOME");
                 assert_eq!(resolved(&spec), Some(runner_home.join("sessions")));
             },
         );
@@ -663,4 +673,285 @@ fn a_fresh_start_is_trusted_only_in_its_own_decided_folder() {
         "an undecided folder"
     );
     assert!(!Codex.starts_trusted(None, &[], &env), "no folder");
+}
+
+#[test]
+fn codex_seed_trust_respects_codex_home_broad_root_and_test_isolation() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let project = root.path().join("repo/nested");
+    let custom_abs = root.path().join("custom-codex");
+    let inherited = root.path().join("inherited-codex");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(root.path().join("repo/.git")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let repo_root = std::fs::canonicalize(root.path().join("repo")).unwrap();
+
+    // 1. Without `with_conversation_home` (`test_home() == None`), mocked spawns stay isolated:
+    // neither `~/.codex/config.toml` nor a deliberately untrusted temp CODEX_HOME is mutated.
+    let abs_env = std::collections::BTreeMap::from([(
+        "CODEX_HOME".to_owned(),
+        custom_abs.to_string_lossy().into_owned(),
+    )]);
+    Codex
+        .seed_trust("sess-isolated", Some(&project), None, None, &abs_env)
+        .unwrap();
+    assert!(
+        !custom_abs.join("config.toml").exists(),
+        "seed_trust must stay a no-op outside with_conversation_home"
+    );
+    assert!(!Codex.starts_trusted(Some(&project), &[], &abs_env));
+
+    with_conversation_home(&home, || {
+        // 2. Absolute CODEX_HOME in role env seeds both runner_hooks and repo-root trust there,
+        // leaving `<home>/.codex/config.toml` untouched.
+        Codex
+            .seed_trust("sess-abs", Some(&project), None, None, &abs_env)
+            .unwrap();
+        let abs_config = std::fs::read_to_string(custom_abs.join("config.toml")).unwrap();
+        let abs_doc: toml_edit::DocumentMut = abs_config.parse().unwrap();
+        assert_eq!(
+            abs_doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            abs_doc["projects"][repo_root.to_string_lossy().as_ref()]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert!(!home.join(".codex/config.toml").exists());
+        assert!(Codex.starts_trusted(Some(&project), &[], &abs_env));
+
+        // 3. Relative CODEX_HOME resolves against `cwd`.
+        let rel_env =
+            std::collections::BTreeMap::from([("CODEX_HOME".to_owned(), "rel-codex".to_owned())]);
+        Codex
+            .seed_trust("sess-rel", Some(&project), None, None, &rel_env)
+            .unwrap();
+        let rel_config_path = project.join("rel-codex/config.toml");
+        let rel_doc: toml_edit::DocumentMut = std::fs::read_to_string(&rel_config_path)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            rel_doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            rel_doc["projects"][repo_root.to_string_lossy().as_ref()]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert!(Codex.starts_trusted(Some(&project), &[], &rel_env));
+
+        // 4. Inherited CODEX_HOME wins when role env omits CODEX_HOME, leaving default
+        // `<home>/.codex/config.toml` untouched.
+        let omitted_env = std::collections::BTreeMap::new();
+        crate::golden::with_config_env(
+            std::collections::BTreeMap::from([("CODEX_HOME", inherited.as_os_str().to_owned())]),
+            || {
+                Codex
+                    .seed_trust("sess-inherited", Some(&project), None, None, &omitted_env)
+                    .unwrap();
+                assert!(Codex.starts_trusted(Some(&project), &[], &omitted_env));
+            },
+        );
+        let inherited_doc: toml_edit::DocumentMut =
+            std::fs::read_to_string(inherited.join("config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            inherited_doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            inherited_doc["projects"][repo_root.to_string_lossy().as_ref()]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert!(!home.join(".codex/config.toml").exists());
+
+        // 5. An explicit empty/blank CODEX_HOME in role env overwrites the inherited parent in
+        // the child PTY, so Runner seeds default `<home>/.codex/config.toml` and leaves the
+        // inherited parent config untouched.
+        let hidden_parent = root.path().join("hidden-parent-codex");
+        for blank in ["", "   "] {
+            let blank_home = root.path().join(format!("home-blank-{}", blank.len()));
+            std::fs::create_dir_all(&blank_home).unwrap();
+            let blank_env =
+                std::collections::BTreeMap::from([("CODEX_HOME".to_owned(), blank.to_owned())]);
+            with_conversation_home(&blank_home, || {
+                crate::golden::with_config_env(
+                    std::collections::BTreeMap::from([(
+                        "CODEX_HOME",
+                        hidden_parent.as_os_str().to_owned(),
+                    )]),
+                    || {
+                        Codex
+                            .seed_trust("sess-blank", Some(&project), None, None, &blank_env)
+                            .unwrap();
+                        assert!(Codex.starts_trusted(Some(&project), &[], &blank_env));
+                    },
+                );
+            });
+            assert!(
+                !hidden_parent.join("config.toml").exists(),
+                "explicit blank={blank:?} must hide inherited CODEX_HOME"
+            );
+            let blank_doc: toml_edit::DocumentMut =
+                std::fs::read_to_string(blank_home.join(".codex/config.toml"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            assert_eq!(
+                blank_doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
+                Some(false)
+            );
+            assert_eq!(
+                blank_doc["projects"][repo_root.to_string_lossy().as_ref()]["trust_level"].as_str(),
+                Some("trusted")
+            );
+        }
+
+        // 6. Native Windows case folding: a mixed-case `Codex_Home` alias in role env overrides
+        // an inherited `CODEX_HOME` (and beats an earlier `CODEX_HOME` spelling in `spec.env`),
+        // leaving the overridden config untouched; an empty mixed-case alias hides the parent.
+        // On Unix (`fold_case = false`), `Codex_Home` is ignored and the inherited `CODEX_HOME` wins.
+        let win_parent = root.path().join("win-parent-codex");
+        let win_alias = root.path().join("win-alias-codex");
+        let win_mixed_env = std::collections::BTreeMap::from([(
+            "Codex_Home".to_owned(),
+            win_alias.to_string_lossy().into_owned(),
+        )]);
+        crate::golden::with_config_env(
+            std::collections::BTreeMap::from([("CODEX_HOME", win_parent.as_os_str().to_owned())]),
+            || {
+                seed_trust_for_os("sess-win-alias", Some(&project), &win_mixed_env, true).unwrap();
+                assert!(starts_trusted_for_os(
+                    Some(&project),
+                    &[],
+                    &win_mixed_env,
+                    true
+                ));
+                assert!(!win_parent.join("config.toml").exists());
+                assert!(win_alias.join("config.toml").is_file());
+
+                // Both spellings in `spec.env`: greatest key (`Codex_Home`) wins on Windows.
+                let win_both_a = root.path().join("win-both-a");
+                let win_both_b = root.path().join("win-both-b");
+                let win_both_env = std::collections::BTreeMap::from([
+                    (
+                        "CODEX_HOME".to_owned(),
+                        win_both_a.to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "Codex_Home".to_owned(),
+                        win_both_b.to_string_lossy().into_owned(),
+                    ),
+                ]);
+                seed_trust_for_os("sess-win-both", Some(&project), &win_both_env, true).unwrap();
+                assert!(starts_trusted_for_os(
+                    Some(&project),
+                    &[],
+                    &win_both_env,
+                    true
+                ));
+                assert!(!win_both_a.join("config.toml").exists());
+                assert!(win_both_b.join("config.toml").is_file());
+
+                // Empty mixed-case alias hides inherited parent on Windows.
+                let win_empty_home = root.path().join("win-empty-home");
+                std::fs::create_dir_all(&win_empty_home).unwrap();
+                let win_empty_env =
+                    std::collections::BTreeMap::from([("Codex_Home".to_owned(), String::new())]);
+                with_conversation_home(&win_empty_home, || {
+                    seed_trust_for_os("sess-win-empty", Some(&project), &win_empty_env, true)
+                        .unwrap();
+                    assert!(starts_trusted_for_os(
+                        Some(&project),
+                        &[],
+                        &win_empty_env,
+                        true
+                    ));
+                });
+                assert!(!win_parent.join("config.toml").exists());
+                assert!(win_empty_home.join(".codex/config.toml").is_file());
+
+                // Unix (`fold_case = false`) stays case-sensitive: `Codex_Home` does not override
+                // inherited `CODEX_HOME`.
+                let unix_alias = root.path().join("unix-alias-codex");
+                let unix_mixed_env = std::collections::BTreeMap::from([(
+                    "Codex_Home".to_owned(),
+                    unix_alias.to_string_lossy().into_owned(),
+                )]);
+                seed_trust_for_os("sess-unix-case", Some(&project), &unix_mixed_env, false)
+                    .unwrap();
+                assert!(starts_trusted_for_os(
+                    Some(&project),
+                    &[],
+                    &unix_mixed_env,
+                    false
+                ));
+                assert!(!unix_alias.join("config.toml").exists());
+                assert!(win_parent.join("config.toml").is_file());
+            },
+        );
+
+        // 7. Broad-root protection still protects `<home>` even when CODEX_HOME is overridden:
+        // `mcp_servers.runner_hooks` is seeded, while `projects.<home>` is skipped (both directly
+        // and when `<home>/.git` would widen a nested directory to `<home>`).
+        let broad_codex = root.path().join("broad-codex");
+        let broad_env = std::collections::BTreeMap::from([(
+            "CODEX_HOME".to_owned(),
+            broad_codex.to_string_lossy().into_owned(),
+        )]);
+        Codex
+            .seed_trust("sess-broad", Some(&home), None, None, &broad_env)
+            .unwrap();
+        let nested_in_home = home.join("downloads/project");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested_in_home).unwrap();
+        Codex
+            .seed_trust(
+                "sess-broad-nested",
+                Some(&nested_in_home),
+                None,
+                None,
+                &broad_env,
+            )
+            .unwrap();
+        let broad_doc: toml_edit::DocumentMut =
+            std::fs::read_to_string(broad_codex.join("config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            broad_doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert!(
+            broad_doc.get("projects").is_none(),
+            "home directory must not be seeded as trusted even with custom CODEX_HOME: {broad_doc}"
+        );
+        assert!(!Codex.starts_trusted(Some(&home), &[], &broad_env));
+        assert!(!Codex.starts_trusted(Some(&nested_in_home), &[], &broad_env));
+
+        // 8. Default fallback without CODEX_HOME seeds `<home>/.codex/config.toml`.
+        let empty_env = std::collections::BTreeMap::new();
+        Codex
+            .seed_trust("sess-default", Some(&project), None, None, &empty_env)
+            .unwrap();
+        let default_doc: toml_edit::DocumentMut =
+            std::fs::read_to_string(home.join(".codex/config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            default_doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            default_doc["projects"][repo_root.to_string_lossy().as_ref()]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert!(Codex.starts_trusted(Some(&project), &[], &empty_env));
+    });
 }

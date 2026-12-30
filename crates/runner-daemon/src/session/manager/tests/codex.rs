@@ -2867,3 +2867,143 @@ fn codex_missed_session_start_user_prompt_submit_rekeys_before_confirming_once()
 
     manager2.kill(id2).unwrap();
 }
+
+#[test]
+fn spawn_direct_codex_seeds_custom_codex_home_and_honors_trust_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let custom_codex = temp.path().join("custom-codex");
+    let repo = temp.path().join("repo");
+    let other_repo = temp.path().join("other-repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(other_repo.join(".git")).unwrap();
+    let app_data = tempfile::tempdir().unwrap();
+    let pool = pool_with_schema();
+    let fake = fake_runtime();
+    let manager = mgr_with_fake(None, fake.clone());
+
+    let mut codex_role = role("codex", &[]);
+    codex_role.runtime = Runtime::Codex.key().into();
+    codex_role.env.insert(
+        "CODEX_HOME".into(),
+        custom_codex.to_string_lossy().into_owned(),
+    );
+    insert_role_row(&pool.get().unwrap(), &codex_role);
+
+    crate::runtimes::with_conversation_home(&home, || {
+        let direct = manager
+            .spawn_direct(
+                &codex_role,
+                DirectLaunch {
+                    cwd: Some(repo.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                app_data.path(),
+                pool.clone(),
+                capture(),
+            )
+            .unwrap()
+            .id;
+
+        let config_path = custom_codex.join("config.toml");
+        let doc: toml_edit::DocumentMut = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            doc["projects"][canonical_repo.to_string_lossy().as_ref()]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert!(
+            !home.join(".codex/config.toml").exists(),
+            "custom CODEX_HOME must not write to default ~/.codex/config.toml"
+        );
+
+        // Because trust was seeded into custom CODEX_HOME before `starts_trusted` ran,
+        // a no-first-turn chat gets `for_trusted_reports` and settles once output quiets.
+        manager.note_forwarder_transition(
+            &direct,
+            SessionActivityState::Idle,
+            StatusSource::Forwarder,
+        );
+        let stop = manager
+            .session_state(&direct)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .handle
+            .as_ref()
+            .unwrap()
+            .stop
+            .clone();
+        let now = Instant::now();
+        manager.startup_output(&direct, &stop, b"> Ask Codex", now);
+        manager.release_settled_startup(&direct, &stop, now + Duration::from_secs(11));
+        assert_eq!(
+            manager.report_readiness(&direct),
+            crate::router::DeliveryReadiness::Ready { idle: true }
+        );
+        manager.kill(&direct).unwrap();
+
+        // When role args redirect Codex to another directory with `-C`, `starts_trusted` stays
+        // false even after `seed_trust`, so the chat stays held on an unanswered trust prompt.
+        let mut override_role = codex_role.clone();
+        override_role.id = ulid::Ulid::new().to_string();
+        override_role.handle = "codex-cd".into();
+        override_role.args = vec!["-C".into(), other_repo.to_string_lossy().into_owned()];
+        insert_role_row(&pool.get().unwrap(), &override_role);
+
+        let redirected = manager
+            .spawn_direct(
+                &override_role,
+                DirectLaunch {
+                    cwd: Some(repo.to_string_lossy().into_owned()),
+                    initial_prompt: Some("Reply ACK".into()),
+                    ..Default::default()
+                },
+                app_data.path(),
+                pool.clone(),
+                capture(),
+            )
+            .unwrap()
+            .id;
+        manager.note_forwarder_transition(
+            &redirected,
+            SessionActivityState::Idle,
+            StatusSource::Forwarder,
+        );
+        let redirected_stop = manager
+            .session_state(&redirected)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .handle
+            .as_ref()
+            .unwrap()
+            .stop
+            .clone();
+        manager.startup_output(
+            &redirected,
+            &redirected_stop,
+            b"Do you trust the contents of this directory?",
+            now,
+        );
+        manager.release_settled_startup(
+            &redirected,
+            &redirected_stop,
+            now + Duration::from_secs(65),
+        );
+        assert_eq!(
+            manager.report_readiness(&redirected),
+            crate::router::DeliveryReadiness::Starting
+        );
+        assert!(manager.last_startup_timeout(&redirected).is_none());
+        manager.kill(&redirected).unwrap();
+    });
+}

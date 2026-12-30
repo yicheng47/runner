@@ -562,14 +562,6 @@ fn trust_files_golden() {
                 )
                 .unwrap();
             mgr.kill(&spawned.id).unwrap();
-            // Codex's mocked spawn seed is a no-op; exercise its production writer explicitly.
-            if key == "codex" {
-                crate::runtimes::codex::codex_trust::seed_project_trust_at(
-                    &project,
-                    &data.path().join(".codex/config.toml"),
-                )
-                .unwrap();
-            }
         });
         rows.push(json!({"runtime": key, "files": files_at(data.path())}));
     }

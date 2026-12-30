@@ -2334,14 +2334,19 @@ fn remote_nodes_and_missions_end_to_end_over_encrypted_lan() {
             );
         }
 
-        client.shutdown().await;
-        host.shutdown().await;
-
         assert!(
-            expected_home.join(".codex/config.toml").is_file(),
-            "expected codex trust writes to land inside isolated sandbox home {}",
+            host.home.join(".codex/config.toml").is_file(),
+            "expected codex trust writes to land inside host's isolated CODEX_HOME {}",
+            host.home.display()
+        );
+        assert!(
+            !expected_home.join(".codex/config.toml").exists(),
+            "expected host CODEX_HOME override to keep outer sandbox home {} untouched",
             expected_home.display()
         );
+
+        client.shutdown().await;
+        host.shutdown().await;
     });
 }
 
