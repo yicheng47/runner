@@ -7,7 +7,8 @@ use gpui::{
 };
 
 use crate::theme;
-use crate::ui::button::{spinner, Button, ButtonVariant, PressHandler};
+use crate::ui::button::{spinner, Button, ButtonSize, ButtonVariant, PressHandler};
+use runner_core::protocol::CodexWorkspaceError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionOverlayKind {
@@ -39,6 +40,7 @@ pub struct SessionOverlay {
     primary_selector: Option<SharedString>,
     subtitle_selector: Option<SharedString>,
     resume_shortcut: Option<SharedString>,
+    workspace_error: Option<CodexWorkspaceError>,
 }
 
 impl SessionOverlay {
@@ -57,6 +59,7 @@ impl SessionOverlay {
             primary_selector: None,
             subtitle_selector: None,
             resume_shortcut: None,
+            workspace_error: None,
             ended_style: EndedStyle::Chat,
         }
     }
@@ -80,6 +83,7 @@ impl SessionOverlay {
             primary_selector: None,
             subtitle_selector: None,
             resume_shortcut: None,
+            workspace_error: None,
             ended_style: EndedStyle::Chat,
         }
     }
@@ -105,6 +109,13 @@ impl SessionOverlay {
         self
     }
 
+    pub fn codex_workspace_error(mut self, error: CodexWorkspaceError) -> Self {
+        self.title = Some(crate::i18n::t("ui.codex_workspace_title"));
+        self.subtitle = Some(crate::i18n::t("ui.codex_workspace_body"));
+        self.workspace_error = Some(error);
+        self
+    }
+
     pub fn mission_paused(mut self) -> Self {
         self.ended_style = EndedStyle::Mission;
         self
@@ -127,6 +138,70 @@ impl SessionOverlay {
     }
 }
 
+const DIAGNOSTIC_LINE_HEIGHT: f32 = 17.4;
+
+fn workspace_error_details(
+    id: SharedString,
+    diagnostic: String,
+    open: gpui::Entity<bool>,
+    expanded: bool,
+) -> impl IntoElement {
+    let label = if expanded {
+        crate::i18n::text("ui.hide_error_details")
+    } else {
+        crate::i18n::text("ui.show_error_details")
+    };
+    div()
+        .id(SharedString::from(format!("{id}-details")))
+        .w_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .child(
+            div().flex_none().child(
+                Button::new(SharedString::from(format!("{id}-toggle")), label)
+                    .aria_label(label)
+                    .debug_selector(format!("CHAT_DETAILS:{label}"))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .icon(if expanded {
+                        "chevron-down.svg"
+                    } else {
+                        "chevron-right.svg"
+                    })
+                    .on_press(move |_, cx| {
+                        open.update(cx, |value, cx| {
+                            *value = !*value;
+                            cx.notify();
+                        })
+                    }),
+            ),
+        )
+        .children(expanded.then(|| {
+            div()
+                .debug_selector(|| "CHAT_DIAGNOSTIC".into())
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .text_left()
+                .whitespace_normal()
+                .font_family(theme::UI_MONOSPACE_FONT)
+                .text_size(theme::text_ui())
+                .line_height(rems(DIAGNOSTIC_LINE_HEIGHT / 16.))
+                .text_color(theme::text())
+                .bg(theme::bg())
+                .border_1()
+                .border_color(theme::border_strong())
+                .rounded_md()
+                .px_3()
+                .py(rems(9. / 16.))
+                .child(diagnostic)
+        }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stopped_chat_card(
     primary_label: SharedString,
@@ -138,11 +213,15 @@ fn stopped_chat_card(
     primary_visible: bool,
     primary_selector: Option<SharedString>,
     subtitle_selector: Option<SharedString>,
+    details: Option<(String, gpui::Entity<bool>)>,
 ) -> gpui::AnyElement {
-    gpui::container_query(move |size, window, _| {
+    gpui::container_query(move |size, window, cx| {
+        let connection = details.is_some();
+        let expanded = details.as_ref().is_some_and(|(_, open)| *open.read(cx));
         let zoom = f32::from(window.rem_size()) / 16.;
         let card_width = (f32::from(size.width) - 32. * zoom).min(360. * zoom);
-        let available_height = (f32::from(size.height) - 32. * zoom).max(0.);
+        let margin = if expanded { 8. } else { 16. };
+        let available_height = (f32::from(size.height) - 2. * margin * zoom).max(0.);
         let measure = |text: &str, font_size: f32, weight, wrap: Option<f32>| {
             let mut style = window.text_style();
             style.font_size = rems(font_size / 16.).into();
@@ -208,12 +287,28 @@ fn stopped_chat_card(
             32. * zoom
         };
         let reason_line = 19.5 * zoom;
+        let (top, bottom, gap) = if expanded {
+            (16., 16., 8.)
+        } else {
+            (24., 20., 10.)
+        };
+        let disclosure = if connection {
+            ButtonSize::Sm.height(false) + gap
+        } else {
+            0.
+        };
+        // Reserve three lines at the design width. Extra wraps scroll above Resume.
+        let diagnostic = if expanded {
+            8. + 20. + 3. * DIAGNOSTIC_LINE_HEIGHT
+        } else {
+            0.
+        };
         let height = |badge: bool, title: bool, reason: usize| {
             let blocks = usize::from(badge)
                 + usize::from(title)
                 + usize::from(reason > 0)
                 + usize::from(primary_visible);
-            44. * zoom
+            (top + bottom + disclosure + diagnostic) * zoom
                 + 2.
                 + if badge { 36. * zoom } else { 0. }
                 + if title {
@@ -223,8 +318,8 @@ fn stopped_chat_card(
                 }
                 + reason as f32 * reason_line
                 + button_height
-                + blocks.saturating_sub(1) as f32 * 10. * zoom
-                + if primary_visible && blocks > 1 {
+                + blocks.saturating_sub(1) as f32 * gap * zoom
+                + if primary_visible && blocks > 1 && !expanded {
                     4. * zoom
                 } else {
                     0.
@@ -249,7 +344,9 @@ fn stopped_chat_card(
             show_title = false;
         }
         let padding_scale = if !badge && !show_title && reason_limit == 0 {
-            ((available_height - button_height - 2.) / (44. * zoom)).clamp(0., 1.)
+            ((available_height - button_height - 2. - (disclosure + diagnostic) * zoom)
+                / ((top + bottom) * zoom))
+                .clamp(0., 1.)
         } else {
             1.
         };
@@ -259,7 +356,8 @@ fn stopped_chat_card(
             .flex()
             .justify_center()
             .items_center()
-            .p_4()
+            .px_4()
+            .py(rems(margin / 16.))
             .rounded_b(inner_radius)
             .bg(theme::with_alpha(theme::bg(), 0.7))
             .child(
@@ -276,10 +374,10 @@ fn stopped_chat_card(
                     .border_color(theme::border())
                     .bg(theme::panel())
                     .rounded_xl()
-                    .pt(gpui::px(24. * zoom * padding_scale))
+                    .pt(gpui::px(top * zoom * padding_scale))
                     .px(gpui::px(horizontal_padding))
-                    .pb(gpui::px(20. * zoom * padding_scale))
-                    .gap(rems(10. / 16.))
+                    .pb(gpui::px(bottom * zoom * padding_scale))
+                    .gap(rems(gap / 16.))
                     .shadow_lg()
                     .children(badge.then(|| {
                         div()
@@ -290,12 +388,24 @@ fn stopped_chat_card(
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(theme::raised())
+                            .bg(if connection {
+                                theme::with_alpha(theme::warning(), 0.15)
+                            } else {
+                                theme::raised()
+                            })
                             .child(
                                 svg()
-                                    .path("square.svg")
-                                    .size(rems(15. / 16.))
-                                    .text_color(theme::muted()),
+                                    .path(if connection {
+                                        "cloud-off.svg"
+                                    } else {
+                                        "square.svg"
+                                    })
+                                    .size(rems(if connection { 17. } else { 15. } / 16.))
+                                    .text_color(if connection {
+                                        theme::warning()
+                                    } else {
+                                        theme::muted()
+                                    }),
                             )
                     }))
                     .children(show_title.then(|| {
@@ -332,13 +442,17 @@ fn stopped_chat_card(
                             .text_color(theme::muted())
                             .child(subtitle)
                     }))
+                    .children(details.map(|(diagnostic, open)| {
+                        workspace_error_details(id.clone(), diagnostic, open, expanded)
+                    }))
                     .children(primary_visible.then(|| {
                         div()
                             .debug_selector(|| "SESSION_ENDED_ACTIONS".into())
                             .flex_none()
-                            .when(badge || show_title || reason_limit > 0, |actions| {
-                                actions.pt_1()
-                            })
+                            .when(
+                                !expanded && (badge || show_title || reason_limit > 0),
+                                |actions| actions.pt_1(),
+                            )
                             .child(
                                 Button::new(
                                     SharedString::from(format!("{id}-resume")),
@@ -367,7 +481,7 @@ fn stopped_chat_card(
 }
 
 impl RenderOnce for SessionOverlay {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id.clone();
         match self.kind {
             SessionOverlayKind::Starting | SessionOverlayKind::Resuming => {
@@ -464,6 +578,11 @@ impl RenderOnce for SessionOverlay {
                 let subtitle = self.subtitle.expect("ended overlay subtitle");
                 let slot = self.ended_style == EndedStyle::Slot;
                 if self.ended_style == EndedStyle::Chat {
+                    let details = self.workspace_error.map(|error| {
+                        let key = SharedString::from(format!("{id}-details-{}", error.started_at));
+                        let open = window.use_keyed_state(key, cx, |_, _| false);
+                        (error.diagnostic, open)
+                    });
                     return stopped_chat_card(
                         self.label
                             .unwrap_or_else(|| crate::i18n::text("ui.resume").into()),
@@ -475,6 +594,7 @@ impl RenderOnce for SessionOverlay {
                         self.primary_visible,
                         self.primary_selector,
                         self.subtitle_selector,
+                        details,
                     );
                 }
                 let primary_click = Rc::clone(&primary);
@@ -837,6 +957,101 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    struct WorkspaceErrorTest {
+        attempts: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for WorkspaceErrorTest {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let host = cx.entity();
+            div().size_full().relative().child(
+                SessionOverlay::ended(
+                    "test-connection",
+                    "Normal stop",
+                    move |_, cx| {
+                        host.update(cx, |this, cx| {
+                            this.attempts.set(this.attempts.get() + 1);
+                            cx.notify();
+                        });
+                    },
+                    |_, _| {},
+                )
+                .primary_debug_selector("CHAT_RESUME")
+                .resume_shortcut("F8")
+                .codex_workspace_error(CodexWorkspaceError {
+                    started_at: self.attempts.get().to_string(),
+                    diagnostic: "Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)".into(),
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn workspace_error_details_toggle_without_resuming_and_reset_on_retry() {
+        use crate::i18n::{testing::with_locale, Locale};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for (locale, title, show, hide) in [
+            (
+                Locale::English,
+                "CHAT_STOPPED_TITLE:Codex couldn’t connect",
+                "CHAT_DETAILS:Show error details",
+                "CHAT_DETAILS:Hide error details",
+            ),
+            (
+                Locale::SimplifiedChinese,
+                "CHAT_STOPPED_TITLE:Codex 无法连接",
+                "CHAT_DETAILS:显示错误详情",
+                "CHAT_DETAILS:隐藏错误详情",
+            ),
+        ] {
+            with_locale(locale, || {
+                let mut cx = TestAppContext::single();
+                let attempts = Rc::new(std::cell::Cell::new(0));
+                let host = cx.add_window(|_, _| WorkspaceErrorTest {
+                    attempts: attempts.clone(),
+                });
+                let mut visual = VisualTestContext::from_window(host.into(), &cx);
+                visual.simulate_resize(gpui::size(px(560.), px(342.)));
+                visual.run_until_parked();
+                assert!(visual.debug_bounds(title).is_some());
+                assert!(visual.debug_bounds("CHAT_STOPPED_BADGE").is_some());
+                assert!(visual.debug_bounds("CHAT_DIAGNOSTIC").is_none());
+                for selector in [show, hide, show] {
+                    let toggle = visual.debug_bounds(selector).unwrap();
+                    visual.simulate_click(toggle.center(), Default::default());
+                    visual.run_until_parked();
+                    assert_eq!(
+                        visual.debug_bounds("CHAT_DIAGNOSTIC").is_some(),
+                        selector == show
+                    );
+                    assert_eq!(attempts.get(), 0);
+                }
+                let error = visual.debug_bounds("CHAT_DIAGNOSTIC").unwrap();
+                let card = visual.debug_bounds("SESSION_ENDED_CARD").unwrap();
+                let resume = visual.debug_bounds("CHAT_RESUME").unwrap();
+                assert!(error.left() >= card.left() && error.right() <= card.right());
+                assert!(
+                    error.size.height > px(50.) && error.bottom() <= resume.top(),
+                    "{error:?} {resume:?}"
+                );
+                assert!(visual.debug_bounds(title).is_some());
+                assert!(visual.debug_bounds("CHAT_STOPPED_BADGE").is_some());
+                assert!(visual.debug_bounds("BUTTON_SHORTCUT:F8").is_some());
+                visual.simulate_resize(gpui::size(px(220.), px(165.)));
+                visual.run_until_parked();
+                let card = visual.debug_bounds("SESSION_ENDED_CARD").unwrap();
+                let resume = visual.debug_bounds("CHAT_RESUME").unwrap();
+                assert!(resume.bottom() <= card.bottom() && resume.top() >= card.top());
+                visual.simulate_click(resume.center(), Default::default());
+                visual.run_until_parked();
+                assert_eq!(attempts.get(), 1);
+                assert!(visual.debug_bounds("CHAT_DIAGNOSTIC").is_none());
+                assert!(visual.debug_bounds(show).is_some());
+            });
         }
     }
 

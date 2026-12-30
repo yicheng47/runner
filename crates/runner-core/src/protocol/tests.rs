@@ -151,8 +151,13 @@ record!(StartupError {
     message,
     output
 });
+record!(CodexWorkspaceError {
+    started_at,
+    diagnostic
+});
 record!(AgentStatus {
     startup_error,
+    codex_workspace_error,
     lifecycle,
     observation,
     exit_code,

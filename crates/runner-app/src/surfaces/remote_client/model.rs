@@ -19,6 +19,7 @@ pub(crate) fn agent_status(status: &SessionStatus) -> runner_core::protocol::Age
     let kind = status.status.effective();
     AgentStatus {
         startup_error: status.startup_error.clone(),
+        codex_workspace_error: status.codex_workspace_error.clone(),
         lifecycle: match kind {
             Status::Starting => Lifecycle::Starting,
             Status::Stopped => Lifecycle::Stopped,

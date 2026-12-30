@@ -964,6 +964,7 @@ impl RemoteScaleFixture {
                         }),
                         status: CompanionSessionStatus {
                             startup_error: None,
+                            codex_workspace_error: None,
                             status: CompanionStatus::Working,
                             reason: None,
                             unread: false,
@@ -1078,6 +1079,7 @@ impl RemoteScaleFixture {
                             }),
                             status: CompanionSessionStatus {
                                 startup_error: None,
+                                codex_workspace_error: None,
                                 status: CompanionStatus::Working,
                                 reason: None,
                                 unread: false,
@@ -1142,6 +1144,7 @@ impl RemoteScaleFixture {
                         checkout: None,
                         status: CompanionSessionStatus {
                             startup_error: None,
+                            codex_workspace_error: None,
                             status: CompanionStatus::Idle,
                             reason: None,
                             unread: false,
@@ -1192,6 +1195,7 @@ impl RemoteScaleFixture {
                         checkout: None,
                         status: CompanionSessionStatus {
                             startup_error: None,
+                            codex_workspace_error: None,
                             status: CompanionStatus::Idle,
                             reason: None,
                             unread: false,
@@ -2773,6 +2777,7 @@ fn remote_sidebar_index_enforces_strict_isolation_across_online_offline_missing_
         }),
         status: CompanionSessionStatus {
             startup_error: None,
+            codex_workspace_error: None,
             status: CompanionStatus::Working,
             reason: None,
             unread: false,
@@ -2795,6 +2800,7 @@ fn remote_sidebar_index_enforces_strict_isolation_across_online_offline_missing_
         checkout: None,
         status: CompanionSessionStatus {
             startup_error: None,
+            codex_workspace_error: None,
             status: CompanionStatus::Working,
             reason: None,
             unread: false,
@@ -3076,6 +3082,7 @@ fn remote_projects_preserves_unrecognized_compatible_tab_kinds_across_projection
         checkout: None,
         status: CompanionSessionStatus {
             startup_error: None,
+            codex_workspace_error: None,
             status: CompanionStatus::Working,
             reason: None,
             unread: false,

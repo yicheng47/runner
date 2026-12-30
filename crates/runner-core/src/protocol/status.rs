@@ -99,6 +99,9 @@ pub enum Lifecycle {
 pub struct AgentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_error: Option<StartupError>,
+    // Older clients treat every startup_error as a launch flags or version problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_workspace_error: Option<CodexWorkspaceError>,
     pub lifecycle: Lifecycle,
     pub observation: AgentObservation,
     pub exit_code: Option<i32>,
@@ -169,4 +172,10 @@ pub struct StartupError {
     pub runtime: super::Runtime,
     pub message: String,
     pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexWorkspaceError {
+    pub started_at: String,
+    pub diagnostic: String,
 }

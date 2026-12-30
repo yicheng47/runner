@@ -2235,6 +2235,7 @@ mod tests {
                 cwd: Some("/remote/runner".into()),
                 status: SessionStatus {
                     startup_error: None,
+                    codex_workspace_error: None,
                     status: Status::Starting,
                     reason: None,
                     unread: false,
@@ -2260,6 +2261,7 @@ mod tests {
                 cwd: Some("/remote/runner".into()),
                 status: SessionStatus {
                     startup_error: None,
+                    codex_workspace_error: None,
                     status: Status::Stopped,
                     reason: None,
                     unread: false,
@@ -3021,6 +3023,7 @@ mod tests {
             cwd: Some("/remote/runner".into()),
             status: SessionStatus {
                 startup_error: None,
+                codex_workspace_error: None,
                 status: Status::Idle,
                 reason: None,
                 unread: false,

@@ -10457,6 +10457,7 @@ fn shared_tab_role_key_helpers_cover_local_and_remote_split_fallbacks() {
         cwd: None,
         status: CompanionStatus {
             startup_error: None,
+            codex_workspace_error: None,
             status: Status::Working,
             reason: None,
             unread: false,

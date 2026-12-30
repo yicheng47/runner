@@ -203,6 +203,7 @@ pub(crate) enum SessionEvent {
         crashed: bool,
     },
     StartupError(runner_core::protocol::status::StartupError),
+    CodexWorkspaceError(runner_core::protocol::CodexWorkspaceError),
     ClearStartupError,
     ConversationChanged(PersistKey),
     KeyPersisted(PersistKey),
@@ -1533,6 +1534,9 @@ impl SessionModel {
                 self.status.observation.interactions.clear();
             }
             SessionEvent::StartupError(error) => self.status.startup_error = Some(error),
+            SessionEvent::CodexWorkspaceError(error) => {
+                self.status.codex_workspace_error = Some(error)
+            }
             SessionEvent::ClearStartupError => {
                 if self.status.startup_error.take().is_some() {
                     let state = self.activity.unwrap_or(SessionActivityState::Idle);

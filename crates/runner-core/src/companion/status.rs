@@ -16,6 +16,8 @@ wire_enum!(NeedsYouReason, Unknown, {
 pub struct SessionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_error: Option<crate::protocol::StartupError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_workspace_error: Option<crate::protocol::CodexWorkspaceError>,
     pub status: Status,
     pub reason: Option<NeedsYouReason>,
     pub unread: bool,
@@ -51,6 +53,7 @@ impl From<&AgentStatus> for SessionStatus {
         let interrupted_since = agent.interrupted_since.filter(|_| status == Status::Idle);
         Self {
             startup_error: agent.startup_error.clone(),
+            codex_workspace_error: agent.codex_workspace_error.clone(),
             status,
             reason,
             unread: agent.unread_since.is_some(),

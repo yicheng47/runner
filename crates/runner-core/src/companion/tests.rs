@@ -1290,6 +1290,30 @@ fn update_recovery_wire_preserves_versions_and_startup_errors() {
     }))
     .unwrap();
     assert!(old.startup_error.is_none());
+    assert!(old.codex_workspace_error.is_none());
+    assert!(serde_json::to_value(old)
+        .unwrap()
+        .get("codexWorkspaceError")
+        .is_none());
+}
+
+#[test]
+fn codex_workspace_failure_is_separate_from_update_recovery() {
+    let agent = AgentStatus {
+        lifecycle: Lifecycle::Error,
+        codex_workspace_error: Some(crate::protocol::CodexWorkspaceError {
+            started_at: "2026-12-30T01:02:03Z".into(),
+            diagnostic:
+                "Error: account/read failed: workspace routing discovery failed (code -32603)"
+                    .into(),
+        }),
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(SessionStatus::from(&agent)).unwrap();
+    assert!(wire.get("startupError").is_none());
+    let decoded: SessionStatus = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.status, Status::Error);
+    assert_eq!(decoded.codex_workspace_error, agent.codex_workspace_error);
 }
 
 #[test]

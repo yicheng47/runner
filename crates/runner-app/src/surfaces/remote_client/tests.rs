@@ -2588,6 +2588,7 @@ fn remote_status_adapter_keeps_reasons_and_shared_rollup_priority() {
         for unread in [false, true] {
             let wire = SessionStatus {
                 startup_error: None,
+                codex_workspace_error: None,
                 status: status.clone(),
                 reason: reason.clone(),
                 unread,
@@ -2614,6 +2615,7 @@ fn remote_status_adapter_keeps_reasons_and_shared_rollup_priority() {
     }
     let interrupted = model::agent_status(&SessionStatus {
         startup_error: None,
+        codex_workspace_error: None,
         status: Status::Idle,
         reason: None,
         unread: false,
@@ -2649,6 +2651,7 @@ fn remote_status_adapter_keeps_reasons_and_shared_rollup_priority() {
                 id.into(),
                 model::agent_status(&SessionStatus {
                     startup_error: None,
+                    codex_workspace_error: None,
                     status,
                     reason,
                     unread,
