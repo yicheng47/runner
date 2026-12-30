@@ -815,9 +815,10 @@ impl Client {
             );
         }
         if !self.0.reset_gate.is_startup_verified() {
+            let root = self.0.root.clone();
             let store = self.0.store.clone();
             let marker = tokio::task::spawn_blocking(move || {
-                super::store::Identity::check_reset_cleanup_marker(store.as_ref())
+                super::store::check_reset_cleanup_state(&root, store.as_ref())
             })
             .await
             .map_err(|_| "Remote identity check failed".to_owned())?;

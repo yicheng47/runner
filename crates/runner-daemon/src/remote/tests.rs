@@ -7882,8 +7882,10 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
     let peer_fp = remote::fingerprint(&peer.public);
     let peer_client = remote::HostKey::generate().unwrap();
 
-    // Part A: Delayed startup with an identity-only read failure and readable outgoing ClientKeys
-    // MUST block loading old outgoing keys instead of treating the read error as Clear.
+    // Part A: With NO pending reset marker, an identity-only read failure (e.g. locked host
+    // identity item or chmod 000 remote-identity.json) MUST keep usable outbound ClientKeys
+    // working instead of breaking saved pairings, while an unreadable/corrupt reset marker file
+    // or a real pending reset marker STILL blocks old routes!
     let root_a = tempfile::tempdir().unwrap();
     let store_a = Arc::new(IdentityReadFailStore {
         memory: store::MemoryStore::default(),
@@ -7936,30 +7938,62 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
         Arc::new(liveness::Signal::default()),
         hooks,
     );
-    let err = handle_a
+    let usable_computers = handle_a
         .computers()
         .await
-        .expect_err("inconclusive host-identity read must block old ClientKeys before startup");
-    assert!(
-        err.contains("Keychain locked"),
-        "expected inconclusive identity read error, got: {err}"
-    );
-    assert!(
-        !err.contains("retry reset to clear old credentials"),
-        "inconclusive read must not tell user to finish a pending reset: {err}"
-    );
-    // Transient read failure recovers on recheck once store becomes readable.
-    store_a
-        .fail_identity_get
-        .store(false, std::sync::atomic::Ordering::Release);
-    let recovered_computers = handle_a.computers().await.unwrap();
-    assert_eq!(recovered_computers.len(), 1);
-    assert_eq!(recovered_computers[0].fingerprint, peer_fp);
+        .expect("identity-only read failure without pending reset must preserve outbound pairings");
+    assert_eq!(usable_computers.len(), 1);
+    assert_eq!(usable_computers[0].fingerprint, peer_fp);
     prep_gate.release();
     handle_a.shutdown().await;
 
-    // Part A2: Corrupt non-JSON host-identity enters Recovery with Inconclusive marker:
-    // fails closed with the distinct verification error (NOT pending-reset cleanup copy).
+    // Part A1: Corrupt/unreadable `remote-reset-pending.json` fails closed before startup and
+    // recovers once the invalid marker is cleared.
+    let root_a1 = tempfile::tempdir().unwrap();
+    let store_a1 = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_a1.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a1.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    std::fs::write(store::ResetPendingFile::path(root_a1.path()), b"{corrupt").unwrap();
+    let prep_gate_a1 = TestGate::new();
+    let hooks_a1 = TestHooks::default();
+    *hooks_a1.preparation_gate.lock().unwrap() = Some(prep_gate_a1.clone());
+    let handle_a1 = spawn_with_signal(
+        root_a1.path().into(),
+        store_a1,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_a1,
+    );
+    let marker_err = handle_a1
+        .computers()
+        .await
+        .expect_err("corrupt reset-pending marker must fail closed before startup");
+    assert!(
+        marker_err.contains("Could not verify whether a remote access reset is pending"),
+        "expected distinct verification error, got: {marker_err}"
+    );
+    assert!(
+        !marker_err.contains("retry reset to clear old credentials"),
+        "inconclusive marker must not claim a confirmed pending reset: {marker_err}"
+    );
+    store::ResetPendingFile::delete(root_a1.path()).unwrap();
+    let recovered_a1 = handle_a1.computers().await.unwrap();
+    assert_eq!(recovered_a1.len(), 1);
+    assert_eq!(recovered_a1[0].fingerprint, peer_fp);
+    prep_gate_a1.release();
+    handle_a1.shutdown().await;
+
+    // Part A2: Corrupt non-JSON host-identity with NO pending reset marker enters Recovery for
+    // hosting while leaving working outbound ClientKeys usable!
     let root_a2 = tempfile::tempdir().unwrap();
     let store_a2 = Arc::new(store::MemoryStore::default());
     ckeys.save(store_a2.as_ref()).unwrap();
@@ -7971,7 +8005,7 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
     store_a2.put(store::IDENTITY_NAME, b"{corrupt").unwrap();
     let handle_a2 = spawn_with_clock(
         root_a2.path().into(),
-        store_a2,
+        store_a2.clone(),
         crate::events::EventChannel::new(),
         Clock {
             wall: None,
@@ -7979,19 +8013,231 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
         },
     );
     handle_a2.wait_ready().await;
-    let corrupt_err = handle_a2
-        .computers()
-        .await
-        .expect_err("corrupt non-JSON host-identity must fail closed on reset verification");
     assert!(
-        corrupt_err.contains("Could not verify whether a remote access reset is pending"),
-        "expected distinct verification error, got: {corrupt_err}"
+        handle_a2.status().last_error.is_some(),
+        "corrupt host-identity must surface local recovery error"
     );
-    assert!(
-        !corrupt_err.contains("retry reset to clear old credentials"),
-        "corrupt non-JSON recovery must not claim a confirmed pending reset: {corrupt_err}"
+    assert_eq!(
+        store_a2.get(store::IDENTITY_NAME).unwrap().as_deref(),
+        Some(b"{corrupt".as_slice()),
+        "corrupt host-identity must never be overwritten"
     );
+    let recovery_computers = handle_a2.computers().await.expect(
+        "corrupt optional host-identity without pending reset must keep outbound pairings usable",
+    );
+    assert_eq!(recovery_computers.len(), 1);
+    assert_eq!(recovery_computers[0].fingerprint, peer_fp);
     handle_a2.shutdown().await;
+
+    // Part A3: Interrupted reset where `remote-reset-pending.json` exists AND `host-identity`
+    // is unreadable or corrupt MUST stay blocked until reset cleanup completes!
+    let root_a3 = tempfile::tempdir().unwrap();
+    let store_a3 = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_a3.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a3.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store_a3.put(store::IDENTITY_NAME, b"{corrupt").unwrap();
+    let pending_rep = store::Identity::generate().unwrap();
+    let pending_rep_fp = remote::fingerprint(&pending_rep.host_key().unwrap().public);
+    store::ResetPendingFile {
+        v: 1,
+        replacement_fingerprint: pending_rep_fp.clone(),
+    }
+    .save(root_a3.path())
+    .unwrap();
+    let handle_a3 = spawn_with_clock(
+        root_a3.path().into(),
+        store_a3.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_a3.wait_ready().await;
+    assert!(
+        handle_a3.computers().await.is_err(),
+        "pending reset marker with corrupt host-identity must block old outbound routes"
+    );
+    let finished_a3 = handle_a3.reset_identity().await.unwrap();
+    assert!(finished_a3.devices.is_empty());
+    assert!(store::ResetPendingFile::load_checked(root_a3.path())
+        .unwrap()
+        .is_none());
+    assert!(handle_a3.computers().await.unwrap().is_empty());
+    handle_a3.shutdown().await;
+
+    // Part A4: Stale `remote-reset-pending.json` left if Step 2 crashed before replacing
+    // `host-identity` blocks early client before startup, then cleans itself up on startup
+    // while preserving the original identity and working pairings!
+    let root_a4 = tempfile::tempdir().unwrap();
+    let store_a4 = Arc::new(store::MemoryStore::default());
+    let orig_id_a4 = store::Identity::generate().unwrap();
+    let orig_fp_a4 = remote::fingerprint(&orig_id_a4.host_key().unwrap().public);
+    orig_id_a4.save(store_a4.as_ref()).unwrap();
+    ckeys.save(store_a4.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a4.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store::ResetPendingFile {
+        v: 1,
+        replacement_fingerprint: pending_rep_fp,
+    }
+    .save(root_a4.path())
+    .unwrap();
+    let prep_gate_a4 = TestGate::new();
+    let hooks_a4 = TestHooks::default();
+    *hooks_a4.preparation_gate.lock().unwrap() = Some(prep_gate_a4.clone());
+    let handle_a4 = spawn_with_signal(
+        root_a4.path().into(),
+        store_a4.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_a4,
+    );
+    assert!(
+        handle_a4.computers().await.is_err(),
+        "active reset-pending marker must block early client before startup finishes"
+    );
+    prep_gate_a4.release();
+    handle_a4.wait_ready().await;
+    assert!(store::ResetPendingFile::load_checked(root_a4.path())
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        handle_a4.trust().fingerprint.as_deref(),
+        Some(orig_fp_a4.as_str())
+    );
+    assert_eq!(handle_a4.computers().await.unwrap().len(), 1);
+    handle_a4.shutdown().await;
+
+    // Part A5 (Unix real FileStore): Pair client->host over LAN, chmod 000 ONLY client's
+    // `remote-identity.json`, restart client -> saved outbound pairing & authenticated overview
+    // keep working without re-pairing, `remote-identity.json` stays untouched, and chmod 0600
+    // restores the exact original installation identity!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let host_root = tempfile::tempdir().unwrap();
+        let host_store = Arc::new(store::OsStore::new(host_root.path(), true));
+        let host = spawn_with_signal_and_options(
+            host_root.path().into(),
+            host_store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            true,
+            Some("LAN Host".into()),
+            None,
+            TestHooks::default(),
+        );
+        host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+        host.wait_ready().await;
+        let lan_port = free_local_port();
+        host.set_lan(true, Some(lan_port)).await.unwrap();
+        let host_fp = host.trust().fingerprint.clone().unwrap();
+        let opened = host.open_pairing_window().await.unwrap();
+
+        let client_root = tempfile::tempdir().unwrap();
+        let client_store = Arc::new(store::OsStore::new(client_root.path(), true));
+        let client = spawn_with_signal_and_options(
+            client_root.path().into(),
+            client_store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            true,
+            Some("Unreadable Identity Client".into()),
+            None,
+            TestHooks::default(),
+        );
+        client.wait_ready().await;
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        *client
+            .client_hooks()
+            .installation_proof_finished
+            .lock()
+            .unwrap() = Some(done_tx);
+        let _ = client.pair_link(opened.link).await.unwrap();
+        let baseline_overview = client.overview(host_fp.clone(), None).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("baseline proof must create remote-identity.json");
+        let orig_client_id = store::Identity::load(client_store.as_ref())
+            .unwrap()
+            .expect("client must have remote-identity.json");
+        let orig_client_pub = orig_client_id.host_key().unwrap().public;
+        client.shutdown().await;
+
+        let id_path = client_root.path().join("remote-identity.json");
+        assert!(id_path.is_file());
+        std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        let _restore_mode = RestoreMode(id_path.clone());
+
+        let restarted_store = Arc::new(store::OsStore::new(client_root.path(), true));
+        let restarted = spawn_with_signal_and_options(
+            client_root.path().into(),
+            restarted_store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            true,
+            Some("Unreadable Identity Client".into()),
+            None,
+            TestHooks::default(),
+        );
+        let listed = restarted
+            .computers()
+            .await
+            .expect("saved pairing list must survive unreadable remote-identity.json");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].fingerprint, host_fp);
+        assert_eq!(listed[0].name, "LAN Host");
+        let overview = restarted
+            .overview(host_fp.clone(), None)
+            .await
+            .expect("authenticated overview must survive unreadable remote-identity.json without re-pairing");
+        assert_eq!(overview.projects.len(), baseline_overview.projects.len());
+        assert_eq!(overview.missions.len(), baseline_overview.missions.len());
+        restarted.shutdown().await;
+
+        std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let restored_store = Arc::new(store::OsStore::new(client_root.path(), true));
+        let restored_id = store::Identity::load(restored_store.as_ref())
+            .unwrap()
+            .expect("original remote-identity.json must survive untouched");
+        assert_eq!(restored_id.host_key().unwrap().public, orig_client_pub);
+        host.shutdown().await;
+    }
 
     // Part B: Replacement with `reset_cleanup_pending: true` + invalid `key` MUST stay blocked
     // (NOT mark startup verified as ordinary Recovery), and retry reset cleans up and unblocks.

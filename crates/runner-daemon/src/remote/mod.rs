@@ -2155,7 +2155,6 @@ enum Prepared {
         readable_secrets: Option<store::Secrets>,
         trust: trust::Trust,
         error: String,
-        reset_marker: store::ResetCleanupMarker,
     },
     PendingReset {
         identity: Option<Identity>,
@@ -2288,10 +2287,11 @@ async fn finish_reset_cleanup(
                     match client_res {
                         Err(err) => Some(err),
                         Ok(()) => {
-                            // 4. Clear `reset_cleanup_pending` last.
+                            // 4. Clear `reset_cleanup_pending` and remove the local marker last.
                             let mut final_identity = replacement.clone();
                             final_identity.reset_cleanup_pending = false;
                             let id_store = store.clone();
+                            let marker_root = root.to_path_buf();
                             let flag_res: Result<(), String> = async {
                                 #[cfg(test)]
                                 if inbox
@@ -2304,10 +2304,13 @@ async fn finish_reset_cleanup(
                                     );
                                 }
                                 let to_save = final_identity.clone();
-                                tokio::task::spawn_blocking(move || to_save.save(id_store.as_ref()))
-                                    .await
-                                    .map_err(|_| "Host identity worker failed".to_owned())?
-                                    .map_err(String::from)
+                                tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+                                    to_save.save(id_store.as_ref())?;
+                                    store::ResetPendingFile::delete(&marker_root)
+                                })
+                                .await
+                                .map_err(|_| "Host identity worker failed".to_owned())?
+                                .map_err(String::from)
                             }
                             .await;
                             match flag_res {
@@ -2414,6 +2417,7 @@ async fn run(
         let (saved, saved_bad) = Saved::load_checked(&prepare_root)?;
         let (direct_config, direct_bad) = direct_config::DirectConfig::load_checked(&prepare_root)?;
         let (trust, trust_bad) = trust::Trust::load_checked(&prepare_root)?;
+        let pending_file = store::ResetPendingFile::load_checked(&prepare_root)?;
         let reset_marker = store::Identity::check_reset_cleanup_marker(prepare_store.as_ref());
         let restored = store::restore(
             prepare_store.as_ref(),
@@ -2423,7 +2427,8 @@ async fn run(
         match restored {
             Err(store::RestoreError::Store(err)) => Err(err),
             Err(store::RestoreError::Recovery(err))
-                if reset_marker == store::ResetCleanupMarker::Pending =>
+                if pending_file.is_some()
+                    || reset_marker == store::ResetCleanupMarker::Pending =>
             {
                 Ok(Prepared::PendingReset {
                     identity: None,
@@ -2443,7 +2448,6 @@ async fn run(
                     readable_secrets,
                     trust,
                     error: err.into(),
-                    reset_marker,
                 })
             }
             Ok((Some(identity), _)) if identity.reset_cleanup_pending => {
@@ -2453,14 +2457,25 @@ async fn run(
                     error: None,
                 })
             }
-            Ok((Some(identity), secrets)) => Ok(Prepared::Ready {
-                saved,
-                direct_config,
-                identity,
-                secrets,
-                trust,
-            }),
+            Ok((Some(identity), secrets)) => {
+                if pending_file.is_some() {
+                    // Either Step 2 crashed before replacing `host-identity`, or Step 3 already
+                    // cleared trust, client keys, and `reset_cleanup_pending` before unlinking
+                    // the local marker file.
+                    store::ResetPendingFile::delete(&prepare_root)?;
+                }
+                Ok(Prepared::Ready {
+                    saved,
+                    direct_config,
+                    identity,
+                    secrets,
+                    trust,
+                })
+            }
             Ok((None, None)) => {
+                if pending_file.is_some() {
+                    store::ResetPendingFile::delete(&prepare_root)?;
+                }
                 let prior_history_error = if saved.is_some() {
                     Some("Host identity is missing for saved remote enrollment.")
                 } else if direct_config.lan_enabled || direct_config.tailscale_enabled {
@@ -2482,7 +2497,6 @@ async fn run(
                         readable_secrets,
                         trust,
                         error: error.into(),
-                        reset_marker,
                     })
                 } else {
                     Ok(Prepared::EligibleForFirstUse {
@@ -2491,14 +2505,18 @@ async fn run(
                     })
                 }
             }
-            Ok((None, Some(secrets))) => Ok(Prepared::Recovery {
-                saved,
-                direct_config,
-                readable_secrets: Some(secrets),
-                trust,
-                error: "Host identity is missing for existing enrollment".into(),
-                reset_marker,
-            }),
+            Ok((None, Some(secrets))) => {
+                if pending_file.is_some() {
+                    store::ResetPendingFile::delete(&prepare_root)?;
+                }
+                Ok(Prepared::Recovery {
+                    saved,
+                    direct_config,
+                    readable_secrets: Some(secrets),
+                    trust,
+                    error: "Host identity is missing for existing enrollment".into(),
+                })
+            }
         }
     });
     let prepared = loop {
@@ -2603,17 +2621,12 @@ async fn run(
                 readable_secrets,
                 trust,
                 error,
-                reset_marker,
             } => {
                 trust_writes.clear_durable_host_bindings();
-                // Only confirm startup clear when the reset marker is affirmatively absent/false.
-                // On an inconclusive read (e.g. corrupt non-JSON host-identity or transient store
-                // failure), leave startup unverified without marking a confirmed pending reset so
-                // `ensure_not_reset_pending` fails closed with the verification error and can
-                // recheck after recovery instead of instructing the user to finish a reset.
-                if reset_marker == store::ResetCleanupMarker::Clear {
-                    inbox.reset_gate.mark_startup_verified();
-                }
+                // `remote-reset-pending.json` was verified absent and `host-identity` did not
+                // report a pending reset, so working outbound credentials stay usable while
+                // incoming access and optional identity learning stay in recovery.
+                inbox.reset_gate.mark_startup_verified();
                 let mut machine = Machine::restore_recovery(
                     saved,
                     readable_secrets,
@@ -3611,12 +3624,21 @@ async fn run(
                     replacement.pin = None;
                     replacement.reset_cleanup_pending = true;
                     let save_store = store.clone();
+                    let save_root = root.clone();
                     let to_save = replacement.clone();
                     let save_res =
-                        tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
-                            .await
-                            .map_err(|_| "Host identity worker failed")
-                            .and_then(|res| res);
+                        tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+                            let key = to_save.host_key()?;
+                            let marker = store::ResetPendingFile {
+                                v: 1,
+                                replacement_fingerprint: remote::fingerprint(&key.public),
+                            };
+                            marker.save(&save_root)?;
+                            to_save.save(save_store.as_ref())
+                        })
+                        .await
+                        .map_err(|_| "Host identity worker failed")
+                        .and_then(|res| res);
                     match save_res {
                         Ok(()) => (replacement, None),
                         Err(err) => {
@@ -3767,17 +3789,30 @@ async fn run(
                 } else {
                     channels = None;
                 }
-                // Step 2: Save replacement identity with `reset_cleanup_pending: true`.
+                // Step 2: Persist local `remote-reset-pending.json` first, then save replacement
+                // identity with `reset_cleanup_pending: true`.
                 let mut replacement = proposed;
                 replacement.pin = None;
                 replacement.reset_cleanup_pending = true;
                 let save_store = store.clone();
+                let save_root = root.clone();
                 let to_save = replacement.clone();
-                let save_res =
-                    tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
-                        .await
-                        .map_err(|_| "Host identity worker failed")
-                        .and_then(|res| res);
+                let save_res = tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+                    let key = to_save.host_key()?;
+                    let marker = store::ResetPendingFile {
+                        v: 1,
+                        replacement_fingerprint: remote::fingerprint(&key.public),
+                    };
+                    marker.save(&save_root)?;
+                    if let Err(err) = to_save.save(save_store.as_ref()) {
+                        let _ = store::ResetPendingFile::delete(&save_root);
+                        return Err(err);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| "Host identity worker failed")
+                .and_then(|res| res);
                 if let Err(err) = save_res {
                     // Preserve original identity, trust, PIN, client keys and directory.
                     // Reload prior state from disk/store; any completed Relay sign-out stays in effect.
@@ -3854,18 +3889,22 @@ async fn run(
                 let mut final_identity = replacement;
                 final_identity.reset_cleanup_pending = false;
                 let save_store = store.clone();
+                let marker_root = root.clone();
                 let to_save = final_identity.clone();
-                tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
-                    .await
-                    .map_err(|_| "Host identity worker failed".to_owned())
-                    .and_then(|r| r.map_err(String::from))
-                    .map(|()| {
-                        machine.clear_for_reset();
-                        machine.set_identity(Some(final_identity));
-                        identity_state = IdentityState::Ready;
-                        publish(&machine, &events, &status_tx);
-                        machine.trust()
-                    })
+                tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+                    to_save.save(save_store.as_ref())?;
+                    store::ResetPendingFile::delete(&marker_root)
+                })
+                .await
+                .map_err(|_| "Host identity worker failed".to_owned())
+                .and_then(|r| r.map_err(String::from))
+                .map(|()| {
+                    machine.clear_for_reset();
+                    machine.set_identity(Some(final_identity));
+                    identity_state = IdentityState::Ready;
+                    publish(&machine, &events, &status_tx);
+                    machine.trust()
+                })
             };
             resolve_pending_start(&machine, &mut pending_start);
             if let Some(reply) = reply {

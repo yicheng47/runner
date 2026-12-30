@@ -956,6 +956,71 @@ mod tests {
         );
         assert!(!failing.0.load(std::sync::atomic::Ordering::SeqCst));
     }
+
+    #[test]
+    fn reset_pending_file_decouples_unreadable_identity_from_pending_reset_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let id = Identity::generate().unwrap();
+        let fp = runner_core::remote::fingerprint(&id.host_key().unwrap().public);
+
+        assert_eq!(
+            check_reset_cleanup_state(root.path(), &store),
+            ResetCleanupMarker::Clear
+        );
+
+        // Corrupt or unreadable host-identity with absent reset-pending marker stays Clear so
+        // usable outbound ClientKeys survive optional identity failure.
+        store.put(IDENTITY_NAME, b"{corrupt").unwrap();
+        assert_eq!(
+            check_reset_cleanup_state(root.path(), &store),
+            ResetCleanupMarker::Clear
+        );
+
+        // Readable host-identity with reset_cleanup_pending=true still blocks even without file.
+        store
+            .put(
+                IDENTITY_NAME,
+                br#"{"v":1,"key":"bad","pin":null,"reset_cleanup_pending":true}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            check_reset_cleanup_state(root.path(), &store),
+            ResetCleanupMarker::Pending
+        );
+
+        // Explicit reset-pending file blocks even when host-identity is unreadable or corrupt.
+        store.put(IDENTITY_NAME, b"{corrupt").unwrap();
+        let marker = ResetPendingFile {
+            v: 1,
+            replacement_fingerprint: fp.clone(),
+        };
+        marker.save(root.path()).unwrap();
+        assert_eq!(
+            ResetPendingFile::load_checked(root.path()).unwrap(),
+            Some(marker)
+        );
+        assert_eq!(
+            check_reset_cleanup_state(root.path(), &store),
+            ResetCleanupMarker::Pending
+        );
+
+        // Corrupt reset-pending file fails closed as Inconclusive.
+        std::fs::write(ResetPendingFile::path(root.path()), b"{bad").unwrap();
+        assert!(matches!(
+            check_reset_cleanup_state(root.path(), &store),
+            ResetCleanupMarker::Inconclusive(_)
+        ));
+
+        ResetPendingFile::delete(root.path()).unwrap();
+        assert!(ResetPendingFile::load_checked(root.path())
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            check_reset_cleanup_state(root.path(), &store),
+            ResetCleanupMarker::Clear
+        );
+    }
 }
 
 #[derive(Default)]
@@ -998,6 +1063,167 @@ impl std::fmt::Debug for Secrets {
 }
 
 pub const IDENTITY_NAME: &str = "host-identity";
+pub const RESET_PENDING_FILE: &str = "remote-reset-pending.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResetPendingFile {
+    pub v: u8,
+    pub replacement_fingerprint: String,
+}
+
+impl ResetPendingFile {
+    pub fn path(root: &Path) -> PathBuf {
+        root.join(RESET_PENDING_FILE)
+    }
+
+    pub fn load_checked(root: &Path) -> StoreResult<Option<Self>> {
+        let path = Self::path(root);
+        let bytes = Self::read_regular_file(&path)?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let parsed: Self =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid remote reset state")?;
+        if parsed.v != 1 || !runner_core::remote::valid_fingerprint(&parsed.replacement_fingerprint)
+        {
+            return Err("Invalid remote reset state");
+        }
+        Ok(Some(parsed))
+    }
+
+    #[cfg(unix)]
+    fn read_regular_file(path: &Path) -> StoreResult<Option<Vec<u8>>> {
+        use std::io::Read;
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Could not read remote reset state"),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| "Could not read remote reset state")?;
+        if !meta.is_file() {
+            return Err("Invalid remote reset state");
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|_| "Could not read remote reset state")?;
+        Ok(Some(bytes))
+    }
+
+    #[cfg(windows)]
+    fn read_regular_file(path: &Path) -> StoreResult<Option<Vec<u8>>> {
+        use std::io::Read;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileType, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK,
+        };
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Could not read remote reset state"),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| "Could not read remote reset state")?;
+        let attrs = meta.file_attributes();
+        if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+            || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+        {
+            return Err("Invalid remote reset state");
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|_| "Could not read remote reset state")?;
+        Ok(Some(bytes))
+    }
+
+    pub fn save(&self, root: &Path) -> StoreResult<()> {
+        use std::io::Write;
+        if self.v != 1 || !runner_core::remote::valid_fingerprint(&self.replacement_fingerprint) {
+            return Err("Invalid remote reset state");
+        }
+        std::fs::create_dir_all(root).map_err(|_| "Could not create remote config directory")?;
+        let builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        let builder = {
+            let mut builder = builder;
+            builder.permissions(std::fs::Permissions::from_mode(0o600));
+            builder
+        };
+        let mut file = builder
+            .tempfile_in(root)
+            .map_err(|_| "Could not create remote reset state file")?;
+        serde_json::to_writer(&mut file, self)
+            .map_err(|_| "Could not encode remote reset state")?;
+        file.flush()
+            .map_err(|_| "Could not write remote reset state")?;
+        file.as_file()
+            .sync_all()
+            .map_err(|_| "Could not sync remote reset state")?;
+        let path = Self::path(root);
+        let mut attempts = if cfg!(windows) { 50 } else { 1 };
+        loop {
+            attempts -= 1;
+            match file.persist(&path) {
+                Ok(_) => return Ok(()),
+                Err(error) if attempts > 0 => {
+                    file = error.file;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return Err("Could not save remote reset state"),
+            }
+        }
+    }
+
+    pub fn delete(root: &Path) -> StoreResult<()> {
+        let path = Self::path(root);
+        let mut attempts = if cfg!(windows) { 50 } else { 1 };
+        loop {
+            attempts -= 1;
+            match std::fs::remove_file(&path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) if attempts > 0 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return Err("Could not remove remote reset state"),
+            }
+        }
+    }
+}
+
+/// Evaluates whether a deliberate remote-access reset left cleanup pending before allowing
+/// independent outbound client operations.
+///
+/// `ResetIdentity` durably writes `remote-reset-pending.json` before replacing `host-identity`
+/// and deletes it only after clearing `host-identity.reset_cleanup_pending`. Because the marker
+/// file is independent of `host-identity`, an unreadable or corrupt optional `host-identity`
+/// leaves working outbound credentials usable when `remote-reset-pending.json` is confirmed
+/// absent, while an interrupted reset (or an unreadable/corrupt reset marker file itself)
+/// remains blocked.
+pub fn check_reset_cleanup_state(root: &Path, store: &dyn SecretStore) -> ResetCleanupMarker {
+    match ResetPendingFile::load_checked(root) {
+        Ok(Some(_)) => ResetCleanupMarker::Pending,
+        Err(err) => ResetCleanupMarker::Inconclusive(err),
+        Ok(None) => match Identity::check_reset_cleanup_marker(store) {
+            ResetCleanupMarker::Pending => ResetCleanupMarker::Pending,
+            ResetCleanupMarker::Clear | ResetCleanupMarker::Inconclusive(_) => {
+                ResetCleanupMarker::Clear
+            }
+        },
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreError {
