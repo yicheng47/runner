@@ -5501,19 +5501,35 @@ async fn actor_restart_reconciles_intervening_durable_revoke_and_pre_reset_gener
 
 #[tokio::test]
 async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback() {
-    // Part A: Hold the 5th failed PIN save at test_save_gate, then run ClosePairingWindow
-    // invalidation with NO unconfirmed rows -> must wait for the gated PIN lock rather than
-    // superseding it, so restart sees failed_pins=5 and pin_locked=true.
+    // Part A: Hold the 5th failed PIN save at test_save_gate, with another trusted device already
+    // on disk. Commit that device's installation binding WHILE the PIN save is gated, then run
+    // ClosePairingWindow invalidation with NO unconfirmed rows -> binding must NOT supersede the
+    // queued 5th PIN save, empty invalidation must wait for it, and reload sees BOTH failed_pins=5,
+    // pin_locked=true AND the committed binding.
     let mut relay = Relay::new();
     let store = Arc::new(MemoryStore::default());
     relay.machine.identity.as_mut().unwrap().pin = Some(remote::Secret("012345".into()));
     let host_id = relay.machine.identity.clone().unwrap();
     host_id.save(store.as_ref()).unwrap();
+    let host_pub = relay.machine.host_public_key().unwrap();
+    let existing_dev = remote::HostKey::generate().unwrap();
+    let existing_key = remote::encode_key(&existing_dev.public);
+    let existing_inst = remote::HostKey::generate().unwrap();
+    let existing_inst_pub = remote::encode_key(&existing_inst.public);
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &existing_dev.public,
+            "Existing Trusted".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
     for _ in 0..4 {
         relay.machine.trust.record_failed_pin();
     }
     relay.machine.trust.save(relay.root.path()).unwrap();
-    let host_pub = relay.machine.host_public_key().unwrap();
     relay.writes.reconcile_on_startup_from_disk(
         relay.machine.identity_generation,
         &host_pub,
@@ -5545,6 +5561,23 @@ async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback()
         .await
         .expect("fifth failed PIN save must pause at test_save_gate");
 
+    // While the 5th failed PIN write is gated, commit the existing trusted device's binding
+    // (writing the 4-failure durable snapshot + binding with a higher issue revision).
+    let (binding_outcome, binding_receipt) = relay
+        .writes
+        .learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            existing_key.clone(),
+            existing_inst_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(binding_outcome, LearnOutcome::Inserted);
+    let binding_receipt = binding_receipt.expect("binding write must emit receipt");
+
     // Start ClosePairingWindow invalidation (removed.is_empty()) while 5th failed PIN is gated.
     let writes_inv = relay.writes.clone();
     let machine_trust = relay.machine.trust.clone();
@@ -5568,6 +5601,11 @@ async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback()
     let (removed, _) = inv_task.await.unwrap().unwrap();
     assert!(removed.is_empty());
     let completion = relay.writes.next().await;
+    let pin_receipt_rev = completion.receipt.as_ref().unwrap().revision;
+    assert!(
+        pin_receipt_rev > binding_receipt.revision,
+        "surviving public PIN lock commit must receive a later commit revision than the earlier binding commit"
+    );
     relay.writes.complete(
         completion,
         relay.routes.as_mut(),
@@ -5584,10 +5622,16 @@ async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback()
     let reloaded = Trust::load(relay.root.path()).unwrap();
     assert_eq!(reloaded.failed_pins, 5);
     assert!(reloaded.pin_locked);
+    assert_eq!(
+        reloaded.binding_for_key(&host_pub, &existing_key),
+        super::super::trust::InstallationBindingLookup::Known(existing_inst_pub),
+        "5th failed PIN commit must merge and preserve the earlier binding commit on disk"
+    );
 
     // Part B: Hold a queued rollback save (whose unconfirmed entry was just removed in
-    // complete_in_pools) at test_save_gate, then run Shutdown's empty invalidation -> rollback
-    // MUST commit to disk and remove the rolled-back device before invalidation returns.
+    // complete_in_pools) at test_save_gate, commit a sibling device's binding while rollback is
+    // gated, then run Shutdown's empty invalidation -> BOTH rollback removal AND sibling binding
+    // must survive on reload.
     let mut relay_b = Relay::new();
     let store_b = Arc::new(MemoryStore::default());
     relay_b
@@ -5597,6 +5641,28 @@ async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback()
         .unwrap()
         .save(store_b.as_ref())
         .unwrap();
+    let host_b_pub = relay_b.machine.host_public_key().unwrap();
+    let sibling_dev = remote::HostKey::generate().unwrap();
+    let sibling_key = remote::encode_key(&sibling_dev.public);
+    let sibling_inst = remote::HostKey::generate().unwrap();
+    let sibling_inst_pub = remote::encode_key(&sibling_inst.public);
+    relay_b
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_b_pub),
+            &sibling_dev.public,
+            "Sibling Trusted".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay_b.machine.trust.save(relay_b.root.path()).unwrap();
+    relay_b.writes.reconcile_on_startup_from_disk(
+        relay_b.machine.identity_generation,
+        &host_b_pub,
+        relay_b.root.path(),
+        &mut relay_b.machine.trust,
+    );
     let completion_b = relay_b.saved_pending_pair(2).await;
     // Bump pairing_generation without removing unconfirmed so complete_in_pools triggers rollback.
     relay_b.machine.pairing_generation += 1;
@@ -5615,6 +5681,21 @@ async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback()
     tokio::time::timeout(Duration::from_secs(5), rollback_gate.entered())
         .await
         .expect("queued rollback save must pause at test_save_gate");
+
+    // Commit sibling binding while rollback is gated.
+    let (sib_outcome, _) = relay_b
+        .writes
+        .learn_installation_binding(
+            relay_b.machine.identity_generation,
+            host_b_pub.clone(),
+            sibling_key.clone(),
+            sibling_inst_pub.clone(),
+            relay_b.machine.trust.clone(),
+            relay_b.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sib_outcome, LearnOutcome::Inserted);
 
     let writes_b = relay_b.writes.clone();
     let trust_b = relay_b.machine.trust.clone();
@@ -5635,8 +5716,15 @@ async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback()
     rollback_gate.release();
     shutdown_inv.await.unwrap().unwrap();
     let after_rollback = Trust::load(relay_b.root.path()).unwrap();
-    assert!(
-        after_rollback.devices.is_empty(),
-        "queued rollback must not be suppressed by empty invalidation on shutdown"
+    assert_eq!(
+        after_rollback.devices.len(),
+        1,
+        "queued rollback must remove the rolled-back pairing even after an intervening binding save"
+    );
+    assert_eq!(after_rollback.devices[0].public_key, sibling_key);
+    assert_eq!(
+        after_rollback.binding_for_key(&host_b_pub, &sibling_key),
+        super::super::trust::InstallationBindingLookup::Known(sibling_inst_pub),
+        "queued rollback commit must merge and preserve the sibling binding commit on disk"
     );
 }

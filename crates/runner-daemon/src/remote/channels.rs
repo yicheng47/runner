@@ -253,7 +253,8 @@ impl SaveReceipt {
 
 #[derive(Default)]
 pub(super) struct SavedTrustState {
-    revision: u64,
+    public_issue_revision: u64,
+    commit_revision: u64,
     host_generation: u64,
     host_public_key: Option<String>,
     has_durable_state: bool,
@@ -439,6 +440,7 @@ impl TrustWrites {
         let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        saved.public_issue_revision = saved.public_issue_revision.max(revision);
         saved.host_generation = saved.host_generation.max(new_host_generation);
         saved.host_public_key = Some(new_host_public_key.to_owned());
         saved.has_durable_state = false;
@@ -796,12 +798,12 @@ impl TrustWrites {
         let mut coverage = RevokeCoverage::default();
         let mut revocations_unreadable = false;
         let mut binding_outcome = None;
-        let mut effective_revision = revision;
+        let is_binding_only = !req.is_reset && req.binding_change.is_some();
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation < policy.host_generation {
                 return Ok((
-                    SaveReceipt::skipped(req.host_generation, revision),
+                    SaveReceipt::skipped(req.host_generation, saved.commit_revision),
                     coverage,
                     None,
                 ));
@@ -810,28 +812,26 @@ impl TrustWrites {
                 && saved.host_public_key.is_some()
                 && saved.host_public_key == req.host_public_key
                 && req.host_generation >= saved.host_generation;
-            let is_binding_only = !req.is_reset && req.binding_change.is_some();
             if !req.is_reset
                 && !is_binding_only
-                && (revision <= saved.revision || revision < policy.latest_restrictive_revision)
+                && (revision <= saved.public_issue_revision
+                    || revision < policy.latest_restrictive_revision)
             {
                 return Ok((
-                    SaveReceipt::skipped(req.host_generation, revision),
+                    SaveReceipt::skipped(req.host_generation, saved.commit_revision),
                     coverage,
                     None,
                 ));
             }
             if !req.is_reset {
                 if is_binding_only {
-                    // Pure private binding writes never overwrite newer public devices/PIN state:
+                    // Pure private binding writes never overwrite newer public devices/PIN state
+                    // and never advance `public_issue_revision` to supersede a queued public save:
                     // always rebase onto the current durable Trust snapshot and revalidate.
                     if same_host_durable {
                         if let Some(ref latest) = saved.last_durable_trust {
                             snapshot = latest.clone();
                         }
-                    }
-                    if effective_revision <= saved.revision {
-                        effective_revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
                     }
                 } else if same_host_durable {
                     // Merge the latest committed private state for the same actual host across
@@ -870,7 +870,7 @@ impl TrustWrites {
                                     return Ok((
                                         SaveReceipt::skipped(
                                             req.host_generation,
-                                            effective_revision,
+                                            saved.commit_revision,
                                         ),
                                         coverage,
                                         binding_outcome,
@@ -961,7 +961,11 @@ impl TrustWrites {
             return Err(PersistError::Io("Simulated trust save failure"));
         }
         snapshot.save(&req.root).map_err(PersistError::Io)?;
-        saved.revision = effective_revision;
+        if !is_binding_only {
+            saved.public_issue_revision = saved.public_issue_revision.max(revision);
+        }
+        saved.commit_revision = saved.commit_revision.saturating_add(1);
+        let commit_revision = saved.commit_revision;
         saved.host_generation = req.host_generation;
         saved.host_public_key = req.host_public_key.clone();
         saved.has_durable_state = true;
@@ -1053,7 +1057,7 @@ impl TrustWrites {
         }
         let receipt = SaveReceipt {
             host_generation: req.host_generation,
-            revision: effective_revision,
+            revision: commit_revision,
             wrote_disk: true,
             durable_revoked_keys,
             updated_revocations: Some(snapshot.revocations),
