@@ -5206,12 +5206,24 @@ async fn reversed_save_receipts_and_concurrent_binding_or_metadata_saves_preserv
         meta_outcome.private_match_changed,
         "newer metadata receipt adopting an earlier unreconciled binding must report private_match_changed"
     );
+    let delayed_bind_outcome = relay
+        .writes
+        .reconcile_receipt(&bind_c_receipt, &mut relay.machine);
     assert!(
-        !relay
-            .writes
-            .reconcile_receipt(&bind_c_receipt, &mut relay.machine)
-            .changed,
-        "older binding receipt arriving after newer metadata receipt is already reconciled"
+        !delayed_bind_outcome.changed,
+        "older binding receipt arriving after newer metadata receipt must not revert state"
+    );
+    assert!(
+        delayed_bind_outcome.private_match_changed,
+        "older binding receipt with a durable private edit must still request a match refresh even after a newer metadata receipt adopted it silently"
+    );
+    assert_eq!(
+        relay.machine.trust_reconciled_revision,
+        later_meta_receipt.revision
+    );
+    assert_eq!(
+        relay.machine.trust.binding_for_key(&host_pub, &key_c),
+        super::super::trust::InstallationBindingLookup::Known(inst_3_pub)
     );
 
     // Part C: Reversed receipt delivery (newer revoke reconciled BEFORE older save receipt)
@@ -6522,8 +6534,11 @@ async fn installation_proof_sync_evidence_on_immediate_revoke_saturated_slots_si
         .await
         .unwrap();
     assert_eq!(sib_outcome, LearnOutcome::Inserted);
-    assert!(sib_receipt.is_some());
+    let sib_receipt = sib_receipt.expect("sibling binding write must commit to disk");
     // Pending revoke for pair_sib_rev was ALREADY committed & popped by the sibling binding save!
+    // Arming a save failure proves commit_pending_revoke returns the exact durable receipt and
+    // coverage without attempting a redundant disk replacement.
+    relay.writes.set_fail_next_save(true);
     let (sib_rev_receipt, sib_cov) = relay
         .writes
         .commit_pending_revoke(
@@ -6535,6 +6550,12 @@ async fn installation_proof_sync_evidence_on_immediate_revoke_saturated_slots_si
         )
         .await
         .unwrap();
+    assert!(
+        relay.writes.fail_next_save.load(Ordering::Acquire),
+        "already-durable revoke must not attempt a second disk save"
+    );
+    relay.writes.set_fail_next_save(false);
+    assert_eq!(sib_rev_receipt.revision, sib_receipt.revision);
     assert!(
         sib_cov.installation_blocked,
         "commit_pending_revoke must resolve exact durable coverage even when a sibling save committed it first"

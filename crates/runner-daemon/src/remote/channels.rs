@@ -908,7 +908,6 @@ impl TrustWrites {
         let mut revocations_unreadable = false;
         let mut binding_outcome = None;
         let is_binding_only = !req.is_reset && req.binding_change.is_some();
-        let mut target_revoke_applied_here = false;
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation < policy.host_generation {
@@ -929,58 +928,52 @@ impl TrustWrites {
                 && saved.host_public_key.is_some()
                 && saved.host_public_key == req.host_public_key
                 && req.host_generation >= saved.host_generation;
-            if !req.is_reset
-                && !is_binding_only
-                && (revision <= saved.public_issue_revision
-                    || revision < policy.latest_restrictive_revision)
-            {
-                if let (Some(target_key), Some(host_pub)) = (
-                    req.target_revoke_key.as_deref(),
-                    req.host_public_key.as_deref(),
-                ) {
-                    let key = (host_pub.to_owned(), target_key.to_owned());
-                    if same_host_durable
-                        && policy.durable_revoked_keys.contains(&key)
-                        && !policy.pending_revokes.contains_key(&key)
-                    {
-                        if let Some(ref latest) = saved.last_durable_trust {
-                            if !latest.devices.iter().any(|d| d.public_key == target_key) {
-                                if let FieldState::Valid(ref rev) =
-                                    latest.parse_revocations(host_pub)
-                                {
-                                    if rev.revoked_keys.contains(target_key) {
-                                        coverage.installation_blocked = policy
-                                            .durable_revoke_installations
-                                            .get(&key)
-                                            .is_some_and(|inst| {
-                                                rev.blocked_installations.contains(inst)
-                                            });
-                                        let mut durable_revoked_keys = BTreeSet::new();
-                                        durable_revoked_keys.insert(target_key.to_owned());
-                                        return Ok((
-                                            SaveReceipt {
-                                                host_generation: req.host_generation,
-                                                revision: saved.commit_revision,
-                                                wrote_disk: true,
-                                                private_match_changed: false,
-                                                durable_revoked_keys,
-                                                updated_revocations: Some(
-                                                    saved.revocations.clone(),
-                                                ),
-                                                updated_bindings: Some(
-                                                    saved.installation_bindings.clone(),
-                                                ),
-                                                updated_extra: Some(saved.extra.clone()),
-                                            },
-                                            coverage,
-                                            None,
-                                        ));
-                                    }
+            if let (Some(target_key), Some(host_pub)) = (
+                req.target_revoke_key.as_deref(),
+                req.host_public_key.as_deref(),
+            ) {
+                let key = (host_pub.to_owned(), target_key.to_owned());
+                if same_host_durable
+                    && policy.durable_revoked_keys.contains(&key)
+                    && !policy.pending_revokes.contains_key(&key)
+                {
+                    if let Some(ref latest) = saved.last_durable_trust {
+                        if !latest.devices.iter().any(|d| d.public_key == target_key) {
+                            if let FieldState::Valid(ref rev) = latest.parse_revocations(host_pub) {
+                                if rev.revoked_keys.contains(target_key) {
+                                    coverage.installation_blocked =
+                                        policy.durable_revoke_installations.get(&key).is_some_and(
+                                            |inst| rev.blocked_installations.contains(inst),
+                                        );
+                                    let mut durable_revoked_keys = BTreeSet::new();
+                                    durable_revoked_keys.insert(target_key.to_owned());
+                                    return Ok((
+                                        SaveReceipt {
+                                            host_generation: req.host_generation,
+                                            revision: saved.commit_revision,
+                                            wrote_disk: true,
+                                            private_match_changed: false,
+                                            durable_revoked_keys,
+                                            updated_revocations: Some(saved.revocations.clone()),
+                                            updated_bindings: Some(
+                                                saved.installation_bindings.clone(),
+                                            ),
+                                            updated_extra: Some(saved.extra.clone()),
+                                        },
+                                        coverage,
+                                        None,
+                                    ));
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !req.is_reset
+                && !is_binding_only
+                && (revision <= saved.public_issue_revision
+                    || revision < policy.latest_restrictive_revision)
+            {
                 return Ok((
                     SaveReceipt::skipped(req.host_generation, saved.commit_revision),
                     coverage,
@@ -1103,7 +1096,6 @@ impl TrustWrites {
                                     if req.target_revoke_key.as_deref()
                                         == Some(pending.pairing_public_key.as_str())
                                     {
-                                        target_revoke_applied_here = true;
                                         coverage.installation_blocked =
                                             mutation.installation_blocked;
                                     }
@@ -1115,28 +1107,6 @@ impl TrustWrites {
                                         mutation.installation_blocked,
                                         pending.restrictive_revision,
                                     ));
-                                }
-                            }
-                        }
-                    }
-                    if !target_revoke_applied_here {
-                        if let Some(target_key) = req.target_revoke_key.as_deref() {
-                            let key = (host_pub.to_owned(), target_key.to_owned());
-                            if policy.durable_revoked_keys.contains(&key)
-                                && !policy.pending_revokes.contains_key(&key)
-                                && !snapshot.devices.iter().any(|d| d.public_key == target_key)
-                            {
-                                if let FieldState::Valid(ref rev) =
-                                    snapshot.parse_revocations(host_pub)
-                                {
-                                    if rev.revoked_keys.contains(target_key) {
-                                        coverage.installation_blocked = policy
-                                            .durable_revoke_installations
-                                            .get(&key)
-                                            .is_some_and(|inst| {
-                                                rev.blocked_installations.contains(inst)
-                                            });
-                                    }
                                 }
                             }
                         }
@@ -1568,7 +1538,7 @@ impl TrustWrites {
             return ReconcileOutcome::default();
         }
         let mut changed = false;
-        let mut private_match_changed = false;
+        let mut private_match_changed = receipt.private_match_changed;
         if !receipt.durable_revoked_keys.is_empty() {
             let before = machine.trust.devices.len();
             machine
@@ -1582,9 +1552,6 @@ impl TrustWrites {
         }
         if receipt.revision >= machine.trust_reconciled_revision {
             machine.trust_reconciled_revision = receipt.revision;
-            if receipt.private_match_changed {
-                private_match_changed = true;
-            }
             if let Some(ref revocations) = receipt.updated_revocations {
                 if machine.trust.revocations != *revocations {
                     machine.trust.revocations = revocations.clone();

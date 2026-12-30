@@ -10472,10 +10472,22 @@ async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_an
         .await
         .expect("background proof must reach client identity creation gate");
 
+    // Capture the active route's exit watch BEFORE Forget so we can prove the forgotten route
+    // task exited before asserting no wire send or installing the next hook.
+    let forgotten_routes = client
+        .client
+        .as_ref()
+        .expect("client must be enabled")
+        .snapshot_shutdown_routes();
+    assert!(
+        !forgotten_routes.is_empty(),
+        "expected an active client route before Forget"
+    );
+
     // Forget cancels handle.cancel BEFORE identity creation returns!
     client.forget(host_fp.clone()).await.unwrap();
     id_gate.release();
-    // Wait until client finishes creating identity and drops the cancelled proof without sending.
+    // Wait until both the identity write completes and the forgotten route task exits.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while store::Identity::load(client_store.as_ref())
         .unwrap()
@@ -10484,7 +10496,12 @@ async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_an
         assert!(tokio::time::Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    tokio::task::yield_now().await;
+    for (_, mut exited) in forgotten_routes {
+        tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+            .await
+            .expect("forgotten client route must exit promptly")
+            .expect("route exit watch must remain open until exit");
+    }
     assert!(
         sent_rx.try_recv().is_err(),
         "Forget must cancel pending installation proof before sending on the wire"
@@ -10560,29 +10577,12 @@ async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_an
     // 2. Delayed startup with existing verified match (early fetch returns empty -> startup emits
     //    `remote/device_matches_changed` -> refetch returns verified match) AND failed reset
     //    rollback emits `remote/device_matches_changed` and restores the verified match!
-    struct GateFirstGetAndFailIdentityPutStore {
+    struct FailIdentityPutStore {
         memory: store::MemoryStore,
-        startup_entered: Arc<tokio::sync::Notify>,
-        startup_release: Arc<tokio::sync::Notify>,
-        gate_first_identity_get: AtomicBool,
         fail_identity_put: AtomicBool,
     }
-    impl store::SecretStore for GateFirstGetAndFailIdentityPutStore {
+    impl store::SecretStore for FailIdentityPutStore {
         fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
-            if name == store::IDENTITY_NAME
-                && self.gate_first_identity_get.swap(false, Ordering::AcqRel)
-            {
-                self.startup_entered.notify_waiters();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.block_on(self.startup_release.notified());
-                } else {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .unwrap();
-                    rt.block_on(self.startup_release.notified());
-                }
-            }
             self.memory.get(name)
         }
         fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
@@ -10626,11 +10626,8 @@ async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_an
     );
     persisted_trust.save(delayed_root.path()).unwrap();
 
-    let delayed_store = Arc::new(GateFirstGetAndFailIdentityPutStore {
+    let delayed_store = Arc::new(FailIdentityPutStore {
         memory: store::MemoryStore::default(),
-        startup_entered: Arc::new(tokio::sync::Notify::new()),
-        startup_release: Arc::new(tokio::sync::Notify::new()),
-        gate_first_identity_get: AtomicBool::new(true),
         fail_identity_put: AtomicBool::new(false),
     });
     local_id.save(&delayed_store.memory).unwrap();
@@ -10646,6 +10643,10 @@ async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_an
     );
     delayed_ckeys.save(&delayed_store.memory).unwrap();
 
+    let prep_gate = TestGate::new();
+    let _prep_gate_guard = ReleaseGateOnDrop(prep_gate.clone());
+    let delayed_hooks = TestHooks::default();
+    *delayed_hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
     let events = crate::events::EventChannel::new();
     let mut events_rx = events.subscribe();
     let delayed_handle = spawn_with_signal_and_options(
@@ -10661,22 +10662,19 @@ async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_an
         true,
         Some("Delayed Startup Host".into()),
         None,
-        TestHooks::default(),
+        delayed_hooks,
     );
-    // Wait until startup restore is parked on `host-identity` read.
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        delayed_store.startup_entered.notified(),
-    )
-    .await
-    .expect("startup restore must block on gated host-identity read");
+    // Wait until startup is paused on the watch-backed preparation gate.
+    tokio::time::timeout(Duration::from_secs(5), prep_gate.entered())
+        .await
+        .expect("startup must pause on preparation_gate");
     // Early desktop fetch before startup finishes returns empty!
     let early = delayed_handle.device_matches().await.unwrap();
     assert!(early.matches.is_empty());
 
     // Release startup -> daemon reconciles disk trust, publishes, and emits
     // `remote/device_matches_changed` so desktop refetches the verified 1:1 match!
-    delayed_store.startup_release.notify_waiters();
+    prep_gate.release();
     delayed_handle.wait_ready().await;
     let startup_rev = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
