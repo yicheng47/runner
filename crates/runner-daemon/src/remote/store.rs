@@ -518,41 +518,266 @@ mod tests {
         }
     }
     #[test]
-    fn upgrade_adopts_legacy_key_only_without_an_identity_and_rewrites_enrollment() {
-        for existing in [false, true] {
-            let store = MemoryStore::default();
-            let legacy = Identity::generate().unwrap();
-            let expected = if existing {
-                Identity::generate().unwrap()
-            } else {
-                legacy.clone()
-            };
-            if existing {
-                expected.save(&store).unwrap();
+    fn upgrade_adopts_legacy_only_v1_key_verifies_and_rewrites_enrollment() {
+        let store = MemoryStore::default();
+        let legacy = Identity::generate().unwrap();
+        let legacy_fp = runner_core::remote::fingerprint(&legacy.host_key().unwrap().public);
+        let origin = "https://upgrade-test.invalid";
+        store
+            .put(
+                origin,
+                &serde_json::to_vec(&Secrets {
+                    v: 1,
+                    key: Some(legacy.key.clone()),
+                    credential: runner_core::remote::Secret(format!("rhc_{}", "x".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let (identity, enrollment) = restore(&store, Some(origin), Some(&legacy_fp)).unwrap();
+        assert_eq!(
+            identity.unwrap().host_key().unwrap().public,
+            legacy.host_key().unwrap().public
+        );
+        assert_eq!(enrollment.unwrap().v, 2);
+        let value: serde_json::Value =
+            serde_json::from_slice(&store.get(origin).unwrap().unwrap()).unwrap();
+        assert!(value.get("key").is_none());
+        let (again, _) = restore(&store, Some(origin), Some(&legacy_fp)).unwrap();
+        assert_eq!(again.unwrap().key.0, legacy.key.0);
+    }
+
+    #[test]
+    fn upgrade_with_matching_identity_and_v1_key_preserves_pin_and_rewrites_enrollment() {
+        let store = MemoryStore::default();
+        let mut existing = Identity::generate().unwrap();
+        existing.pin = Some(runner_core::remote::Secret("042819".into()));
+        let fp = runner_core::remote::fingerprint(&existing.host_key().unwrap().public);
+        existing.save(&store).unwrap();
+        let origin = "https://upgrade-matching.invalid";
+        store
+            .put(
+                origin,
+                &serde_json::to_vec(&Secrets {
+                    v: 1,
+                    key: Some(existing.key.clone()),
+                    credential: runner_core::remote::Secret(format!("rhc_{}", "m".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let (identity, enrollment) = restore(&store, Some(origin), Some(&fp)).unwrap();
+        let restored = identity.unwrap();
+        assert_eq!(
+            restored.host_key().unwrap().public,
+            existing.host_key().unwrap().public
+        );
+        assert_eq!(restored.pin.as_ref().unwrap().0, "042819");
+        assert_eq!(enrollment.unwrap().v, 2);
+        let value: serde_json::Value =
+            serde_json::from_slice(&store.get(origin).unwrap().unwrap()).unwrap();
+        assert!(value.get("key").is_none());
+    }
+
+    #[test]
+    fn interrupted_legacy_adoption_preserves_v1_secret_and_finishes_on_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct InterruptStore {
+            memory: MemoryStore,
+            fail_origin_put: AtomicBool,
+        }
+        impl SecretStore for InterruptStore {
+            fn get(&self, name: &str) -> StoreResult<Option<Vec<u8>>> {
+                self.memory.get(name)
             }
-            let origin = "https://upgrade-test.invalid";
-            store
-                .put(
-                    origin,
-                    &serde_json::to_vec(&Secrets {
-                        v: 1,
-                        key: Some(legacy.key),
-                        credential: runner_core::remote::Secret(format!("rhc_{}", "x".repeat(43))),
-                    })
-                    .unwrap(),
-                )
-                .unwrap();
-            let (identity, enrollment) = restore(&store, Some(origin)).unwrap();
-            assert_eq!(
-                identity.unwrap().host_key().unwrap().public,
-                expected.host_key().unwrap().public
-            );
-            assert_eq!(enrollment.unwrap().v, 2);
-            let value: serde_json::Value =
-                serde_json::from_slice(&store.get(origin).unwrap().unwrap()).unwrap();
-            assert!(value.get("key").is_none());
-            let (again, _) = restore(&store, Some(origin)).unwrap();
-            assert_eq!(again.unwrap().key.0, expected.key.0);
+            fn put(&self, name: &str, value: &[u8]) -> StoreResult<()> {
+                if name != IDENTITY_NAME && self.fail_origin_put.load(Ordering::SeqCst) {
+                    return Err("simulated origin write failure");
+                }
+                self.memory.put(name, value)
+            }
+            fn delete(&self, name: &str) -> StoreResult<()> {
+                self.memory.delete(name)
+            }
+        }
+
+        let origin = "https://upgrade-retry.invalid";
+        let legacy = Identity::generate().unwrap();
+        let fp = runner_core::remote::fingerprint(&legacy.host_key().unwrap().public);
+        let v1_bytes = serde_json::to_vec(&Secrets {
+            v: 1,
+            key: Some(legacy.key.clone()),
+            credential: runner_core::remote::Secret(format!("rhc_{}", "r".repeat(43))),
+        })
+        .unwrap();
+
+        // 1. Interrupted v2 rewrite after host-identity save completes cleanly on retry.
+        let store = InterruptStore {
+            memory: MemoryStore::default(),
+            fail_origin_put: AtomicBool::new(true),
+        };
+        store.memory.put(origin, &v1_bytes).unwrap();
+        let err = restore(&store, Some(origin), Some(&fp)).unwrap_err();
+        assert_eq!(err, RestoreError::Store("simulated origin write failure"));
+        // Both host-identity and v1 secret exist and match; retry finishes v2 rewrite cleanly.
+        assert_eq!(store.memory.get(origin).unwrap().unwrap(), v1_bytes);
+        assert_eq!(
+            Identity::load(&store.memory).unwrap().unwrap().key.0,
+            legacy.key.0
+        );
+        store.fail_origin_put.store(false, Ordering::SeqCst);
+        let (restored, enrollment) = restore(&store, Some(origin), Some(&fp)).unwrap();
+        assert_eq!(restored.unwrap().key.0, legacy.key.0);
+        assert_eq!(enrollment.unwrap().v, 2);
+        let value: serde_json::Value =
+            serde_json::from_slice(&store.memory.get(origin).unwrap().unwrap()).unwrap();
+        assert!(value.get("key").is_none());
+
+        // 2. Mismatched read-back right after saving host-identity aborts before v2 rewrite.
+        struct BadReadbackStore {
+            memory: MemoryStore,
+            identity_gets: std::sync::atomic::AtomicUsize,
+        }
+        impl SecretStore for BadReadbackStore {
+            fn get(&self, name: &str) -> StoreResult<Option<Vec<u8>>> {
+                if name == IDENTITY_NAME {
+                    let n = self.identity_gets.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 {
+                        let wrong = Identity::generate().unwrap();
+                        return Ok(Some(serde_json::to_vec(&wrong).unwrap()));
+                    }
+                }
+                self.memory.get(name)
+            }
+            fn put(&self, name: &str, value: &[u8]) -> StoreResult<()> {
+                self.memory.put(name, value)
+            }
+            fn delete(&self, name: &str) -> StoreResult<()> {
+                self.memory.delete(name)
+            }
+        }
+        let bad_rb = BadReadbackStore {
+            memory: MemoryStore::default(),
+            identity_gets: std::sync::atomic::AtomicUsize::new(0),
+        };
+        bad_rb.memory.put(origin, &v1_bytes).unwrap();
+        let err = restore(&bad_rb, Some(origin), Some(&fp)).unwrap_err();
+        assert!(matches!(err, RestoreError::Recovery(_)));
+        assert_eq!(bad_rb.memory.get(origin).unwrap().unwrap(), v1_bytes);
+    }
+
+    #[test]
+    fn conflicting_keys_or_mismatched_fingerprint_perform_zero_writes_or_deletes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingStore {
+            memory: MemoryStore,
+            puts: AtomicUsize,
+            deletes: AtomicUsize,
+        }
+        impl CountingStore {
+            fn new() -> Self {
+                Self {
+                    memory: MemoryStore::default(),
+                    puts: AtomicUsize::new(0),
+                    deletes: AtomicUsize::new(0),
+                }
+            }
+            fn writes(&self) -> usize {
+                self.puts.load(Ordering::SeqCst) + self.deletes.load(Ordering::SeqCst)
+            }
+        }
+        impl SecretStore for CountingStore {
+            fn get(&self, name: &str) -> StoreResult<Option<Vec<u8>>> {
+                self.memory.get(name)
+            }
+            fn put(&self, name: &str, value: &[u8]) -> StoreResult<()> {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                self.memory.put(name, value)
+            }
+            fn delete(&self, name: &str) -> StoreResult<()> {
+                self.deletes.fetch_add(1, Ordering::SeqCst);
+                self.memory.delete(name)
+            }
+        }
+
+        let origin = "https://conflict-test.invalid";
+        let id_a = Identity::generate().unwrap();
+        let id_b = Identity::generate().unwrap();
+        let fp_a = runner_core::remote::fingerprint(&id_a.host_key().unwrap().public);
+        let fp_b = runner_core::remote::fingerprint(&id_b.host_key().unwrap().public);
+        let fp_c = runner_core::remote::fingerprint(
+            &Identity::generate().unwrap().host_key().unwrap().public,
+        );
+
+        // 1. Conflicting host-identity (A) and v1 key (B): with no saved fp, with fp matching A,
+        //    and with fp matching ONLY v1 key B. Never prefer either storage location.
+        for saved_fp in [None, Some(fp_a.as_str()), Some(fp_b.as_str())] {
+            let store = CountingStore::new();
+            let id_bytes = serde_json::to_vec(&id_a).unwrap();
+            let v1_bytes = serde_json::to_vec(&Secrets {
+                v: 1,
+                key: Some(id_b.key.clone()),
+                credential: runner_core::remote::Secret(format!("rhc_{}", "c".repeat(43))),
+            })
+            .unwrap();
+            store.memory.put(IDENTITY_NAME, &id_bytes).unwrap();
+            store.memory.put(origin, &v1_bytes).unwrap();
+            for _ in 0..2 {
+                let err = restore(&store, Some(origin), saved_fp).unwrap_err();
+                assert!(matches!(err, RestoreError::Recovery(_)));
+                assert_eq!(store.writes(), 0);
+                assert_eq!(store.memory.get(IDENTITY_NAME).unwrap().unwrap(), id_bytes);
+                assert_eq!(store.memory.get(origin).unwrap().unwrap(), v1_bytes);
+            }
+        }
+
+        // 2. Saved fingerprint disagrees with the only key (v1-only, v2+identity, identity-only).
+        {
+            let store = CountingStore::new();
+            let v1_bytes = serde_json::to_vec(&Secrets {
+                v: 1,
+                key: Some(id_a.key.clone()),
+                credential: runner_core::remote::Secret(format!("rhc_{}", "d".repeat(43))),
+            })
+            .unwrap();
+            store.memory.put(origin, &v1_bytes).unwrap();
+            for _ in 0..2 {
+                let err = restore(&store, Some(origin), Some(&fp_c)).unwrap_err();
+                assert!(matches!(err, RestoreError::Recovery(_)));
+                assert_eq!(store.writes(), 0);
+                assert!(store.memory.get(IDENTITY_NAME).unwrap().is_none());
+                assert_eq!(store.memory.get(origin).unwrap().unwrap(), v1_bytes);
+            }
+        }
+        {
+            let store = CountingStore::new();
+            let id_bytes = serde_json::to_vec(&id_a).unwrap();
+            let v2_bytes = serde_json::to_vec(&Secrets {
+                v: 2,
+                key: None,
+                credential: runner_core::remote::Secret(format!("rhc_{}", "e".repeat(43))),
+            })
+            .unwrap();
+            store.memory.put(IDENTITY_NAME, &id_bytes).unwrap();
+            store.memory.put(origin, &v2_bytes).unwrap();
+            for _ in 0..2 {
+                let err = restore(&store, Some(origin), Some(&fp_c)).unwrap_err();
+                assert!(matches!(err, RestoreError::Recovery(_)));
+                assert_eq!(store.writes(), 0);
+                assert_eq!(store.memory.get(IDENTITY_NAME).unwrap().unwrap(), id_bytes);
+                assert_eq!(store.memory.get(origin).unwrap().unwrap(), v2_bytes);
+            }
+        }
+        {
+            let store = CountingStore::new();
+            let id_bytes = serde_json::to_vec(&id_a).unwrap();
+            store.memory.put(IDENTITY_NAME, &id_bytes).unwrap();
+            for _ in 0..2 {
+                let err = restore(&store, None, Some(&fp_c)).unwrap_err();
+                assert!(matches!(err, RestoreError::Recovery(_)));
+                assert_eq!(store.writes(), 0);
+                assert_eq!(store.memory.get(IDENTITY_NAME).unwrap().unwrap(), id_bytes);
+            }
         }
     }
     #[test]
@@ -647,11 +872,33 @@ impl std::fmt::Debug for Secrets {
 
 pub const IDENTITY_NAME: &str = "host-identity";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// OS secret-store or file I/O failure (e.g., locked Keychain).
+    Store(&'static str),
+    /// Continuity conflict, fingerprint mismatch, corrupt record, or missing prior host key.
+    Recovery(&'static str),
+}
+impl RestoreError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Store(message) | Self::Recovery(message) => message,
+        }
+    }
+}
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub v: u8,
     pub key: runner_core::remote::Secret,
     pub pin: Option<runner_core::remote::Secret>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_cleanup_pending: bool,
 }
 impl Identity {
     pub fn generate() -> StoreResult<Self> {
@@ -661,24 +908,32 @@ impl Identity {
             v: 1,
             key: runner_core::remote::Secret(runner_core::remote::encode_key(&key.private)),
             pin: None,
+            reset_cleanup_pending: false,
         })
     }
     pub fn host_key(&self) -> StoreResult<runner_core::remote::HostKey> {
         runner_core::remote::HostKey::from_private(&self.key.0)
     }
-    pub fn load(store: &dyn SecretStore) -> StoreResult<Option<Self>> {
+    pub fn load_checked(store: &dyn SecretStore) -> Result<Option<Self>, RestoreError> {
         store
-            .get(IDENTITY_NAME)?
+            .get(IDENTITY_NAME)
+            .map_err(RestoreError::Store)?
             .map(|bytes| {
-                let identity: Self =
-                    serde_json::from_slice(&bytes).map_err(|_| "Invalid host identity")?;
+                let identity: Self = serde_json::from_slice(&bytes)
+                    .map_err(|_| RestoreError::Recovery("Invalid host identity"))?;
                 if identity.v != 1 {
-                    return Err("Invalid host identity version");
+                    return Err(RestoreError::Recovery("Invalid host identity version"));
                 }
-                identity.host_key()?;
+                identity.host_key().map_err(RestoreError::Recovery)?;
                 Ok(identity)
             })
             .transpose()
+    }
+    pub fn load(store: &dyn SecretStore) -> StoreResult<Option<Self>> {
+        Self::load_checked(store).map_err(|error| error.message())
+    }
+    pub fn is_reset_cleanup_pending(store: &dyn SecretStore) -> bool {
+        matches!(Self::load(store), Ok(Some(identity)) if identity.reset_cleanup_pending)
     }
     /// Returns the existing host identity, or creates and saves one only when no
     /// identity is stored (`Ok(None)`). Any load error is surfaced and never replaced.
@@ -696,44 +951,154 @@ impl Identity {
     }
 }
 
+pub fn load_enrollment_secret_readonly(store: &dyn SecretStore, origin: &str) -> Option<Secrets> {
+    store
+        .get(origin)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Secrets>(&bytes).ok())
+        .filter(|s| matches!(s.v, 1 | 2) && runner_core::remote::valid_credential(&s.credential.0))
+}
+
 pub fn restore(
     store: &dyn SecretStore,
     origin: Option<&str>,
-) -> StoreResult<(Option<Identity>, Option<Secrets>)> {
-    let mut identity = Identity::load(store)?;
-    let mut secrets = match origin {
-        Some(origin) => store
-            .get(origin)?
-            .and_then(|bytes| serde_json::from_slice::<Secrets>(&bytes).ok())
-            .filter(|s| {
-                matches!(s.v, 1 | 2) && runner_core::remote::valid_credential(&s.credential.0)
-            }),
-        None => None,
-    };
-    if let Some(secrets) = &mut secrets {
-        if secrets.v == 1 {
-            if identity.is_none() {
-                let key = secrets.key.clone().ok_or("Missing legacy host key")?;
-                runner_core::remote::HostKey::from_private(&key.0)?;
-                let adopted = Identity {
-                    v: 1,
-                    key,
-                    pin: None,
-                };
-                adopted.save(store)?;
-                identity = Some(adopted);
+    saved_fingerprint: Option<&str>,
+) -> Result<(Option<Identity>, Option<Secrets>), RestoreError> {
+    let identity = Identity::load_checked(store)?;
+    if identity
+        .as_ref()
+        .is_some_and(|existing| existing.reset_cleanup_pending)
+    {
+        return Ok((identity, None));
+    }
+    let secrets = match origin {
+        Some(origin) => match store.get(origin).map_err(RestoreError::Store)? {
+            Some(bytes) => {
+                let parsed = serde_json::from_slice::<Secrets>(&bytes)
+                    .map_err(|_| RestoreError::Recovery("Invalid remote enrollment credential"))?;
+                if !matches!(parsed.v, 1 | 2)
+                    || !runner_core::remote::valid_credential(&parsed.credential.0)
+                {
+                    return Err(RestoreError::Recovery(
+                        "Invalid remote enrollment credential",
+                    ));
+                }
+                Some(parsed)
             }
+            None => None,
+        },
+        None => {
+            if identity.is_none()
+                && store
+                    .get(runner_core::remote::DEFAULT_ORIGIN)
+                    .map_err(RestoreError::Store)?
+                    .is_some()
+            {
+                return Err(RestoreError::Recovery(
+                    "Host identity is missing for stored enrollment credential",
+                ));
+            }
+            None
+        }
+    };
+    let expected_fp = saved_fingerprint.filter(|fp| !fp.is_empty());
+    match (identity, secrets) {
+        (existing_opt, Some(mut secrets)) if secrets.v == 1 => {
+            let legacy_secret = secrets
+                .key
+                .clone()
+                .ok_or(RestoreError::Recovery("Missing legacy host key"))?;
+            let legacy_key = runner_core::remote::HostKey::from_private(&legacy_secret.0)
+                .map_err(RestoreError::Recovery)?;
+            let adopted = match existing_opt {
+                Some(existing) => {
+                    let existing_key = existing.host_key().map_err(RestoreError::Recovery)?;
+                    if existing_key.public != legacy_key.public {
+                        return Err(RestoreError::Recovery(
+                            "Stored host identity conflicts with legacy enrollment key",
+                        ));
+                    }
+                    if let Some(fp) = expected_fp {
+                        if runner_core::remote::fingerprint(&existing_key.public) != fp {
+                            return Err(RestoreError::Recovery(
+                                "Saved host fingerprint does not match stored host identity",
+                            ));
+                        }
+                    }
+                    existing
+                }
+                None => {
+                    if let Some(fp) = expected_fp {
+                        if runner_core::remote::fingerprint(&legacy_key.public) != fp {
+                            return Err(RestoreError::Recovery(
+                                "Saved host fingerprint does not match legacy enrollment key",
+                            ));
+                        }
+                    }
+                    let adopted = Identity {
+                        v: 1,
+                        key: legacy_secret,
+                        pin: None,
+                        reset_cleanup_pending: false,
+                    };
+                    adopted.save(store).map_err(RestoreError::Store)?;
+                    let verified = Identity::load_checked(store)?.ok_or(RestoreError::Store(
+                        "Could not verify saved host identity",
+                    ))?;
+                    let verified_key = verified.host_key().map_err(RestoreError::Recovery)?;
+                    if verified_key.public != legacy_key.public {
+                        return Err(RestoreError::Recovery(
+                            "Saved host identity verification did not match legacy key",
+                        ));
+                    }
+                    verified
+                }
+            };
             secrets.v = 2;
             secrets.key = None;
-            let bytes =
-                serde_json::to_vec(secrets).map_err(|_| "Could not encode remote secrets")?;
-            store.put(origin.ok_or("Missing enrollment origin")?, &bytes)?;
+            let bytes = serde_json::to_vec(&secrets)
+                .map_err(|_| RestoreError::Store("Could not encode remote secrets"))?;
+            let origin = origin.ok_or(RestoreError::Recovery("Missing enrollment origin"))?;
+            store.put(origin, &bytes).map_err(RestoreError::Store)?;
+            Ok((Some(adopted), Some(secrets)))
         }
+        (Some(existing), Some(secrets)) => {
+            let existing_key = existing.host_key().map_err(RestoreError::Recovery)?;
+            if let Some(extra_key) = &secrets.key {
+                let extra = runner_core::remote::HostKey::from_private(&extra_key.0)
+                    .map_err(RestoreError::Recovery)?;
+                if extra.public != existing_key.public {
+                    return Err(RestoreError::Recovery(
+                        "Stored host identity conflicts with enrollment key",
+                    ));
+                }
+            }
+            if let Some(fp) = expected_fp {
+                if runner_core::remote::fingerprint(&existing_key.public) != fp {
+                    return Err(RestoreError::Recovery(
+                        "Saved host fingerprint does not match stored host identity",
+                    ));
+                }
+            }
+            Ok((Some(existing), Some(secrets)))
+        }
+        (None, Some(_)) => Err(RestoreError::Recovery(
+            "Host identity is missing for existing enrollment",
+        )),
+        (Some(existing), None) => {
+            let existing_key = existing.host_key().map_err(RestoreError::Recovery)?;
+            if let Some(fp) = expected_fp {
+                if runner_core::remote::fingerprint(&existing_key.public) != fp {
+                    return Err(RestoreError::Recovery(
+                        "Saved host fingerprint does not match stored host identity",
+                    ));
+                }
+            }
+            Ok((Some(existing), None))
+        }
+        (None, None) => Ok((None, None)),
     }
-    if identity.is_none() {
-        secrets = None;
-    }
-    Ok((identity, secrets))
 }
 
 pub const CLIENT_KEYS_NAME: &str = "client-keys";
@@ -1070,7 +1435,7 @@ mod file_tests {
             )
             .unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-        let (restored, enrollment) = restore(&store, Some(origin)).unwrap();
+        let (restored, enrollment) = restore(&store, Some(origin), None).unwrap();
         assert_eq!(restored.unwrap().key.0, identity.key.0);
         assert_eq!(enrollment.unwrap().credential.0, credential);
         assert_eq!(
@@ -1269,8 +1634,8 @@ mod windows_file_tests {
         assert!(root_b.path().join("remote-identity.json").is_file());
         assert!(root_b.path().join("remote-client-keys.json").is_file());
 
-        let (restored_a, secrets_a) = restore(&debug_a, Some(&origin)).unwrap();
-        let (restored_b, secrets_b) = restore(&debug_b, Some(&origin)).unwrap();
+        let (restored_a, secrets_a) = restore(&debug_a, Some(&origin), None).unwrap();
+        let (restored_b, secrets_b) = restore(&debug_b, Some(&origin), None).unwrap();
         assert_eq!(restored_a.unwrap().key.0, id_a.key.0);
         assert_eq!(restored_b.unwrap().key.0, id_b.key.0);
         assert_ne!(id_a.key.0, id_b.key.0);
@@ -1305,7 +1670,7 @@ mod windows_file_tests {
         );
         debug_a.delete(&origin).unwrap();
         assert!(debug_a.get(&origin).unwrap().is_none());
-        let (_, still_b) = restore(&debug_b, Some(&origin)).unwrap();
+        let (_, still_b) = restore(&debug_b, Some(&origin), None).unwrap();
         assert_eq!(still_b.unwrap().credential.0, cred_b);
 
         // Windows debug FileStore must never touch Windows Credential Manager.

@@ -1686,6 +1686,43 @@ async fn failed_reset_identity_save_preserves_trust_after_signout() {
     trust.save(root.path()).unwrap();
     let trust_path = root.path().join("remote-trust.json");
     let original_trust = std::fs::read(&trust_path).unwrap();
+    // Populate outgoing ClientKeys and LocalDirectory to verify failed identity save keeps them intact.
+    let remote_host_key = remote::HostKey::generate().unwrap();
+    let remote_host_fp = remote::fingerprint(&remote_host_key.public);
+    let client_pair_key = remote::HostKey::generate().unwrap();
+    let paired_at = chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut client_keys = store::ClientKeys::default();
+    client_keys.0.insert(
+        remote_host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&client_pair_key.private)),
+            public: remote_host_key.public.to_vec(),
+            name: "Mac Studio".into(),
+            paired_at,
+        },
+    );
+    client_keys.save(&store.0).unwrap();
+    let original_client_keys = store.get(store::CLIENT_KEYS_NAME).unwrap();
+    let computers_path = root.path().join("remote-computers.json");
+    let computers_json = serde_json::json!({
+        "version": 1,
+        "computers": {
+            &remote_host_fp: {
+                "name": "Mac Studio",
+                "info": remote::HostInfo::default(),
+                "paired_at": "2026-11-01T10:00:00Z",
+                "last_seen_at": "2026-11-02T10:00:00Z",
+                "relay": null,
+                "lan": { "endpoint": { "address": "192.168.1.50", "port": 41920 }, "auto_learned": false },
+                "tailscale": null,
+                "route_override": null
+            }
+        }
+    });
+    std::fs::write(&computers_path, serde_json::to_vec(&computers_json).unwrap()).unwrap();
+    let original_computers = std::fs::read(&computers_path).unwrap();
     let handle = spawn_with_store(
         root.path().into(),
         store.clone(),
@@ -1700,6 +1737,14 @@ async fn failed_reset_identity_save_preserves_trust_after_signout() {
     })
     .await;
     assert!(handle.reset_identity().await.is_err());
+    // Outgoing credentials remain usable even while Relay sign-out stayed in effect.
+    let listed = handle.computers().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].fingerprint, remote_host_fp);
+    assert!(listed[0].paired);
+    assert_eq!(handle.trust().devices, trust.devices);
+    assert!(handle.trust().pin_set);
+    assert!(handle.trust().pin_locked);
     handle.shutdown().await;
 
     assert_eq!(service.signouts.load(Ordering::SeqCst), 1);
@@ -1708,6 +1753,11 @@ async fn failed_reset_identity_save_preserves_trust_after_signout() {
     assert!(!root.path().join("remote.json").exists());
     assert!(store.get(store::IDENTITY_NAME).unwrap() == original_identity);
     assert_eq!(std::fs::read(&trust_path).unwrap(), original_trust);
+    assert_eq!(
+        store.get(store::CLIENT_KEYS_NAME).unwrap(),
+        original_client_keys
+    );
+    assert_eq!(std::fs::read(&computers_path).unwrap(), original_computers);
     let restored = trust::Trust::load(root.path()).unwrap();
     assert_eq!(restored.devices, trust.devices);
     assert!(restored.pin_locked);
@@ -6158,6 +6208,8 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
     //    `trigger_rebind()` must report `Off` even though `DirectConfig` has `lan_enabled = true`;
     //    once restore finishes, the listener activates and leaves `Off`.
     let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    Identity::generate().unwrap().save(store.as_ref()).unwrap();
     let mut cfg = direct_config::DirectConfig::default();
     cfg.set_lan(true, None).unwrap();
     cfg.save(root.path()).unwrap();
@@ -6167,7 +6219,7 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
     *hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
     let handle = spawn_with_signal(
         root.path().into(),
-        Arc::new(store::MemoryStore::default()),
+        store,
         crate::events::EventChannel::new(),
         Clock {
             wall: None,
@@ -6625,4 +6677,818 @@ async fn pausing_relay_with_enabled_but_unavailable_tailscale_sends_paused_and_c
         "pairing secret must be invalidated when pausing the last ready route"
     );
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin_and_offline_peer() {
+    // 1. Two-way + v1 Relay enrollment + locked PIN + offline peer + custom/disabled routes.
+    let service = Service::new(vec!["approved"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+
+    let host_key = remote::HostKey::generate().unwrap();
+    let host_fp = remote::fingerprint(&host_key.public);
+    let peer_incoming = remote::HostKey::generate().unwrap();
+    let peer_incoming_fp = remote::fingerprint(&peer_incoming.public);
+    let peer_outgoing_host = remote::HostKey::generate().unwrap();
+    let peer_outgoing_fp = remote::fingerprint(&peer_outgoing_host.public);
+    let peer_outgoing_client_key = remote::HostKey::generate().unwrap();
+    let offline_host = remote::HostKey::generate().unwrap();
+    let offline_fp = remote::fingerprint(&offline_host.public);
+    let offline_client_key = remote::HostKey::generate().unwrap();
+
+    // Seed pre-feature v1 Relay enrollment secret (no host-identity yet) + remote.json + locked trust
+    // + DirectConfig + ClientKeys + remote-computers.json.
+    let credential = format!("rhc_{}", "u".repeat(43));
+    store
+        .put(
+            &service.origin,
+            &serde_json::to_vec(&Secrets {
+                v: 1,
+                key: Some(remote::Secret(remote::encode_key(&host_key.private))),
+                credential: remote::Secret(credential.clone()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: service.origin.clone(),
+        host_id: "7383920468475904".into(),
+        relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Mac Studio".into(),
+        fingerprint: host_fp.clone(),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: true,
+        stopped: None,
+    }
+    .save(root.path())
+    .unwrap();
+    let trust_json = serde_json::json!({
+        "version": 1,
+        "devices": [{
+            "fingerprint": &peer_incoming_fp,
+            "name": "MacBook Pro",
+            "public_key": remote::encode_key(&peer_incoming.public),
+            "paired_at": "2026-10-22T00:00:00Z",
+            "last_seen_at": "2026-10-23T00:00:00Z",
+            "connected": false,
+            "kind": "computer"
+        }],
+        "failed_pins": 5,
+        "pin_locked": true
+    });
+    std::fs::write(
+        root.path().join("remote-trust.json"),
+        serde_json::to_vec(&trust_json).unwrap(),
+    )
+    .unwrap();
+    let mut dcfg = direct_config::DirectConfig::default();
+    dcfg.set_route_priority(vec![
+        remote::RouteKind::Tailscale,
+        remote::RouteKind::Lan,
+        remote::RouteKind::Relay,
+    ])
+    .unwrap();
+    dcfg.save(root.path()).unwrap();
+
+    let paired_at_1 = chrono::DateTime::parse_from_rfc3339("2026-10-20T08:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let paired_at_2 = chrono::DateTime::parse_from_rfc3339("2026-10-21T09:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        peer_outgoing_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&peer_outgoing_client_key.private)),
+            public: peer_outgoing_host.public.to_vec(),
+            name: "MacBook Pro".into(),
+            paired_at: paired_at_1,
+        },
+    );
+    ckeys.0.insert(
+        offline_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&offline_client_key.private)),
+            public: offline_host.public.to_vec(),
+            name: "Offline Box".into(),
+            paired_at: paired_at_2,
+        },
+    );
+    ckeys.save(store.as_ref()).unwrap();
+    let computers_json = serde_json::json!({
+        "version": 1,
+        "computers": {
+            &peer_outgoing_fp: {
+                "name": "MacBook Pro",
+                "info": remote::HostInfo::default(),
+                "paired_at": "2026-10-20T08:00:00Z",
+                "last_seen_at": "2026-10-25T12:00:00Z",
+                "relay": { "host_id": "42", "origin": &service.origin },
+                "lan": { "endpoint": { "address": "192.168.1.42", "port": 41920 }, "auto_learned": false },
+                "tailscale": { "endpoint": { "address": "100.64.0.42", "port": 41920 }, "auto_learned": false },
+                "route_override": {
+                    "use_default": false,
+                    "order": ["lan", "relay", "tailscale"],
+                    "disabled": ["tailscale"],
+                    "turned_off": false
+                }
+            },
+            &offline_fp: {
+                "name": "Offline Box",
+                "info": remote::HostInfo::default(),
+                "paired_at": "2026-10-21T09:30:00Z",
+                "last_seen_at": "2026-10-21T09:30:00Z",
+                "relay": null,
+                "lan": { "endpoint": { "address": "192.168.1.99", "port": 41921 }, "auto_learned": false },
+                "tailscale": null,
+                "route_override": null
+            }
+        }
+    });
+    std::fs::write(
+        root.path().join("remote-computers.json"),
+        serde_json::to_vec(&computers_json).unwrap(),
+    )
+    .unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    assert!(matches!(handle.status().state, RemoteState::Paused));
+    assert_eq!(handle.status().fingerprint.as_deref(), Some(host_fp.as_str()));
+
+    // Verify full host key, adopted identity, rewritten v2 secret, trust, locked PIN,
+    // route priority, and both outgoing peers (including disabled route & offline peer).
+    let restored_id = Identity::load(store.as_ref()).unwrap().unwrap();
+    assert_eq!(restored_id.host_key().unwrap().public, host_key.public);
+    let enrolled: serde_json::Value =
+        serde_json::from_slice(&store.get(&service.origin).unwrap().unwrap()).unwrap();
+    assert_eq!(enrolled["v"], 2);
+    assert!(enrolled.get("key").is_none());
+    assert_eq!(enrolled["credential"], credential);
+
+    let trust = handle.trust();
+    assert_eq!(trust.fingerprint.as_deref(), Some(host_fp.as_str()));
+    assert!(trust.pin_locked);
+    assert_eq!(trust.devices.len(), 1);
+    assert_eq!(trust.devices[0].fingerprint, peer_incoming_fp);
+    assert_eq!(
+        trust.devices[0].public_key,
+        remote::encode_key(&peer_incoming.public)
+    );
+    assert_eq!(
+        trust.devices[0].paired_at.to_rfc3339(),
+        "2026-10-22T00:00:00+00:00"
+    );
+    assert_eq!(handle.status().route_priority, dcfg.route_priority);
+
+    let loaded_keys = store::ClientKeys::load(store.as_ref()).unwrap();
+    assert_eq!(loaded_keys.0[&peer_outgoing_fp].public, peer_outgoing_host.public);
+    assert_eq!(loaded_keys.0[&peer_outgoing_fp].paired_at, paired_at_1);
+    assert_eq!(loaded_keys.0[&offline_fp].public, offline_host.public);
+    assert_eq!(loaded_keys.0[&offline_fp].paired_at, paired_at_2);
+
+    let listed = handle.computers().await.unwrap();
+    let mbp = listed
+        .iter()
+        .find(|c| c.fingerprint == peer_outgoing_fp)
+        .unwrap();
+    assert!(mbp.paired);
+    assert_eq!(mbp.lan_endpoint.as_ref().unwrap().address, "192.168.1.42");
+    assert_eq!(
+        mbp.route_override.as_ref().unwrap().disabled,
+        vec![remote::RouteKind::Tailscale]
+    );
+    let offline = listed.iter().find(|c| c.fingerprint == offline_fp).unwrap();
+    assert!(offline.paired);
+    assert_eq!(offline.lan_endpoint.as_ref().unwrap().port, 41921);
+    handle.shutdown().await;
+
+    // 2. Never-hosted client: only outgoing keys, directory, and route-order-only DirectConfig.
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    ckeys.save(client_store.as_ref()).unwrap();
+    std::fs::write(
+        client_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&computers_json).unwrap(),
+    )
+    .unwrap();
+    dcfg.save(client_root.path()).unwrap();
+
+    let client_handle = spawn_with_clock(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    // Wait until actor is ready; startup must NOT create host-identity.
+    client_handle.wait_ready().await;
+    assert!(Identity::load(client_store.as_ref()).unwrap().is_none());
+    assert!(client_handle.status().last_error.is_none());
+    assert_eq!(client_handle.computers().await.unwrap().len(), 2);
+    // Eligible for lazy first-use client identity creation without creating host files.
+    let (created_key, _gen) = client_handle
+        .request_client_identity(Duration::from_secs(5))
+        .await
+        .expect("never-hosted client must be eligible for lazy first-use identity");
+    assert_eq!(
+        Identity::load(client_store.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+        created_key.public
+    );
+    assert!(!client_root.path().join("remote.json").exists());
+    assert!(!client_root.path().join("remote-trust.json").exists());
+    assert_eq!(
+        direct_config::DirectConfig::load(client_root.path()).unwrap(),
+        dcfg
+    );
+    assert!(client_handle.status().fingerprint.is_none());
+    client_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn conflicting_identity_and_fingerprint_mismatch_enter_recovery_without_deleting_state() {
+    use std::sync::atomic::AtomicUsize;
+    struct CountingStore {
+        memory: store::MemoryStore,
+        puts: AtomicUsize,
+        deletes: AtomicUsize,
+    }
+    impl CountingStore {
+        fn new() -> Self {
+            Self {
+                memory: store::MemoryStore::default(),
+                puts: AtomicUsize::new(0),
+                deletes: AtomicUsize::new(0),
+            }
+        }
+        fn writes(&self) -> usize {
+            self.puts.load(Ordering::SeqCst) + self.deletes.load(Ordering::SeqCst)
+        }
+    }
+    impl SecretStore for CountingStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            self.memory.delete(name)
+        }
+    }
+
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(CountingStore::new());
+    let id_a = Identity::generate().unwrap();
+    let id_b = Identity::generate().unwrap();
+    let fp_b = remote::fingerprint(&id_b.host_key().unwrap().public);
+
+    // Only the v1 key matches Saved.fingerprint, while host-identity holds a different key.
+    let id_bytes = serde_json::to_vec(&id_a).unwrap();
+    let v1_bytes = serde_json::to_vec(&Secrets {
+        v: 1,
+        key: Some(id_b.key.clone()),
+        credential: remote::Secret(format!("rhc_{}", "z".repeat(43))),
+    })
+    .unwrap();
+    store.memory.put(store::IDENTITY_NAME, &id_bytes).unwrap();
+    store.memory.put(&service.origin, &v1_bytes).unwrap();
+
+    Saved {
+        version: 1,
+        origin: service.origin.clone(),
+        host_id: "7383920468475904".into(),
+        relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Mac Studio".into(),
+        fingerprint: fp_b.clone(),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root.path())
+    .unwrap();
+    let saved_bytes = std::fs::read(root.path().join("remote.json")).unwrap();
+
+    let mut trust = trust::Trust::default();
+    trust
+        .record_paired(&[7; 32], "Paired Device".into(), Utc::now())
+        .unwrap();
+    trust.save(root.path()).unwrap();
+    let trust_bytes = std::fs::read(root.path().join("remote-trust.json")).unwrap();
+
+    // Populate working outbound credential to verify outbound remains usable in recovery.
+    let out_host = remote::HostKey::generate().unwrap();
+    let out_fp = remote::fingerprint(&out_host.public);
+    let out_client = remote::HostKey::generate().unwrap();
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        out_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&out_client.private)),
+            public: out_host.public.to_vec(),
+            name: "Outbound Target".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(&store.memory).unwrap();
+    std::fs::write(
+        root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &out_fp: {
+                    "name": "Outbound Target",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-20T08:00:00Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "192.168.1.77", "port": 41920 }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Two consecutive boots must both enter recovery with zero writes/deletes and intact files.
+    for _ in 0..2 {
+        let handle = spawn_with_clock(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        let status = until(&handle, |s| s.last_error.is_some()).await;
+        assert!(matches!(status.state, RemoteState::Off));
+        assert!(status.last_error.as_deref().unwrap().contains("conflicts"));
+        assert!(handle.set_tailscale(true, None).await.is_err());
+        assert!(handle.start(Some(service.origin.clone()), false).await.is_err());
+        assert!(handle.request_client_identity(Duration::from_secs(2)).await.is_none());
+        // Outbound credentials stay usable in recovery.
+        let computers = handle.computers().await.unwrap();
+        assert_eq!(computers.len(), 1);
+        assert_eq!(computers[0].fingerprint, out_fp);
+        assert_eq!(store.writes(), 0);
+        assert_eq!(store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(), id_bytes);
+        assert_eq!(store.memory.get(&service.origin).unwrap().unwrap(), v1_bytes);
+        assert_eq!(std::fs::read(root.path().join("remote.json")).unwrap(), saved_bytes);
+        assert_eq!(std::fs::read(root.path().join("remote-trust.json")).unwrap(), trust_bytes);
+        handle.shutdown().await;
+    }
+
+    // Explicit sign-out and confirmed reset retain their semantics from recovery.
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    until(&handle, |s| s.last_error.is_some()).await;
+    handle.logout().await.unwrap();
+    assert_eq!(service.signouts.load(Ordering::SeqCst), 1);
+    assert!(!root.path().join("remote.json").exists());
+    assert!(store.memory.get(&service.origin).unwrap().is_none());
+    assert_eq!(store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(), id_bytes);
+    let reset = handle.reset_identity().await.unwrap();
+    assert!(reset.fingerprint.is_some());
+    assert!(reset.devices.is_empty());
+    assert!(handle.computers().await.unwrap().is_empty());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn absent_identity_with_prior_host_history_enters_recovery_across_restarts() {
+    let cases: Vec<(&str, Box<dyn Fn(&std::path::Path, &store::MemoryStore)>)> = vec![
+        (
+            "enabled_lan_listener",
+            Box::new(|root, _| {
+                let mut cfg = direct_config::DirectConfig::default();
+                cfg.set_lan(true, None).unwrap();
+                cfg.save(root).unwrap();
+            }),
+        ),
+        (
+            "enabled_tailscale_listener",
+            Box::new(|root, _| {
+                let mut cfg = direct_config::DirectConfig::default();
+                cfg.set_tailscale(true, None).unwrap();
+                cfg.save(root).unwrap();
+            }),
+        ),
+        (
+            "incoming_trust_device",
+            Box::new(|root, _| {
+                let mut trust = trust::Trust::default();
+                trust
+                    .record_paired(&[9; 32], "Device".into(), Utc::now())
+                    .unwrap();
+                trust.save(root).unwrap();
+            }),
+        ),
+        (
+            "pin_failure_history",
+            Box::new(|root, _| {
+                let mut trust = trust::Trust::default();
+                trust.record_failed_pin();
+                trust.save(root).unwrap();
+            }),
+        ),
+        (
+            "saved_enrollment_without_secret",
+            Box::new(|root, _| {
+                Saved {
+                    version: 1,
+                    origin: "https://relay.invalid".into(),
+                    host_id: "1".into(),
+                    relay_url: "wss://relay.invalid/relay/host".into(),
+                    account: remote::RemoteAccount::default(),
+                    host_name: "Studio".into(),
+                    fingerprint: "1111 2222 3333 4444 5555".into(),
+                    activated: true,
+                    claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+                    paused: false,
+                    stopped: None,
+                }
+                .save(root)
+                .unwrap();
+            }),
+        ),
+        (
+            "leftover_default_origin_credential",
+            Box::new(|_, store| {
+                store
+                    .put(
+                        remote::DEFAULT_ORIGIN,
+                        &serde_json::to_vec(&Secrets {
+                            v: 2,
+                            key: None,
+                            credential: remote::Secret(format!("rhc_{}", "a".repeat(43))),
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }),
+        ),
+        (
+            "existing_bad_trust_file",
+            Box::new(|root, _| {
+                std::fs::write(root.join("remote-trust.json.bad"), "{").unwrap();
+            }),
+        ),
+        (
+            "newly_corrupt_remote_json_renamed_to_bad",
+            Box::new(|root, _| {
+                std::fs::write(root.join("remote.json"), "{").unwrap();
+            }),
+        ),
+        (
+            "newly_corrupt_direct_config_renamed_to_bad",
+            Box::new(|root, _| {
+                std::fs::write(root.join("remote-direct.json"), "{").unwrap();
+            }),
+        ),
+        (
+            "newly_corrupt_trust_renamed_to_bad",
+            Box::new(|root, _| {
+                std::fs::write(root.join("remote-trust.json"), "{").unwrap();
+            }),
+        ),
+    ];
+
+    for (name, setup) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        setup(root.path(), store.as_ref());
+
+        // Check both first boot and restart (proving `.bad` evidence persists after restart).
+        for boot in 0..2 {
+            let handle = spawn_with_clock(
+                root.path().into(),
+                store.clone(),
+                crate::events::EventChannel::new(),
+                Clock {
+                    wall: None,
+                    disable_native_watch: true,
+                },
+            );
+            let status = until(&handle, |s| s.last_error.is_some()).await;
+            assert!(
+                status.last_error.is_some(),
+                "case {name} boot {boot}: expected visible recovery error"
+            );
+            assert!(
+                handle.set_tailscale(true, None).await.is_err(),
+                "case {name} boot {boot}: must refuse to create identity"
+            );
+            assert!(
+                handle.request_client_identity(Duration::from_secs(2)).await.is_none(),
+                "case {name} boot {boot}: optional client identity must stay unavailable"
+            );
+            assert!(
+                Identity::load(store.as_ref()).unwrap().is_none(),
+                "case {name} boot {boot}: must never create host-identity"
+            );
+            if name == "saved_enrollment_without_secret" {
+                assert!(
+                    root.path().join("remote.json").exists(),
+                    "case {name} boot {boot}: must not delete remote.json on missing identity"
+                );
+            }
+            handle.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_identity_creation_serializes_with_host_enablement_and_handles_dropped_requester() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let hooks = TestHooks::default();
+    let gate = TestGate::new();
+    *hooks.identity_save_gate.lock().unwrap() = Some(gate.clone());
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    handle.wait_ready().await;
+
+    // Start a client identity request that pauses at `identity_save_gate`, then drop its receiver
+    // (short timeout) while concurrently issuing `set_tailscale(true)`.
+    let client_req_handle = handle.clone();
+    let short_client_req = tokio::spawn(async move {
+        client_req_handle
+            .request_client_identity(Duration::from_millis(50))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered())
+        .await
+        .expect("client identity creation must reach identity_save_gate");
+    // Wait for the client request timeout to drop its oneshot receiver while store work is paused.
+    assert!(short_client_req.await.unwrap().is_none());
+
+    // Queue host enablement while the first creation is still paused.
+    let enable_handle = handle.clone();
+    let enable_task = tokio::spawn(async move { enable_handle.set_tailscale(true, None).await });
+    gate.release();
+
+    let status = tokio::time::timeout(Duration::from_secs(5), enable_task)
+        .await
+        .expect("set_tailscale must complete after in-flight creation finishes")
+        .unwrap()
+        .unwrap();
+    let stored = Identity::load(store.as_ref()).unwrap().unwrap();
+    let stored_fp = remote::fingerprint(&stored.host_key().unwrap().public);
+    assert_eq!(status.fingerprint.as_deref(), Some(stored_fp.as_str()));
+    assert_eq!(handle.trust().fingerprint.as_deref(), Some(stored_fp.as_str()));
+    let (client_key, _) = handle
+        .request_client_identity(Duration::from_secs(5))
+        .await
+        .expect("subsequent client identity request must reuse the same identity");
+    assert_eq!(client_key.public, stored.host_key().unwrap().public);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempotently() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+
+    let seed_state = |root: &std::path::Path, store: &store::MemoryStore| -> (String, String) {
+        let host_id = Identity::generate().unwrap();
+        let host_fp = remote::fingerprint(&host_id.host_key().unwrap().public);
+        host_id.save(store).unwrap();
+        let mut trust = trust::Trust::default();
+        trust
+            .record_paired(&[4; 32], "Incoming Laptop".into(), Utc::now())
+            .unwrap();
+        trust.save(root).unwrap();
+
+        let peer_host = remote::HostKey::generate().unwrap();
+        let peer_fp = remote::fingerprint(&peer_host.public);
+        let peer_client = remote::HostKey::generate().unwrap();
+        let mut keys = store::ClientKeys::default();
+        keys.0.insert(
+            peer_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&peer_client.private)),
+                public: peer_host.public.to_vec(),
+                name: "Old Peer".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        keys.save(store).unwrap();
+        std::fs::write(
+            root.join("remote-computers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "computers": {
+                    &peer_fp: {
+                        "name": "Old Peer",
+                        "info": remote::HostInfo::default(),
+                        "paired_at": "2026-10-20T08:00:00Z",
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": { "endpoint": { "address": "127.0.0.1", "port": 41920 }, "auto_learned": false },
+                        "tailscale": null,
+                        "route_override": null
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        (host_fp, peer_fp)
+    };
+
+    // Stage 1: Fail after replacement identity save (during trust clear), restart with delayed
+    // cleanup, verify early client request CANNOT open old route, then finish idempotently.
+    let (old_fp, peer_fp) = seed_state(root.path(), store.as_ref());
+    let hooks = TestHooks::default();
+    hooks.fail_reset_trust_save.store(true, Ordering::Release);
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    handle.wait_ready().await;
+    assert_eq!(handle.trust().fingerprint.as_deref(), Some(old_fp.as_str()));
+    let err = handle.reset_identity().await.unwrap_err();
+    assert!(err.contains("Retry reset"));
+    let pending_id = Identity::load(store.as_ref()).unwrap().unwrap();
+    assert!(pending_id.reset_cleanup_pending);
+    let replacement_fp = remote::fingerprint(&pending_id.host_key().unwrap().public);
+    assert_ne!(replacement_fp, old_fp);
+    // Both directions are blocked while cleanup is pending.
+    assert!(handle.computers().await.is_err());
+    assert!(handle.overview(peer_fp.clone(), None).await.is_err());
+    assert!(handle.set_tailscale(true, None).await.is_err());
+    assert!(handle.trust().devices.is_empty());
+    handle.shutdown().await;
+
+    // Restart with cleanup delayed by `reset_cleanup_gate`: an early client request MUST be rejected.
+    let restart_hooks = TestHooks::default();
+    let cleanup_gate = TestGate::new();
+    *restart_hooks.reset_cleanup_gate.lock().unwrap() = Some(cleanup_gate.clone());
+    let restarted = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        restart_hooks,
+    );
+    tokio::time::timeout(Duration::from_secs(5), cleanup_gate.entered())
+        .await
+        .expect("restarted actor must pause before pending reset cleanup");
+    assert!(
+        restarted.computers().await.is_err(),
+        "early client request must not open saved state while reset cleanup is pending"
+    );
+    assert!(
+        restarted.overview(peer_fp.clone(), None).await.is_err(),
+        "early route open must be rejected while reset cleanup is pending"
+    );
+    cleanup_gate.release();
+    restarted.wait_ready().await;
+    assert!(restarted.status().last_error.is_none());
+    let finished_id = Identity::load(store.as_ref()).unwrap().unwrap();
+    assert!(!finished_id.reset_cleanup_pending);
+    assert_eq!(
+        remote::fingerprint(&finished_id.host_key().unwrap().public),
+        replacement_fp,
+        "resumed reset cleanup must keep the same replacement identity"
+    );
+    assert!(trust::Trust::load(root.path()).unwrap().devices.is_empty());
+    assert!(store::ClientKeys::load(store.as_ref()).unwrap().0.is_empty());
+    assert!(restarted.computers().await.unwrap().is_empty());
+    restarted.shutdown().await;
+
+    // Stage 2: Fail after trust save (during directory persistence in client cleanup), then retry
+    // reset live and confirm the SAME replacement identity is reused without generating a third key.
+    let root2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(store::MemoryStore::default());
+    let (old_fp2, _) = seed_state(root2.path(), store2.as_ref());
+    let handle2 = spawn_with_clock(
+        root2.path().into(),
+        store2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle2.wait_ready().await;
+    assert_eq!(
+        handle2.trust().fingerprint.as_deref(),
+        Some(old_fp2.as_str())
+    );
+    handle2.set_fail_directory_save(true);
+    let err2 = handle2.reset_identity().await.unwrap_err();
+    assert!(err2.contains("Retry reset"));
+    let pending_id2 = Identity::load(store2.as_ref()).unwrap().unwrap();
+    assert!(pending_id2.reset_cleanup_pending);
+    let replacement_fp2 = remote::fingerprint(&pending_id2.host_key().unwrap().public);
+    assert_ne!(replacement_fp2, old_fp2);
+    assert!(handle2.computers().await.is_err());
+
+    // Clear directory failure and retry reset live: must reuse replacement_fp2!
+    handle2.set_fail_directory_save(false);
+    let retried = handle2.reset_identity().await.unwrap();
+    assert_eq!(retried.fingerprint.as_deref(), Some(replacement_fp2.as_str()));
+    assert!(retried.devices.is_empty());
+    assert!(!Identity::load(store2.as_ref()).unwrap().unwrap().reset_cleanup_pending);
+    assert!(handle2.computers().await.unwrap().is_empty());
+    handle2.shutdown().await;
+
+    // Stage 3: Fail when clearing the pending flag last, then retry without generating a new key.
+    let root3 = tempfile::tempdir().unwrap();
+    let store3 = Arc::new(store::MemoryStore::default());
+    let (old_fp3, _) = seed_state(root3.path(), store3.as_ref());
+    let hooks3 = TestHooks::default();
+    let fail_clear = hooks3.fail_reset_flag_clear.clone();
+    fail_clear.store(true, Ordering::Release);
+    let handle3 = spawn_with_signal(
+        root3.path().into(),
+        store3.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks3,
+    );
+    handle3.wait_ready().await;
+    assert_eq!(
+        handle3.trust().fingerprint.as_deref(),
+        Some(old_fp3.as_str())
+    );
+    assert!(handle3.reset_identity().await.is_err());
+    let pending_id3 = Identity::load(store3.as_ref()).unwrap().unwrap();
+    assert!(pending_id3.reset_cleanup_pending);
+    let replacement_fp3 = remote::fingerprint(&pending_id3.host_key().unwrap().public);
+    fail_clear.store(false, Ordering::Release);
+    let retried3 = handle3.reset_identity().await.unwrap();
+    assert_eq!(retried3.fingerprint.as_deref(), Some(replacement_fp3.as_str()));
+    assert!(!Identity::load(store3.as_ref()).unwrap().unwrap().reset_cleanup_pending);
+    handle3.shutdown().await;
 }

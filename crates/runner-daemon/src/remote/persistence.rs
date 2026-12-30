@@ -18,11 +18,27 @@ pub struct Saved {
     pub stopped: Option<StopReason>,
 }
 impl Saved {
+    /// Read-only inspection used for initial status snapshots without mutating `.bad` files.
+    pub fn peek(root: &Path) -> Option<Self> {
+        let bytes = std::fs::read(root.join("remote.json")).ok()?;
+        serde_json::from_slice::<Self>(&bytes).ok().filter(|v| {
+            v.version == 1
+                && canonical_origin(&v.origin).is_ok_and(|o| o == v.origin)
+                && valid_relay_url(&v.origin, &v.relay_url)
+        })
+    }
     pub fn load(root: &Path) -> Result<Option<Self>, &'static str> {
+        Self::load_checked(root).map(|(saved, _)| saved)
+    }
+    pub fn load_checked(root: &Path) -> Result<(Option<Self>, bool), &'static str> {
         let path = root.join("remote.json");
+        let bad_path = root.join("remote.json.bad");
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let has_bad = bad_path.try_exists().unwrap_or(true);
+                return Ok((None, has_bad));
+            }
             Err(_) => return Err("Could not read remote.json"),
         };
         let value = serde_json::from_slice::<Self>(&bytes).ok().filter(|v| {
@@ -32,10 +48,12 @@ impl Saved {
         });
         if value.is_none() {
             log::warn!("remote: invalid remote.json; preserving as remote.json.bad");
-            std::fs::rename(path, root.join("remote.json.bad"))
+            std::fs::rename(path, &bad_path)
                 .map_err(|_| "Could not preserve invalid remote.json")?;
+            return Ok((None, true));
         }
-        Ok(value)
+        let has_bad = bad_path.try_exists().unwrap_or(true);
+        Ok((value, has_bad))
     }
     pub fn save(&self, root: &Path) -> Result<(), &'static str> {
         std::fs::create_dir_all(root).map_err(|_| "Could not create remote state directory")?;

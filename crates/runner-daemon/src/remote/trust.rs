@@ -22,10 +22,17 @@ impl Default for Trust {
 }
 impl Trust {
     pub fn load(root: &Path) -> Result<Self, &'static str> {
+        Self::load_checked(root).map(|(trust, _)| trust)
+    }
+    pub fn load_checked(root: &Path) -> Result<(Self, bool), &'static str> {
         let path = root.join("remote-trust.json");
+        let bad_path = root.join("remote-trust.json.bad");
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let has_bad = bad_path.try_exists().unwrap_or(true);
+                return Ok((Self::default(), has_bad));
+            }
             Err(_) => return Err("Could not read remote-trust.json"),
         };
         let value = serde_json::from_slice::<Self>(&bytes).ok().filter(|v| {
@@ -37,17 +44,21 @@ impl Trust {
                     device.connected = false;
                     device.connected_route = None;
                 }
-                Ok(value)
+                let has_bad = bad_path.try_exists().unwrap_or(true);
+                Ok((value, has_bad))
             }
             None => {
                 log::warn!(
                     "remote: invalid remote-trust.json; preserving as remote-trust.json.bad"
                 );
-                std::fs::rename(path, root.join("remote-trust.json.bad"))
+                std::fs::rename(path, &bad_path)
                     .map_err(|_| "Could not preserve invalid remote-trust.json")?;
-                Ok(Self::default())
+                Ok((Self::default(), true))
             }
         }
+    }
+    pub fn has_host_history(&self) -> bool {
+        !self.devices.is_empty() || self.failed_pins > 0 || self.pin_locked
     }
     pub fn save(&self, root: &Path) -> Result<(), &'static str> {
         std::fs::create_dir_all(root).map_err(|_| "Could not create remote trust directory")?;

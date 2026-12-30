@@ -76,6 +76,11 @@ struct TestHooks {
     retry_before_release_wait_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
     wake_refresh_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
     preparation_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    reset_after_identity_save_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    reset_after_trust_save_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    reset_cleanup_gate: Arc<std::sync::Mutex<Option<Arc<TestGate>>>>,
+    fail_reset_trust_save: Arc<std::sync::atomic::AtomicBool>,
+    fail_reset_flag_clear: Arc<std::sync::atomic::AtomicBool>,
     last_host_sleep_outcome: Arc<std::sync::Mutex<Option<Option<liveness::CloseOutcome>>>>,
     tailscale_disconnected_override: bool,
 }
@@ -489,12 +494,57 @@ impl HostSleepGate {
     }
 }
 
+pub(in crate::remote) struct ResetGate {
+    blocked: std::sync::atomic::AtomicBool,
+    startup_verified: std::sync::atomic::AtomicBool,
+}
+
+impl ResetGate {
+    pub(in crate::remote) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            blocked: std::sync::atomic::AtomicBool::new(false),
+            startup_verified: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(in crate::remote) fn is_blocked(&self) -> bool {
+        self.blocked.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::remote) fn set_blocked(&self, blocked: bool) {
+        self.blocked
+            .store(blocked, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(in crate::remote) fn is_startup_verified(&self) -> bool {
+        self.startup_verified
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(in crate::remote) fn mark_startup_verified(&self) {
+        self.startup_verified
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(in crate::remote) struct ClientIdentityRequest {
+    pub(in crate::remote) deadline: tokio::time::Instant,
+    pub(in crate::remote) reply: oneshot::Sender<Option<(remote::HostKey, u64)>>,
+}
+
+const CLIENT_IDENTITY_QUEUE_CAPACITY: usize = 8;
+
 struct Envelope {
     command: Command,
     reply: oneshot::Sender<Result<Reply, String>>,
 }
 struct Inbox {
     commands: Mutex<mpsc::Receiver<Envelope>>,
+    identity_requests: Mutex<mpsc::Receiver<ClientIdentityRequest>>,
+    actor_ready: Arc<std::sync::atomic::AtomicBool>,
+    actor_ready_tx: watch::Sender<bool>,
+    reset_gate: Arc<ResetGate>,
+    client: std::sync::OnceLock<client::Client>,
     watcher: Mutex<liveness::Watcher>,
     trust_writes: std::sync::OnceLock<Arc<channels::TrustWrites>>,
     pairing_window: pairing_window::PairingWindow,
@@ -543,12 +593,22 @@ pub struct RemoteHandle {
     host_gate: Arc<HostSleepGate>,
     #[cfg(test)]
     direct_listener: Option<direct_listener::DirectListenerHandle>,
+    #[cfg(test)]
+    identity_req_tx: mpsc::Sender<ClientIdentityRequest>,
+    #[cfg(test)]
+    actor_ready: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    actor_ready_rx: watch::Receiver<bool>,
+    #[cfg(test)]
+    reset_gate: Arc<ResetGate>,
 }
 impl Default for RemoteHandle {
     fn default() -> Self {
         let (tx, _) = mpsc::channel(16);
         let (_, status) = watch::channel(RemoteStatus::default());
         let (_, stopped) = watch::channel(true);
+        #[cfg(test)]
+        let (identity_req_tx, _) = mpsc::channel(CLIENT_IDENTITY_QUEUE_CAPACITY);
         Self {
             client: None,
             companion: Default::default(),
@@ -573,6 +633,14 @@ impl Default for RemoteHandle {
             host_gate: HostSleepGate::new(),
             #[cfg(test)]
             direct_listener: None,
+            #[cfg(test)]
+            identity_req_tx,
+            #[cfg(test)]
+            actor_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            actor_ready_rx: watch::channel(false).1,
+            #[cfg(test)]
+            reset_gate: ResetGate::new(),
         }
     }
 }
@@ -923,8 +991,42 @@ impl RemoteHandle {
     }
     pub async fn reset_identity(&self) -> Result<RemoteTrust, String> {
         let identity = Identity::generate()?;
-        self.client()?.reset().await?;
         self.trust_command(Command::ResetIdentity(identity)).await
+    }
+    #[cfg(test)]
+    pub(super) async fn request_client_identity(
+        &self,
+        timeout: Duration,
+    ) -> Option<(remote::HostKey, u64)> {
+        if !self.actor_ready.load(std::sync::atomic::Ordering::Acquire)
+            || self.reset_gate.is_blocked()
+        {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (reply, rx) = oneshot::channel();
+        self.identity_req_tx
+            .try_send(ClientIdentityRequest { deadline, reply })
+            .ok()?;
+        tokio::time::timeout_at(deadline, rx)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
+    }
+    #[cfg(test)]
+    pub(super) async fn wait_ready(&self) {
+        let mut rx = self.actor_ready_rx.clone();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&ready| ready))
+            .await
+            .expect("remote actor must become ready")
+            .unwrap();
+    }
+    #[cfg(test)]
+    pub(super) fn set_fail_directory_save(&self, fail: bool) {
+        if let Some(client) = &self.client {
+            client.set_fail_directory_save(fail);
+        }
     }
     pub async fn shutdown(&self) {
         self.pairing_window.close();
@@ -1142,6 +1244,14 @@ fn spawn_with_signal_and_options(
     #[cfg(test)] hooks: TestHooks,
 ) -> RemoteHandle {
     let (tx, rx) = mpsc::channel(16);
+    let (identity_req_tx, identity_req_rx) = mpsc::channel(CLIENT_IDENTITY_QUEUE_CAPACITY);
+    #[cfg(not(test))]
+    let _ = identity_req_tx;
+    let actor_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (actor_ready_tx, actor_ready_rx) = watch::channel(false);
+    #[cfg(not(test))]
+    let _ = actor_ready_rx;
+    let reset_gate = ResetGate::new();
     // Register the OS/liveness watcher before reading the initial power snapshot or exposing the
     // shared HTTP client so startup-in-DarkWake and early proxy/power signals are never lost.
     let watcher = liveness::Watcher::new_with_signal(signal.clone(), clock.native_watch());
@@ -1153,11 +1263,9 @@ fn spawn_with_signal_and_options(
         initial_power.generation
     };
     let (wake_released_tx, wake_released_rx) = watch::channel(initial_released);
-    let initial_direct = direct_config::DirectConfig::load(&root).unwrap_or_default();
+    let initial_direct = direct_config::DirectConfig::peek(&root);
     let (priority_tx, priority_rx) = watch::channel(initial_direct.route_priority.clone());
-    let initial_status = Saved::load(&root)
-        .ok()
-        .flatten()
+    let initial_status = Saved::peek(&root)
         .map(|saved| RemoteStatus {
             state: if let Some(reason) = saved.stopped {
                 remote::RemoteState::Stopped { reason }
@@ -1273,6 +1381,11 @@ fn spawn_with_signal_and_options(
         companion: companion.clone(),
         route_usage_recorder: route_usage_recorder.clone(),
         commands: Mutex::new(rx),
+        identity_requests: Mutex::new(identity_req_rx),
+        actor_ready: actor_ready.clone(),
+        actor_ready_tx,
+        reset_gate: reset_gate.clone(),
+        client: std::sync::OnceLock::new(),
         watcher: Mutex::new(watcher),
         trust_writes: std::sync::OnceLock::new(),
         pairing_window: pairing_window.clone(),
@@ -1297,9 +1410,10 @@ fn spawn_with_signal_and_options(
     let client_events = events.clone();
     let worker_http = http.clone();
     let client_http = http.clone();
-    let client = client::Client::new_with_routes(
+    let client = client::Client::new_with_routes_and_reset_gate(
         client_root,
         client_store,
+        reset_gate.clone(),
         status.clone(),
         trust.clone(),
         priority_rx,
@@ -1312,6 +1426,7 @@ fn spawn_with_signal_and_options(
         wake_released_rx.clone(),
         clock.clone(),
     );
+    let _ = rx.client.set(client.clone());
     let coord_signal = signal.clone();
     let coord_http = http.clone();
     let coord_host_gate = host_gate.clone();
@@ -1387,7 +1502,14 @@ fn spawn_with_signal_and_options(
             restart_tx.send_modify(|count| *count += 1);
             let delay = machine::backoff(attempt, rand::random());
             attempt = attempt.saturating_add(1);
+            rx.actor_ready
+                .store(false, std::sync::atomic::Ordering::Release);
+            rx.actor_ready_tx.send_replace(false);
             let mut commands = rx.commands.lock().await;
+            let mut identity_requests = rx.identity_requests.lock().await;
+            while let Ok(req) = identity_requests.try_recv() {
+                let _ = req.reply.send(None);
+            }
             let delay = tokio::time::sleep(std::time::Duration::from_millis(delay as u64));
             tokio::pin!(delay);
             loop {
@@ -1398,11 +1520,26 @@ fn spawn_with_signal_and_options(
                         let Some(envelope) = envelope else { break; };
                         let _ = envelope.reply.send(Err(error.clone()));
                     }
+                    req = identity_requests.recv() => {
+                        let Some(req) = req else { break; };
+                        let _ = req.reply.send(None);
+                    }
                     _ = &mut delay => break,
                 }
             }
             if stop.is_cancelled() || commands.is_closed() {
+                while let Ok(req) = identity_requests.try_recv() {
+                    let _ = req.reply.send(None);
+                }
                 break;
+            }
+        }
+        rx.actor_ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        {
+            let mut identity_requests = rx.identity_requests.lock().await;
+            while let Ok(req) = identity_requests.try_recv() {
+                let _ = req.reply.send(None);
             }
         }
         drop(rx);
@@ -1432,6 +1569,14 @@ fn spawn_with_signal_and_options(
         host_gate,
         #[cfg(test)]
         direct_listener: handle_direct_listener,
+        #[cfg(test)]
+        identity_req_tx,
+        #[cfg(test)]
+        actor_ready,
+        #[cfg(test)]
+        actor_ready_rx,
+        #[cfg(test)]
+        reset_gate,
     }
 }
 
@@ -1750,6 +1895,264 @@ enum PerformOutcome {
     PowerChanged,
 }
 
+#[derive(Clone, Debug)]
+enum IdentityState {
+    Ready,
+    EligibleForFirstUse,
+    Recovery(String),
+    ResetCleanupPending(String),
+}
+
+impl IdentityState {
+    fn unavailable_error(&self) -> Option<&str> {
+        match self {
+            Self::Ready | Self::EligibleForFirstUse => None,
+            Self::Recovery(err) | Self::ResetCleanupPending(err) => Some(err.as_str()),
+        }
+    }
+
+    fn is_reset_pending(&self) -> bool {
+        matches!(self, Self::ResetCleanupPending(_))
+    }
+
+    fn is_recovery(&self) -> bool {
+        matches!(self, Self::Recovery(_))
+    }
+}
+
+enum Prepared {
+    Ready {
+        saved: Option<Saved>,
+        direct_config: direct_config::DirectConfig,
+        identity: Identity,
+        secrets: Option<store::Secrets>,
+        trust: trust::Trust,
+    },
+    EligibleForFirstUse {
+        direct_config: direct_config::DirectConfig,
+        trust: trust::Trust,
+    },
+    Recovery {
+        saved: Option<Saved>,
+        direct_config: direct_config::DirectConfig,
+        readable_secrets: Option<store::Secrets>,
+        trust: trust::Trust,
+        error: String,
+    },
+    PendingReset {
+        identity: Identity,
+        direct_config: direct_config::DirectConfig,
+    },
+}
+
+struct ActorReadyGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    tx: watch::Sender<bool>,
+}
+impl Drop for ActorReadyGuard {
+    fn drop(&mut self) {
+        self.flag
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.tx.send_replace(false);
+    }
+}
+
+async fn ensure_host_identity(
+    machine: &mut Machine,
+    identity_state: &mut IdentityState,
+    store: &Arc<dyn SecretStore>,
+    #[cfg(test)] hooks: &TestHooks,
+) -> Result<remote::HostKey, String> {
+    if let Some(error) = identity_state.unavailable_error() {
+        return Err(error.to_owned());
+    }
+    if let Some(identity) = &machine.identity {
+        return identity.host_key().map_err(String::from);
+    }
+    #[cfg(test)]
+    if let Some(gate) = TestHooks::take(&hooks.identity_save_gate) {
+        gate.wait().await;
+    }
+    let id_store = store.clone();
+    let identity =
+        tokio::task::spawn_blocking(move || Identity::load_or_create(id_store.as_ref()))
+            .await
+            .map_err(|_| "Host identity worker failed".to_owned())?
+            .map_err(String::from)?;
+    let host_key = identity.host_key().map_err(String::from)?;
+    machine.set_identity(Some(identity));
+    *identity_state = IdentityState::Ready;
+    Ok(host_key)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_reset_cleanup(
+    replacement: Identity,
+    machine: &mut Machine,
+    identity_state: &mut IdentityState,
+    direct_config: &direct_config::DirectConfig,
+    inbox: &Inbox,
+    store: &Arc<dyn SecretStore>,
+    root: &std::path::Path,
+    events: &crate::events::EventChannel,
+    status_tx: &Snapshots,
+    direct_status_rx: &mut watch::Receiver<direct_listener::DirectListenerStatus>,
+    trust_writes: &std::sync::OnceLock<Arc<channels::TrustWrites>>,
+    reset_guard: client::ResetAttemptGuard,
+    signout_warning: Option<String>,
+) -> Result<RemoteTrust, String> {
+    // 1. Delete any leftover Relay enrollment state (idempotent across restart).
+    let cleanup_root = root.to_path_buf();
+    let cleanup_store = store.clone();
+    let enrollment_cleanup = tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+        if let Some(saved) = Saved::peek(&cleanup_root) {
+            cleanup_store.delete(&saved.origin)?;
+        }
+        Saved::delete(&cleanup_root)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Remote cleanup worker failed".to_owned())
+    .and_then(|res| res.map_err(String::from));
+
+    let failure = match enrollment_cleanup {
+        Err(err) => Some(err),
+        Ok(()) => {
+            // 2. Durably clear old incoming trust before running client cleanup.
+            let trust_res: Result<(), String> = async {
+                #[cfg(test)]
+                if inbox
+                    .hooks
+                    .fail_reset_trust_save
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err("Simulated trust save failure during reset".into());
+                }
+                let empty_trust = trust::Trust::default();
+                if let Some(writes) = trust_writes.get() {
+                    writes
+                        .save(empty_trust, root.to_path_buf())
+                        .await
+                        .map_err(String::from)
+                } else {
+                    let save_root = root.to_path_buf();
+                    tokio::task::spawn_blocking(move || empty_trust.save(&save_root))
+                        .await
+                        .map_err(|_| "Remote trust worker failed".to_owned())?
+                        .map_err(String::from)
+                }
+            }
+            .await;
+            match trust_res {
+                Err(err) => Some(err),
+                Ok(()) => {
+                    #[cfg(test)]
+                    if let Some(gate) = TestHooks::take(&inbox.hooks.reset_after_trust_save_gate) {
+                        gate.wait().await;
+                    }
+                    // 3. Clear client keys, directory, cached routes and attachments, verifying
+                    //    directory persistence before clearing the pending flag.
+                    let client_res = match inbox.client.get() {
+                        Some(remote_client) => remote_client.finish_reset_storage(&reset_guard).await,
+                        None => Ok(()),
+                    };
+                    match client_res {
+                        Err(err) => Some(err),
+                        Ok(()) => {
+                            // 4. Clear `reset_cleanup_pending` last.
+                            let mut final_identity = replacement.clone();
+                            final_identity.reset_cleanup_pending = false;
+                            let id_store = store.clone();
+                            let flag_res: Result<(), String> = async {
+                                #[cfg(test)]
+                                if inbox
+                                    .hooks
+                                    .fail_reset_flag_clear
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    return Err(
+                                        "Simulated identity flag clear failure during reset".into(),
+                                    );
+                                }
+                                let to_save = final_identity.clone();
+                                tokio::task::spawn_blocking(move || to_save.save(id_store.as_ref()))
+                                    .await
+                                    .map_err(|_| "Host identity worker failed".to_owned())?
+                                    .map_err(String::from)
+                            }
+                            .await;
+                            match flag_res {
+                                Err(err) => Some(err),
+                                Ok(()) => {
+                                    machine.set_identity(Some(final_identity));
+                                    machine.trust = trust::Trust::default();
+                                    machine.saved = None;
+                                    machine.secrets = None;
+                                    machine.status.state = remote::RemoteState::Off;
+                                    machine.status.account = None;
+                                    machine.status.host_id = None;
+                                    machine.status.last_error = signout_warning;
+                                    *identity_state = IdentityState::Ready;
+                                    reset_guard.commit();
+                                    let _ = inbox
+                                        .direct_listener
+                                        .configure(direct_listener::ListenerTarget {
+                                            lan_enabled: direct_config.lan_enabled,
+                                            tailscale_enabled: direct_config.tailscale_enabled,
+                                            port: direct_config.direct_port,
+                                        })
+                                        .await;
+                                    let latest_direct = direct_status_rx.borrow_and_update().clone();
+                                    machine.status.lan = latest_direct.lan;
+                                    machine.status.tailscale = latest_direct.tailscale;
+                                    machine.status.fingerprint = if direct_config.lan_enabled
+                                        || direct_config.tailscale_enabled
+                                    {
+                                        machine.trust().fingerprint
+                                    } else {
+                                        None
+                                    };
+                                    publish(machine, events, status_tx);
+                                    return Ok(machine.trust());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let err = failure.expect("cleanup failure reason");
+    let retryable = format!(
+        "Remote access reset did not finish ({err}). Retry reset to finish clearing old credentials."
+    );
+    machine.set_identity(Some(replacement));
+    machine.trust = trust::Trust::default();
+    machine.saved = None;
+    machine.secrets = None;
+    machine.status.state = remote::RemoteState::Off;
+    machine.status.account = None;
+    machine.status.host_id = None;
+    machine.status.fingerprint = None;
+    machine.status.last_error = Some(retryable.clone());
+    *identity_state = IdentityState::ResetCleanupPending(retryable.clone());
+    reset_guard.leave_pending();
+    let _ = inbox
+        .direct_listener
+        .configure(direct_listener::ListenerTarget {
+            lan_enabled: false,
+            tailscale_enabled: false,
+            port: direct_config.direct_port,
+        })
+        .await;
+    let latest_direct = direct_status_rx.borrow_and_update().clone();
+    machine.status.lan = latest_direct.lan;
+    machine.status.tailscale = latest_direct.tailscale;
+    publish(machine, events, status_tx);
+    Err(retryable)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     root: PathBuf,
@@ -1761,8 +2164,17 @@ async fn run(
     clock: Clock,
     client: transport::HttpClient,
 ) -> Result<(), String> {
+    let _ready_guard = ActorReadyGuard {
+        flag: inbox.actor_ready.clone(),
+        tx: inbox.actor_ready_tx.clone(),
+    };
+    inbox
+        .actor_ready
+        .store(false, std::sync::atomic::Ordering::Release);
+    inbox.actor_ready_tx.send_replace(false);
     let startup_error = status_tx.status.borrow().last_error.clone();
     let mut rx = inbox.commands.lock().await;
+    let mut identity_requests = inbox.identity_requests.lock().await;
     let mut watcher = inbox.watcher.lock().await;
     let mut direct_accepted = inbox.direct_accepted.lock().await;
     let mut direct_status_rx = inbox.direct_listener.subscribe_status();
@@ -1778,26 +2190,90 @@ async fn run(
     }
     let prepare_root = root.clone();
     let prepare_store = store.clone();
-    let mut preparation = tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
-        let saved = Saved::load(&prepare_root)?;
-        let direct_config = direct_config::DirectConfig::load(&prepare_root)?;
-        let (mut identity, secrets) = store::restore(
+    let mut preparation = tokio::task::spawn_blocking(move || -> Result<Prepared, &'static str> {
+        let (saved, saved_bad) = Saved::load_checked(&prepare_root)?;
+        let (direct_config, direct_bad) = direct_config::DirectConfig::load_checked(&prepare_root)?;
+        let (trust, trust_bad) = trust::Trust::load_checked(&prepare_root)?;
+        let restored = store::restore(
             prepare_store.as_ref(),
             saved.as_ref().map(|s| s.origin.as_str()),
-        )?;
-        if (direct_config.lan_enabled || direct_config.tailscale_enabled) && identity.is_none() {
-            identity = Some(Identity::load_or_create(prepare_store.as_ref())?);
+            saved.as_ref().map(|s| s.fingerprint.as_str()),
+        );
+        match restored {
+            Err(store::RestoreError::Store(err)) => Err(err),
+            Err(store::RestoreError::Recovery(err)) => {
+                let readable_secrets = saved.as_ref().and_then(|s| {
+                    store::load_enrollment_secret_readonly(prepare_store.as_ref(), &s.origin)
+                });
+                Ok(Prepared::Recovery {
+                    saved,
+                    direct_config,
+                    readable_secrets,
+                    trust,
+                    error: err.into(),
+                })
+            }
+            Ok((Some(identity), _)) if identity.reset_cleanup_pending => {
+                Ok(Prepared::PendingReset {
+                    identity,
+                    direct_config,
+                })
+            }
+            Ok((Some(identity), secrets)) => Ok(Prepared::Ready {
+                saved,
+                direct_config,
+                identity,
+                secrets,
+                trust,
+            }),
+            Ok((None, None)) => {
+                let prior_history_error = if saved.is_some() {
+                    Some("Host identity is missing for saved remote enrollment.")
+                } else if direct_config.lan_enabled || direct_config.tailscale_enabled {
+                    Some("Host identity is missing while a direct listener is enabled.")
+                } else if trust.has_host_history() {
+                    Some("Host identity is missing while incoming remote trust state exists.")
+                } else if saved_bad || direct_bad || trust_bad {
+                    Some("Host identity is missing alongside preserved corrupt remote state.")
+                } else {
+                    None
+                };
+                if let Some(error) = prior_history_error {
+                    Ok(Prepared::Recovery {
+                        saved,
+                        direct_config,
+                        readable_secrets: None,
+                        trust,
+                        error: error.into(),
+                    })
+                } else {
+                    Ok(Prepared::EligibleForFirstUse {
+                        direct_config,
+                        trust,
+                    })
+                }
+            }
+            Ok((None, Some(_))) => Ok(Prepared::Recovery {
+                saved,
+                direct_config,
+                readable_secrets: None,
+                trust,
+                error: "Host identity is missing for existing enrollment".into(),
+            }),
         }
-        let trust = trust::Trust::load(&prepare_root)?;
-        Ok((saved, direct_config, identity, secrets, trust))
     });
-    let (saved, mut direct_config, identity, secrets, trust) = loop {
+    let prepared = loop {
         tokio::select! {
             prepared = &mut preparation => break prepared.map_err(|error| format!("Remote startup worker failed: {error}"))??,
             _ = cancel.cancelled() => return Ok(()),
             envelope = rx.recv(), if startup_error.is_some() => {
                 let Some(envelope) = envelope else { return Ok(()); };
                 let _ = envelope.reply.send(Err(startup_error.clone().unwrap()));
+            }
+            req = identity_requests.recv() => {
+                if let Some(req) = req {
+                    let _ = req.reply.send(None);
+                }
             }
         }
     };
@@ -1819,6 +2295,11 @@ async fn run(
                 }
                 initial_snap = *power_rx.borrow_and_update();
             }
+            req = identity_requests.recv() => {
+                if let Some(req) = req {
+                    let _ = req.reply.send(None);
+                }
+            }
         }
     }
     let mut applied_gen = initial_snap.generation;
@@ -1826,10 +2307,82 @@ async fn run(
     if initial_snap.sleeping {
         host_gate.mark_parked(initial_snap.generation);
     }
-    let (mut machine, initial) =
-        Machine::restore_with_sleep(saved, secrets, clock.now(), initial_snap.sleeping);
-    machine.set_identity(identity);
-    machine.trust = trust;
+    let trust_writes = &inbox.trust_writes;
+    let (mut machine, mut direct_config, initial, mut identity_state, pending_reset_identity) =
+        match prepared {
+            Prepared::Ready {
+                saved,
+                direct_config,
+                identity,
+                secrets,
+                trust,
+            } => {
+                inbox.reset_gate.mark_startup_verified();
+                let (mut machine, initial) =
+                    Machine::restore_with_sleep(saved, secrets, clock.now(), initial_snap.sleeping);
+                machine.set_identity(Some(identity));
+                machine.trust = trust;
+                (machine, direct_config, initial, IdentityState::Ready, None)
+            }
+            Prepared::EligibleForFirstUse {
+                direct_config,
+                trust,
+            } => {
+                inbox.reset_gate.mark_startup_verified();
+                let (mut machine, initial) =
+                    Machine::restore_with_sleep(None, None, clock.now(), initial_snap.sleeping);
+                machine.trust = trust;
+                (
+                    machine,
+                    direct_config,
+                    initial,
+                    IdentityState::EligibleForFirstUse,
+                    None,
+                )
+            }
+            Prepared::Recovery {
+                saved,
+                direct_config,
+                readable_secrets,
+                trust,
+                error,
+            } => {
+                inbox.reset_gate.mark_startup_verified();
+                let mut machine = Machine::restore_recovery(
+                    saved,
+                    readable_secrets,
+                    error.clone(),
+                    initial_snap.sleeping,
+                );
+                machine.trust = trust;
+                (
+                    machine,
+                    direct_config,
+                    Vec::new(),
+                    IdentityState::Recovery(error),
+                    None,
+                )
+            }
+            Prepared::PendingReset {
+                identity,
+                direct_config,
+            } => {
+                inbox.reset_gate.set_blocked(true);
+                let (mut machine, _) =
+                    Machine::restore_with_sleep(None, None, clock.now(), initial_snap.sleeping);
+                machine.set_identity(Some(identity.clone()));
+                machine.trust = trust::Trust::default();
+                (
+                    machine,
+                    direct_config,
+                    Vec::new(),
+                    IdentityState::ResetCleanupPending(
+                        "Remote access reset is still completing.".into(),
+                    ),
+                    Some(identity),
+                )
+            }
+        };
     machine.host = remote::HostInfo::current();
     if let Some(name) = &inbox.test_host_name {
         machine.host.hostname = name.clone();
@@ -1842,56 +2395,91 @@ async fn run(
     inbox
         .priority_tx
         .send_replace(direct_config.route_priority.clone());
-    if direct_config.lan_enabled || direct_config.tailscale_enabled {
+    if matches!(identity_state, IdentityState::Ready)
+        && (direct_config.lan_enabled || direct_config.tailscale_enabled)
+    {
         machine.status.fingerprint = machine.trust().fingerprint;
     }
     let mut socket = None;
-    let trust_writes = &inbox.trust_writes;
-    let initialized = {
-        let initialization = perform(
-            &mut machine,
-            initial,
-            &mut socket,
-            &client,
-            &store,
-            &root,
-            &events,
-            &status_tx,
-            &clock,
-            trust_writes,
-            &host_gate,
-            &mut power_rx,
-            &wake_released_rx,
-            applied_sleep_gen,
-            None,
-            #[cfg(test)]
-            &inbox.hooks,
-        );
-        tokio::pin!(initialization);
-        loop {
+    if let Some(replacement) = pending_reset_identity {
+        #[cfg(test)]
+        if let Some(gate) = TestHooks::take(&inbox.hooks.reset_cleanup_gate) {
             tokio::select! {
-                result = &mut initialization => break Some(result),
-                _ = cancel.cancelled() => break None,
-                envelope = rx.recv(), if startup_error.is_some() => {
-                    let Some(envelope) = envelope else { return Ok(()); };
-                    let _ = envelope.reply.send(Err(startup_error.clone().unwrap()));
-                }
+                _ = cancel.cancelled() => return Ok(()),
+                _ = gate.wait() => {}
             }
         }
-    };
-    match initialized {
-        Some(result) => {
-            let _ = result?;
-        }
-        None => {
-            close_relay(
-                &mut socket,
-                &host_gate,
+        if let Some(remote_client) = inbox.client.get() {
+            let reset_guard = remote_client.begin_reset_attempt().await;
+            let _ = finish_reset_cleanup(
+                replacement,
+                &mut machine,
+                &mut identity_state,
+                &direct_config,
+                &inbox,
+                &store,
+                &root,
+                &events,
+                &status_tx,
+                &mut direct_status_rx,
+                trust_writes,
+                reset_guard,
                 None,
-                tokio::time::Instant::now() + Duration::from_secs(1),
             )
             .await;
-            return Ok(());
+        }
+    } else {
+        let initialized = {
+            let initialization = perform(
+                &mut machine,
+                initial,
+                &mut socket,
+                &client,
+                &store,
+                &root,
+                &events,
+                &status_tx,
+                &clock,
+                trust_writes,
+                &host_gate,
+                &mut power_rx,
+                &wake_released_rx,
+                applied_sleep_gen,
+                None,
+                #[cfg(test)]
+                &inbox.hooks,
+            );
+            tokio::pin!(initialization);
+            loop {
+                tokio::select! {
+                    result = &mut initialization => break Some(result),
+                    _ = cancel.cancelled() => break None,
+                    envelope = rx.recv(), if startup_error.is_some() => {
+                        let Some(envelope) = envelope else { return Ok(()); };
+                        let _ = envelope.reply.send(Err(startup_error.clone().unwrap()));
+                    }
+                    req = identity_requests.recv() => {
+                        if let Some(req) = req {
+                            let _ = req.reply.send(None);
+                        }
+                    }
+                }
+            }
+        };
+        match initialized {
+            Some(result) => {
+                let _ = result?;
+            }
+            None => {
+                close_relay(
+                    &mut socket,
+                    &host_gate,
+                    None,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await;
+                return Ok(());
+            }
         }
     }
     if let Some(error) = startup_error {
@@ -1926,11 +2514,12 @@ async fn run(
     };
     let endpoint_provider = inbox.direct_listener.endpoint_provider();
     let mut direct_channels: Option<channels::Channels> = None;
+    let allow_direct_listeners = matches!(identity_state, IdentityState::Ready);
     let _ = inbox
         .direct_listener
         .configure(direct_listener::ListenerTarget {
-            lan_enabled: direct_config.lan_enabled,
-            tailscale_enabled: direct_config.tailscale_enabled,
+            lan_enabled: allow_direct_listeners && direct_config.lan_enabled,
+            tailscale_enabled: allow_direct_listeners && direct_config.tailscale_enabled,
             port: direct_config.direct_port,
         })
         .await;
@@ -1940,6 +2529,10 @@ async fn run(
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
     machine.status.pairing_window = inbox.pairing_window.status();
     publish(&machine, &events, &status_tx);
+    inbox
+        .actor_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    inbox.actor_ready_tx.send_replace(true);
     loop {
         if !reconcile_power(
             &mut machine,
@@ -2028,6 +2621,7 @@ async fn run(
         };
         enum Wake {
             Step(Input, Option<oneshot::Sender<Result<Reply, String>>>),
+            IdentityRequest(ClientIdentityRequest),
             SocketLost(transport::Failure),
             PowerChanged,
             PairingWindowChanged,
@@ -2081,6 +2675,12 @@ async fn run(
                 Some(e) => Wake::Step(Input::Command(e.command), Some(e.reply)),
                 None => Wake::Closed,
             },
+            req = async {
+                match identity_requests.recv().await {
+                    Some(req) => req,
+                    None => std::future::pending().await,
+                }
+            } => Wake::IdentityRequest(req),
             _ = delay => Wake::Step(Input::Deadline, None),
             _ = watcher.next() => Wake::Probe,
             _ = clock_tick => Wake::Continue,
@@ -2115,24 +2715,52 @@ async fn run(
                         if text.len() <= remote::MAX_CONTROL_SIZE && matches!(machine.status.state, remote::RemoteState::Connected { .. }) {
                             match serde_json::from_str::<remote::Control>(&text) {
                                 Ok(remote::Control::ChannelOpen { channel }) => {
-                                    let writes=trust_writes.get_or_init(||Arc::new(channels::TrustWrites::default())).clone();
-                                    let routes = channels.get_or_insert_with(|| {
-                                        let mut pool = channels::Channels::new(
-                                            writes,
-                                            inbox.companion.clone(),
-                                            linger.0.clone(),
-                                        );
-                                        #[cfg(any(test, feature = "test-support"))]
-                                        if let Some(features) = &inbox.test_features {
-                                            pool.features = features.clone();
-                                        }
-                                        pool.set_endpoint_provider(endpoint_provider.clone());
-                                        pool.set_route_usage_recorder(Some(route_usage_cb.clone()));
-                                        pool
-                                    });
-                                    if let Err(reason) = routes.open(channel, &machine) {
-                                        let frames = [Message::Binary(runner_core::companion::channel::wrap(channel, &reason.frame()).into()), channels::close_message(channel)];
+                                    if !matches!(identity_state, IdentityState::Ready) {
+                                        let frames = [
+                                            Message::Binary(
+                                                runner_core::companion::channel::wrap(
+                                                    channel,
+                                                    &runner_core::companion::channel::Reject::NoPin
+                                                        .frame(),
+                                                )
+                                                .into(),
+                                            ),
+                                            channels::close_message(channel),
+                                        ];
                                         failure = send_frames(&socket, frames).err();
+                                    } else {
+                                        let writes = trust_writes
+                                            .get_or_init(|| Arc::new(channels::TrustWrites::default()))
+                                            .clone();
+                                        let routes = channels.get_or_insert_with(|| {
+                                            let mut pool = channels::Channels::new(
+                                                writes,
+                                                inbox.companion.clone(),
+                                                linger.0.clone(),
+                                            );
+                                            #[cfg(any(test, feature = "test-support"))]
+                                            if let Some(features) = &inbox.test_features {
+                                                pool.features = features.clone();
+                                            }
+                                            pool.set_endpoint_provider(endpoint_provider.clone());
+                                            pool.set_route_usage_recorder(Some(
+                                                route_usage_cb.clone(),
+                                            ));
+                                            pool
+                                        });
+                                        if let Err(reason) = routes.open(channel, &machine) {
+                                            let frames = [
+                                                Message::Binary(
+                                                    runner_core::companion::channel::wrap(
+                                                        channel,
+                                                        &reason.frame(),
+                                                    )
+                                                    .into(),
+                                                ),
+                                                channels::close_message(channel),
+                                            ];
+                                            failure = send_frames(&socket, frames).err();
+                                        }
                                     }
                                 }
                                 Ok(remote::Control::ChannelClosed { channel }) => {
@@ -2256,13 +2884,31 @@ async fn run(
                 }
                 continue;
             }
+            Wake::IdentityRequest(req) => {
+                if req.reply.is_closed() || tokio::time::Instant::now() >= req.deadline {
+                    continue;
+                }
+                let result = ensure_host_identity(
+                    &mut machine,
+                    &mut identity_state,
+                    &store,
+                    #[cfg(test)]
+                    &inbox.hooks,
+                )
+                .await
+                .ok()
+                .map(|key| (key, machine.identity_generation));
+                let _ = req.reply.send(result);
+                continue;
+            }
             Wake::DirectAccepted(conn) => {
                 let conn = *conn;
-                let route_enabled = match conn.route {
-                    remote::RouteKind::Lan => direct_config.lan_enabled,
-                    remote::RouteKind::Tailscale => direct_config.tailscale_enabled,
-                    remote::RouteKind::Relay => false,
-                };
+                let route_enabled = matches!(identity_state, IdentityState::Ready)
+                    && match conn.route {
+                        remote::RouteKind::Lan => direct_config.lan_enabled,
+                        remote::RouteKind::Tailscale => direct_config.tailscale_enabled,
+                        remote::RouteKind::Relay => false,
+                    };
                 if route_enabled
                     && !machine.sleeping
                     && !power_rx.borrow().sleeping
@@ -2610,6 +3256,236 @@ async fn run(
                 continue;
             }
         }
+        if let Input::Command(Command::ResetIdentity(proposed)) = input {
+            // Serialize with any in-flight client pairing/routes without deleting stored
+            // client credentials yet.
+            let reset_guard = match inbox.client.get() {
+                Some(remote_client) => Some(remote_client.begin_reset_attempt().await),
+                None => None,
+            };
+            inbox.pairing_window.close();
+            if let Some(routes) = &mut direct_channels {
+                routes.clear();
+            }
+            linger.0.drop_all();
+            if let Some(core) = inbox.companion.get() {
+                core.cancel_all_uploads();
+            }
+            let (replacement, signout_warning) = if identity_state.is_reset_pending() {
+                let existing = machine
+                    .identity
+                    .clone()
+                    .ok_or_else(|| "Pending replacement identity is unavailable".to_owned())?;
+                (existing, None)
+            } else {
+                // Step 1: advance generation, close channels, invalidate pending trust writes,
+                // and perform existing Relay sign-out while keeping stored identity/trust/client intact.
+                machine.advance_identity_generation();
+                if let Some(writes) = trust_writes.get() {
+                    if let Err(err) = writes
+                        .invalidate_pending(
+                            machine.trust.clone(),
+                            root.to_path_buf(),
+                            channels::PendingScope::All,
+                        )
+                        .await
+                    {
+                        if let Some(guard) = reset_guard {
+                            guard.rollback();
+                        }
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(err.into()));
+                        }
+                        continue;
+                    }
+                }
+                let mut signout_warning = None;
+                if machine.secrets.is_some() || machine.saved.is_some() {
+                    let logout_effects = match apply_input(
+                        &mut machine,
+                        Input::Command(Command::Logout),
+                        &clock,
+                        &root,
+                        trust_writes,
+                    )
+                    .await
+                    {
+                        Ok(effects) => effects,
+                        Err(ApplyError::Command(err)) => {
+                            if let Some(guard) = reset_guard {
+                                guard.rollback();
+                            }
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(err));
+                            }
+                            continue;
+                        }
+                        Err(ApplyError::Persistence(err)) => {
+                            if let Some(guard) = reset_guard {
+                                guard.rollback();
+                            }
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(err.into()));
+                            }
+                            return Err(err.into());
+                        }
+                    };
+                    let _ = channels::transition(
+                        &mut channels,
+                        &linger.0,
+                        &mut machine,
+                        &logout_effects,
+                        None,
+                    );
+                    let completed = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        res = perform(
+                            &mut machine,
+                            logout_effects,
+                            &mut socket,
+                            &client,
+                            &store,
+                            &root,
+                            &events,
+                            &status_tx,
+                            &clock,
+                            trust_writes,
+                            &host_gate,
+                            &mut power_rx,
+                            &wake_released_rx,
+                            applied_sleep_gen,
+                            None,
+                            #[cfg(test)]
+                            &inbox.hooks,
+                        ) => Some(res),
+                    };
+                    match completed {
+                        Some(Ok(PerformOutcome::Done(RemoteLogout::StillListed { error }))) => {
+                            signout_warning = Some(error);
+                        }
+                        Some(Ok(_)) => {
+                            if let Some(err) = machine.status.last_error.clone() {
+                                signout_warning = Some(err);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            if let Some(guard) = reset_guard {
+                                guard.rollback();
+                            }
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(err.into()));
+                            }
+                            continue;
+                        }
+                        None => {
+                            if let Some(guard) = reset_guard {
+                                guard.rollback();
+                            }
+                            close_relay(
+                                &mut socket,
+                                &host_gate,
+                                None,
+                                tokio::time::Instant::now() + Duration::from_secs(1),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    }
+                    if socket.is_none() {
+                        channels = None;
+                    }
+                } else {
+                    channels = None;
+                }
+                // Step 2: Save replacement identity with `reset_cleanup_pending: true`.
+                let mut replacement = proposed;
+                replacement.pin = None;
+                replacement.reset_cleanup_pending = true;
+                let save_store = store.clone();
+                let to_save = replacement.clone();
+                let save_res = tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
+                    .await
+                    .map_err(|_| "Host identity worker failed")
+                    .and_then(|res| res);
+                if let Err(err) = save_res {
+                    // Preserve original identity, trust, PIN, client keys and directory.
+                    // Reload prior state from disk/store; any completed Relay sign-out stays in effect.
+                    let reload_store = store.clone();
+                    let reload_root = root.clone();
+                    if let Ok((reloaded_id, reloaded_trust)) =
+                        tokio::task::spawn_blocking(move || {
+                            (
+                                Identity::load(reload_store.as_ref()).ok().flatten(),
+                                trust::Trust::load(&reload_root).ok(),
+                            )
+                        })
+                        .await
+                    {
+                        if reloaded_id.is_some() {
+                            machine.set_identity(reloaded_id);
+                        }
+                        if let Some(reloaded_trust) = reloaded_trust {
+                            machine.trust = reloaded_trust;
+                        }
+                    }
+                    if let Some(guard) = reset_guard {
+                        guard.rollback();
+                    }
+                    machine.status.last_error = Some(err.into());
+                    publish(&machine, &events, &status_tx);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(err.into()));
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                if let Some(gate) = TestHooks::take(&inbox.hooks.reset_after_identity_save_gate) {
+                    gate.wait().await;
+                }
+                (replacement, signout_warning)
+            };
+            // Step 3: durable trust clear, client cleanup, then clear pending flag last.
+            let res = if let Some(guard) = reset_guard {
+                finish_reset_cleanup(
+                    replacement,
+                    &mut machine,
+                    &mut identity_state,
+                    &direct_config,
+                    &inbox,
+                    &store,
+                    &root,
+                    &events,
+                    &status_tx,
+                    &mut direct_status_rx,
+                    trust_writes,
+                    guard,
+                    signout_warning,
+                )
+                .await
+            } else {
+                // Fallback only if inbox.client was never set (impossible in normal spawn).
+                let mut final_identity = replacement;
+                final_identity.reset_cleanup_pending = false;
+                let save_store = store.clone();
+                let to_save = final_identity.clone();
+                tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
+                    .await
+                    .map_err(|_| "Host identity worker failed".to_owned())
+                    .and_then(|r| r.map_err(String::from))
+                    .map(|()| {
+                        machine.set_identity(Some(final_identity));
+                        machine.trust = trust::Trust::default();
+                        identity_state = IdentityState::Ready;
+                        publish(&machine, &events, &status_tx);
+                        machine.trust()
+                    })
+            };
+            if let Some(reply) = reply {
+                let _ = reply.send(res.map(Reply::Trust));
+            }
+            continue;
+        }
         if let Some((scope, enabled, port)) = match &input {
             Input::Command(Command::SetLan { enabled, port }) => {
                 Some((direct_listener::ReconcileScope::Lan, *enabled, *port))
@@ -2619,6 +3495,15 @@ async fn run(
             }
             _ => None,
         } {
+            if identity_state.is_reset_pending() {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(identity_state
+                        .unavailable_error()
+                        .unwrap_or("Remote access reset is pending.")
+                        .to_owned()));
+                }
+                continue;
+            }
             let mut next_config = direct_config.clone();
             let update_res = match scope {
                 direct_listener::ReconcileScope::Lan => next_config.set_lan(enabled, port),
@@ -2633,21 +3518,20 @@ async fn run(
                 }
                 continue;
             }
-            if enabled && machine.identity.is_none() {
-                let id_store = store.clone();
-                let identity = tokio::task::spawn_blocking(move || {
-                    Identity::load_or_create(id_store.as_ref())
-                })
+            if enabled {
+                if let Err(error) = ensure_host_identity(
+                    &mut machine,
+                    &mut identity_state,
+                    &store,
+                    #[cfg(test)]
+                    &inbox.hooks,
+                )
                 .await
-                .map_err(|_| "Host identity worker failed")?;
-                match identity {
-                    Ok(identity) => machine.set_identity(Some(identity)),
-                    Err(error) => {
-                        if let Some(reply) = reply {
-                            let _ = reply.send(Err(error.into()));
-                        }
-                        continue;
+                {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error));
                     }
+                    continue;
                 }
             }
             let save_cfg = next_config.clone();
@@ -2682,12 +3566,13 @@ async fn run(
                 return Err(error.into());
             }
             direct_config = next_config;
+            let allow_listeners = matches!(identity_state, IdentityState::Ready);
             let _ = inbox
                 .direct_listener
                 .configure_scoped(
                     direct_listener::ListenerTarget {
-                        lan_enabled: direct_config.lan_enabled,
-                        tailscale_enabled: direct_config.tailscale_enabled,
+                        lan_enabled: allow_listeners && direct_config.lan_enabled,
+                        tailscale_enabled: allow_listeners && direct_config.tailscale_enabled,
                         port: direct_config.direct_port,
                     },
                     scope,
@@ -2711,7 +3596,7 @@ async fn run(
                 }
                 return Err(error.into());
             }
-            if direct_config.lan_enabled || direct_config.tailscale_enabled {
+            if allow_listeners && (direct_config.lan_enabled || direct_config.tailscale_enabled) {
                 machine.status.fingerprint = machine.trust().fingerprint;
             } else if machine.saved.is_none() {
                 machine.status.fingerprint = None;
@@ -2752,6 +3637,28 @@ async fn run(
                 let _ = reply.send(Ok(Reply::Status(Box::new(machine.status.clone()))));
             }
             continue;
+        }
+        if let Some(unavailable_err) = identity_state.unavailable_error() {
+            let blocked_command = matches!(
+                &input,
+                Input::Command(
+                    Command::Start { .. }
+                        | Command::Confirm(_)
+                        | Command::Pause(_)
+                        | Command::Retry
+                        | Command::SetPin(_)
+                        | Command::UnlockPin
+                        | Command::OpenPairingWindow
+                        | Command::RecordPaired { .. }
+                )
+            ) || (identity_state.is_reset_pending()
+                && matches!(&input, Input::Command(Command::RevokeDevice(_))));
+            if blocked_command {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(unavailable_err.to_owned()));
+                }
+                continue;
+            }
         }
         let logout = matches!(&input, Input::Command(Command::Logout));
         let had_secrets_before = machine.secrets.is_some();
@@ -2812,23 +3719,19 @@ async fn run(
             && !machine.sleeping)
             || matches!(&input, Input::Command(Command::SetPin(_)));
         if needs_identity && machine.identity.is_none() {
-            #[cfg(test)]
-            if let Some(gate) = TestHooks::take(&inbox.hooks.identity_save_gate) {
-                gate.wait().await;
-            }
-            let id_store = store.clone();
-            let identity =
-                tokio::task::spawn_blocking(move || Identity::load_or_create(id_store.as_ref()))
-                    .await
-                    .map_err(|_| "Host identity worker failed")?;
-            match identity {
-                Ok(identity) => machine.set_identity(Some(identity)),
-                Err(error) => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(error.into()));
-                    }
-                    continue;
+            if let Err(error) = ensure_host_identity(
+                &mut machine,
+                &mut identity_state,
+                &store,
+                #[cfg(test)]
+                &inbox.hooks,
+            )
+            .await
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error));
                 }
+                continue;
             }
             if starting
                 && (power_rx.borrow().generation != applied_gen
@@ -3163,6 +4066,9 @@ async fn run(
         } else {
             outcome
         };
+        if logout && identity_state.is_recovery() && machine.status.last_error.is_none() {
+            machine.status.last_error = identity_state.unavailable_error().map(str::to_owned);
+        }
         if socket.is_none() {
             channels = None;
         }
