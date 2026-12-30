@@ -1183,4 +1183,545 @@ mod in_a_window {
             0
         );
     }
+
+    mod all_hosts_remote {
+        use std::sync::Arc;
+
+        use super::*;
+        use crate::app_settings::{PresetKind, SidebarSelection};
+        use crate::surfaces::remote_client::model::{ClientState, Connection};
+        use crate::surfaces::remote_client::tests::{
+            add_window, computers, enable_front_page, fixture, overview, Fake,
+        };
+        use crate::surfaces::remote_client::RemoteItem;
+        use crate::SettingsPane;
+
+        struct RemoteAllHosts {
+            handle: WindowHandle<NativeRoot>,
+            other: Option<WindowHandle<NativeRoot>>,
+            visual: VisualTestContext,
+            fake: Arc<Fake>,
+            term_focus: FocusHandle,
+            _temp: tempfile::TempDir,
+            _cx: TestAppContext,
+        }
+
+        fn wait_until(
+            visual: &mut VisualTestContext,
+            label: &str,
+            mut pred: impl FnMut(&mut VisualTestContext) -> bool,
+        ) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                visual.run_until_parked();
+                if pred(visual) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {label}"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        fn refresh_and_render(visual: &mut VisualTestContext) {
+            visual.run_until_parked();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+
+        fn wait_for_computers(visual: &mut VisualTestContext, clients: &Entity<ClientState>) {
+            wait_until(visual, "computers refresh", |visual| {
+                clients.read_with(visual, |state, _| {
+                    state.computers.iter().any(|c| c.id == "self")
+                        && state.computers.iter().any(|c| c.id == "host")
+                })
+            });
+        }
+
+        fn open_all_hosts_remote_window(with_other: bool) -> RemoteAllHosts {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, clients) = fixture(&mut cx, temp.path());
+            enable_front_page(&fake);
+            let remote_overview = overview();
+            fake.set_per_computer_overview("host", remote_overview.clone());
+
+            let handle = add_window(&mut cx, &store, temp.path(), "all-hosts-update");
+            let other =
+                with_other.then(|| add_window(&mut cx, &store, temp.path(), "all-hosts-other"));
+            let mut visual = VisualTestContext::from_window(handle.into(), &cx);
+            wait_for_computers(&mut visual, &clients);
+            clients.update(&mut visual, |state, cx| {
+                state
+                    .connections
+                    .insert("host".into(), Connection::Connected);
+                state
+                    .overviews
+                    .insert("host".into(), remote_overview.clone());
+                cx.notify();
+            });
+            refresh_and_render(&mut visual);
+
+            let open_remote = |win: WindowHandle<NativeRoot>, visual: &mut VisualTestContext| {
+                win.update(visual, |root, window, cx| {
+                    root.select_sidebar_view(
+                        SidebarSelection::View(PresetKind::AllHosts),
+                        window,
+                        cx,
+                    );
+                    root.open_remote_tab_from_all_hosts(
+                        "host",
+                        "remote-tab".into(),
+                        "s".into(),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            };
+
+            open_remote(handle, &mut visual);
+            if let Some(other_win) = other {
+                open_remote(other_win, &mut visual);
+            }
+
+            wait_until(&mut visual, "remote terminal attached", |visual| {
+                handle
+                    .read_with(visual, |root, _| {
+                        root.all_hosts_mode
+                            && root.remote_client.is_active()
+                            && !root.is_single_host_remote()
+                            && root.remote_client.computer_id() == Some("host")
+                            && root.remote_client.active_item()
+                                == Some(&RemoteItem::Tab("remote-tab".into()))
+                            && root.remote_client.remote_terminal_focus("s").is_some()
+                    })
+                    .unwrap()
+            });
+
+            let term_focus = handle
+                .update(&mut visual, |root, window, cx| {
+                    let focus = root
+                        .remote_client
+                        .remote_terminal_focus("s")
+                        .expect("remote terminal focus");
+                    focus.focus(window, cx);
+                    focus
+                })
+                .unwrap();
+            refresh_and_render(&mut visual);
+            assert!(is_focused(handle, &mut visual, &term_focus));
+            fake.clear_action_requests();
+
+            RemoteAllHosts {
+                handle,
+                other,
+                visual,
+                fake,
+                term_focus,
+                _temp: temp,
+                _cx: cx,
+            }
+        }
+
+        fn assert_on_remote_tab_in_all_hosts(
+            handle: WindowHandle<NativeRoot>,
+            visual: &VisualTestContext,
+        ) {
+            handle
+                .read_with(visual, |root, _| {
+                    assert!(root.all_hosts_mode);
+                    assert!(root.remote_client.is_active());
+                    assert!(!root.is_single_host_remote());
+                    assert_ne!(root.route, AppRoute::Settings);
+                    assert_eq!(root.remote_client.computer_id(), Some("host"));
+                    assert!(
+                        root.remote_client.active_item()
+                            == Some(&RemoteItem::Tab("remote-tab".into()))
+                    );
+                })
+                .unwrap();
+        }
+
+        #[test]
+        fn all_hosts_remote_chat_download_auto_opens_ready_and_reopens_with_focus_restore() {
+            let _theme = ThemeGuard::new();
+            let RemoteAllHosts {
+                handle,
+                other,
+                mut visual,
+                fake,
+                term_focus,
+                ..
+            } = open_all_hosts_remote_window(true);
+            let other = other.unwrap();
+
+            set_preview(&mut visual, available(40_400_000, false));
+            refresh_and_render(&mut visual);
+            assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_some());
+
+            // Click Available: starts one local preview download without switching away from the
+            // active remote chat or sending remote RPCs.
+            click_icon(&mut visual);
+            assert!(matches!(
+                state(&mut visual),
+                UpdateState::Downloading { received: 0, .. }
+            ));
+            assert!(!is_open(handle, &visual));
+            assert_on_remote_tab_in_all_hosts(handle, &visual);
+            assert!(fake.action_requests_for("host").is_empty());
+
+            // Advance progress and click again while Downloading: leaves the in-flight download,
+            // active remote chat, and remote terminal focus untouched.
+            visual.executor().advance_clock(Duration::from_millis(250));
+            visual.run_until_parked();
+            let progress = state(&mut visual);
+            assert!(matches!(
+                progress,
+                UpdateState::Downloading { received, .. } if received > 0
+            ));
+            click_icon(&mut visual);
+            assert_eq!(state(&mut visual), progress);
+            assert_on_remote_tab_in_all_hosts(handle, &visual);
+            assert!(!is_open(handle, &visual));
+            assert!(is_focused(handle, &mut visual, &term_focus));
+
+            // Verifying -> Ready auto-opens the popover only in the initiating window without
+            // stealing focus from the remote terminal.
+            set_state(&mut visual, UpdateState::Verifying { info: info() });
+            assert!(!is_open(handle, &visual));
+            assert!(!is_open(other, &visual));
+
+            set_state(&mut visual, ready());
+            refresh_and_render(&mut visual);
+            assert!(is_open(handle, &visual));
+            assert!(!is_open(other, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_some());
+            assert!(is_focused(handle, &mut visual, &term_focus));
+            assert_on_remote_tab_in_all_hosts(handle, &visual);
+
+            // Dismissing the auto-opened popover leaves focus on the remote terminal.
+            visual.simulate_keystrokes("escape");
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+            assert!(is_focused(handle, &mut visual, &term_focus));
+
+            // Reopen Ready from the sidebar icon: takes focus, and Escape restores remote terminal
+            // focus.
+            click_icon(&mut visual);
+            refresh_and_render(&mut visual);
+            assert!(is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_some());
+            assert!(!is_focused(handle, &mut visual, &term_focus));
+
+            visual.simulate_keystrokes("escape");
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+            assert!(is_focused(handle, &mut visual, &term_focus));
+
+            // Reopen Ready and click Later: closes popover, keeps Ready state/icon, restores focus.
+            click_icon(&mut visual);
+            refresh_and_render(&mut visual);
+            assert!(is_open(handle, &visual));
+            click(&mut visual, "update-popover-later");
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_some());
+            assert!(matches!(state(&mut visual), UpdateState::Ready { .. }));
+            assert!(is_focused(handle, &mut visual, &term_focus));
+
+            // Reopen Ready and click Restart: transitions local updater to Installing, closes
+            // popover, keeps remote chat active, and restores remote terminal focus.
+            set_preview(&mut visual, ready());
+            refresh_and_render(&mut visual);
+            click_icon(&mut visual);
+            refresh_and_render(&mut visual);
+            click(&mut visual, "UPDATE_POPOVER_RESTART");
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            assert!(matches!(state(&mut visual), UpdateState::Installing { .. }));
+            assert_on_remote_tab_in_all_hosts(handle, &visual);
+            assert!(is_focused(handle, &mut visual, &term_focus));
+            assert!(fake.action_requests_for("host").is_empty());
+        }
+
+        #[test]
+        fn all_hosts_remote_chat_failed_and_manual_available_open_local_settings_and_return() {
+            let _theme = ThemeGuard::new();
+            for update in [failed(), available(40_400_000, true)] {
+                let RemoteAllHosts {
+                    handle,
+                    mut visual,
+                    fake,
+                    term_focus,
+                    ..
+                } = open_all_hosts_remote_window(false);
+
+                set_state(&mut visual, update.clone());
+                refresh_and_render(&mut visual);
+                assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_some());
+
+                click_icon(&mut visual);
+                refresh_and_render(&mut visual);
+                handle
+                    .read_with(&visual, |root, _| {
+                        assert_eq!(root.route, AppRoute::Settings, "{update:?}");
+                        assert_eq!(root.settings_page.pane, SettingsPane::Updates, "{update:?}");
+                        assert!(root.all_hosts_mode, "{update:?}");
+                        assert!(root.remote_client.is_active(), "{update:?}");
+                        assert!(!root.update_popover.open, "{update:?}");
+                    })
+                    .unwrap();
+                assert_eq!(state(&mut visual), update);
+                assert!(visual.debug_bounds("UPDATE_HERO_STATUS").is_some());
+                assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+                assert!(fake.action_requests_for("host").is_empty());
+
+                click(&mut visual, "SETTINGS_BACK");
+                refresh_and_render(&mut visual);
+                assert_on_remote_tab_in_all_hosts(handle, &visual);
+                assert!(is_focused(handle, &mut visual, &term_focus));
+            }
+
+            // Retry from Settings -> Updates and return to the remote chat in All Hosts: Ready
+            // opens automatically once back on the remote workspace without stealing focus.
+            let RemoteAllHosts {
+                handle,
+                mut visual,
+                term_focus,
+                ..
+            } = open_all_hosts_remote_window(false);
+            set_preview(&mut visual, failed());
+            refresh_and_render(&mut visual);
+            click_icon(&mut visual);
+            refresh_and_render(&mut visual);
+            click(&mut visual, "UPDATE_HERO_Retry");
+            assert!(matches!(
+                state(&mut visual),
+                UpdateState::Downloading { .. }
+            ));
+            click(&mut visual, "SETTINGS_BACK");
+            refresh_and_render(&mut visual);
+            assert_on_remote_tab_in_all_hosts(handle, &visual);
+            assert!(is_focused(handle, &mut visual, &term_focus));
+
+            set_state(&mut visual, ready());
+            refresh_and_render(&mut visual);
+            assert!(is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_some());
+            assert!(is_focused(handle, &mut visual, &term_focus));
+        }
+
+        #[test]
+        fn single_host_remote_hides_update_icon_and_popover_and_local_return_restores_actions() {
+            let _theme = ThemeGuard::new();
+            let RemoteAllHosts {
+                handle,
+                mut visual,
+                term_focus,
+                ..
+            } = open_all_hosts_remote_window(false);
+            let all_computers = computers();
+            let self_computer = all_computers[0].clone();
+            let host_computer = all_computers[1].clone();
+
+            set_preview(&mut visual, ready());
+            refresh_and_render(&mut visual);
+            click_icon(&mut visual);
+            refresh_and_render(&mut visual);
+            assert!(is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_some());
+
+            // Switch to single-host remote view for the same remote host: icon and popover are
+            // hidden, popover state is closed (restoring remote terminal focus rather than leaving
+            // focus on a hidden popover), and direct triggers stay excluded.
+            handle
+                .update(&mut visual, |root, window, cx| {
+                    root.choose_computer(host_computer.clone(), false, window, cx);
+                })
+                .unwrap();
+            wait_until(&mut visual, "single-host remote active", |visual| {
+                handle
+                    .read_with(visual, |root, _| {
+                        root.is_single_host_remote() && !root.all_hosts_mode
+                    })
+                    .unwrap()
+            });
+            refresh_and_render(&mut visual);
+
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_none());
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+            assert!(is_focused(handle, &mut visual, &term_focus));
+
+            // Direct icon click and auto-open Ready do nothing in single-host remote, including
+            // when a download started earlier finishes while in single-host remote.
+            handle
+                .update(&mut visual, |root, window, cx| {
+                    root.handle_update_icon_click(window, cx);
+                    root.open_ready_update_popover(window, cx);
+                })
+                .unwrap();
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+
+            set_state(&mut visual, downloading(1, 2));
+            handle
+                .update(&mut visual, |root, _, cx| {
+                    root.mark_update_download_started(cx);
+                })
+                .unwrap();
+            set_state(&mut visual, ready());
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+
+            // Keyboard Show Update falls back to local Settings -> Updates in single-host remote
+            // instead of opening a hidden popover, and Back returns to single-host remote.
+            handle
+                .update(&mut visual, |root, window, cx| {
+                    root.show_update_from_keyboard(window, cx);
+                })
+                .unwrap();
+            refresh_and_render(&mut visual);
+            handle
+                .read_with(&visual, |root, _| {
+                    assert_eq!(root.route, AppRoute::Settings);
+                    assert_eq!(root.settings_page.pane, SettingsPane::Updates);
+                    assert!(!root.update_popover.open);
+                })
+                .unwrap();
+            click(&mut visual, "SETTINGS_BACK");
+            refresh_and_render(&mut visual);
+            handle
+                .read_with(&visual, |root, _| {
+                    assert!(root.is_single_host_remote());
+                    assert_ne!(root.route, AppRoute::Settings);
+                    assert!(
+                        root.remote_client.active_item()
+                            == Some(&RemoteItem::Tab("remote-tab".into()))
+                    );
+                    assert!(!root.update_popover.open);
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_none());
+
+            // Return to This computer: popover does not resurrect, icon returns, and local clicks
+            // work again for both Ready and Available.
+            handle
+                .update(&mut visual, |root, window, cx| {
+                    root.choose_computer(self_computer, false, window, cx);
+                })
+                .unwrap();
+            wait_until(&mut visual, "returned to this computer", |visual| {
+                handle
+                    .read_with(visual, |root, _| {
+                        root.remote_client.is_local() && !root.is_single_host_remote()
+                    })
+                    .unwrap()
+            });
+            refresh_and_render(&mut visual);
+
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_some());
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+
+            click_icon(&mut visual);
+            refresh_and_render(&mut visual);
+            assert!(is_open(handle, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_some());
+
+            // Switching from local This computer with Ready popover open into single-host remote
+            // also closes the popover cleanly.
+            handle
+                .update(&mut visual, |root, window, cx| {
+                    root.choose_computer(host_computer, false, window, cx);
+                })
+                .unwrap();
+            wait_until(&mut visual, "single-host remote from local", |visual| {
+                handle
+                    .read_with(visual, |root, _| root.is_single_host_remote())
+                    .unwrap()
+            });
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_none());
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+
+            handle
+                .update(&mut visual, |root, window, cx| {
+                    root.return_to_this_computer(window, cx);
+                })
+                .unwrap();
+            refresh_and_render(&mut visual);
+            assert!(!is_open(handle, &visual));
+            set_preview(&mut visual, available(40_400_000, false));
+            refresh_and_render(&mut visual);
+            click_icon(&mut visual);
+            assert!(matches!(
+                state(&mut visual),
+                UpdateState::Downloading { received: 0, .. }
+            ));
+        }
+
+        #[test]
+        fn shared_sidebar_change_from_another_window_closes_focused_ready_popover_and_restores_focus(
+        ) {
+            let _theme = ThemeGuard::new();
+            let RemoteAllHosts {
+                handle: window_a,
+                other,
+                mut visual,
+                term_focus,
+                ..
+            } = open_all_hosts_remote_window(true);
+            let window_b = other.unwrap();
+
+            set_state(&mut visual, ready());
+            refresh_and_render(&mut visual);
+            assert!(is_focused(window_a, &mut visual, &term_focus));
+
+            // Focus the Ready popover in window A while viewing a remote chat in All Hosts.
+            click_icon(&mut visual);
+            refresh_and_render(&mut visual);
+            assert!(is_open(window_a, &visual));
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_some());
+            assert!(!is_focused(window_a, &mut visual, &term_focus));
+
+            // Switch the shared sidebar selection to Projects from window B.
+            window_b
+                .update(&mut visual, |root, window, cx| {
+                    root.select_sidebar_view(
+                        SidebarSelection::View(PresetKind::Projects),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            wait_until(
+                &mut visual,
+                "window A exits All Hosts to single-host remote",
+                |visual| {
+                    window_a
+                        .read_with(visual, |root, _| {
+                            root.is_single_host_remote() && !root.all_hosts_mode
+                        })
+                        .unwrap()
+                },
+            );
+            refresh_and_render(&mut visual);
+
+            // Window A moves to single-host remote, hides icon and popover, closes popover state,
+            // and restores focus to its active remote terminal.
+            assert!(!is_open(window_a, &visual));
+            assert!(visual.debug_bounds("SIDEBAR_UPDATE").is_none());
+            assert!(visual.debug_bounds("UPDATE_POPOVER").is_none());
+            assert!(is_focused(window_a, &mut visual, &term_focus));
+        }
+    }
 }

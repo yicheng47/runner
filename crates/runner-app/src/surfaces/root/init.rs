@@ -572,7 +572,7 @@ impl NativeRoot {
                         .map(|layout| (layout.id.clone(), layout.all_session_ids()))
                 })
                 .flatten();
-                this.handle_app_store_update(cx);
+                this.handle_app_store_update(window, cx);
                 if !check_attachments {
                     return;
                 }

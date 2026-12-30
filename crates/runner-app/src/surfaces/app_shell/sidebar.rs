@@ -176,7 +176,7 @@ impl NativeRoot {
         }
         let switcher_open = self.sidebar_switcher.open;
         let update_hint = update
-            .filter(|_| self.remote_client.is_local() || self.all_hosts_mode)
+            .filter(|_| !self.is_single_host_remote())
             .and_then(|update| self.render_update_hint(&update, window, cx));
         let switcher_tooltip =
             keymap::effective_binding("switch-sidebar-view", &self.settings(cx).keymap_overrides)

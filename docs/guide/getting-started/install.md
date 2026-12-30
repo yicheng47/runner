@@ -49,7 +49,7 @@ Keep **Runner skill for agents** turned on in the same section so detected agent
 
 ## Updates
 
-Packaged builds check for updates automatically and update in place without losing settings, chats, or missions. When an update is available, click the update icon beside the Runner name in the left sidebar (or open **Settings → Updates**). Choosing **Restart to update** relaunches Runner on the new version and resumes previously running sessions.
+Packaged builds check for updates automatically and update in place without losing settings, chats, or missions. When an update is available, click the update icon beside the Runner name in the left sidebar (or open **Settings → Updates**). Choosing **Restart to update** relaunches Runner on the new version and resumes previously running sessions. In **All Hosts**, the sidebar update icon and ready-to-install popover remain usable for updating **This computer** even while a remote chat or mission is active; single-host remote windows hide the sidebar icon while keeping local **Settings → Updates** available.
 
 Stable, Nightly, and Preview Nightly builds share the same data directory, so your settings and history carry over if you switch channels. If an update fails or you need platform-specific update or SmartScreen/SSH notes, see [Troubleshooting](../guides/troubleshooting.md).
 

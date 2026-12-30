@@ -427,7 +427,7 @@ pub(crate) fn visible_update_state(updater: &Updater) -> Option<UpdateState> {
 
 impl NativeRoot {
     fn handle_update_icon_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.remote_client.is_local() {
+        if self.is_single_host_remote() {
             return;
         }
         let state = global_updater(cx).read(cx).state().clone();
@@ -440,7 +440,9 @@ impl NativeRoot {
                 self.mark_update_download_started(cx);
             }
             Some(IconClick::OpenPopover) => self.toggle_update_popover(window, cx),
-            Some(IconClick::OpenSettings) => self.enter_settings_route(Some("updates"), window, cx),
+            Some(IconClick::OpenSettings) => {
+                self.open_this_computer_settings(Some("updates"), window, cx)
+            }
             None => {}
         }
     }
@@ -480,8 +482,12 @@ impl NativeRoot {
             visible_update_state(global_updater(cx).read(cx)),
             Some(UpdateState::Ready { .. })
         );
-        if !ready || self.route == AppRoute::Settings || self.front_page_sidebar_collapsed() {
-            self.enter_settings_route(Some("updates"), window, cx);
+        if !ready
+            || self.route == AppRoute::Settings
+            || self.front_page_sidebar_collapsed()
+            || self.is_single_host_remote()
+        {
+            self.open_this_computer_settings(Some("updates"), window, cx);
             return;
         }
         if !self.update_popover.has_focus(window) {
@@ -562,7 +568,7 @@ impl NativeRoot {
         // Settings shows the same Ready state, and a collapsed sidebar has nothing to anchor to.
         if self.route != AppRoute::Settings
             && !self.front_page_sidebar_collapsed()
-            && self.remote_client.is_local()
+            && !self.is_single_host_remote()
         {
             self.update_popover.open = true;
             // For a click on one of its actions, which moves focus into it.
@@ -642,7 +648,7 @@ impl NativeRoot {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.update_popover.open || !self.remote_client.is_local() {
+        if !self.update_popover.open || self.is_single_host_remote() {
             return None;
         }
         let anchor = self.update_popover.anchor?;
