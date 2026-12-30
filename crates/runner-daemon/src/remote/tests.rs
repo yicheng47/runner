@@ -7686,6 +7686,150 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
         .is_empty());
     assert!(restarted5.computers().await.unwrap().is_empty());
     restarted5.shutdown().await;
+
+    // Stage 6 (Unix): Real post-rename parent-directory open/sync failure during ResetIdentity.
+    // 6A: On a fresh identity-less client, the error propagates before writing `host-identity`
+    //     and cleans up the just-renamed marker so restarting keeps saved outbound keys working.
+    // 6B: On a pending-reset retry, the error propagates before writing `host-identity` while
+    //     preserving the reset-pending guard on disk.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        // 6A: Fresh attempt on a previously identity-less client with saved outbound ClientKeys.
+        let root6a = tempfile::tempdir().unwrap();
+        let store6a = Arc::new(store::MemoryStore::default());
+        let peer6 = remote::HostKey::generate().unwrap();
+        let peer6_fp = remote::fingerprint(&peer6.public);
+        let client6 = remote::HostKey::generate().unwrap();
+        let mut ckeys6 = store::ClientKeys::default();
+        ckeys6.0.insert(
+            peer6_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&client6.private)),
+                public: peer6.public.to_vec(),
+                name: "Peer 6".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        ckeys6.save(store6a.as_ref()).unwrap();
+        std::fs::write(
+            root6a.path().join("remote-computers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "computers": {
+                    &peer6_fp: {
+                        "name": "Peer 6",
+                        "info": remote::HostInfo::default(),
+                        "paired_at": "2026-10-20T08:00:00Z",
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": { "endpoint": { "address": "127.0.0.1", "port": 41920 }, "auto_learned": false },
+                        "tailscale": null,
+                        "route_override": null
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let handle6a = spawn_with_clock(
+            root6a.path().into(),
+            store6a.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        handle6a.wait_ready().await;
+        let _restore6a = RestoreDirMode(root6a.path().to_path_buf());
+        std::fs::set_permissions(root6a.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err6a = handle6a.reset_identity().await.unwrap_err();
+        assert!(
+            err6a.contains("Could not sync remote reset state directory"),
+            "expected dir sync failure, got: {err6a}"
+        );
+        std::fs::set_permissions(root6a.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            Identity::load(store6a.as_ref()).unwrap().is_none(),
+            "post-rename dir sync failure must prevent writing replacement host-identity"
+        );
+        assert!(
+            store::ResetPendingFile::load_checked(root6a.path())
+                .unwrap()
+                .is_none(),
+            "fresh attempt must remove the just-renamed marker after post-rename dir sync failure"
+        );
+        handle6a.shutdown().await;
+        let restarted6a = spawn_with_clock(
+            root6a.path().into(),
+            store6a.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        restarted6a.wait_ready().await;
+        let listed6a = restarted6a.computers().await.unwrap();
+        assert_eq!(listed6a.len(), 1);
+        assert_eq!(listed6a[0].fingerprint, peer6_fp);
+        restarted6a.shutdown().await;
+
+        // 6B: Pending-reset retry preserves the guard file on post-rename dir sync failure.
+        let root6b = tempfile::tempdir().unwrap();
+        let store6b = Arc::new(store::MemoryStore::default());
+        ckeys6.save(store6b.as_ref()).unwrap();
+        std::fs::copy(
+            root6a.path().join("remote-computers.json"),
+            root6b.path().join("remote-computers.json"),
+        )
+        .unwrap();
+        store::ResetPendingFile {
+            v: 1,
+            replacement_fingerprint: peer6_fp.clone(),
+        }
+        .save(root6b.path())
+        .unwrap();
+        let handle6b = spawn_with_clock(
+            root6b.path().into(),
+            store6b.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        handle6b.wait_ready().await;
+        assert!(handle6b.computers().await.is_err());
+        let _restore6b = RestoreDirMode(root6b.path().to_path_buf());
+        std::fs::set_permissions(root6b.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err6b = handle6b.reset_identity().await.unwrap_err();
+        assert!(
+            err6b.contains("Could not sync remote reset state directory"),
+            "expected dir sync failure on retry, got: {err6b}"
+        );
+        std::fs::set_permissions(root6b.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            Identity::load(store6b.as_ref()).unwrap().is_none(),
+            "post-rename dir sync failure on retry must not write host-identity"
+        );
+        assert!(
+            store::ResetPendingFile::load_checked(root6b.path())
+                .unwrap()
+                .is_some(),
+            "pending-reset retry must preserve the reset-pending guard on disk"
+        );
+        assert!(handle6b.computers().await.is_err());
+        handle6b.shutdown().await;
+    }
 }
 
 #[tokio::test]

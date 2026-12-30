@@ -977,7 +977,7 @@ mod tests {
         marker.save(root.path()).unwrap();
         assert_eq!(
             ResetPendingFile::load_checked(root.path()).unwrap(),
-            Some(marker)
+            Some(marker.clone())
         );
         assert_eq!(
             check_reset_pending_file(root.path()),
@@ -999,6 +999,28 @@ mod tests {
             check_reset_pending_file(root.path()),
             ResetCleanupMarker::Clear
         );
+
+        // On Unix, a real directory open/sync failure after rename must propagate instead of
+        // silently reporting success.
+        #[cfg(unix)]
+        {
+            let dir = root.path().join("sync-fail");
+            std::fs::create_dir(&dir).unwrap();
+            struct RestoreDirMode(PathBuf);
+            impl Drop for RestoreDirMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let _restore = RestoreDirMode(dir.clone());
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+            let err = marker.save(&dir).unwrap_err();
+            assert_eq!(err, "Could not sync remote reset state directory");
+            let _ = ResetPendingFile::delete(&dir);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(ResetPendingFile::load_checked(&dir).unwrap().is_none());
+        }
     }
 }
 
@@ -1127,6 +1149,17 @@ impl ResetPendingFile {
         Ok(Some(bytes))
     }
 
+    #[cfg(unix)]
+    fn sync_dir(root: &Path) -> StoreResult<()> {
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .map_err(|_| "Could not sync remote reset state directory")?;
+        dir.sync_all()
+            .map_err(|_| "Could not sync remote reset state directory")
+    }
+
     pub fn save(&self, root: &Path) -> StoreResult<()> {
         use std::io::Write;
         if self.v != 1 || !runner_core::remote::valid_fingerprint(&self.replacement_fingerprint) {
@@ -1157,9 +1190,7 @@ impl ResetPendingFile {
             match file.persist(&path) {
                 Ok(_) => {
                     #[cfg(unix)]
-                    if let Ok(dir) = std::fs::File::open(root) {
-                        let _ = dir.sync_all();
-                    }
+                    Self::sync_dir(root)?;
                     return Ok(());
                 }
                 Err(error) if attempts > 0 => {
@@ -1179,9 +1210,7 @@ impl ResetPendingFile {
             match std::fs::remove_file(&path) {
                 Ok(()) => {
                     #[cfg(unix)]
-                    if let Ok(dir) = std::fs::File::open(root) {
-                        let _ = dir.sync_all();
-                    }
+                    Self::sync_dir(root)?;
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

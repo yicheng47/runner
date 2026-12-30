@@ -3842,7 +3842,10 @@ async fn run(
                         v: 1,
                         replacement_fingerprint: remote::fingerprint(&key.public),
                     };
-                    marker.save(&save_root)?;
+                    if let Err(err) = marker.save(&save_root) {
+                        let _ = store::ResetPendingFile::delete(&save_root);
+                        return Err(err);
+                    }
                     if let Err(err) = to_save.save(save_store.as_ref()) {
                         let _ = store::ResetPendingFile::delete(&save_root);
                         return Err(err);
