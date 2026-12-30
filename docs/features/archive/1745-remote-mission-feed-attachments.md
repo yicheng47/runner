@@ -4,7 +4,7 @@
 
 ## Motivation
 
-[#987](archive/987-mission-feed-images.md) lets a local Mission Feed post carry images and files, and [#1215](archive/1215-remote-image-paste.md) established the chunked Companion v1 `upload` pipeline for pasting files into remote terminals. Remote Mission Feed views still show only a count pill (`2 attachments on the mission host`), hide the Attach button, and reject drops or pastes with a local-only notice. Someone steering a mission from another desktop computer cannot send screenshots or logs to the crew, inspect `@qa` evidence images, or download files shared in the Feed.
+[#987](987-mission-feed-images.md) lets a local Mission Feed post carry images and files, and [#1215](1215-remote-image-paste.md) established the chunked Companion v1 `upload` pipeline for pasting files into remote terminals. Remote Mission Feed views still show only a count pill (`2 attachments on the mission host`), hide the Attach button, and reject drops or pastes with a local-only notice. Someone steering a mission from another desktop computer cannot send screenshots or logs to the crew, inspect `@qa` evidence images, or download files shared in the Feed.
 
 This feature reuses `#1215`'s staged upload pipeline and `#987`'s mission attachment storage and Feed layout, adding mission-owned storage for uploaded non-image files, Companion v1 metadata projection without host paths, chunked host-to-client thumbnail and file fetching, and remote desktop composer, viewer, and save flows.
 
@@ -107,7 +107,7 @@ Touches `runner-core`, `runner-daemon` (Companion protocol, upload store, feed p
 1. **`runner-core` model and protocol:** Extend `Attachment::File` with managed `attachments/<ulid>-<safe_name>` resolution and optional `bytes`. Add `postAttachments` capability, `PostRequest.uploads`, `FeedContent::Message.attachments` (`FeedAttachment`), `AttachmentFetchRequest`/`AttachmentFetchResult`, local IPC RPCs and `AppEvent` progress variants, plus JSON round-trip compatibility fixtures.
 2. **Host daemon (`runner-daemon` companion + ops):** Thread `channel` into `MissionWriteJob::Post` / `DaemonCore::post`, add unbound batch claim/move/rollback into `<mission_dir>/attachments/` in `uploads.rs` + `ops/mission`, project structured `FeedAttachment` metadata without host paths in `companion/feed.rs`, and implement the bounded `attachmentFetch` worker (thumbnail generation + bounded LRU cache + chunked original `Seek` reads + 10 MiB cap).
 3. **Client daemon (`runner-daemon` remote client):** Extend `upload_files` with throttled progress reporting, wire `remote_mission_post_attachments` and `remote_mission_post_cancel` (reusing `active_uploads`, route deferral, deadlines and post-dispatch unknown-outcome guards), and implement `remote_mission_attachment_fetch`, `remote_mission_attachment_save`, `remote_mission_attachment_cancel` and the bounded `remote-attachment-cache` disk LRU.
-4. **Desktop UI (`runner-app`) and guides:** Enable remote Feed paste/drop/Attach with `Copied to host` chips, inline upload progress hairline + `Cancel` + retry (3A), auto-loaded remote thumbnails + loading/retry states (1A), remote file `Save` + inline download progress/cancel + remote full-size viewer `Save image…` (2A), older-host fallback, and `en.toml` / `zh-hans.toml` strings. Update [Remote access](../guide/guides/remote-access.md), [Missions](../guide/concepts/missions.md#feed-and-terminals), their `zh-CN` counterparts, and [the remote control walkthrough](../tech/remote-control.md).
+4. **Desktop UI (`runner-app`) and guides:** Enable remote Feed paste/drop/Attach with `Copied to host` chips, inline upload progress hairline + `Cancel` + retry (3A), auto-loaded remote thumbnails + loading/retry states (1A), remote file `Save` + inline download progress/cancel + remote full-size viewer `Save image…` (2A), older-host fallback, and `en.toml` / `zh-hans.toml` strings. Update [Remote access](../../guide/guides/remote-access.md), [Missions](../../guide/concepts/missions.md#feed-and-terminals), their `zh-CN` counterparts, and [the remote control walkthrough](../../tech/remote-control.md).
 
 ## Verification
 
@@ -126,7 +126,7 @@ Run the affected `runner-core`, `runner-daemon` and `runner-app` unit and integr
 
 ### Live QA
 
-Run targeted live QA on macOS using the [same-Mac two-host relay fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) with candidate builds on both instances and a fresh project under `/tmp`, adapting [remote regression cases](../tests/regression/remote.md) and [mission regression cases](../tests/regression/missions.md). Record screenshots, file hashes, agent read evidence, and cleanup in `docs/tests/runs/1745-remote-mission-feed-attachments-mac.md`.
+Run targeted live QA on macOS using the [same-Mac two-host relay fixture](../../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) with candidate builds on both instances and a fresh project under `/tmp`, adapting [remote regression cases](../../tests/regression/remote.md) and [mission regression cases](../../tests/regression/missions.md). Record screenshots, file hashes, agent read evidence, and cleanup in `docs/tests/runs/1745-remote-mission-feed-attachments-mac.md`.
 
 | Check | Why it matters and what must pass |
 | --- | --- |

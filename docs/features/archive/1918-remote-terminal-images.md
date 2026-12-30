@@ -6,7 +6,7 @@ Tracking [#1918](https://github.com/yicheng47/runner/issues/1918). This covers t
 
 After a user pastes a photo into a remote Codex 0.180.0 prompt, Codex shows `[Image #1]` and leaves blank rows above the marker. The same prompt shows a preview on the host. The report came from an iPhone connected to a Mac. A user should be able to check the picture and keep editing the prompt before pressing Return.
 
-[#1215](https://github.com/yicheng47/runner/issues/1215) delivers the attachment to the host. The missing preview travels in the opposite direction. [#1489](archive/1489-kitty-graphics-protocol.md#phase-2) deferred companion graphics. [#1548](1548-kitty-streaming.md) subsequently moved graphics ownership to the local viewer. The daemon now routes the original Kitty commands only to that viewer. Companion output and snapshots carry terminal text and cursor state, and the desktop client filters graphics on receipt.
+[#1215](https://github.com/yicheng47/runner/issues/1215) delivers the attachment to the host. The missing preview travels in the opposite direction. [#1489](1489-kitty-graphics-protocol.md#phase-2) deferred companion graphics. [#1548](../1548-kitty-streaming.md) subsequently moved graphics ownership to the local viewer. The daemon now routes the original Kitty commands only to that viewer. Companion output and snapshots carry terminal text and cursor state, and the desktop client filters graphics on receipt.
 
 ## Scope
 
@@ -47,10 +47,10 @@ Empirical verification against the installed `codex-cli 0.180.0` (launched by Ru
 
 ### Live macOS
 
-Use the [same-Mac two-host fixture](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) and a disposable test image with distinct colors. Test the reviewed candidate at both ends.
+Use the [same-Mac two-host fixture](../../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-macos) and a disposable test image with distinct colors. Test the reviewed candidate at both ends.
 
-1. **Codex preview** (focused [REMOTE-TERM-17](../tests/regression/remote.md)). Paste into a controlled remote Codex chat. Compare the local and remote unsent prompts. Require the recognizable picture in the reserved rows and the attachment marker. Type more text, resize, then remove or replace the attachment. Verify alignment and that paste never submits the prompt.
-2. **Local and remote rendering** (focused [TERM-GFX-01](../tests/regression/terminal.md)). Display a known static Kitty image with adjacent text in a shell. Confirm the image, following prompt and cursor agree. Hide the host pane, redraw and return to it. Check that local graphics still work and no duplicate replies appear.
-3. **Recovery** (focused [REMOTE-TERM-14](../tests/regression/remote.md)). Reconnect with a preview visible, check that text remains editable and any retained picture is in the right place, then clear and draw another one. Verify no duplicate paste or stale graphics. Record actual resume and fresh snapshot behavior separately.
+1. **Codex preview** (focused [REMOTE-TERM-17](../../tests/regression/remote.md)). Paste into a controlled remote Codex chat. Compare the local and remote unsent prompts. Require the recognizable picture in the reserved rows and the attachment marker. Type more text, resize, then remove or replace the attachment. Verify alignment and that paste never submits the prompt.
+2. **Local and remote rendering** (focused [TERM-GFX-01](../../tests/regression/terminal.md)). Display a known static Kitty image with adjacent text in a shell. Confirm the image, following prompt and cursor agree. Hide the host pane, redraw and return to it. Check that local graphics still work and no duplicate replies appear.
+3. **Recovery** (focused [REMOTE-TERM-14](../../tests/regression/remote.md)). Reconnect with a preview visible, check that text remains editable and any retained picture is in the right place, then clear and draw another one. Verify no duplicate paste or stale graphics. Record actual resume and fresh snapshot behavior separately.
 
 Record candidate identities, evidence and any gaps in `docs/tests/runs/1918-remote-terminal-images-mac.md`. A shell fixture alone cannot establish the Codex result. No mobile pass is claimed by this desktop work.
