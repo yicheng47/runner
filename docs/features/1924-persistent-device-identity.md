@@ -10,7 +10,7 @@ Today Mac Studio recognizes the MacBook’s incoming pairing key. If the MacBook
 
 ## Scope
 
-Use the existing Runner host key as the installation identity on desktop and headless Runner, including when Runner acts as a client. Keep one independent access credential for each pairing direction. Apply the same rules over LAN, Tailscale and Runner Relay. Older desktop and mobile clients keep working.
+Use the existing Runner host key as the installation identity on desktop and headless Runner, including when Runner acts as a client. Each explicit pairing creates an independent credential for one direction. Apply the same rules over LAN, Tailscale and Runner Relay. Older desktop and mobile clients keep working.
 
 | What Runner knows | What it means |
 | --- | --- |
@@ -18,7 +18,9 @@ Use the existing Runner host key as the installation identity on desktop and hea
 | Pairing | A dedicated client key lets one installation open one host. That host records and revokes the key independently of all other keys. |
 | Route | A way to reach the pinned host. Adding, disabling or reordering routes changes neither identity nor access. |
 
-Recognizing a computer never grants access, opens a reverse connection or enables a listener. Keep link, QR and Relay PIN authorization unchanged. #1867 owns the same-owner policy, Tailscale node checks, MagicDNS UI and warnings about possible automatic admission. [#1744](https://github.com/yicheng47/runner/issues/1744) owns the presentation of duplicate keys and the details shown before revoking one. This feature adds no setup screen, device-wide switch or bulk revoke action.
+**Pairing again preserves earlier grants.** Even when the host recognizes the installation, it cannot tell which earlier keys the owner still uses. #1924 owns identity proof, matching and revocation. [#1744](https://github.com/yicheng47/runner/issues/1744) uses those results to distinguish the incoming keys and show exactly which one Revoke targets. Neither feature automatically replaces a key or adds a separate cleanup action.
+
+Recognizing a computer never grants access, opens a reverse connection or enables a listener. Keep link, QR and Relay PIN authorization unchanged. #1867 owns the same-owner policy, Tailscale node checks, MagicDNS UI and warnings about possible automatic admission.
 
 ### What a user sees
 
@@ -28,7 +30,8 @@ Suppose MacBook Pro can open Mac Studio through Relay. Mac Studio cannot open Ma
 2. **Add LAN.** The MacBook tests the new address against the pinned Mac Studio key. It keeps the same pairing, even if the identity update has not happened yet.
 3. **Pair in reverse.** Mac Studio needs its own explicit authorization. Once the verified incoming installation matches the outgoing pin, Runner can show **Both ways** even if the names differ.
 4. **Forget Mac Studio on the MacBook.** Remove only that outgoing pairing locally. Mac Studio keeps its incoming record. Its independently authorized access to the MacBook still works.
-5. **Pair the MacBook again.** Mac Studio recognizes the same installation with a fresh pairing key. It keeps both incoming keys individually revocable. Revoking the old key leaves the new one and the reverse direction working.
+5. **Pair the MacBook again.** Once Mac Studio verifies the fresh key belongs to the same installation, it shows two incoming entries and one outgoing entry. Each incoming key has its own Revoke action.
+6. **Revoke the older key.** The newer key and reverse access keep working. Once Runner confirms the remaining one-to-one match, Mac Studio shows **Both ways** again. Revoking that last incoming key leaves **Can open**.
 
 ### Upgrade without re-pairing
 
@@ -48,6 +51,7 @@ Preserve all existing host pins, private keys, pairing times, route choices, dis
 
 - A new client key, local Forget, a changed name or address, a restarted daemon or a changed route cannot clear the block. A fresh authorized link, QR code or Relay PIN may establish a different key. It never reinstates the revoked key or erases the block on automatic pairing.
 - If an older key is revoked before its installation can be verified, revoke the key anyway. Report the missing binding to the local caller. Never infer identity from a matching name or account, nor delay revocation until the client reconnects. #1867 also blocks any independently verified Tailscale node and warns when coverage is incomplete. Leave other devices’ settings alone.
+- If Runner cannot read the installation bindings, it can still revoke the selected key using the separate revocation record. Report only the blocks actually saved. If Runner cannot save the exact key and any known block, report failure, keep the row available for retry and explain that a full daemon restart can lose the unsaved restriction.
 - **Reset remote access** remains a deliberate identity change. Preserve its existing confirmation and effects, including clearing local pairings in both directions, the PIN and Relay enrollment. Other computers keep their pins and blocks. A changed host key still requires the existing explicit verification and pairing flow. An upgrade never invokes reset.
 - The identity follows the key. Two isolated Runner profiles on one computer can have different identities. Copies of the same private key cannot be distinguished. A reset or loss of that key can make the installation unrecognizable. #1867 checks the verified Tailscale node independently even after a Runner reset.
 
@@ -55,7 +59,9 @@ Preserve all existing host pins, private keys, pairing times, route choices, dis
 
 ### 1. Reuse the host identity
 
-In `runner-daemon/src/remote/store.rs`, let `remote::run` finish `store::restore` and any first-use eligibility checks before considering creation. Keep `Identity` and `host-identity` as the single source of truth. Serialize the first client use with host enablement, sign-in and reset so two concurrent requests cannot create different identities. Share the resulting identity with the daemon’s host state. Keep `ClientKeys` and the fresh key generation in `client::pair_with_targets` independent.
+In `runner-daemon/src/remote/store.rs`, check identity continuity **before the first migration write**. Read the stored host identity, any v1 Relay key and the saved host fingerprint. Where both keys exist, compare their full public keys. Verify the selected key against the saved fingerprint when present. On any disagreement, preserve both secrets, enrollment and trust unchanged for recovery. A matching legacy key can be adopted once. Verify the saved identity before removing the legacy copy.
+
+Let `remote::run` finish restore and first-use eligibility checks before considering creation. Keep `Identity` and `host-identity` as the single source of truth. Serialize first client use with host enablement, sign-in and reset. Share the resulting identity with the daemon’s host state. Keep `ClientKeys` and the fresh key generation in `client::pair_with_targets` independent.
 
 Distinguish a client that never hosted from a failed read, corrupt identity or evidence of a missing prior key. Never overwrite a stored identity on error or associate a replacement with old trust automatically. If continuity is uncertain, skip optional identity learning and preserve usable outbound credentials. Creating a client identity must not consume the first-use Tailscale choice in #1867.
 
@@ -73,7 +79,9 @@ Only the authenticated destination learns the client’s stable identity. Hosts 
 
 ### 3. Persist verified bindings and revocations
 
-Extend private v1 `remote-trust.json` additively. Associate each full incoming public key with at most one verified installation. Several pairing keys can belong to one installation. Never silently reassign a bound key. Retain revoked key identifiers and installation blocks independently of active devices, scoped to this host identity. Absent legacy data means unknown. Preserve malformed or newer extension data on unrelated writes, keep valid device records readable and prevent automatic admission with unreadable revocation state.
+Extend private v1 `remote-trust.json` with two independent records scoped to this host identity. The bindings record maps each full incoming public key to at most one verified installation. Several keys can belong to one installation. Never silently reassign a bound key. The revocation record retains full revoked pairing keys and installation blocks independently of the active device list and bindings.
+
+Absent legacy bindings mean unknown. Preserve damaged, newer or foreign records on unrelated writes and keep valid device rows readable. Disable automatic admission while either record is unreadable. A successful revoke always saves the exact revoked key, even when the binding is unknown. If the revocation record itself is unreadable, refuse new grants, keep unrelated existing pairings working and follow the failed revoke path.
 
 Use the serialized trust writer in `remote/channels.rs`. Before recording proof, recheck the channel, host identity, exact pairing key and current trust generation. Discard stale results after disconnect, revoke or reset. Persist removal of a key and any verified block together. Recheck the block at admission commit so a concurrent attempt cannot restore revoked access.
 
@@ -88,15 +96,15 @@ Replace the unique-name heuristic in `remote_client/model.rs::incoming_devices` 
 
 Reuse the current **Computers and phones** states. Show **Both ways** only for a verified one-to-one match. If several incoming keys match, keep each separately addressable alongside the outgoing entry. Keep unknown or conflicting entries separate even if names are identical. An account listing alone cannot establish a match.
 
-Update [Pairing](../guide/remote-control/pairing.md), [Remote access](../guide/guides/remote-access.md), [Troubleshooting](../guide/guides/troubleshooting.md), their Simplified Chinese counterparts and the [protocol walkthrough](../tech/remote-control.md) with the implementation. Explain why an unfamiliar older entry can remain separate until it reconnects.
+Update [Pairing](../guide/remote-control/pairing.md), [Remote access](../guide/guides/remote-access.md), [Troubleshooting](../guide/guides/troubleshooting.md), their Simplified Chinese counterparts, [remote computer identity](../arch/arch.md#38-remote-computer-identity) and the [protocol walkthrough](../tech/remote-control.md) with the implementation. Explain why an unfamiliar older entry can remain separate until it reconnects.
 
 ## Verification
 
 ### Automated
 
-- **Upgrade compatibility.** Load pre-feature secret stores, trust and directory fixtures, including a client-only profile, legacy Relay identity, disabled routes and a locked PIN. Exercise both upgrade orders and an older phone client. Compare original credentials, pins and settings before and after reconnect. Verify no pairing prompt, window, notification or new permission.
+- **Upgrade compatibility.** Load pre-feature secret stores, trust and directory fixtures, including a client-only profile, legacy Relay identity, disabled routes and a locked PIN. Exercise both upgrade orders and an older phone client. Compare original credentials, pins and settings before and after reconnect. Verify no pairing prompt, window, notification or new permission. For conflicting keys or a mismatched host fingerprint, verify zero migration writes across restart.
 - **Proof and privacy.** Cover successful proof on dedicated pairing keys, absent capability, interrupted backfill, conflicting evidence, a proof from a different session, wrong host or key and an unexpected identity after reset. Keep legacy wire fixtures passing. Reject self and early `Hello` during automatic admission. Check that neither CLI list exposes the new association. Test the local map, coverage flags, legacy revoke response and stale replies.
-- **Concurrency and durability.** Race first outgoing use with listener enablement and reset. Exercise failed stores, repeated backfill, broken extension data, revoke during proof or admission, restart and stale writes. Verify known, unknown and blocked outcomes for #1867 without enabling MagicDNS pairing.
+- **Concurrency and durability.** Race first outgoing use with listener enablement and reset. Exercise failed stores, repeated backfill, revoke during proof or admission, restart and stale writes. With unreadable bindings, verify a successful revoke survives daemon restart. With unreadable revocations, verify failure, immediate restriction and retry. Verify known, unknown and blocked outcomes for #1867 without enabling MagicDNS pairing.
 - **Direction and route independence.** Cover matching keys with different names, different keys with identical names, multiple credentials for one installation, renames, changed pins, route edits, fallback, explicit recovery and reverse access. Stress new or changed tests that use real background work with 20 nextest iterations each.
 
 ### Live checks
