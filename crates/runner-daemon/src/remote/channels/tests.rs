@@ -4615,10 +4615,10 @@ async fn disabling_tailscale_with_enabled_but_unavailable_lan_sends_paused_and_c
 }
 
 #[tokio::test]
-async fn installation_proof_feature_is_unadvertised_and_boundaries_reject_raw_requests() {
+async fn installation_proof_feature_is_advertised_and_boundaries_reject_raw_requests() {
     assert!(
-        !crate::companion::FEATURES.contains(&companion::INSTALLATION_PROOF_FEATURE),
-        "installationProofV1 must stay unadvertised until protocol review and channel wiring finish"
+        crate::companion::FEATURES.contains(&companion::INSTALLATION_PROOF_FEATURE),
+        "installationProofV1 must be advertised once channel proof handling is wired"
     );
 
     // Companion Adapter must reject ClientMessage::InstallationProof directly with UnknownRequest.
@@ -5727,4 +5727,422 @@ async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback()
         super::super::trust::InstallationBindingLookup::Known(sibling_inst_pub),
         "queued rollback commit must merge and preserve the sibling binding commit on disk"
     );
+}
+
+#[tokio::test]
+async fn installation_proof_host_protocol_cap_invalid_proof_non_advertised_and_drains() {
+    // Helper to send one companion JSON message and read the next companion host message.
+    async fn send_msg(
+        relay: &mut Relay,
+        ch: u32,
+        browser: &mut Records,
+        msg: &companion::ClientMessage,
+    ) {
+        let bytes = serde_json::to_vec(msg).unwrap();
+        browser.queue(bytes).unwrap();
+        while let Some(frame) = browser.next_frame().unwrap() {
+            relay.feed(ch, &frame);
+        }
+    }
+    async fn recv_msg(relay: &mut Relay, ch: u32, browser: &mut Records) -> companion::HostMessage {
+        loop {
+            let frame = relay.frame(ch).await;
+            if let Some(bytes) = browser.receive(&frame).unwrap() {
+                let msg: companion::HostMessage = serde_json::from_slice(&bytes).unwrap();
+                browser.handled();
+                return msg;
+            }
+        }
+    }
+
+    // 1. Non-advertised host rejects InstallationProof with UnknownRequest without closing channel.
+    let mut legacy_relay = Relay::new();
+    legacy_relay.routes.as_mut().unwrap().features = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != companion::INSTALLATION_PROOF_FEATURE)
+        .collect();
+    let host_key = legacy_relay
+        .machine
+        .identity
+        .as_ref()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let client_pair = remote::HostKey::generate().unwrap();
+    let client_inst = remote::HostKey::generate().unwrap();
+    legacy_relay
+        .machine
+        .trust
+        .record_paired(
+            &client_pair.public,
+            "Legacy Client".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    legacy_relay.open(1);
+    let (bc, first) = BrowserConnect::start(
+        NoiseKeys {
+            private: &client_pair.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    legacy_relay.feed(1, &first);
+    let accept = legacy_relay.frame(1).await;
+    let (transport, ctx) = bc.accept_with_context(&accept).unwrap();
+    let mut browser = Records::new(transport);
+    let welcome = legacy_relay.hello(1, &mut browser).await;
+    assert!(
+        !welcome["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == companion::INSTALLATION_PROOF_FEATURE),
+        "legacy host Welcome must not advertise installationProofV1"
+    );
+    let (_, proof_bytes) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &client_inst.private,
+            fixed_ephemeral: None,
+        },
+        &ctx,
+    )
+    .unwrap();
+    send_msg(
+        &mut legacy_relay,
+        1,
+        &mut browser,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 10,
+            proof: companion::ProofBytes(proof_bytes),
+        }),
+    )
+    .await;
+    match recv_msg(&mut legacy_relay, 1, &mut browser).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(10));
+            assert_eq!(err.code, companion::ErrorCode::UnknownRequest);
+        }
+        other => panic!("expected UnknownRequest error, got {other:?}"),
+    }
+    // Channel stays open: Ping still works.
+    send_msg(
+        &mut legacy_relay,
+        1,
+        &mut browser,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 11 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut legacy_relay, 1, &mut browser).await,
+        companion::HostMessage::Pong(p) if p.id == 11
+    ));
+
+    // 2. Capable host: invalid proof returns correlated BadRequest without closing channel or
+    //    incrementing failed_pins; older phone peer works with no proof; valid proof waits on
+    //    durable save while ordinary Ping proceeds concurrently; second proof returns Failed!
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let pair_a = remote::HostKey::generate().unwrap();
+    let pair_a_pub = remote::encode_key(&pair_a.public);
+    let inst_a = remote::HostKey::generate().unwrap();
+    let inst_a_pub = remote::encode_key(&inst_a.public);
+    let phone_pair = remote::HostKey::generate().unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pair_a.public,
+            "Desktop A".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &phone_pair.public,
+            "Old iPhone".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    // 2a. Older phone peer connects and never sends proof -> works cleanly.
+    relay.open(2);
+    let (bc_phone, first_phone) = BrowserConnect::start(
+        NoiseKeys {
+            private: &phone_pair.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(2, &first_phone);
+    let accept_phone = relay.frame(2).await;
+    let mut phone_browser = Records::new(bc_phone.accept(&accept_phone).unwrap());
+    let _ = relay.hello_as(2, &mut phone_browser, "ios").await;
+    send_msg(
+        &mut relay,
+        2,
+        &mut phone_browser,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 20 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut relay, 2, &mut phone_browser).await,
+        companion::HostMessage::Pong(p) if p.id == 20
+    ));
+    assert_eq!(
+        relay
+            .machine
+            .trust
+            .devices
+            .iter()
+            .find(|d| d.name == "Old iPhone")
+            .unwrap()
+            .kind,
+        remote::DeviceKind::Phone
+    );
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &remote::encode_key(&phone_pair.public)),
+        super::super::trust::InstallationBindingLookup::Unknown
+    );
+
+    // 2b. Invalid proof on channel 3 -> BadRequest, channel stays open, failed_pins stays 0.
+    relay.open(3);
+    let (bc3, first3) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_a.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(3, &first3);
+    let accept3 = relay.frame(3).await;
+    let (t3, mut wrong_ctx) = bc3.accept_with_context(&accept3).unwrap();
+    let mut b3 = Records::new(t3);
+    let _ = relay.hello(3, &mut b3).await;
+    wrong_ctx.handshake_hash[0] ^= 0xff;
+    let (_, bad_proof) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_a.private,
+            fixed_ephemeral: None,
+        },
+        &wrong_ctx,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        3,
+        &mut b3,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 30,
+            proof: companion::ProofBytes(bad_proof),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 3, &mut b3).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(30));
+            assert_eq!(err.code, companion::ErrorCode::BadRequest);
+        }
+        other => panic!("expected correlated BadRequest error, got {other:?}"),
+    }
+    assert_eq!(relay.machine.trust.failed_pins, 0);
+    // Channel stays open after invalid proof: Ping succeeds!
+    send_msg(
+        &mut relay,
+        3,
+        &mut b3,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 31 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut relay, 3, &mut b3).await,
+        companion::HostMessage::Pong(p) if p.id == 31
+    ));
+
+    // 2c. Valid proof on channel 4: gate disk write to prove ordinary traffic proceeds while
+    //     proof persistence is in flight AND reply arrives ONLY AFTER durable write; then a
+    //     second InstallationProof on the same channel returns correlated Failed!
+    relay.open(4);
+    let (bc4, first4) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_a.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(4, &first4);
+    let accept4 = relay.frame(4).await;
+    let (t4, ctx4) = bc4.accept_with_context(&accept4).unwrap();
+    let mut b4 = Records::new(t4);
+    let _ = relay.hello(4, &mut b4).await;
+    // Drain the Event::Authenticated save receipt before arming the save gate for proof.
+    let _ = tokio::time::timeout(Duration::from_secs(5), relay.writes.next_receipt())
+        .await
+        .expect("authenticated last_seen save must complete before arming proof gate");
+
+    let save_gate = super::super::TestGate::new();
+    relay.writes.set_test_save_gate(Some(save_gate.clone()));
+    let (initiator4, proof4) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_a.private,
+            fixed_ephemeral: None,
+        },
+        &ctx4,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 40,
+            proof: companion::ProofBytes(proof4),
+        }),
+    )
+    .await;
+    // Send Ping while proof save is gated; drive relay until save_gate is entered AND Pong returns!
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 41 }),
+    )
+    .await;
+    let mut got_pong = false;
+    let mut gate_entered = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(got_pong && gate_entered) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Pong ({got_pong}) and save_gate ({gate_entered})"
+        );
+        let writes = relay.writes.clone();
+        let routes = relay.routes.as_mut().unwrap();
+        let gate_fut = async {
+            if !gate_entered {
+                save_gate.entered().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = gate_fut => {
+                gate_entered = true;
+            }
+            event = routes.next() => {
+                if let Some(Message::Binary(bytes)) = routes.handle(
+                    event,
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &Clock::default(),
+                    &relay.events,
+                ) {
+                    let (ch, frame) = channel::unwrap(&bytes).unwrap();
+                    assert_eq!(ch, 4);
+                    if let Some(plain) = b4.receive(frame).unwrap() {
+                        let msg: companion::HostMessage = serde_json::from_slice(&plain).unwrap();
+                        b4.handled();
+                        match msg {
+                            companion::HostMessage::Pong(p) if p.id == 41 => got_pong = true,
+                            companion::HostMessage::Result(r) if r.id == 40 => {
+                                panic!("proof Result must NEVER arrive before durable disk save!")
+                            }
+                            other => panic!("unexpected message while proof save gated: {other:?}"),
+                        }
+                    }
+                }
+            }
+            completion = writes.next() => {
+                writes.complete(
+                    completion,
+                    Some(routes),
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &relay.events,
+                );
+            }
+        }
+    }
+    // Still NOT on disk while gated.
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_a_pub),
+        super::super::trust::InstallationBindingLookup::Unknown
+    );
+    save_gate.release();
+    match recv_msg(&mut relay, 4, &mut b4).await {
+        companion::HostMessage::Result(res) => {
+            assert_eq!(res.id, 40);
+            let parsed = companion::InstallationProofResult::decode_value(&res.result).unwrap();
+            initiator4.finish(&parsed.reply.0).unwrap();
+        }
+        other => panic!("expected proof Result after durable save, got {other:?}"),
+    }
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_a_pub),
+        super::super::trust::InstallationBindingLookup::Known(inst_a_pub.clone())
+    );
+
+    // Duplicate InstallationProof on the SAME channel must be rejected with Failed without closing.
+    let (_, proof4_dup) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_a.private,
+            fixed_ephemeral: None,
+        },
+        &ctx4,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 42,
+            proof: companion::ProofBytes(proof4_dup),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 4, &mut b4).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(42));
+            assert_eq!(err.code, companion::ErrorCode::Failed);
+        }
+        other => panic!("expected Failed on duplicate proof, got {other:?}"),
+    }
+    // Channel still open after duplicate proof rejection.
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 43 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut relay, 4, &mut b4).await,
+        companion::HostMessage::Pong(p) if p.id == 43
+    ));
 }

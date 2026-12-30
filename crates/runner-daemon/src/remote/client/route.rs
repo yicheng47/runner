@@ -39,6 +39,8 @@ const HIGHER_ROUTE_PROBE_BACKOFF: [Duration; 3] = [
 ];
 pub(super) const WRITER_CAPACITY: usize = 8;
 const ECHO_SAMPLES: usize = 5;
+const INSTALLATION_PROOF_IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
+const INSTALLATION_PROOF_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Input {
     generation: u64,
@@ -114,6 +116,7 @@ enum OutgoingGuard {
     UploadRequest(UploadRequestGuard),
     Commit(CommitDispatchGuard),
     StreamPriority(StreamPriorityGuard),
+    InstallationProof(u64),
 }
 
 struct Outgoing {
@@ -2602,6 +2605,11 @@ struct PendingCommit {
     deadline: Instant,
     commit_state: Arc<AtomicU8>,
 }
+struct PendingInstallationProof {
+    id: u64,
+    initiator: channel::InstallationProofInitiator,
+    deadline: Instant,
+}
 struct FollowerOverview {
     deadline: Instant,
     reply: Option<oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>>,
@@ -2804,6 +2812,7 @@ pub(super) struct Session {
     queued: usize,
     pending: HashMap<u64, Pending>,
     pending_commits: HashMap<u64, PendingCommit>,
+    pending_proof: Option<PendingInstallationProof>,
     active_writes: Arc<AtomicUsize>,
     active_writes_notify: Arc<tokio::sync::Notify>,
     outgoing_bytes_tx: watch::Sender<usize>,
@@ -2856,11 +2865,13 @@ impl Session {
             self.attachments
                 .insert(request.id, Instant::now() + Duration::from_secs(30));
         }
-        // Any non-ping/non-priority request queued after a follower overview can change host state
-        // or order ahead of a later read, so it ends sharing for that follower overview.
+        // Any non-ping/non-priority/non-proof request queued after a follower overview can change
+        // host state or order ahead of a later read, so it ends sharing for that follower overview.
         if !matches!(
             message,
-            c::ClientMessage::Ping(_) | c::ClientMessage::StreamPriority(_)
+            c::ClientMessage::Ping(_)
+                | c::ClientMessage::StreamPriority(_)
+                | c::ClientMessage::InstallationProof(_)
         ) {
             self.shareable_overview = None;
         }
@@ -3072,6 +3083,22 @@ impl Session {
                         }
                         self.publish_outgoing_bytes();
                         continue;
+                    }
+                }
+                Some(OutgoingGuard::InstallationProof(id)) => {
+                    let id = *id;
+                    let live = self
+                        .pending_proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.id == id && Instant::now() < proof.deadline);
+                    if !live {
+                        let removed = self.outgoing.pop_front().unwrap();
+                        self.queued -= removed.bytes.len();
+                        self.publish_outgoing_bytes();
+                        continue;
+                    }
+                    if !self.records.can_emit_data_frame(front.bytes.len()) {
+                        return Ok(None);
                     }
                 }
                 Some(OutgoingGuard::StreamPriority(_) | OutgoingGuard::Overview(_))
@@ -5057,7 +5084,7 @@ async fn run(
             mut writer,
             mut incoming,
             records,
-            handshake_context: _handshake_context,
+            handshake_context,
             welcome,
             http_generation,
             admitted_sleep_gen: conn_sleep_gen,
@@ -5274,6 +5301,7 @@ async fn run(
             queued: 0,
             pending: HashMap::new(),
             pending_commits: HashMap::new(),
+            pending_proof: None,
             active_writes: Arc::new(AtomicUsize::new(0)),
             active_writes_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
@@ -5360,6 +5388,31 @@ async fn run(
         };
         let outcome: SessionOutcome = async {
             let mut probe_guard = ProbeAbortGuard(&mut probe_cancel, &mut higher_probe);
+            struct CancelOnDrop(CancellationToken);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.cancel();
+                }
+            }
+            let proof_cancel = CancelOnDrop(session.session_closed.child_token());
+            let mut proof_identity_fut: Option<
+                BoxFuture<'static, Option<(remote::HostKey, u64)>>,
+            > = if session.supports(c::INSTALLATION_PROOF_FEATURE)
+                && client.has_identity_requester()
+            {
+                let req_client = client.clone();
+                let req_cancel = proof_cancel.0.clone();
+                Some(Box::pin(async move {
+                    req_client
+                        .request_installation_identity(
+                            INSTALLATION_PROOF_IDENTITY_TIMEOUT,
+                            &req_cancel,
+                        )
+                        .await
+                }))
+            } else {
+                None
+            };
             loop {
                 #[cfg(test)]
                 {
@@ -5892,7 +5945,71 @@ async fn run(
                             }
                         }
                     }
-                    _ = tokio::time::sleep_until(deadline) => session.expire(&mut terminals, &handle, Instant::now()),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let proof_expired = session.expire(&mut terminals, &handle, Instant::now());
+                        #[cfg(test)]
+                        if proof_expired {
+                            client.notify_installation_proof_finished(Err(
+                                "installation proof timed out".into(),
+                            ));
+                        }
+                        let _ = proof_expired;
+                    }
+                    identity_res = async {
+                        match proof_identity_fut.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if proof_identity_fut.is_some() => {
+                        proof_identity_fut = None;
+                        if let Some((host_key, _identity_gen)) = identity_res {
+                            match channel::InstallationProofInitiator::start(
+                                NoiseKeys {
+                                    private: &host_key.private,
+                                    fixed_ephemeral: None,
+                                },
+                                &handshake_context,
+                            ) {
+                                Ok((initiator, proof_bytes)) => {
+                                    let id = handle.next_id();
+                                    let message = c::ClientMessage::InstallationProof(
+                                        c::InstallationProofRequest {
+                                            id,
+                                            proof: c::ProofBytes(proof_bytes),
+                                        },
+                                    );
+                                    if session.queue_installation_proof(
+                                        id,
+                                        message,
+                                        initiator,
+                                        Instant::now() + INSTALLATION_PROOF_REPLY_TIMEOUT,
+                                    ) {
+                                        #[cfg(test)]
+                                        client.notify_installation_proof_sent(id);
+                                    } else {
+                                        #[cfg(test)]
+                                        client.notify_installation_proof_finished(Err(
+                                            "installation proof queue full".into(),
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    log::debug!(
+                                        "remote route: skipping installation proof ({err:?})"
+                                    );
+                                    #[cfg(test)]
+                                    client.notify_installation_proof_finished(Err(format!(
+                                        "{err:?}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            #[cfg(test)]
+                            client.notify_installation_proof_finished(Err(
+                                "installation identity unavailable".into(),
+                            ));
+                        }
+                    }
                     _ = tokio::time::sleep_until(relay_ping), if !answers_ping && !writer_full => {
                         if tx.try_send(Frame { message: Message::Ping(Vec::new().into()), completion: None }).is_err() {
                             let snap = *power_rx.borrow_and_update();
@@ -6310,25 +6427,57 @@ async fn run(
                             };
                             match message {
                                 c::HostMessage::Result(result) => {
-                                    if session.awaiting_reply(result.id) {
-                                        last_use = Instant::now();
-                                    }
-                                    if let Err(err) = terminals.attach_result(result.id, &result.result, &mut session, &handle) {
-                                        return SessionOutcome::Lost(err.into());
-                                    }
-                                    if let Some(overview) = session.result(result, &mut feeds) {
-                                        if !followers.is_empty() { client.0.events.emit("remote/overview", &serde_json::json!({"computer":computer.id,"overview":overview})); }
+                                    if let Some(proof_outcome) =
+                                        session.take_proof_result(result.id, &result.result)
+                                    {
+                                        match proof_outcome {
+                                            Ok(()) => {
+                                                log::debug!(
+                                                    "remote route: verified installation proof reply"
+                                                );
+                                                #[cfg(test)]
+                                                client.notify_installation_proof_finished(Ok(()));
+                                            }
+                                            Err(err) => {
+                                                log::debug!(
+                                                    "remote route: ignoring invalid installation proof reply ({err})"
+                                                );
+                                                #[cfg(test)]
+                                                client.notify_installation_proof_finished(Err(err));
+                                            }
+                                        }
+                                    } else {
+                                        if session.awaiting_reply(result.id) {
+                                            last_use = Instant::now();
+                                        }
+                                        if let Err(err) = terminals.attach_result(result.id, &result.result, &mut session, &handle) {
+                                            return SessionOutcome::Lost(err.into());
+                                        }
+                                        if let Some(overview) = session.result(result, &mut feeds) {
+                                            if !followers.is_empty() { client.0.events.emit("remote/overview", &serde_json::json!({"computer":computer.id,"overview":overview})); }
+                                        }
                                     }
                                 }
                                 c::HostMessage::Error(error) => {
                                     if let Some(id) = error.id {
-                                        session.refused(id, &error);
-                                        terminals.refused(
-                                            id,
-                                            "The remote computer refused terminal attachment.",
-                                            error.code == c::ErrorCode::NotRunning,
-                                            &handle,
-                                        );
+                                        if session.take_proof_error(id) {
+                                            log::debug!(
+                                                "remote route: optional installation proof declined ({:?})",
+                                                error.code
+                                            );
+                                            #[cfg(test)]
+                                            client.notify_installation_proof_finished(Err(
+                                                format!("host error: {:?}", error.code),
+                                            ));
+                                        } else {
+                                            session.refused(id, &error);
+                                            terminals.refused(
+                                                id,
+                                                "The remote computer refused terminal attachment.",
+                                                error.code == c::ErrorCode::NotRunning,
+                                                &handle,
+                                            );
+                                        }
                                     } else { return SessionOutcome::Lost(RouteError::protocol("The remote computer refused the channel.")); }
                                 }
                                 c::HostMessage::FeedAppended(feed) => { client.0.events.emit("remote/feed", &serde_json::json!({"computer":computer.id,"feed":feed})); }
@@ -6929,6 +7078,7 @@ mod tests {
                 queued: 0,
                 pending: HashMap::new(),
                 pending_commits: HashMap::new(),
+                pending_proof: None,
                 active_writes: Arc::new(AtomicUsize::new(0)),
                 active_writes_notify: Arc::new(tokio::sync::Notify::new()),
                 outgoing_bytes_tx: watch::channel(0).0,
@@ -13230,6 +13380,7 @@ mod tests {
             queued: 0,
             pending: HashMap::new(),
             pending_commits: HashMap::new(),
+            pending_proof: None,
             active_writes: Arc::new(AtomicUsize::new(0)),
             active_writes_notify: Arc::new(tokio::sync::Notify::new()),
             outgoing_bytes_tx: watch::channel(0).0,
@@ -14424,5 +14575,83 @@ mod tests {
                 },
             }))
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn installation_proof_exempt_from_shareable_overview_and_route_upgrade() {
+        let (mut session, handle) = session().await;
+        let host_key = remote::HostKey::generate().unwrap();
+        let pairing_key = remote::HostKey::generate().unwrap();
+        let install_key = remote::HostKey::generate().unwrap();
+        let ctx = channel::HandshakeContext {
+            operation: channel::HandshakeOperation::Connect,
+            host_public_key: host_key.public.clone().try_into().unwrap(),
+            client_pairing_public_key: pairing_key.public.clone().try_into().unwrap(),
+            handshake_hash: [0x42; 32],
+        };
+        let (initiator, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &install_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        // Follower overview creates a shareable_overview slot.
+        let ov_id = handle.next_id();
+        session.overview(ov_id, HashSet::from([7])).unwrap();
+        assert!(session.shareable_overview.is_some());
+
+        // Queueing InstallationProof must NOT clear shareable_overview, delay route upgrade,
+        // keep idle route alive, or mark awaiting_reply.
+        let proof_id = handle.next_id();
+        let proof_msg = c::ClientMessage::InstallationProof(c::InstallationProofRequest {
+            id: proof_id,
+            proof: c::ProofBytes(proof_bytes),
+        });
+        assert!(!delays_route_upgrade(&proof_msg));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(session.queue_installation_proof(proof_id, proof_msg, initiator, deadline));
+        assert!(
+            session.shareable_overview.is_some(),
+            "InstallationProof must not clear shareable_overview"
+        );
+        assert!(
+            !session.has_pending_write(),
+            "InstallationProof must not delay route upgrades"
+        );
+        assert!(
+            !session.has_pending_replies(),
+            "InstallationProof must not keep idle routes alive"
+        );
+        assert!(
+            !session.awaiting_reply(proof_id),
+            "InstallationProof must not count as user activity"
+        );
+
+        // An explicit follower overview for owner 7 still joins the shared overview!
+        let (ov_tx, _ov_rx) = oneshot::channel();
+        assert!(
+            session.explicit_overview(Some(7), handle.next_id(), ov_tx),
+            "explicit_overview must still share follower overview after InstallationProof"
+        );
+
+        // Expiring past deadline drops pending_proof and removes any unsent frame cleanly
+        // without failing the in-flight overview.
+        let mut terminals = terminal::Terminals::default();
+        assert!(session.expire(&mut terminals, &handle, deadline + Duration::from_millis(1)));
+        assert!(session.pending_proof.is_none());
+        assert!(
+            !session
+                .outgoing
+                .iter()
+                .any(|o| matches!(o.guard, Some(OutgoingGuard::InstallationProof(_)))),
+            "expired InstallationProof must be removed from outgoing queue"
+        );
+        assert!(
+            session.overviews.contains_key(&ov_id),
+            "expiring optional proof must leave unrelated requests untouched"
+        );
     }
 }

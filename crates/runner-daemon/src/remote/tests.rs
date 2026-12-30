@@ -8633,3 +8633,1443 @@ async fn retry_revoke_rejects_missing_or_damaged_trust_file_when_revocations_unr
     assert!(!root.path().join("remote-trust.json.bad").exists());
     handle.shutdown().await;
 }
+
+fn free_local_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test]
+async fn installation_proof_learns_on_pairing_and_reconnect_backfill_and_skips_endpoint_tests() {
+    // 1. Explicit link pairing between capable host and never-hosted client.
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host_events = crate::events::EventChannel::new();
+    let mut host_event_rx = host_events.subscribe();
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        host_events,
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Studio Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_status = host.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_port = match lan_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_id = store::Identity::load(host_store.as_ref()).unwrap().unwrap();
+    let host_key = host_id.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+    let opened = host.open_pairing_window().await.unwrap();
+
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    let client = spawn_with_clock(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client.wait_ready().await;
+    assert!(store::Identity::load(client_store.as_ref())
+        .unwrap()
+        .is_none());
+
+    let (proof_done_tx, mut proof_done_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(proof_done_tx);
+
+    let paired_computer = client.pair_link(opened.link).await.unwrap();
+    assert_eq!(paired_computer.fingerprint, host_fp);
+
+    let proof_res = tokio::time::timeout(Duration::from_secs(5), proof_done_rx.recv())
+        .await
+        .expect("proof must complete on winning paired session")
+        .unwrap();
+    assert!(proof_res.is_ok(), "expected Ok proof, got {proof_res:?}");
+
+    // Client created host-identity lazily once without turning on hosting or writing host files.
+    let client_id = store::Identity::load(client_store.as_ref())
+        .unwrap()
+        .expect("client must lazily create installation identity on proof");
+    let client_inst_pub = remote::encode_key(&client_id.host_key().unwrap().public);
+    assert!(!client_root.path().join("remote.json").exists());
+    assert!(!client_root.path().join("remote-trust.json").exists());
+    assert!(client.status().fingerprint.is_none());
+    assert_eq!(client.status().lan, remote::LanListenerStatus::Off);
+
+    // Host persisted the exact binding without duplicating devices or emitting a second pair event.
+    let host_trust = trust::Trust::load(host_root.path()).unwrap();
+    assert_eq!(host_trust.devices.len(), 1);
+    let pairing_pub = host_trust.devices[0].public_key.clone();
+    assert_eq!(
+        host_trust.binding_for_key(&host_pub, &pairing_pub),
+        trust::InstallationBindingLookup::Known(client_inst_pub.clone())
+    );
+    assert_eq!(
+        host.trust_writes.durable_bindings_for_host(&host_pub),
+        std::collections::BTreeMap::from([(pairing_pub.clone(), client_inst_pub.clone())])
+    );
+    let mut paired_event_count = 0usize;
+    while let Ok(ev) = host_event_rx.try_recv() {
+        if ev.name == "remote/paired" {
+            paired_event_count += 1;
+        }
+    }
+    assert_eq!(
+        paired_event_count, 1,
+        "installation proof must not emit an extra remote/paired event"
+    );
+
+    // Overview and terminal attach work seamlessly on the paired connection.
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    let att = client
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-1".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att.snapshot.cols, 80);
+    client.shutdown().await;
+
+    // 2. Reconnect backfill from pre-feature saved credentials + idempotent repeat without rewrite.
+    let client2_root = tempfile::tempdir().unwrap();
+    let client2_store = Arc::new(store::MemoryStore::default());
+    let legacy_pair_key = remote::HostKey::generate().unwrap();
+    let legacy_pair_pub = remote::encode_key(&legacy_pair_key.public);
+    let original_paired_at = chrono::DateTime::parse_from_rfc3339("2026-10-15T12:34:56Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    host.record_paired(legacy_pair_key.public.to_vec(), "Upgraded Laptop".into())
+        .await
+        .unwrap();
+    // Preserve pre-feature absence of binding for this key before client2 connects.
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Unknown
+    );
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&legacy_pair_key.private)),
+            public: host_key.public.clone(),
+            name: "Studio Host".into(),
+            paired_at: original_paired_at,
+        },
+    );
+    ckeys.save(client2_store.as_ref()).unwrap();
+    std::fs::write(
+        client2_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Studio Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": original_paired_at.to_rfc3339(),
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let client2 = spawn_with_clock(
+        client2_root.path().into(),
+        client2_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client2.wait_ready().await;
+    let (done2_tx, mut done2_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client2
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done2_tx);
+
+    // Endpoint test FIRST must NOT create identity or send proof!
+    let test_res = client2
+        .test_computer_endpoint(
+            host_fp.clone(),
+            remote::RouteKind::Lan,
+            "127.0.0.1".into(),
+            lan_port,
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(test_res, remote::DirectEndpointTestResult::Reachable { .. }),
+        "endpoint test must succeed: {test_res:?}"
+    );
+    assert!(
+        store::Identity::load(client2_store.as_ref())
+            .unwrap()
+            .is_none(),
+        "endpoint test must NEVER create installation identity"
+    );
+    assert!(
+        done2_rx.try_recv().is_err(),
+        "endpoint test must NEVER run installation proof"
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Unknown
+    );
+
+    // Now open a real connection (overview): proof backfills the binding in background!
+    let _ = client2.overview(host_fp.clone(), None).await.unwrap();
+    let res2 = tokio::time::timeout(Duration::from_secs(5), done2_rx.recv())
+        .await
+        .expect("backfill proof must finish on reconnect")
+        .unwrap();
+    assert!(res2.is_ok(), "expected Ok backfill proof, got {res2:?}");
+    let client2_inst_pub = remote::encode_key(
+        &store::Identity::load(client2_store.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Known(client2_inst_pub.clone())
+    );
+    // Original ClientKey paired_at and credentials are completely unchanged.
+    let saved_ckeys = store::ClientKeys::load(client2_store.as_ref()).unwrap();
+    assert_eq!(saved_ckeys.0[&host_fp].paired_at, original_paired_at);
+    assert_eq!(
+        saved_ckeys.0[&host_fp].private.0,
+        remote::encode_key(&legacy_pair_key.private)
+    );
+    client2.shutdown().await;
+
+    // 3. Reconnect a second time with the same client2 profile: AlreadyBound succeeds without
+    //    rewriting bindings or breaking anything.
+    let client2_re = spawn_with_clock(
+        client2_root.path().into(),
+        client2_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client2_re.wait_ready().await;
+    let (done3_tx, mut done3_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client2_re
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done3_tx);
+    let _ = client2_re.overview(host_fp.clone(), None).await.unwrap();
+    let res3 = tokio::time::timeout(Duration::from_secs(5), done3_rx.recv())
+        .await
+        .expect("repeat proof must finish on reconnect")
+        .unwrap();
+    assert!(
+        res3.is_ok(),
+        "repeat AlreadyBound proof must succeed: {res3:?}"
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Known(client2_inst_pub)
+    );
+    client2_re.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn installation_proof_mixed_versions_skips_when_host_does_not_advertise() {
+    let legacy_features: Vec<&'static str> = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != runner_core::companion::INSTALLATION_PROOF_FEATURE)
+        .collect();
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Legacy Host".into()),
+        Some(legacy_features),
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_status = host.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_port = match lan_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_key = store::Identity::load(host_store.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let host_fp = remote::fingerprint(&host_key.public);
+    let pair_key = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_key.public.to_vec(), "New Client".into())
+        .await
+        .unwrap();
+
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_key.private)),
+            public: host_key.public.clone(),
+            name: "Legacy Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(client_store.as_ref()).unwrap();
+    std::fs::write(
+        client_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Legacy Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let client = spawn_with_clock(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client.wait_ready().await;
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_sent
+        .lock()
+        .unwrap() = Some(sent_tx);
+
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    let att = client
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "legacy-term".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att.snapshot.cols, 80);
+    assert!(
+        sent_rx.try_recv().is_err(),
+        "new client must send zero InstallationProof messages to a legacy host"
+    );
+    assert!(
+        store::Identity::load(client_store.as_ref())
+            .unwrap()
+            .is_none(),
+        "connecting to legacy host must not unnecessarily create host-identity"
+    );
+    client.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn installation_proof_delays_saturation_and_optional_failure_never_block_terminal() {
+    // Shared capable host over loopback LAN.
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Resilient Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_status = host.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_port = match lan_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_key = store::Identity::load(host_store.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+
+    let seed_client = |root: &std::path::Path,
+                       store: &store::MemoryStore,
+                       pair_key: &remote::HostKey| {
+        let mut ckeys = store::ClientKeys::default();
+        ckeys.0.insert(
+            host_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&pair_key.private)),
+                public: host_key.public.clone(),
+                name: "Resilient Host".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        ckeys.save(store).unwrap();
+        std::fs::write(
+            root.join("remote-computers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "computers": {
+                    &host_fp: {
+                        "name": "Resilient Host",
+                        "info": remote::HostInfo::default(),
+                        "paired_at": "2026-10-15T12:34:56Z",
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                        "tailscale": null,
+                        "route_override": null
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Part A: Delayed startup (preparation_gate held -> actor_ready == false):
+    // terminal and overview work immediately while proof skips cleanly.
+    let pair_a = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_a.public.to_vec(), "Delayed Startup".into())
+        .await
+        .unwrap();
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(store::MemoryStore::default());
+    seed_client(root_a.path(), store_a.as_ref(), &pair_a);
+    let prep_gate = TestGate::new();
+    let hooks_a = TestHooks::default();
+    *hooks_a.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
+    let client_a = spawn_with_signal(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_a,
+    );
+    tokio::time::timeout(Duration::from_secs(5), prep_gate.entered())
+        .await
+        .expect("preparation gate must pause startup");
+    let (done_a_tx, mut done_a_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_a
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_a_tx);
+    let _ = client_a.overview(host_fp.clone(), None).await.unwrap();
+    let att_a = client_a
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-a".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_a.snapshot.cols, 80);
+    let res_a = tokio::time::timeout(Duration::from_secs(5), done_a_rx.recv())
+        .await
+        .expect("proof must skip immediately when actor is not ready")
+        .unwrap();
+    assert!(res_a.is_err());
+    assert!(store::Identity::load(store_a.as_ref()).unwrap().is_none());
+    prep_gate.release();
+    client_a.wait_ready().await;
+    client_a.shutdown().await;
+
+    // Part B: Delayed secret-store work (identity_save_gate held):
+    // terminal and overview work immediately while proof waits in background, then finishes once released!
+    let pair_b = remote::HostKey::generate().unwrap();
+    let pair_b_pub = remote::encode_key(&pair_b.public);
+    host.record_paired(pair_b.public.to_vec(), "Slow Store".into())
+        .await
+        .unwrap();
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    seed_client(root_b.path(), store_b.as_ref(), &pair_b);
+    let save_gate = TestGate::new();
+    let hooks_b = TestHooks::default();
+    *hooks_b.identity_save_gate.lock().unwrap() = Some(save_gate.clone());
+    let client_b = spawn_with_signal(
+        root_b.path().into(),
+        store_b.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_b,
+    );
+    client_b.wait_ready().await;
+    let (done_b_tx, mut done_b_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_b
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_b_tx);
+
+    // Overview & terminal attach complete immediately while secret-store creation is blocked!
+    let _ = client_b.overview(host_fp.clone(), None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), save_gate.entered())
+        .await
+        .expect("background proof must enter identity_save_gate");
+    let att_b = client_b
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-b".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_b.snapshot.cols, 80);
+    assert!(
+        done_b_rx.try_recv().is_err(),
+        "proof must still be waiting on identity_save_gate"
+    );
+    save_gate.release();
+    let res_b = tokio::time::timeout(Duration::from_secs(5), done_b_rx.recv())
+        .await
+        .expect("proof must complete once secret store unblocks")
+        .unwrap();
+    assert!(
+        res_b.is_ok(),
+        "expected Ok proof after store unblock, got {res_b:?}"
+    );
+    let inst_b_pub = remote::encode_key(
+        &store::Identity::load(store_b.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_b_pub),
+        trust::InstallationBindingLookup::Known(inst_b_pub)
+    );
+    client_b.shutdown().await;
+
+    // Part C: Saturated proof queue (capacity = 8) skips immediately without blocking terminal.
+    let pair_c = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_c.public.to_vec(), "Saturated Queue".into())
+        .await
+        .unwrap();
+    let root_c = tempfile::tempdir().unwrap();
+    let store_c = Arc::new(store::MemoryStore::default());
+    seed_client(root_c.path(), store_c.as_ref(), &pair_c);
+    let sat_gate = TestGate::new();
+    let hooks_c = TestHooks::default();
+    *hooks_c.identity_save_gate.lock().unwrap() = Some(sat_gate.clone());
+    let client_c = spawn_with_signal(
+        root_c.path().into(),
+        store_c.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_c,
+    );
+    client_c.wait_ready().await;
+    // Block remote::run inside Wake::IdentityRequest, then fill all 8 queue slots.
+    let (r0_tx, _r0_rx) = oneshot::channel();
+    client_c
+        .identity_req_tx
+        .try_send(ClientIdentityRequest {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            reply: r0_tx,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sat_gate.entered())
+        .await
+        .expect("holder request must pause at sat_gate");
+    let mut held_receivers = Vec::new();
+    for _ in 0..CLIENT_IDENTITY_QUEUE_CAPACITY {
+        let (tx, rx) = oneshot::channel();
+        client_c
+            .identity_req_tx
+            .try_send(ClientIdentityRequest {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+                reply: tx,
+            })
+            .unwrap();
+        held_receivers.push(rx);
+    }
+    let (done_c_tx, mut done_c_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_c
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_c_tx);
+    let _ = client_c.overview(host_fp.clone(), None).await.unwrap();
+    let res_c = tokio::time::timeout(Duration::from_secs(5), done_c_rx.recv())
+        .await
+        .expect("saturated queue must skip proof immediately")
+        .unwrap();
+    assert!(res_c.is_err());
+    let att_c = client_c
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-c".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_c.snapshot.cols, 80);
+    sat_gate.release();
+    drop(held_receivers);
+    client_c.shutdown().await;
+
+    // Part D: Optional host failure (unreadable installation_bindings on host) returns correlated
+    // HostMessage::Error without closing the session, affecting failed_pins, or losing access.
+    host.shutdown().await;
+    let damaged_bindings = serde_json::json!({"version": 99, "future": true});
+    let mut host_trust = trust::Trust::load(host_root.path()).unwrap();
+    let pair_d = remote::HostKey::generate().unwrap();
+    host_trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pair_d.public,
+            "Failure Isolation".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    host_trust.failed_pins = 2;
+    host_trust.installation_bindings = Some(damaged_bindings.clone());
+    host_trust.save(host_root.path()).unwrap();
+
+    let host_damaged = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Resilient Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_damaged.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_damaged.wait_ready().await;
+    let lan_status2 = host_damaged
+        .set_lan(true, Some(free_local_port()))
+        .await
+        .unwrap();
+    let lan_port2 = match lan_status2.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let root_d = tempfile::tempdir().unwrap();
+    let store_d = Arc::new(store::MemoryStore::default());
+    let mut ckeys_d = store::ClientKeys::default();
+    ckeys_d.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_d.private)),
+            public: host_key.public.clone(),
+            name: "Resilient Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_d.save(store_d.as_ref()).unwrap();
+    std::fs::write(
+        root_d.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Resilient Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port2 }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let client_d = spawn_with_clock(
+        root_d.path().into(),
+        store_d,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client_d.wait_ready().await;
+    let (done_d_tx, mut done_d_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_d
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_d_tx);
+    let _ = client_d.overview(host_fp.clone(), None).await.unwrap();
+    let res_d = tokio::time::timeout(Duration::from_secs(5), done_d_rx.recv())
+        .await
+        .expect("proof must report host Failed error")
+        .unwrap();
+    assert!(
+        matches!(&res_d, Err(msg) if msg.contains("Failed")),
+        "expected correlated host Failed error, got {res_d:?}"
+    );
+    // Session stays open after optional proof failure: subsequent overview and terminal work!
+    let _ = client_d.overview(host_fp.clone(), None).await.unwrap();
+    let att_d = client_d
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-d".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_d.snapshot.cols, 80);
+    let preserved = trust::Trust::load(host_root.path()).unwrap();
+    assert_eq!(preserved.failed_pins, 2);
+    assert_eq!(preserved.installation_bindings, Some(damaged_bindings));
+    client_d.shutdown().await;
+    host_damaged.shutdown().await;
+}
+
+#[tokio::test]
+async fn installation_proof_dropped_during_pause_and_direct_closing_drains() {
+    use runner_core::companion::channel::{self, BrowserConnect, NoiseKeys, Records};
+
+    // 1. Direct closing drain drops Event::InstallationProof without writing bindings.
+    let root = tempfile::tempdir().unwrap();
+    let host_id = store::Identity::generate().unwrap();
+    let host_key = host_id.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let pair_key = remote::HostKey::generate().unwrap();
+    let pair_pub = remote::encode_key(&pair_key.public);
+    let inst_key = remote::HostKey::generate().unwrap();
+    let mut machine = Machine::default();
+    machine.set_identity(Some(host_id));
+    machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pair_key.public,
+            "Client".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    machine.trust.save(root.path()).unwrap();
+
+    let writes = Arc::new(channels::TrustWrites::default());
+    writes.reconcile_on_startup_from_disk(
+        machine.identity_generation,
+        &host_pub,
+        root.path(),
+        &mut machine.trust,
+    );
+    let companion = Arc::new(std::sync::OnceLock::new());
+    let _ = companion
+        .set(Arc::new(crate::companion::tests::Fake::default())
+            as Arc<dyn crate::companion::core::Core>);
+    let linger = crate::companion::LingerStore::new();
+    let mut direct_routes =
+        channels::Channels::new(writes.clone(), companion.clone(), linger.clone());
+    let pairing_window = pairing_window::PairingWindow::new();
+    let events = crate::events::EventChannel::new();
+
+    // Open a direct loopback channel so begin_closing_routes has a real pending channel.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ((server_ws, peer_ip), client_res) = tokio::join!(
+        async {
+            let (tcp, peer_addr) = listener.accept().await.unwrap();
+            let ws = direct_listener::accept_direct_websocket(
+                tcp,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("direct websocket accept");
+            (ws, peer_addr.ip())
+        },
+        transport::connect_direct("127.0.0.1", addr.port(), Duration::from_secs(5)),
+    );
+    let mut peer_ws = client_res.expect("client direct connect");
+    let limiter = Arc::new(direct_listener::IpLimiter::default());
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+    direct_routes.open_direct(
+        direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: remote::RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            binding_cancel: CancellationToken::new(),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    // Complete Noise IK + Hello on the direct channel.
+    let (bc, first) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_key.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    peer_ws.send(Message::Binary(first.into())).await.unwrap();
+    let accept = loop {
+        tokio::select! {
+            ev = direct_routes.next() => {
+                let _ = direct_routes.handle(ev, &mut machine, &pairing_window, root.path(), &Clock::default(), &events);
+            }
+            msg = peer_ws.next() => {
+                if let Some(Ok(Message::Binary(b))) = msg {
+                    break b;
+                }
+            }
+        }
+    };
+    let (transport, ctx) = bc.accept_with_context(&accept).unwrap();
+    let mut records = Records::new(transport);
+    records
+        .queue(br#"{"type":"hello","versions":[1],"client":"test","build":"test"}"#.to_vec())
+        .unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        peer_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+    loop {
+        tokio::select! {
+            ev = direct_routes.next() => {
+                let _ = direct_routes.handle(ev, &mut machine, &pairing_window, root.path(), &Clock::default(), &events);
+            }
+            msg = peer_ws.next() => {
+                if let Some(Ok(Message::Binary(b))) = msg {
+                    if let Some(plain) = records.receive(&b).unwrap() {
+                        let hm: runner_core::companion::HostMessage = serde_json::from_slice(&plain).unwrap();
+                        records.handled();
+                        if matches!(hm, runner_core::companion::HostMessage::Welcome(_)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Queue InstallationProof from peer right as drain_direct_closing_notices begins!
+    let (_, proof_bytes) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_key.private,
+            fixed_ephemeral: None,
+        },
+        &ctx,
+    )
+    .unwrap();
+    records
+        .queue(
+            serde_json::to_vec(&runner_core::companion::ClientMessage::InstallationProof(
+                runner_core::companion::InstallationProofRequest {
+                    id: 77,
+                    proof: runner_core::companion::ProofBytes(proof_bytes),
+                },
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        peer_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+    let cancel = CancellationToken::new();
+    drain_direct_closing_notices(
+        &mut direct_routes,
+        &[remote::RouteKind::Lan],
+        runner_core::companion::ClosingReason::RouteDisabled,
+        &mut machine,
+        &pairing_window,
+        root.path(),
+        &Clock::default(),
+        &events,
+        &cancel,
+    )
+    .await;
+    assert_eq!(
+        trust::Trust::load(root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_pub),
+        trust::InstallationBindingLookup::Unknown,
+        "drain_direct_closing_notices must drop InstallationProof without persisting bindings"
+    );
+    drop(peer_ws);
+
+    // 2. Relay pause drain drops Event::InstallationProof without persisting bindings.
+    let (host_duplex, peer_duplex) = tokio::io::duplex(1024 * 1024);
+    let host_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(host_duplex) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    let mut relay_peer =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(peer_duplex, Role::Server, None).await;
+    let mut relay = Relay::new(host_ws, None);
+    let mut relay_routes =
+        channels::Channels::new(writes.clone(), companion.clone(), linger.clone());
+    relay_routes.open(1, &machine).unwrap();
+    let (bc_r, first_r) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_key.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    assert!(relay_routes.feed(1, &first_r));
+    let accept_r = loop {
+        let ev = relay_routes.next().await;
+        if let Some(Message::Binary(b)) = relay_routes.handle(
+            ev,
+            &mut machine,
+            &pairing_window,
+            root.path(),
+            &Clock::default(),
+            &events,
+        ) {
+            let (ch, frame) = channel::unwrap(&b).unwrap();
+            assert_eq!(ch, 1);
+            break frame.to_vec();
+        }
+    };
+    let (transport_r, ctx_r) = bc_r.accept_with_context(&accept_r).unwrap();
+    let mut records_r = Records::new(transport_r);
+    records_r
+        .queue(br#"{"type":"hello","versions":[1],"client":"test","build":"test"}"#.to_vec())
+        .unwrap();
+    while let Some(frame) = records_r.next_frame().unwrap() {
+        assert!(relay_routes.feed(1, &frame));
+    }
+    loop {
+        let ev = relay_routes.next().await;
+        if let Some(Message::Binary(b)) = relay_routes.handle(
+            ev,
+            &mut machine,
+            &pairing_window,
+            root.path(),
+            &Clock::default(),
+            &events,
+        ) {
+            let (ch, frame) = channel::unwrap(&b).unwrap();
+            assert_eq!(ch, 1);
+            if let Some(plain) = records_r.receive(frame).unwrap() {
+                let hm: runner_core::companion::HostMessage =
+                    serde_json::from_slice(&plain).unwrap();
+                records_r.handled();
+                if matches!(hm, runner_core::companion::HostMessage::Welcome(_)) {
+                    break;
+                }
+            }
+        }
+    }
+    let (_, proof_bytes_r) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_key.private,
+            fixed_ephemeral: None,
+        },
+        &ctx_r,
+    )
+    .unwrap();
+    records_r
+        .queue(
+            serde_json::to_vec(&runner_core::companion::ClientMessage::InstallationProof(
+                runner_core::companion::InstallationProofRequest {
+                    id: 78,
+                    proof: runner_core::companion::ProofBytes(proof_bytes_r),
+                },
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = records_r.next_frame().unwrap() {
+        relay_peer
+            .send(Message::Binary(channel::wrap(1, &frame).into()))
+            .await
+            .unwrap();
+    }
+    let (_, mut power_rx) = watch::channel(liveness::PowerSnapshot::awake());
+    drain_pause_notices(
+        &mut relay_routes,
+        &mut relay,
+        runner_core::companion::ClosingReason::Paused,
+        &mut machine,
+        &pairing_window,
+        root.path(),
+        &Clock::default(),
+        &events,
+        &cancel,
+        &mut power_rx,
+        0,
+    )
+    .await;
+    assert_eq!(
+        trust::Trust::load(root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_pub),
+        trust::InstallationBindingLookup::Unknown,
+        "drain_pause_notices must drop InstallationProof without persisting bindings"
+    );
+    drop(relay_peer);
+}
+
+#[tokio::test]
+async fn installation_proof_delayed_relay_dial_and_actor_restart_keep_terminal_usable() {
+    use std::sync::atomic::AtomicBool;
+    struct ToggleIdentityStore {
+        memory: store::MemoryStore,
+        fail_identity: AtomicBool,
+    }
+    impl SecretStore for ToggleIdentityStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            if name == store::IDENTITY_NAME && self.fail_identity.load(Ordering::Acquire) {
+                return Err("transient keychain lock");
+            }
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            if name == store::IDENTITY_NAME && self.fail_identity.load(Ordering::Acquire) {
+                return Err("transient keychain lock");
+            }
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.memory.delete(name)
+        }
+    }
+
+    // Capable host listening on loopback LAN.
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Host Target".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_port = match host
+        .set_lan(true, Some(free_local_port()))
+        .await
+        .unwrap()
+        .lan
+    {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_key = store::Identity::load(host_store.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+
+    // Part 1: Delayed Relay dialing during startup (`hello_gate` held in `initial` -> `Effect::Connect`):
+    // actor_ready stays false until Relay setup finishes, while outbound LAN terminal works immediately!
+    let relay_service = Service::new(vec![]).await;
+    let pair_relay = remote::HostKey::generate().unwrap();
+    let pair_relay_pub = remote::encode_key(&pair_relay.public);
+    host.record_paired(pair_relay.public.to_vec(), "Delayed Relay Client".into())
+        .await
+        .unwrap();
+    let client_id_1 = store::Identity::generate().unwrap();
+    let client_inst_1_pub = remote::encode_key(&client_id_1.host_key().unwrap().public);
+    let client_fp_1 = remote::fingerprint(&client_id_1.host_key().unwrap().public);
+    let root_1 = tempfile::tempdir().unwrap();
+    let store_1 = Arc::new(store::MemoryStore::default());
+    client_id_1.save(store_1.as_ref()).unwrap();
+    store_1
+        .put(
+            &relay_service.origin,
+            &serde_json::to_vec(&Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(format!("rhc_{}", "r".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: relay_service.origin.clone(),
+        host_id: "7001".into(),
+        relay_url: format!(
+            "{}/relay/host",
+            relay_service.origin.replacen("http:", "ws:", 1)
+        ),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Delayed Relay Client".into(),
+        fingerprint: client_fp_1,
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root_1.path())
+    .unwrap();
+    let mut ckeys_1 = store::ClientKeys::default();
+    ckeys_1.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_relay.private)),
+            public: host_key.public.clone(),
+            name: "Host Target".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_1.save(store_1.as_ref()).unwrap();
+    std::fs::write(
+        root_1.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Host Target",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hello_gate = TestGate::new();
+    let hooks_1 = TestHooks::default();
+    *hooks_1.hello_gate.lock().unwrap() = Some(hello_gate.clone());
+    let client_1 = spawn_with_signal(
+        root_1.path().into(),
+        store_1.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_1,
+    );
+    tokio::time::timeout(Duration::from_secs(5), hello_gate.entered())
+        .await
+        .expect("startup Relay dial must pause at hello_gate");
+    assert!(
+        !client_1.actor_ready.load(Ordering::Acquire),
+        "actor_ready must stay false while initial Relay setup is pending"
+    );
+    let (done1_tx, mut done1_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_1
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done1_tx);
+    // Outbound LAN overview & terminal work immediately without waiting for Relay dial!
+    let _ = client_1.overview(host_fp.clone(), None).await.unwrap();
+    let att_1 = client_1
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "relay-dial-term".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_1.snapshot.cols, 80);
+    let skip_res = tokio::time::timeout(Duration::from_secs(5), done1_rx.recv())
+        .await
+        .expect("proof must skip immediately while Relay startup is pending")
+        .unwrap();
+    assert!(skip_res.is_err());
+
+    // Release Relay dial, wait for actor_ready, restart client_1 cleanly -> reconnect learns binding!
+    hello_gate.release();
+    client_1.wait_ready().await;
+    client_1.shutdown().await;
+
+    let client_1_re = spawn_with_clock(
+        root_1.path().into(),
+        store_1,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client_1_re.wait_ready().await;
+    let (done1b_tx, mut done1b_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_1_re
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done1b_tx);
+    let _ = client_1_re.overview(host_fp.clone(), None).await.unwrap();
+    let learned_1 = tokio::time::timeout(Duration::from_secs(5), done1b_rx.recv())
+        .await
+        .expect("reconnect after Relay setup must learn identity")
+        .unwrap();
+    assert!(learned_1.is_ok(), "expected Ok proof, got {learned_1:?}");
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_relay_pub),
+        trust::InstallationBindingLookup::Known(client_inst_1_pub)
+    );
+    client_1_re.shutdown().await;
+
+    // Part 2: Supervisor actor restart drains queued identity requests with None, then
+    // learns identity once the restarted actor becomes ready.
+    let pair_restart = remote::HostKey::generate().unwrap();
+    let pair_restart_pub = remote::encode_key(&pair_restart.public);
+    host.record_paired(pair_restart.public.to_vec(), "Restarting Client".into())
+        .await
+        .unwrap();
+    let root_2 = tempfile::tempdir().unwrap();
+    let store_2 = Arc::new(ToggleIdentityStore {
+        memory: store::MemoryStore::default(),
+        fail_identity: AtomicBool::new(true),
+    });
+    let mut ckeys_2 = store::ClientKeys::default();
+    ckeys_2.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_restart.private)),
+            public: host_key.public.clone(),
+            name: "Host Target".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_2.save(&store_2.memory).unwrap();
+    std::fs::write(
+        root_2.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Host Target",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let client_2 = spawn_with_clock(
+        root_2.path().into(),
+        store_2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    let mut restarts = client_2.restarts.clone();
+    tokio::time::timeout(Duration::from_secs(5), restarts.wait_for(|&n| n >= 1))
+        .await
+        .expect("transient identity store error must trigger actor restart")
+        .unwrap();
+    // During supervisor backoff, queued identity requests drain with None and terminal stays usable.
+    let (q_tx, q_rx) = oneshot::channel();
+    client_2
+        .identity_req_tx
+        .try_send(ClientIdentityRequest {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            reply: q_tx,
+        })
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), q_rx)
+            .await
+            .expect("backoff loop must drain identity request")
+            .unwrap()
+            .is_none(),
+        "supervisor backoff must answer identity requests with None"
+    );
+    // Clear transient error and let supervisor bring actor back ready.
+    store_2.fail_identity.store(false, Ordering::Release);
+    client_2.wait_ready().await;
+    let (done2_tx, mut done2_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_2
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done2_tx);
+    let _ = client_2.overview(host_fp.clone(), None).await.unwrap();
+    let learned_2 = tokio::time::timeout(Duration::from_secs(5), done2_rx.recv())
+        .await
+        .expect("connection after actor restart must learn identity")
+        .unwrap();
+    assert!(learned_2.is_ok(), "expected Ok proof, got {learned_2:?}");
+    let inst_2_pub = remote::encode_key(
+        &store::Identity::load(&store_2.memory)
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_restart_pub),
+        trust::InstallationBindingLookup::Known(inst_2_pub)
+    );
+    client_2.shutdown().await;
+    host.shutdown().await;
+}

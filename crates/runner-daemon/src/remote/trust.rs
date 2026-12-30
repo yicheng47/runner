@@ -49,14 +49,12 @@ pub enum FieldState<T> {
     Unreadable(&'static str),
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LearnOutcome {
     Inserted,
     AlreadyBound,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LearnBindingError {
     InvalidKey(&'static str),
@@ -430,7 +428,6 @@ impl Trust {
         Ok(first.public_key.clone())
     }
 
-    #[allow(dead_code)]
     pub fn learn_installation_binding(
         &mut self,
         host_public_key: &str,

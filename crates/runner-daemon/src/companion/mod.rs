@@ -144,6 +144,7 @@ pub const FEATURES: &[&str] = &[
     POST_ATTACHMENTS_FEATURE,
     TERMINAL_PRIORITY_FEATURE,
     TERMINAL_GRAPHICS_FEATURE,
+    INSTALLATION_PROOF_FEATURE,
 ];
 
 pub fn classify_input(bytes: &[u8]) -> InputEvent {

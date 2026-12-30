@@ -393,6 +393,10 @@ pub(super) struct ClientTestHooks {
     pub upload_request_timeout_override: StdMutex<Option<Duration>>,
     pub hold_commit_dispatch: Arc<AtomicBool>,
     pub stream_priority_sent: StdMutex<Option<StreamPrioritySentTx>>,
+    pub installation_proof_sent: StdMutex<Option<mpsc::UnboundedSender<u64>>>,
+    pub installation_proof_finished:
+        StdMutex<Option<mpsc::UnboundedSender<std::result::Result<(), String>>>>,
+    pub installation_proof_identity_timeout_override: StdMutex<Option<Duration>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -472,6 +476,7 @@ struct Inner {
     root: PathBuf,
     store: Arc<dyn SecretStore>,
     reset_gate: Arc<super::ResetGate>,
+    identity_requester: Option<super::ClientIdentityRequester>,
     writes: Arc<std::sync::Mutex<()>>,
     status: watch::Receiver<RemoteStatus>,
     trust: watch::Receiver<RemoteTrust>,
@@ -600,6 +605,7 @@ impl Client {
             root,
             store,
             super::ResetGate::new(),
+            None,
             status,
             trust,
             route_priority,
@@ -619,6 +625,7 @@ impl Client {
         root: PathBuf,
         store: Arc<dyn SecretStore>,
         reset_gate: Arc<super::ResetGate>,
+        identity_requester: Option<super::ClientIdentityRequester>,
         status: watch::Receiver<RemoteStatus>,
         trust: watch::Receiver<RemoteTrust>,
         route_priority: watch::Receiver<Vec<RouteKind>>,
@@ -638,6 +645,7 @@ impl Client {
             root,
             store,
             reset_gate,
+            identity_requester,
             status,
             trust,
             route_priority,
@@ -717,6 +725,60 @@ impl Client {
             .store(fail, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(super) fn hooks_for_test(&self) -> &ClientTestHooks {
+        &self.0.hooks
+    }
+
+    pub(super) fn has_identity_requester(&self) -> bool {
+        self.0.identity_requester.is_some()
+    }
+
+    pub(super) async fn request_installation_identity(
+        &self,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Option<(remote::HostKey, u64)> {
+        let requester = self.0.identity_requester.as_ref()?;
+        #[cfg(test)]
+        let timeout = self
+            .0
+            .hooks
+            .installation_proof_identity_timeout_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(timeout);
+        requester.request(timeout, cancel).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn notify_installation_proof_sent(&self, id: u64) {
+        if let Some(tx) = self
+            .0
+            .hooks
+            .installation_proof_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = tx.send(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn notify_installation_proof_finished(&self, res: std::result::Result<(), String>) {
+        if let Some(tx) = self
+            .0
+            .hooks
+            .installation_proof_finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = tx.send(res);
+        }
+    }
+
     async fn ensure_not_reset_pending(&self) -> Result<()> {
         if self.0.reset_gate.is_blocked() {
             return Err(
@@ -731,7 +793,15 @@ impl Client {
             .await
             .map_err(|_| "Remote identity check failed".to_owned())?;
             match marker {
-                super::store::ResetCleanupMarker::Clear => {}
+                super::store::ResetCleanupMarker::Clear => {
+                    self.0.reset_gate.mark_startup_verified();
+                    if self.0.reset_gate.is_blocked() {
+                        return Err(
+                            "Remote access reset did not finish; retry reset to clear old credentials."
+                                .into(),
+                        );
+                    }
+                }
                 super::store::ResetCleanupMarker::Pending => {
                     return Err("Remote access reset is still completing; try again.".into());
                 }

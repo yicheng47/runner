@@ -532,6 +532,54 @@ pub(in crate::remote) struct ClientIdentityRequest {
     pub(in crate::remote) reply: oneshot::Sender<Option<(remote::HostKey, u64)>>,
 }
 
+#[derive(Clone)]
+pub(in crate::remote) struct ClientIdentityRequester {
+    tx: mpsc::Sender<ClientIdentityRequest>,
+    actor_ready: Arc<std::sync::atomic::AtomicBool>,
+    reset_gate: Arc<ResetGate>,
+}
+
+impl ClientIdentityRequester {
+    pub(in crate::remote) fn new(
+        tx: mpsc::Sender<ClientIdentityRequest>,
+        actor_ready: Arc<std::sync::atomic::AtomicBool>,
+        reset_gate: Arc<ResetGate>,
+    ) -> Self {
+        Self {
+            tx,
+            actor_ready,
+            reset_gate,
+        }
+    }
+
+    pub(in crate::remote) async fn request(
+        &self,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Option<(remote::HostKey, u64)> {
+        if cancel.is_cancelled()
+            || !self.actor_ready.load(std::sync::atomic::Ordering::Acquire)
+            || self.reset_gate.is_blocked()
+        {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .try_send(ClientIdentityRequest { deadline, reply })
+            .is_err()
+        {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, rx) => res.ok().and_then(Result::ok).flatten(),
+        }
+    }
+}
+
 const CLIENT_IDENTITY_QUEUE_CAPACITY: usize = 8;
 
 struct Envelope {
@@ -1032,6 +1080,13 @@ impl RemoteHandle {
             client.set_fail_directory_save(fail);
         }
     }
+    #[cfg(test)]
+    pub(in crate::remote) fn client_hooks(&self) -> &client::ClientTestHooks {
+        self.client
+            .as_ref()
+            .expect("remote client")
+            .hooks_for_test()
+    }
     pub async fn shutdown(&self) {
         self.pairing_window.close();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1249,8 +1304,6 @@ fn spawn_with_signal_and_options(
 ) -> RemoteHandle {
     let (tx, rx) = mpsc::channel(16);
     let (identity_req_tx, identity_req_rx) = mpsc::channel(CLIENT_IDENTITY_QUEUE_CAPACITY);
-    #[cfg(not(test))]
-    let _ = identity_req_tx;
     let actor_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (actor_ready_tx, actor_ready_rx) = watch::channel(false);
     #[cfg(not(test))]
@@ -1415,10 +1468,16 @@ fn spawn_with_signal_and_options(
     let client_events = events.clone();
     let worker_http = http.clone();
     let client_http = http.clone();
+    let identity_requester = ClientIdentityRequester::new(
+        identity_req_tx.clone(),
+        actor_ready.clone(),
+        reset_gate.clone(),
+    );
     let client = client::Client::new_with_routes_and_reset_gate(
         client_root,
         client_store,
         reset_gate.clone(),
+        Some(identity_requester),
         status.clone(),
         trust.clone(),
         priority_rx,
@@ -2581,6 +2640,9 @@ async fn run(
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
     machine.status.pairing_window = inbox.pairing_window.status();
     publish(&machine, &events, &status_tx);
+    while let Ok(req) = identity_requests.try_recv() {
+        let _ = req.reply.send(None);
+    }
     inbox
         .actor_ready
         .store(true, std::sync::atomic::Ordering::Release);
@@ -2935,20 +2997,49 @@ async fn run(
                 continue;
             }
             Wake::IdentityRequest(req) => {
-                if req.reply.is_closed() || tokio::time::Instant::now() >= req.deadline {
+                if req.reply.is_closed()
+                    || tokio::time::Instant::now() >= req.deadline
+                    || machine.sleeping
+                    || power_rx.borrow().sleeping
+                {
                     continue;
                 }
-                let result = ensure_host_identity(
-                    &mut machine,
-                    &mut identity_state,
-                    &store,
-                    trust_writes,
-                    #[cfg(test)]
-                    &inbox.hooks,
-                )
-                .await
-                .ok()
-                .map(|key| (key, machine.identity_generation));
+                let result = if let Some(identity) = &machine.identity {
+                    if identity_state.unavailable_error().is_some() {
+                        None
+                    } else {
+                        identity
+                            .host_key()
+                            .ok()
+                            .map(|key| (key, machine.identity_generation))
+                    }
+                } else {
+                    let ensure = ensure_host_identity(
+                        &mut machine,
+                        &mut identity_state,
+                        &store,
+                        trust_writes,
+                        #[cfg(test)]
+                        &inbox.hooks,
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            if let Some(routes) = &mut direct_channels {
+                                routes.clear();
+                            }
+                            close_relay(
+                                &mut socket,
+                                &host_gate,
+                                None,
+                                tokio::time::Instant::now() + Duration::from_secs(1),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        res = ensure => res.ok().map(|key| (key, machine.identity_generation)),
+                    }
+                };
                 let _ = req.reply.send(result);
                 continue;
             }
@@ -2986,7 +3077,10 @@ async fn run(
                 continue;
             }
             Wake::DirectChannel(event) => {
-                let changed = !matches!(event, channels::Event::Send { .. });
+                let changed = !matches!(
+                    event,
+                    channels::Event::Send { .. } | channels::Event::InstallationProof { .. }
+                );
                 if let Some(routes) = &mut direct_channels {
                     let _ = routes.handle(
                         event,
@@ -3049,7 +3143,10 @@ async fn run(
                 continue;
             }
             Wake::Channel(event) => {
-                let changed = !matches!(event, channels::Event::Send { .. });
+                let changed = !matches!(
+                    event,
+                    channels::Event::Send { .. } | channels::Event::InstallationProof { .. }
+                );
                 let output = channels.as_mut().unwrap().handle(
                     event,
                     &mut machine,
@@ -3324,6 +3421,9 @@ async fn run(
                 Some(remote_client) => Some(remote_client.begin_reset_attempt().await),
                 None => None,
             };
+            while let Ok(req) = identity_requests.try_recv() {
+                let _ = req.reply.send(None);
+            }
             inbox.pairing_window.close();
             if let Some(routes) = &mut direct_channels {
                 routes.clear();
@@ -5404,6 +5504,9 @@ async fn drain_direct_closing_notices(
                             runner_core::companion::channel::Reject::BadHandshake,
                         ));
                     }
+                    channels::Event::InstallationProof { reply, .. } => {
+                        drop(reply);
+                    }
                     event => {
                         if let channels::Event::Finished { channel, .. } = &event {
                             pending.remove(channel);
@@ -5497,6 +5600,9 @@ async fn drain_pause_notices(
                 let _ = reply.send(channels::Decision::Reject(
                     runner_core::companion::channel::Reject::BadHandshake,
                 ));
+            }
+            PauseWake::Event(channels::Event::InstallationProof { reply, .. }) => {
+                drop(reply);
             }
             PauseWake::Event(event) => {
                 if let channels::Event::Finished { channel, .. } = &event {

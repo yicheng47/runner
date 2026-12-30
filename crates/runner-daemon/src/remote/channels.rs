@@ -79,6 +79,9 @@ impl ChannelSink {
     }
 }
 
+pub(super) type InstallationProofReply =
+    Result<[u8; channel::INSTALLATION_PROOF_REPLY_LEN], (companion::ErrorCode, &'static str)>;
+
 pub(super) enum Event {
     Authenticated {
         channel: u32,
@@ -90,6 +93,13 @@ pub(super) enum Event {
         instance: u64,
         frame: Vec<u8>,
         reply: oneshot::Sender<Decision>,
+    },
+    InstallationProof {
+        channel: u32,
+        instance: u64,
+        context: HandshakeContext,
+        proof: [u8; channel::INSTALLATION_PROOF_REQUEST_LEN],
+        reply: oneshot::Sender<InstallationProofReply>,
     },
     Send {
         channel: u32,
@@ -630,7 +640,6 @@ impl TrustWrites {
             .or_else(|| policy.durable_bindings.get(&key).cloned())
     }
 
-    #[allow(dead_code)]
     pub(super) fn record_in_memory_binding(
         &self,
         host_public_key: &str,
@@ -1226,7 +1235,6 @@ impl TrustWrites {
         Ok((receipt, coverage))
     }
 
-    #[allow(dead_code)]
     pub async fn learn_installation_binding(
         self: &Arc<Self>,
         host_generation: u64,
@@ -2093,6 +2101,122 @@ impl Channels {
                 );
                 (entry.route == RouteKind::Relay).then(|| close_message(channel))
             }
+            Event::InstallationProof {
+                channel,
+                instance,
+                context,
+                proof,
+                reply,
+            } => {
+                let Some(entry) = self
+                    .entries
+                    .get(&channel)
+                    .filter(|entry| entry.instance == instance && entry.ready)
+                else {
+                    let _ = reply.send(Err((
+                        companion::ErrorCode::Failed,
+                        "Installation proof is no longer valid for this channel.",
+                    )));
+                    return None;
+                };
+                let Some(pairing_key) = entry.public_key.clone() else {
+                    let _ = reply.send(Err((
+                        companion::ErrorCode::Failed,
+                        "Installation proof requires an authenticated pairing key.",
+                    )));
+                    return None;
+                };
+                let Some(host_key) = machine
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity.host_key().ok())
+                else {
+                    let _ = reply.send(Err((
+                        companion::ErrorCode::Failed,
+                        "Host identity is unavailable.",
+                    )));
+                    return None;
+                };
+                let host_pub = remote::encode_key(&host_key.public);
+                if host_key.public.as_slice() != context.host_public_key
+                    || remote::encode_key(&context.client_pairing_public_key) != pairing_key
+                {
+                    let _ = reply.send(Err((
+                        companion::ErrorCode::BadRequest,
+                        "Installation proof context does not match this channel.",
+                    )));
+                    return None;
+                }
+                if self.writes.is_key_restricted(&host_pub, &pairing_key)
+                    || machine.trust.is_key_revoked(&host_pub, &pairing_key)
+                    || !machine
+                        .trust
+                        .devices
+                        .iter()
+                        .any(|d| d.public_key == pairing_key)
+                {
+                    let _ = reply.send(Err((
+                        companion::ErrorCode::Failed,
+                        "Paired device is no longer trusted.",
+                    )));
+                    return None;
+                }
+                let verified = match channel::verify_installation_proof(
+                    NoiseKeys {
+                        private: &host_key.private,
+                        fixed_ephemeral: None,
+                    },
+                    &context,
+                    &proof,
+                ) {
+                    Ok(verified) => verified,
+                    Err(_) => {
+                        let _ = reply.send(Err((
+                            companion::ErrorCode::BadRequest,
+                            "Installation proof verification failed.",
+                        )));
+                        return None;
+                    }
+                };
+                let installation_pub = remote::encode_key(verified.installation_public_key());
+                let reply_bytes = *verified.reply();
+                let Ok(permit) = self.writes.slots.clone().try_acquire_owned() else {
+                    let _ = reply.send(Err((
+                        companion::ErrorCode::Failed,
+                        "Host trust writer is busy.",
+                    )));
+                    return None;
+                };
+                let writes = self.writes.clone();
+                let host_generation = machine.identity_generation;
+                let trust_snapshot = machine.trust.clone();
+                let save_root = root.to_path_buf();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let outcome = writes
+                        .learn_installation_binding(
+                            host_generation,
+                            host_pub,
+                            pairing_key,
+                            installation_pub,
+                            trust_snapshot,
+                            save_root,
+                        )
+                        .await;
+                    match outcome {
+                        Ok((LearnOutcome::Inserted | LearnOutcome::AlreadyBound, _)) => {
+                            let _ = reply.send(Ok(reply_bytes));
+                        }
+                        Err(_) => {
+                            let _ = reply.send(Err((
+                                companion::ErrorCode::Failed,
+                                "Could not record installation identity.",
+                            )));
+                        }
+                    }
+                });
+                None
+            }
             Event::Handshake {
                 channel,
                 instance,
@@ -2533,6 +2657,21 @@ pub(super) fn transition_with_key(
     frames
 }
 
+fn proof_error_message(
+    id: u64,
+    code: companion::ErrorCode,
+    message: &'static str,
+) -> companion::HostMessage {
+    companion::HostMessage::Error(companion::ErrorMessage {
+        id: Some(id),
+        code,
+        message: message.into(),
+        versions: None,
+        version_gate: None,
+        worktree_error: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     id: u32,
@@ -2601,7 +2740,7 @@ async fn serve(
             }
         },
     };
-    let Some((transport, _handshake_context, name, fingerprint, linger_token)) = transport else {
+    let Some((transport, handshake_context, name, fingerprint, linger_token)) = transport else {
         return Ok(());
     };
     let mut records = Records::new(transport);
@@ -2611,6 +2750,12 @@ async fn serve(
     let mut queued = 0;
     let mut ending = false;
     let mut closing_closed = false;
+    let mut proof_attempted = false;
+    let mut pending_proof: Option<(u64, oneshot::Receiver<InstallationProofReply>)> = None;
+    let supports_installation_proof = welcome
+        .features
+        .iter()
+        .any(|feature| feature == companion::INSTALLATION_PROOF_FEATURE);
     loop {
         if let Some(adapter) = &mut adapter {
             crate::companion::Adapter::in_flight(adapter, records.queued_bytes());
@@ -2651,6 +2796,7 @@ async fn serve(
         let incoming = tokio::select! {
             biased;
             reason = &mut closing_rx, if !ending && !closing_closed => {
+                pending_proof = None;
                 match reason {
                     Ok(reason) => {
                         if hello && adapter.is_some() {
@@ -2673,6 +2819,43 @@ async fn serve(
                         continue;
                     }
                 }
+            }
+            proof_done = async {
+                match pending_proof.as_mut() {
+                    Some((_, rx)) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if !ending && pending_proof.is_some() => {
+                let (req_id, _) = pending_proof.take().unwrap();
+                let message = match proof_done {
+                    Ok(Ok(reply_bytes)) => {
+                        match serde_json::to_value(companion::InstallationProofResult {
+                            reply: companion::ProofBytes(reply_bytes),
+                        }) {
+                            Ok(result) => companion::HostMessage::Result(companion::ResultMessage {
+                                id: req_id,
+                                result,
+                            }),
+                            Err(_) => proof_error_message(
+                                req_id,
+                                companion::ErrorCode::Failed,
+                                "Installation proof reply encoding failed.",
+                            ),
+                        }
+                    }
+                    Ok(Err((code, msg))) => proof_error_message(req_id, code, msg),
+                    Err(_) => proof_error_message(
+                        req_id,
+                        companion::ErrorCode::Failed,
+                        "Installation proof could not be processed.",
+                    ),
+                };
+                if let Some(adapter) = &mut adapter {
+                    // Optional proof replies must never close an active session if the output
+                    // queue is momentarily saturated.
+                    let _ = adapter.push(message);
+                }
+                None
             }
             _ = tokio::time::sleep_until(deadline), if !hello => return Err("hello deadline"),
             frame = input.recv() => Some(frame.ok_or("route closed")?.frame),
@@ -2749,6 +2932,41 @@ async fn serve(
                 match companion::ClientMessage::decode(&bytes) {
                     Err(error) => Some(companion::HostMessage::Error(*error)),
                     Ok(companion::ClientMessage::Hello(_)) => return Err("unexpected hello"),
+                    Ok(companion::ClientMessage::InstallationProof(req)) => {
+                        if !supports_installation_proof {
+                            Some(proof_error_message(
+                                req.id,
+                                companion::ErrorCode::UnknownRequest,
+                                "Unknown request.",
+                            ))
+                        } else if proof_attempted {
+                            Some(proof_error_message(
+                                req.id,
+                                companion::ErrorCode::Failed,
+                                "Installation proof has already been processed on this channel.",
+                            ))
+                        } else {
+                            proof_attempted = true;
+                            let (reply_tx, reply_rx) = oneshot::channel();
+                            match tx.try_send(Event::InstallationProof {
+                                channel: id,
+                                instance,
+                                context: handshake_context.clone(),
+                                proof: req.proof.0,
+                                reply: reply_tx,
+                            }) {
+                                Ok(()) => {
+                                    pending_proof = Some((req.id, reply_rx));
+                                    None
+                                }
+                                Err(_) => Some(proof_error_message(
+                                    req.id,
+                                    companion::ErrorCode::Failed,
+                                    "Installation proof is temporarily unavailable.",
+                                )),
+                            }
+                        }
+                    }
                     Ok(message) => {
                         adapter
                             .as_mut()
