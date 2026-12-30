@@ -477,6 +477,7 @@ struct Inner {
     store: Arc<dyn SecretStore>,
     reset_gate: Arc<super::ResetGate>,
     identity_requester: Option<super::ClientIdentityRequester>,
+    match_revision: Arc<AtomicU64>,
     writes: Arc<std::sync::Mutex<()>>,
     status: watch::Receiver<RemoteStatus>,
     trust: watch::Receiver<RemoteTrust>,
@@ -606,6 +607,7 @@ impl Client {
             store,
             super::ResetGate::new(),
             None,
+            Arc::new(AtomicU64::new(0)),
             status,
             trust,
             route_priority,
@@ -626,6 +628,7 @@ impl Client {
         store: Arc<dyn SecretStore>,
         reset_gate: Arc<super::ResetGate>,
         identity_requester: Option<super::ClientIdentityRequester>,
+        match_revision: Arc<AtomicU64>,
         status: watch::Receiver<RemoteStatus>,
         trust: watch::Receiver<RemoteTrust>,
         route_priority: watch::Receiver<Vec<RouteKind>>,
@@ -646,6 +649,7 @@ impl Client {
             store,
             reset_gate,
             identity_requester,
+            match_revision,
             status,
             trust,
             route_priority,
@@ -732,6 +736,20 @@ impl Client {
 
     pub(super) fn has_identity_requester(&self) -> bool {
         self.0.identity_requester.is_some()
+    }
+
+    pub(super) async fn local_paired_outgoing_keys(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.ensure_not_reset_pending().await?;
+        let mut cached = self.cached().await;
+        let keys = self.load_keys(&mut cached).await?;
+        Ok(keys
+            .0
+            .iter()
+            .filter(|(computer_id, key)| {
+                key.public.len() == 32 && remote::fingerprint(&key.public) == **computer_id
+            })
+            .map(|(computer_id, key)| (computer_id.clone(), key.public.clone()))
+            .collect())
     }
 
     pub(super) async fn request_installation_identity(
@@ -1892,6 +1910,7 @@ impl Client {
                     .store(!keys.0.is_empty(), Ordering::Release);
                 cached.keys = Some(keys);
                 cached.local = local;
+                super::emit_device_matches_changed(&self.0.events, &self.0.match_revision);
                 Ok(())
             }
             Err(error) => {
@@ -1949,6 +1968,7 @@ impl Client {
             .store(!keys.0.is_empty(), Ordering::Release);
         cached.keys = Some(keys);
         self.sync_directory(&mut cached, hosts).await;
+        super::emit_device_matches_changed(&self.0.events, &self.0.match_revision);
         Ok(())
     }
     #[cfg(test)]
@@ -3483,6 +3503,7 @@ impl Client {
         cached.keys = Some(ClientKeys::default());
         cached.local = directory::LocalDirectory::default();
         self.save_directory(&mut cached).await?;
+        super::emit_device_matches_changed(&self.0.events, &self.0.match_revision);
         Ok(())
     }
 

@@ -582,6 +582,18 @@ impl ClientIdentityRequester {
 
 const CLIENT_IDENTITY_QUEUE_CAPACITY: usize = 8;
 
+pub(in crate::remote) fn emit_device_matches_changed(
+    events: &crate::events::EventChannel,
+    match_revision: &std::sync::atomic::AtomicU64,
+) -> u64 {
+    let revision = match_revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    events.emit(
+        remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT,
+        &serde_json::json!({ "revision": revision }),
+    );
+    revision
+}
+
 struct Envelope {
     command: Command,
     reply: oneshot::Sender<Result<Reply, String>>,
@@ -592,6 +604,7 @@ struct Inbox {
     actor_ready: Arc<std::sync::atomic::AtomicBool>,
     actor_ready_tx: watch::Sender<bool>,
     reset_gate: Arc<ResetGate>,
+    match_revision: Arc<std::sync::atomic::AtomicU64>,
     client: std::sync::OnceLock<client::Client>,
     watcher: Mutex<liveness::Watcher>,
     trust_writes: Arc<channels::TrustWrites>,
@@ -614,6 +627,7 @@ pub enum Reply {
     Status(Box<RemoteStatus>),
     Logout(RemoteLogout),
     Trust(RemoteTrust),
+    Revoke(remote::RemoteRevokeResult),
     PairingWindowOpen(remote::PairingWindowOpen),
 }
 #[derive(Clone)]
@@ -627,6 +641,9 @@ pub struct RemoteHandle {
     trust: watch::Receiver<RemoteTrust>,
     cancel: CancellationToken,
     stopped: watch::Receiver<bool>,
+    reset_gate: Arc<ResetGate>,
+    trust_writes: Arc<channels::TrustWrites>,
+    match_revision: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     restarts: watch::Receiver<u32>,
     #[cfg(test)]
@@ -647,10 +664,6 @@ pub struct RemoteHandle {
     actor_ready: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     actor_ready_rx: watch::Receiver<bool>,
-    #[cfg(test)]
-    reset_gate: Arc<ResetGate>,
-    #[cfg(test)]
-    trust_writes: Arc<channels::TrustWrites>,
 }
 impl Default for RemoteHandle {
     fn default() -> Self {
@@ -669,6 +682,9 @@ impl Default for RemoteHandle {
             trust: watch::channel(RemoteTrust::default()).1,
             cancel: CancellationToken::new(),
             stopped,
+            reset_gate: ResetGate::new(),
+            trust_writes: Arc::new(channels::TrustWrites::default()),
+            match_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             restarts: watch::channel(0).1,
             #[cfg(test)]
@@ -689,10 +705,6 @@ impl Default for RemoteHandle {
             actor_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             actor_ready_rx: watch::channel(false).1,
-            #[cfg(test)]
-            reset_gate: ResetGate::new(),
-            #[cfg(test)]
-            trust_writes: Arc::new(channels::TrustWrites::default()),
         }
     }
 }
@@ -983,11 +995,134 @@ impl RemoteHandle {
     pub async fn close_pairing_window(&self) -> Result<RemoteStatus, String> {
         self.status_command(Command::ClosePairingWindow).await
     }
-    pub async fn revoke_device(&self, fingerprint: String) -> Result<RemoteTrust, String> {
+    pub async fn revoke_device_with_coverage(
+        &self,
+        fingerprint: String,
+    ) -> Result<remote::RemoteRevokeResult, String> {
         if let Some(client) = &self.client {
             client.wipe_attachment_cache(&fingerprint);
         }
-        self.trust_command(Command::RevokeDevice(fingerprint)).await
+        match self.request(Command::RevokeDevice(fingerprint)).await? {
+            Reply::Revoke(result) => Ok(result),
+            _ => Err("Invalid remote reply".into()),
+        }
+    }
+    pub async fn revoke_device(&self, fingerprint: String) -> Result<RemoteTrust, String> {
+        self.revoke_device_with_coverage(fingerprint)
+            .await
+            .map(|result| result.trust)
+    }
+    pub async fn device_matches(&self) -> Result<remote::RemoteDeviceMatches, String> {
+        let revision = self
+            .match_revision
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.reset_gate.is_blocked() {
+            return Ok(remote::RemoteDeviceMatches {
+                revision,
+                matches: Vec::new(),
+            });
+        }
+        let Some((host_pub, durable_bindings)) =
+            self.trust_writes.verified_durable_bindings_snapshot()
+        else {
+            return Ok(remote::RemoteDeviceMatches {
+                revision,
+                matches: Vec::new(),
+            });
+        };
+        if durable_bindings.is_empty() {
+            return Ok(remote::RemoteDeviceMatches {
+                revision,
+                matches: Vec::new(),
+            });
+        }
+        let Ok(host_pub_bytes) = remote::decode_key(&host_pub) else {
+            return Ok(remote::RemoteDeviceMatches {
+                revision,
+                matches: Vec::new(),
+            });
+        };
+        let trust = self.trust.borrow().clone();
+        let mut fingerprint_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for device in &trust.devices {
+            *fingerprint_counts
+                .entry(device.fingerprint.as_str())
+                .or_default() += 1;
+        }
+        let active_devices: std::collections::HashMap<&str, &remote::PairedDevice> = trust
+            .devices
+            .iter()
+            .filter(|device| {
+                fingerprint_counts
+                    .get(device.fingerprint.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    == 1
+            })
+            .map(|device| (device.public_key.as_str(), device))
+            .collect();
+
+        let mut incoming_by_install: std::collections::BTreeMap<[u8; 32], Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (pairing_pub, inst_pub) in durable_bindings {
+            let Some(device) = active_devices.get(pairing_pub.as_str()) else {
+                continue;
+            };
+            let Ok(inst_bytes) = remote::decode_key(&inst_pub) else {
+                continue;
+            };
+            if inst_bytes == host_pub_bytes {
+                continue;
+            }
+            incoming_by_install
+                .entry(inst_bytes)
+                .or_default()
+                .push(device.fingerprint.clone());
+        }
+        if incoming_by_install.is_empty() {
+            return Ok(remote::RemoteDeviceMatches {
+                revision,
+                matches: Vec::new(),
+            });
+        }
+        let outgoing_keys = self.client()?.local_paired_outgoing_keys().await?;
+        let mut outgoing_by_pub: std::collections::BTreeMap<[u8; 32], Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (computer_id, pub_bytes) in outgoing_keys {
+            let Ok(key_arr): Result<[u8; 32], _> = pub_bytes.try_into() else {
+                continue;
+            };
+            if key_arr == host_pub_bytes {
+                continue;
+            }
+            outgoing_by_pub
+                .entry(key_arr)
+                .or_default()
+                .push(computer_id);
+        }
+        let mut matches = Vec::new();
+        for (inst_bytes, mut incoming_fps) in incoming_by_install {
+            if incoming_fps.len() != 1 {
+                continue;
+            }
+            let Some(outgoing_ids) = outgoing_by_pub.get(&inst_bytes) else {
+                continue;
+            };
+            if outgoing_ids.len() != 1 {
+                continue;
+            }
+            matches.push(remote::RemoteDeviceMatch {
+                computer_id: outgoing_ids[0].clone(),
+                device_fingerprint: incoming_fps.pop().unwrap(),
+            });
+        }
+        matches.sort_by(|a, b| {
+            a.computer_id
+                .cmp(&b.computer_id)
+                .then_with(|| a.device_fingerprint.cmp(&b.device_fingerprint))
+        });
+        Ok(remote::RemoteDeviceMatches { revision, matches })
     }
     pub async fn record_paired(
         &self,
@@ -1309,6 +1444,7 @@ fn spawn_with_signal_and_options(
     #[cfg(not(test))]
     let _ = actor_ready_rx;
     let reset_gate = ResetGate::new();
+    let match_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Register the OS/liveness watcher before reading the initial power snapshot or exposing the
     // shared HTTP client so startup-in-DarkWake and early proxy/power signals are never lost.
     let watcher = liveness::Watcher::new_with_signal(signal.clone(), clock.native_watch());
@@ -1443,6 +1579,7 @@ fn spawn_with_signal_and_options(
         actor_ready: actor_ready.clone(),
         actor_ready_tx,
         reset_gate: reset_gate.clone(),
+        match_revision: match_revision.clone(),
         client: std::sync::OnceLock::new(),
         watcher: Mutex::new(watcher),
         trust_writes: trust_writes.clone(),
@@ -1478,6 +1615,7 @@ fn spawn_with_signal_and_options(
         client_store,
         reset_gate.clone(),
         Some(identity_requester),
+        match_revision.clone(),
         status.clone(),
         trust.clone(),
         priority_rx,
@@ -1619,6 +1757,9 @@ fn spawn_with_signal_and_options(
         trust,
         cancel,
         stopped,
+        reset_gate,
+        trust_writes,
+        match_revision,
         #[cfg(test)]
         restarts,
         #[cfg(test)]
@@ -1639,10 +1780,6 @@ fn spawn_with_signal_and_options(
         actor_ready,
         #[cfg(test)]
         actor_ready_rx,
-        #[cfg(test)]
-        reset_gate,
-        #[cfg(test)]
-        trust_writes,
     }
 }
 
@@ -2076,6 +2213,7 @@ async fn finish_reset_cleanup(
     if let Some(ref host_pub) = replacement_host_pub {
         trust_writes.begin_reset(machine.identity_generation, host_pub);
     }
+    emit_device_matches_changed(events, &inbox.match_revision);
     // 1. Delete any leftover Relay enrollment state (idempotent across restart).
     let cleanup_root = root.to_path_buf();
     let cleanup_store = store.clone();
@@ -2183,6 +2321,7 @@ async fn finish_reset_cleanup(
                                         None
                                     };
                                     publish(machine, events, status_tx);
+                                    emit_device_matches_changed(events, &inbox.match_revision);
                                     return Ok(machine.trust());
                                 }
                             }
@@ -2449,6 +2588,7 @@ async fn run(
                 error,
                 reset_marker,
             } => {
+                trust_writes.clear_durable_host_bindings();
                 // Only confirm startup clear when the reset marker is affirmatively absent/false.
                 // On an inconclusive read (e.g. corrupt non-JSON host-identity or transient store
                 // failure), leave startup unverified without marking a confirmed pending reset so
@@ -3139,6 +3279,7 @@ async fn run(
                         direct_channels.as_ref(),
                     );
                     publish(&machine, &events, &status_tx);
+                    emit_device_matches_changed(&events, &inbox.match_revision);
                 }
                 continue;
             }
@@ -3886,6 +4027,7 @@ async fn run(
                 fingerprint.clone(),
                 known_inst,
             );
+            emit_device_matches_changed(&events, &inbox.match_revision);
             if let Some(routes) = &mut direct_channels {
                 let _ = routes.revoke_key(&pairing_key);
             }
@@ -3941,7 +4083,7 @@ async fn run(
                 )
                 .await
             {
-                Ok((receipt, _coverage)) => {
+                Ok((receipt, coverage)) => {
                     trust_writes.reconcile_receipt(&receipt, &mut machine);
                     channels::sync_devices(
                         &mut machine,
@@ -3949,8 +4091,13 @@ async fn run(
                         direct_channels.as_ref(),
                     );
                     publish(&machine, &events, &status_tx);
+                    emit_device_matches_changed(&events, &inbox.match_revision);
                     if let Some(reply) = reply {
-                        let _ = reply.send(Ok(Reply::Trust(machine.trust())));
+                        let _ = reply.send(Ok(Reply::Revoke(remote::RemoteRevokeResult {
+                            trust: machine.trust(),
+                            installation_blocked: coverage.installation_blocked,
+                            tailscale_node_blocked: coverage.tailscale_node_blocked,
+                        })));
                     }
                 }
                 Err(err) => {

@@ -204,6 +204,41 @@ pub struct PairedDevice {
     pub kind: DeviceKind,
 }
 
+pub const REMOTE_DEVICE_MATCHES_CHANGED_EVENT: &str = "remote/device_matches_changed";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteDeviceMatch {
+    pub computer_id: String,
+    pub device_fingerprint: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteDeviceMatches {
+    pub revision: u64,
+    pub matches: Vec<RemoteDeviceMatch>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteRevokeResult {
+    pub trust: RemoteTrust,
+    pub installation_blocked: bool,
+    pub tailscale_node_blocked: bool,
+}
+
+/// Whether Settings and `runner remote status` should display this computer's hosting fingerprint.
+/// Hides the fingerprint when both direct routes are off and there is no host enrollment,
+/// active pairing window, or incoming paired device so lazy client-only identity creation never
+/// makes an unused host appear enabled.
+pub fn shows_hosting_fingerprint(status: &RemoteStatus, trust: &RemoteTrust) -> bool {
+    status.lan != LanListenerStatus::Off
+        || status.tailscale != TailscaleListenerStatus::Off
+        || !matches!(status.state, RemoteState::Off)
+        || status.host_id.is_some()
+        || status.account.is_some()
+        || !matches!(status.pairing_window, PairingWindowStatus::Closed)
+        || !trust.devices.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +275,60 @@ mod tests {
         assert_eq!(status.tailscale, TailscaleListenerStatus::Off);
         assert_eq!(status.direct_port, DEFAULT_DIRECT_PORT);
         assert_eq!(status.route_priority, RouteKind::default_priority());
+    }
+
+    #[test]
+    fn shows_hosting_fingerprint_hides_client_only_profile_and_shows_active_host_states() {
+        let client_only_status = RemoteStatus {
+            fingerprint: Some("1111 2222 3333 4444 5555".into()),
+            ..Default::default()
+        };
+        let client_only_trust = RemoteTrust {
+            fingerprint: Some("1111 2222 3333 4444 5555".into()),
+            ..Default::default()
+        };
+        assert!(!shows_hosting_fingerprint(
+            &client_only_status,
+            &client_only_trust
+        ));
+
+        let mut lan_on = client_only_status.clone();
+        lan_on.lan = LanListenerStatus::NoNetwork;
+        assert!(shows_hosting_fingerprint(&lan_on, &client_only_trust));
+
+        let mut ts_on = client_only_status.clone();
+        ts_on.tailscale = TailscaleListenerStatus::Disconnected;
+        assert!(shows_hosting_fingerprint(&ts_on, &client_only_trust));
+
+        let mut paused = client_only_status.clone();
+        paused.state = RemoteState::Paused;
+        assert!(shows_hosting_fingerprint(&paused, &client_only_trust));
+
+        let mut host_id_set = client_only_status.clone();
+        host_id_set.host_id = Some("42".into());
+        assert!(shows_hosting_fingerprint(&host_id_set, &client_only_trust));
+
+        let mut window_open = client_only_status.clone();
+        window_open.pairing_window = PairingWindowStatus::Open {
+            expires_at: chrono::Utc::now(),
+            routes: vec![RouteKind::Lan],
+        };
+        assert!(shows_hosting_fingerprint(&window_open, &client_only_trust));
+
+        let mut has_incoming = client_only_trust.clone();
+        has_incoming.devices.push(PairedDevice {
+            fingerprint: "aaaa bbbb cccc dddd eeee".into(),
+            name: "Laptop".into(),
+            public_key: "key".into(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: false,
+            connected_route: None,
+            kind: DeviceKind::Computer,
+        });
+        assert!(shows_hosting_fingerprint(
+            &client_only_status,
+            &has_incoming
+        ));
     }
 }

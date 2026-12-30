@@ -10073,3 +10073,289 @@ async fn installation_proof_delayed_relay_dial_and_actor_restart_keep_terminal_u
     client_2.shutdown().await;
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn device_matches_and_revoke_coverage_verify_one_to_one_matching_private_invalidation_and_legacy_compat(
+) {
+    // Two real Runner hosts (Host A "Workstation Alpha" and Host B "Desk Rig") with DIFFERENT names
+    // paired over loopback LAN with ZERO Relay calls.
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(store::MemoryStore::default());
+    let host_a = spawn_with_signal_and_options(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Workstation Alpha".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_a.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_a.wait_ready().await;
+    let lan_a_status = host_a.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_a_port = match lan_a_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening on A, got {other:?}"),
+    };
+    let a_key = store::Identity::load(store_a.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let a_fp = remote::fingerprint(&a_key.public);
+    let a_pub_b64 = remote::encode_key(&a_key.public);
+
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    let events_b = crate::events::EventChannel::new();
+    let mut events_b_rx = events_b.subscribe();
+    let host_b = spawn_with_signal_and_options(
+        root_b.path().into(),
+        store_b.clone(),
+        events_b,
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Desk Rig".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_b.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_b.wait_ready().await;
+    let _lan_b_port = match host_b
+        .set_lan(true, Some(free_local_port()))
+        .await
+        .unwrap()
+        .lan
+    {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening on B, got {other:?}"),
+    };
+
+    // 1. B pairs outgoing -> A (B now has A's host key in ClientKeys, under name "Workstation Alpha").
+    let (done_b_tx, mut done_b_rx) = tokio::sync::mpsc::unbounded_channel();
+    *host_b
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_b_tx);
+    let link_a = host_a.open_pairing_window().await.unwrap().link;
+    let paired_a = host_b.pair_link(link_a).await.unwrap();
+    assert_eq!(paired_a.id, a_fp);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), done_b_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+
+    // 2. Seed an UNVERIFIED incoming key K1 for A on B (as if A paired before #1924, with a
+    //    different display name "Renamed Laptop") + an unrelated same-name device "Workstation Alpha".
+    let key_a_k1 = remote::HostKey::generate().unwrap();
+    let fp_a_k1 = remote::fingerprint(&key_a_k1.public);
+    host_b
+        .record_paired(key_a_k1.public.to_vec(), "Renamed Laptop".into())
+        .await
+        .unwrap();
+    let key_unrelated = remote::HostKey::generate().unwrap();
+    let fp_unrelated = remote::fingerprint(&key_unrelated.public);
+    host_b
+        .record_paired(key_unrelated.public.to_vec(), "Workstation Alpha".into())
+        .await
+        .unwrap();
+    // Before proof runs, device_matches on B MUST be empty even though "Workstation Alpha" matches by name!
+    let before = host_b.device_matches().await.unwrap();
+    assert!(
+        before.matches.is_empty(),
+        "unverified same-name device must not appear in device_matches: {before:?}"
+    );
+
+    // 3. A connects to B using K1 -> proof learns (K1 -> A's installation key) on B.
+    //    Public RemoteTrust on B does NOT change, yet `remote/device_matches_changed` IS emitted!
+    let b_key = store::Identity::load(store_b.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let b_fp = remote::fingerprint(&b_key.public);
+    let lan_b_port = match host_b.status().lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening on B, got {other:?}"),
+    };
+    let mut ckeys_a = store::ClientKeys::load(store_a.as_ref()).unwrap();
+    ckeys_a.0.insert(
+        b_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&key_a_k1.private)),
+            public: b_key.public.clone(),
+            name: "Desk Rig".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_a.save(store_a.as_ref()).unwrap();
+    std::fs::write(
+        root_a.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &b_fp: {
+                    "name": "Desk Rig",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_b_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Restart A so Client loads the seeded ClientKey & directory.
+    host_a.shutdown().await;
+    let host_a = spawn_with_signal_and_options(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Workstation Alpha".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_a.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_a.wait_ready().await;
+    let _ = host_a.set_lan(true, Some(lan_a_port)).await.unwrap();
+    // Drain old events on B before A reconnects.
+    while events_b_rx.try_recv().is_ok() {}
+    let (done_a1_tx, mut done_a1_rx) = tokio::sync::mpsc::unbounded_channel();
+    *host_a
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_a1_tx);
+    let _ = host_a.overview(b_fp.clone(), None).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), done_a1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+
+    // Wait for `remote/device_matches_changed` on B and verify its payload carries ONLY revision (no keys!).
+    let changed_rev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events_b_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT {
+                let raw = ev.payload.to_string();
+                assert!(
+                    !raw.contains(&a_pub_b64),
+                    "event must not expose raw installation key"
+                );
+                assert!(!raw.contains(&fp_a_k1), "event must be revision-only");
+                return ev.payload["revision"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("binding insert must emit remote/device_matches_changed");
+    assert!(changed_rev > before.revision);
+
+    // B's `device_matches` returns the unique 1:1 match for A despite different display names!
+    let matched_one = host_b.device_matches().await.unwrap();
+    assert_eq!(
+        matched_one.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: a_fp.clone(),
+            device_fingerprint: fp_a_k1.clone(),
+        }]
+    );
+    let serialized = serde_json::to_string(&matched_one).unwrap();
+    assert!(!serialized.contains(&a_pub_b64));
+
+    // 4. A forgets B and pairs again -> creates second incoming key K2 on B for the SAME installation A!
+    host_a.forget(b_fp.clone()).await.unwrap();
+    let link_b = host_b.open_pairing_window().await.unwrap().link;
+    let _ = host_a.pair_link(link_b).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), done_a1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+    // Wait until B's trust receipt reconciles K2's binding.
+    let fp_a_k2 = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dm = host_b.device_matches().await.unwrap();
+            let trust = host_b.trust();
+            if trust.devices.len() == 3 && dm.matches.is_empty() {
+                return trust
+                    .devices
+                    .iter()
+                    .find(|d| d.fingerprint != fp_a_k1 && d.fingerprint != fp_unrelated)
+                    .unwrap()
+                    .fingerprint
+                    .clone();
+            }
+            let _ = events_b_rx.recv().await;
+        }
+    })
+    .await
+    .expect("two verified incoming keys for A must make device_matches omit A");
+
+    // 5. Revoke K1 via `revoke_device_with_coverage` -> installation_blocked = true, tailscale_node_blocked = false;
+    //    K2 stays active and `device_matches` now returns the unique 1:1 match (A -> K2) = Both ways!
+    let rev1 = host_b
+        .revoke_device_with_coverage(fp_a_k1.clone())
+        .await
+        .unwrap();
+    assert!(rev1.installation_blocked);
+    assert!(!rev1.tailscale_node_blocked);
+    assert!(rev1.trust.devices.iter().any(|d| d.fingerprint == fp_a_k2));
+    assert!(!rev1.trust.devices.iter().any(|d| d.fingerprint == fp_a_k1));
+    let after_rev1 = host_b.device_matches().await.unwrap();
+    assert_eq!(
+        after_rev1.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: a_fp.clone(),
+            device_fingerprint: fp_a_k2.clone(),
+        }]
+    );
+
+    // 6. Revoke K2 via legacy compatibility `revoke_device` -> returns RemoteTrust, match clears -> Can open!
+    let rev2_trust = host_b.revoke_device(fp_a_k2.clone()).await.unwrap();
+    assert!(!rev2_trust.devices.iter().any(|d| d.fingerprint == fp_a_k2));
+    assert!(host_b.device_matches().await.unwrap().matches.is_empty());
+
+    // 7. Revoke unverified unrelated key -> installation_blocked = false, tailscale_node_blocked = false.
+    let rev_unverified = host_b
+        .revoke_device_with_coverage(fp_unrelated.clone())
+        .await
+        .unwrap();
+    assert!(!rev_unverified.installation_blocked);
+    assert!(!rev_unverified.tailscale_node_blocked);
+    assert!(rev_unverified.trust.devices.is_empty());
+
+    host_a.shutdown().await;
+    host_b.shutdown().await;
+}

@@ -528,9 +528,11 @@ impl NativeRoot {
         }
         let clients = self.app_store.read(cx).remote_clients.read(cx);
         let computers = clients.computers.clone();
+        let device_matches = &self.app_store.read(cx).remote_device_matches;
         let peers = crate::surfaces::remote_client::settings_peers(
             &computers,
             &trust,
+            device_matches,
             &status,
             clients,
             &self.settings_page.content_scroll,
@@ -964,6 +966,12 @@ impl NativeRoot {
         let reset = self.settings_page.remote.reset_identity;
         self.settings_page.remote.confirm = false;
         self.settings_page.remote.reset_identity = false;
+        if reset {
+            self.app_store.update(cx, |store, cx| {
+                store.clear_remote_device_matches(true);
+                cx.notify();
+            });
+        }
         self.remote_request(
             false,
             move |client| {

@@ -283,6 +283,9 @@ struct RemoteRequests {
     retry_route_requests: std::sync::Mutex<Vec<RetryRouteRequest>>,
     import_routes_requests: std::sync::Mutex<Vec<ImportRoutesRequest>>,
     revoked_devices: std::sync::Mutex<Vec<String>>,
+    device_matches: std::sync::Mutex<runner_core::remote::RemoteDeviceMatches>,
+    revoke_error: std::sync::Mutex<Option<String>>,
+    revoke_installation_blocked: std::sync::atomic::AtomicBool,
     next_test_result: std::sync::Mutex<Option<runner_core::remote::DirectEndpointTestResult>>,
     test_results_by_address: std::sync::Mutex<
         std::collections::HashMap<String, runner_core::remote::DirectEndpointTestResult>,
@@ -465,6 +468,10 @@ impl runner_core::protocol::Transport for RemoteRequests {
             Request::remote_trust {} => {
                 calls.push("trust");
                 Response::remote_trust(Ok(self.trust.lock().unwrap().clone()))
+            }
+            Request::remote_device_matches {} => {
+                calls.push("device matches");
+                Response::remote_device_matches(Ok(self.device_matches.lock().unwrap().clone()))
             }
             Request::remote_set_pin { pin } => {
                 calls.push("set pin");
@@ -686,13 +693,51 @@ impl runner_core::protocol::Transport for RemoteRequests {
             }
             Request::remote_revoke_device { fingerprint } => {
                 calls.push("revoke device");
+                if let Some(err) = self.revoke_error.lock().unwrap().clone() {
+                    return Ok(Response::remote_revoke_device(Err(
+                        runner_core::protocol::ClientError::msg(err),
+                    )));
+                }
                 self.revoked_devices
                     .lock()
                     .unwrap()
                     .push(fingerprint.clone());
                 let mut trust = self.trust.lock().unwrap();
                 trust.devices.retain(|d| d.fingerprint != fingerprint);
+                self.device_matches
+                    .lock()
+                    .unwrap()
+                    .matches
+                    .retain(|m| m.device_fingerprint != fingerprint);
                 Response::remote_revoke_device(Ok(trust.clone()))
+            }
+            Request::remote_revoke_device_with_coverage { fingerprint } => {
+                calls.push("revoke device");
+                if let Some(err) = self.revoke_error.lock().unwrap().clone() {
+                    return Ok(Response::remote_revoke_device_with_coverage(Err(
+                        runner_core::protocol::ClientError::msg(err),
+                    )));
+                }
+                self.revoked_devices
+                    .lock()
+                    .unwrap()
+                    .push(fingerprint.clone());
+                let mut trust = self.trust.lock().unwrap();
+                trust.devices.retain(|d| d.fingerprint != fingerprint);
+                self.device_matches
+                    .lock()
+                    .unwrap()
+                    .matches
+                    .retain(|m| m.device_fingerprint != fingerprint);
+                Response::remote_revoke_device_with_coverage(Ok(
+                    runner_core::remote::RemoteRevokeResult {
+                        trust: trust.clone(),
+                        installation_blocked: self
+                            .revoke_installation_blocked
+                            .load(std::sync::atomic::Ordering::Acquire),
+                        tailscale_node_blocked: false,
+                    },
+                ))
             }
             Request::remote_import_computer_routes {
                 computer,
@@ -5252,12 +5297,21 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
             ..Default::default()
         };
         *requests.trust.lock().unwrap() = initial_trust.clone();
+        *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+            revision: 1,
+            matches: vec![runner_core::remote::RemoteDeviceMatch {
+                computer_id: studio.id.clone(),
+                device_fingerprint: incoming_device_fp.clone(),
+            }],
+        };
         let window = switch_window(&mut cx, &store, temp.path(), "computer-route-page-full");
         cx.run_until_parked();
         store.update(&mut cx, |store, cx| {
             store.client = DaemonClient::new(requests.clone());
             store.remote_status = Some(status.clone());
             store.remote_trust = Some(initial_trust.clone());
+            store.remote_device_matches =
+                std::collections::HashMap::from([(studio.id.clone(), incoming_device_fp.clone())]);
             store.remote_clients.update(cx, |clients, cx| {
                 clients.computers = vec![studio.clone()];
                 cx.notify();
@@ -6003,6 +6057,10 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         store.client = DaemonClient::new(requests.clone());
         store.remote_status = Some(status.clone());
         store.remote_trust = Some(active_incoming_trust.clone());
+        store.remote_device_matches = std::collections::HashMap::from([(
+            studio.id.clone(),
+            "dddd cccc bbbb aaaa 0001".to_owned(),
+        )]);
         store.remote_clients.update(cx, |clients, cx| {
             clients.computers = vec![studio.clone()];
             cx.notify();
@@ -6027,6 +6085,7 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         let rows = crate::surfaces::remote_client::model::computer_rows(
             &clients.computers,
             &active_incoming_trust,
+            &store.remote_device_matches,
         );
         let links: Vec<_> = rows
             .iter()
@@ -6054,12 +6113,35 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
     assert_eq!(link.outgoing, None);
     assert_eq!(link.graph_rtt(), None);
 
-    // 2. Ambiguous computer names: neither computer shows Revoke incoming access.
+    // 2. Duplicate computer names: unrelated same-name computer must NOT expose Revoke incoming
+    //    access; only a verified match exposes it, and clearing an ambiguous/unverified match hides it.
     store.update(&mut cx, |store, cx| {
         store.remote_clients.update(cx, |clients, cx| {
             clients.computers = vec![studio.clone(), duplicate_name_studio.clone()];
             cx.notify();
         });
+    });
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_route_page(
+                &duplicate_name_studio,
+                &status,
+                None,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_none(),
+        "unrelated same-name computer must not expose Revoke incoming access"
+    );
+    store.update(&mut cx, |store, cx| {
+        store.clear_remote_device_matches(false);
+        cx.notify();
     });
     window
         .update(&mut cx, |root, window, cx| {
@@ -6072,7 +6154,7 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         visual
             .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
             .is_none(),
-        "ambiguous computer names must not expose Revoke incoming access"
+        "unverified/ambiguous match must not expose Revoke incoming access"
     );
 
     // 3. Importing a changed endpoint clears stale Verified probe state on an open editor
@@ -6970,7 +7052,11 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                             && hint.bottom() <= card.bottom(),
                         "hint must stay inside card at {width}: {hint:?} vs {card:?}"
                     );
-                    assert!(visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some());
+                    assert!(
+                        visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_none(),
+                        "hosting fingerprint copy must stay hidden when client-only (all routes off, no enrollment, window or incoming devices)"
+                    );
+                    assert!(visual.debug_bounds("REMOTE_FINGERPRINT_CHIP").is_none());
                     if width >= 1032. {
                         assert!(visual
                             .debug_bounds("REMOTE_TOPOLOGY_PAIR_SLOT_SUBTITLE")
@@ -7013,7 +7099,10 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER").is_some());
                 assert!(visual.debug_bounds("REMOTE_TOPOLOGY_HOST").is_some());
-                assert!(visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some());
+                assert!(
+                    visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_none(),
+                    "outbound-only peer must not reveal unused hosting fingerprint"
+                );
                 let hint = visual.debug_bounds("REMOTE_PAIR_GUIDANCE").unwrap();
                 let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
                 assert!(hint.top() >= pair_btn.bottom());
@@ -7059,6 +7148,10 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                         visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some(),
                         expect_hint,
                         "relay hint mismatch in {locale:?} {variant:?}"
+                    );
+                    assert!(
+                        visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some(),
+                        "enrolled host must show hosting fingerprint copy"
                     );
                     let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
                     visual.simulate_click(pair_btn.center(), Default::default());
@@ -7230,7 +7323,7 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
 
 #[test]
 fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboard() {
-    use gpui::{Focusable, KeyUpEvent, Keystroke};
+    use gpui::{KeyUpEvent, Keystroke};
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for locale in [Locale::English, Locale::SimplifiedChinese] {
@@ -7349,7 +7442,8 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 "hint stays hidden while Tailscale is still listening"
             );
 
-            // Disable Tailscale (last route): hint returns and Pair a device is disabled again.
+            // Disable Tailscale (last route): hint returns, Pair a device is disabled again,
+            // and hosting fingerprint chip hides because all routes are off with no enrollment or incoming pairings.
             let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
             visual.simulate_click(ts_toggle.center(), Default::default());
             cx.run_until_parked();
@@ -7358,6 +7452,7 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 &[(true, None), (false, None)]
             );
             assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some());
+            assert!(visual.debug_bounds("REMOTE_FINGERPRINT_CHIP").is_none());
             let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
             visual.simulate_click(pair_btn.center(), Default::default());
             cx.run_until_parked();
@@ -7372,8 +7467,36 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 });
                 visual.run_until_parked();
             };
+            // Focus a visible focus stop right before the route switches by seeding a paired
+            // device (so hosting Fingerprint copy is shown), then tabbing through disabled
+            // Pair a device -> Add a computer -> LAN switch.
+            let mut status_with_device_trust = RemoteTrust {
+                fingerprint: Some("2f4b 1111 2222 3333 931f".into()),
+                devices: vec![runner_core::remote::PairedDevice {
+                    fingerprint: "9999 8888 7777 6666 5555".into(),
+                    name: "Paired Phone".into(),
+                    public_key: "pub".into(),
+                    paired_at: chrono::Utc::now(),
+                    last_seen_at: chrono::Utc::now(),
+                    connected: false,
+                    connected_route: None,
+                    kind: runner_core::remote::DeviceKind::Phone,
+                }],
+                ..Default::default()
+            };
+            *requests.trust.lock().unwrap() = status_with_device_trust.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_trust = Some(status_with_device_trust.clone());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(
+                visual.debug_bounds("REMOTE_FINGERPRINT_CHIP").is_some(),
+                "having an incoming paired device must show hosting fingerprint chip"
+            );
             window
                 .update(&mut cx, |root, window, cx| {
+                    use gpui::Focusable as _;
                     root.settings_page
                         .remote
                         .fingerprint_copy
@@ -7383,9 +7506,7 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 })
                 .unwrap();
             cx.run_until_parked();
-            // Tab from Fingerprint copy skips disabled Pair a device -> Add a computer -> LAN switch.
-            visual.simulate_keystrokes("tab");
-            visual.run_until_parked();
+            // Tab from Fingerprint copy in AllOffline mode skips disabled Pair a device -> LAN switch.
             visual.simulate_keystrokes("tab");
             visual.run_until_parked();
             press_key(&mut visual, "space");
@@ -7394,6 +7515,13 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 &[(true, None), (false, None), (true, None)],
                 "Tab + Space must turn LAN on"
             );
+            status_with_device_trust.devices.clear();
+            *requests.trust.lock().unwrap() = status_with_device_trust.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_trust = Some(status_with_device_trust);
+                cx.notify();
+            });
+            cx.run_until_parked();
             assert_eq!(
                 requests.tailscale_requests.lock().unwrap().len(),
                 2,
@@ -7441,4 +7569,316 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
             assert_eq!(requests.calls.lock().unwrap().last(), Some(&"sign in"));
         });
     }
+}
+
+#[test]
+fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let requests = std::sync::Arc::new(RemoteRequests::default());
+    requests
+        .revoke_installation_blocked
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let studio = runner_core::remote::Computer {
+        id: "aaaa bbbb cccc dddd 0001".into(),
+        fingerprint: "aaaa bbbb cccc dddd 0001".into(),
+        name: "Mac Studio".into(),
+        online: true,
+        paired: true,
+        available_routes: vec![RouteKind::Lan],
+        lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+            address: "192.168.1.50".into(),
+            port: 41920,
+        }),
+        ..Default::default()
+    };
+    let k1_fp = "1111 2222 3333 4444 0001".to_owned();
+    let k2_fp = "1111 2222 3333 4444 0002".to_owned();
+    let dev_k1 = runner_core::remote::PairedDevice {
+        fingerprint: k1_fp.clone(),
+        name: "Mac Studio (old)".into(),
+        public_key: "pub-k1".into(),
+        paired_at: chrono::Utc::now(),
+        last_seen_at: chrono::Utc::now(),
+        connected: false,
+        connected_route: None,
+        kind: runner_core::remote::DeviceKind::Computer,
+    };
+    let dev_k2 = runner_core::remote::PairedDevice {
+        fingerprint: k2_fp.clone(),
+        name: "Mac Studio (new)".into(),
+        public_key: "pub-k2".into(),
+        paired_at: chrono::Utc::now(),
+        last_seen_at: chrono::Utc::now(),
+        connected: true,
+        connected_route: Some(RouteKind::Lan),
+        kind: runner_core::remote::DeviceKind::Computer,
+    };
+    let status = RemoteStatus {
+        lan: runner_core::remote::LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.10".into(),
+            port: 41920,
+        },
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        route_priority: RouteKind::default_priority(),
+        ..Default::default()
+    };
+    let trust_two = RemoteTrust {
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        devices: vec![dev_k1.clone(), dev_k2.clone()],
+        ..Default::default()
+    };
+    *requests.status.lock().unwrap() = status.clone();
+    *requests.trust.lock().unwrap() = trust_two.clone();
+    *requests.computers.lock().unwrap() = vec![studio.clone()];
+    // Two incoming keys for the same installation => omitted from device_matches => 3 rows!
+    *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+        revision: 1,
+        matches: Vec::new(),
+    };
+
+    let window = switch_window(&mut cx, &store, temp.path(), "three-row-revoke");
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        store.client = DaemonClient::new(requests.clone());
+        store.remote_status = Some(status.clone());
+        store.remote_trust = Some(trust_two.clone());
+        store.remote_device_matches.clear();
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![studio.clone()];
+            cx.notify();
+        });
+        cx.notify();
+    });
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.route = crate::AppRoute::Settings;
+            root.settings_page.pane = SettingsPane::Remote;
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Step 1: With outgoing pin + 2 matching incoming keys -> expect 3 rows (Outgoing, Incoming K1, Incoming K2).
+    let row_accesses = store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let trust = store.remote_trust.as_ref().unwrap();
+        crate::surfaces::remote_client::model::computer_rows(
+            &clients.computers,
+            trust,
+            &store.remote_device_matches,
+        )
+        .into_iter()
+        .map(|row| row.access)
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        row_accesses,
+        vec![
+            crate::surfaces::remote_client::model::Access::Outgoing,
+            crate::surfaces::remote_client::model::Access::Incoming,
+            crate::surfaces::remote_client::model::Access::Incoming,
+        ],
+        "outgoing pin + two incoming keys for the same installation must render three separate rows"
+    );
+
+    // Step 2: Revoke K1 via menu action when disk save fails -> surfaces actionable restart warning toast
+    // instead of generic client.action_failed, refreshes trust & keeps K1 visible for retry!
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    let restart_warning = "Could not save revocation (disk busy). Access is restricted while Runner stays running, but a full daemon restart can lose this unsaved restriction. Retry revoking this device.";
+    *requests.revoke_error.lock().unwrap() = Some(restart_warning.into());
+    // Incoming row 1 (K1) is the first REMOTE_DEVICE_ROW; click its POPOVER_TRIGGER then Revoke.
+    let device_row = visual.debug_bounds("REMOTE_DEVICE_ROW").unwrap();
+    let trigger = visual.debug_bounds("POPOVER_TRIGGER").unwrap();
+    // Click the trigger that sits inside the first REMOTE_DEVICE_ROW's vertical band (or use
+    // POPOVER_TRIGGER directly on a single-device check after scrolling / inspecting triggers).
+    let _ = (device_row, trigger);
+    // Open K1's menu cleanly by clicking the menu trigger on the first incoming device row.
+    // Find K1's menu via its PopoverMenu trigger inside REMOTE_DEVICE_ROW's right edge.
+    let click_menu_trigger_in =
+        |visual: &mut VisualTestContext, row_bounds: gpui::Bounds<gpui::Pixels>| {
+            // Trigger icon sits near the right side, vertically centered in the row.
+            let pt = gpui::point(
+                row_bounds.right() - px(24.),
+                row_bounds.top() + row_bounds.size.height / 2.,
+            );
+            visual.simulate_click(pt, gpui::Modifiers::default());
+            visual.run_until_parked();
+        };
+    click_menu_trigger_in(&mut visual, device_row);
+    let revoke_item = visual
+        .debug_bounds("POPOVER_LABEL_1")
+        .expect("incoming device menu must show Revoke incoming item");
+    visual.simulate_click(revoke_item.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("failed menu revoke must show actionable error toast");
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(
+                toast.message.contains("full daemon restart")
+                    && toast.message.contains("Retry revoking"),
+                "toast must surface daemon restart warning instead of generic action_failed, got: {}",
+                toast.message
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_trust.as_ref().unwrap().devices.len()),
+        2,
+        "failed revoke must keep both rows visible for retry"
+    );
+
+    // Step 3: Retry revoking the selected incoming row (K2, the last REMOTE_DEVICE_ROW) when save
+    // succeeds -> K2 removed, match refreshes to K1 -> Both ways!
+    *requests.revoke_error.lock().unwrap() = None;
+    *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+        revision: 2,
+        matches: vec![runner_core::remote::RemoteDeviceMatch {
+            computer_id: studio.id.clone(),
+            device_fingerprint: k1_fp.clone(),
+        }],
+    };
+    let device_row = visual.debug_bounds("REMOTE_DEVICE_ROW").unwrap();
+    click_menu_trigger_in(&mut visual, device_row);
+    let revoke_item = visual.debug_bounds("POPOVER_LABEL_1").unwrap();
+    visual.simulate_click(revoke_item.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        requests.revoked_devices.lock().unwrap().as_slice(),
+        std::slice::from_ref(&k2_fp),
+        "menu revoke must revoke only the single selected incoming key K2"
+    );
+    let after_first = store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let trust = store.remote_trust.as_ref().unwrap();
+        crate::surfaces::remote_client::model::computer_rows(
+            &clients.computers,
+            trust,
+            &store.remote_device_matches,
+        )
+        .into_iter()
+        .map(|row| row.access)
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        after_first,
+        vec![crate::surfaces::remote_client::model::Access::Both],
+        "revoking K2 must leave K1 as a unique 1:1 match showing Both ways"
+    );
+
+    // Step 4: Open computer detail page for Studio; test failed-save & timeout feedback in
+    // `revoke_computer_incoming`, then succeed revoking K1 -> yields Outgoing (Can open)!
+    let comp_row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+    visual.simulate_click(comp_row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_some(),
+        "Both ways computer detail page must show Revoke incoming"
+    );
+
+    // 4a. Failed save in detail handler surfaces daemon error and refreshes trust & matches!
+    *requests.revoke_error.lock().unwrap() = Some(restart_warning.into());
+    let detail_revoke = visual
+        .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+        .unwrap();
+    visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root.toasts.active().unwrap();
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(
+                toast.message.contains("full daemon restart")
+                    && toast.message.contains("Retry revoking"),
+                "detail revoke must surface daemon restart warning, got: {}",
+                toast.message
+            );
+        })
+        .unwrap();
+    // Match was refreshed back from daemon so K1 can be retried!
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&studio.id).cloned()),
+        Some(k1_fp.clone())
+    );
+
+    // 4b. Timeout in detail handler reports unknown outcome and refreshes trust!
+    *requests.revoke_error.lock().unwrap() =
+        Some("request remote_revoke_device_with_coverage timed out after 45000 ms".into());
+    let detail_revoke = visual
+        .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+        .unwrap();
+    visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root.toasts.active().unwrap();
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(
+                toast.message.contains("timed out") && toast.message.contains("unknown"),
+                "timeout toast must explain unknown outcome, got: {}",
+                toast.message
+            );
+        })
+        .unwrap();
+
+    // 4c. Target recheck rejects stale fingerprint without calling daemon revoke!
+    let revokes_before_stale = requests.revoked_devices.lock().unwrap().len();
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.remote_client
+                .revoke_computer_incoming("stale-fp-not-matched".into(), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        requests.revoked_devices.lock().unwrap().len(),
+        revokes_before_stale,
+        "stale revoke target must be rejected before dispatch"
+    );
+
+    // 4d. Retry detail revoke cleanly -> K1 revoked, row becomes Outgoing (Can open)!
+    *requests.revoke_error.lock().unwrap() = None;
+    let detail_revoke = visual
+        .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+        .unwrap();
+    visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        requests.revoked_devices.lock().unwrap().as_slice(),
+        &[k2_fp, k1_fp],
+        "detail revoke must revoke only the single selected incoming key K1"
+    );
+    assert!(
+        visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_none(),
+        "revoking the last incoming key must remove Revoke incoming from detail page"
+    );
+    let after_last = store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let trust = store.remote_trust.as_ref().unwrap();
+        crate::surfaces::remote_client::model::computer_rows(
+            &clients.computers,
+            trust,
+            &store.remote_device_matches,
+        )
+        .into_iter()
+        .map(|row| row.access)
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        after_last,
+        vec![crate::surfaces::remote_client::model::Access::Outgoing],
+        "revoking the last incoming key must leave Outgoing (Can open)"
+    );
 }

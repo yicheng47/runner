@@ -1402,6 +1402,8 @@ mod remote_tests {
             "remote_pair_close",
             "remote_pair_link",
             "remote_revoke_device",
+            "remote_revoke_device_with_coverage",
+            "remote_device_matches",
             "remote_reset_identity",
         ]
         .into_iter()

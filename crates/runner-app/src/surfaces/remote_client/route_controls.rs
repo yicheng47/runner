@@ -2204,10 +2204,10 @@ impl RemoteClient {
 
     pub(crate) fn revoke_computer_incoming(
         &mut self,
-        fingerprints: Vec<String>,
+        fingerprint: String,
         cx: &mut Context<NativeRoot>,
     ) {
-        if fingerprints.is_empty() {
+        if fingerprint.is_empty() {
             return;
         }
         let Some(page) = self.ui.computer_page.as_mut() else {
@@ -2217,14 +2217,53 @@ impl RemoteClient {
             return;
         }
         let page_gen = page.generation;
-        page.revoking_incoming = true;
-        let client = self.core(cx).clone();
+        let computer_id = page.computer_id.clone();
         let store = self.app_store.clone();
+        let req_epoch = store.read(cx).remote_matches_connection_epoch();
+        if !super::verify_revoke_target(store.read(cx), Some(&computer_id), &fingerprint) {
+            let client = self.core(cx).clone();
+            let task = cx.background_spawn(async move {
+                (
+                    client.remote_trust().ok(),
+                    client.remote_device_matches().ok(),
+                )
+            });
+            cx.spawn(async move |weak, cx| {
+                let (trust, matches) = task.await;
+                let _ = weak.update(cx, |_root, cx| {
+                    store.update(cx, |store, cx| {
+                        if let Some(trust) = trust {
+                            store.apply_remote_trust(trust, false);
+                        }
+                        match matches {
+                            Some(matches) => store.apply_remote_device_matches(req_epoch, matches),
+                            None => store.clear_remote_device_matches(false),
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+            return;
+        }
+        page.revoking_incoming = true;
+        store.update(cx, |store, cx| {
+            store.clear_remote_device_match_for_device(&fingerprint);
+            cx.notify();
+        });
+        let client = self.core(cx).clone();
         let task = cx.background_spawn(async move {
-            for fp in fingerprints {
-                client.remote_revoke_device(fp)?;
+            match client.remote_revoke_device_with_coverage(fingerprint) {
+                Ok(result) => {
+                    let matches = client.remote_device_matches().ok();
+                    Ok((result, matches))
+                }
+                Err(error) => {
+                    let trust = client.remote_trust().ok();
+                    let matches = client.remote_device_matches().ok();
+                    Err((error, trust, matches))
+                }
             }
-            client.remote_trust()
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -2239,15 +2278,33 @@ impl RemoteClient {
                     page.revoking_incoming = false;
                 }
                 match result {
-                    Ok(trust) => store.update(cx, |store, cx| {
-                        store.remote_trust = Some(trust);
+                    Ok((revoked, matches)) => store.update(cx, |store, cx| {
+                        store.apply_remote_trust(revoked.trust, false);
+                        match matches {
+                            Some(matches) => store.apply_remote_device_matches(req_epoch, matches),
+                            None => store.clear_remote_device_matches(false),
+                        }
                         cx.notify();
                     }),
-                    Err(_) => root.show_toast(
-                        crate::i18n::text("client.action_failed"),
-                        crate::toast::ToastTone::Error,
-                        cx,
-                    ),
+                    Err((error, trust, matches)) => {
+                        store.update(cx, |store, cx| {
+                            if let Some(trust) = trust {
+                                store.apply_remote_trust(trust, false);
+                            }
+                            match matches {
+                                Some(matches) => {
+                                    store.apply_remote_device_matches(req_epoch, matches)
+                                }
+                                None => store.clear_remote_device_matches(false),
+                            }
+                            cx.notify();
+                        });
+                        root.show_toast(
+                            super::revoke_error_toast(&error),
+                            crate::toast::ToastTone::Error,
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -2269,6 +2326,10 @@ impl RemoteClient {
         else {
             return;
         };
+        self.app_store.update(cx, |store, cx| {
+            store.clear_remote_device_match_for_computer(&computer_id);
+            cx.notify();
+        });
         state(&self.app_store, cx)
             .read(cx)
             .send(Command::Forget(computer_id));
@@ -2323,12 +2384,12 @@ impl RemoteClient {
         let signed_in = account::signed_in(status);
         let has_relay = signed_in && live_computer.relay_host_id.is_some();
 
-        let incoming_devices = model::incoming_devices(&live_computer, &all_computers, trust);
-        let incoming_allowed = !incoming_devices.is_empty();
-        let incoming_fingerprints: Vec<String> = incoming_devices
-            .iter()
-            .map(|d| d.fingerprint.clone())
-            .collect();
+        let device_matches = self.app_store.read(cx).remote_device_matches.clone();
+        let incoming_devices =
+            model::incoming_devices(&live_computer, &all_computers, trust, &device_matches);
+        let incoming_fingerprint =
+            (incoming_devices.len() == 1).then(|| incoming_devices[0].fingerprint.clone());
+        let incoming_allowed = incoming_fingerprint.is_some();
         let peer_icon = incoming_devices
             .first()
             .map_or("monitor.svg", |d| model::device_icon(d));
@@ -3770,9 +3831,11 @@ impl RemoteClient {
                                 if revoking {
                                     return;
                                 }
-                                let fps = incoming_fingerprints.clone();
+                                let Some(fp) = incoming_fingerprint.clone() else {
+                                    return;
+                                };
                                 let _ = revoke_root.update(cx, |root, cx| {
-                                    root.remote_client.revoke_computer_incoming(fps, cx);
+                                    root.remote_client.revoke_computer_incoming(fp, cx);
                                 });
                             })
                             .child(crate::i18n::text("remote.revoke_incoming")),

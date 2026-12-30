@@ -1180,6 +1180,34 @@ impl Sample for crate::remote::DirectEndpointSaveResult {
     }
 }
 
+impl Sample for crate::remote::RemoteDeviceMatch {
+    fn sample() -> Self {
+        Self {
+            computer_id: "300c 9c96 03b9 2a4b 39ed".into(),
+            device_fingerprint: "9134 2aa5 19ea 589a 15fc".into(),
+        }
+    }
+}
+
+impl Sample for crate::remote::RemoteDeviceMatches {
+    fn sample() -> Self {
+        Self {
+            revision: 7,
+            matches: vec![crate::remote::RemoteDeviceMatch::sample()],
+        }
+    }
+}
+
+impl Sample for crate::remote::RemoteRevokeResult {
+    fn sample() -> Self {
+        Self {
+            trust: crate::remote::RemoteTrust::sample(),
+            installation_blocked: true,
+            tailscale_node_blocked: false,
+        }
+    }
+}
+
 impl Sample for crate::remote::RemoteAttachmentVariant {
     fn sample() -> Self {
         Self::Thumbnail

@@ -630,7 +630,8 @@ impl RemoteClient {
                 clients.read(cx),
                 &all_hosts_scope,
             );
-            let devices = model::incoming_devices(computer, &computers, &trust);
+            let device_matches = &self.app_store.read(cx).remote_device_matches;
+            let devices = model::incoming_devices(computer, &computers, &trust, device_matches);
             let menu = self.computer_menu(Some(computer), &devices, false, cx);
             let select = computer.clone();
             let keyboard = computer.clone();

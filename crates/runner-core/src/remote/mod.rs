@@ -457,8 +457,10 @@ mod origin;
 mod status;
 pub use origin::{canonical_origin, same_origin, valid_relay_url};
 pub use status::{
-    DeviceKind, LanListenerStatus, PairedDevice, PairingWindowOpen, PairingWindowStatus,
-    RemoteAccount, RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, TailscaleListenerStatus,
+    shows_hosting_fingerprint, DeviceKind, LanListenerStatus, PairedDevice, PairingWindowOpen,
+    PairingWindowStatus, RemoteAccount, RemoteDeviceMatch, RemoteDeviceMatches, RemoteLogout,
+    RemoteRevokeResult, RemoteState, RemoteStatus, RemoteTrust, TailscaleListenerStatus,
+    REMOTE_DEVICE_MATCHES_CHANGED_EVENT,
 };
 
 pub fn valid_credential(value: &str) -> bool {

@@ -383,19 +383,20 @@ impl ClientState {
                 if weak
                     .update(cx, |state, cx| {
                         if let Update::Computers(Ok(computers)) = &update {
-                            if state.signed_in == Some(true)
-                                && computers
-                                    .iter()
-                                    .any(|c| c.is_self || c.relay_host_id.is_some())
-                            {
-                                let _ = store.update(cx, |store, cx| {
+                            let _ = store.update(cx, |store, cx| {
+                                store.prune_remote_device_matches_for_computers(computers);
+                                if state.signed_in == Some(true)
+                                    && computers
+                                        .iter()
+                                        .any(|c| c.is_self || c.relay_host_id.is_some())
+                                {
                                     store.update_settings(
                                         |settings| settings.migrate_remote_computers(computers),
                                         true,
                                         cx,
                                     );
-                                });
-                            }
+                                }
+                            });
                         }
                         match state.apply(update) {
                             ApplyOutcome::StateChanged => {
@@ -1631,6 +1632,7 @@ pub(super) fn load(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn device_name(name: &str) -> &str {
     let mut end = name.len().min(64);
     while !name.is_char_boundary(end) {
@@ -1684,21 +1686,37 @@ pub(crate) fn incoming_devices<'a>(
     computer: &Computer,
     computers: &[Computer],
     trust: &'a RemoteTrust,
+    device_matches: &HashMap<String, String>,
 ) -> Vec<&'a PairedDevice> {
-    let name = device_name(&computer.name);
-    if computer.is_self
-        || computers
-            .iter()
-            .filter(|c| device_name(&c.name) == name)
-            .count()
-            != 1
+    if computer.is_self || !computer.paired {
+        return Vec::new();
+    }
+    if computers
+        .iter()
+        .filter(|c| !c.is_self && c.paired && c.id == computer.id)
+        .count()
+        != 1
     {
+        return Vec::new();
+    }
+    let Some(fingerprint) = device_matches.get(&computer.id) else {
+        return Vec::new();
+    };
+    let matching_computers = computers
+        .iter()
+        .filter(|c| {
+            !c.is_self
+                && c.paired
+                && device_matches.get(&c.id).map(String::as_str) == Some(fingerprint.as_str())
+        })
+        .count();
+    if matching_computers != 1 {
         return Vec::new();
     }
     let devices: Vec<_> = trust
         .devices
         .iter()
-        .filter(|device| device.kind != DeviceKind::Phone && device.name == name)
+        .filter(|device| device.fingerprint == *fingerprint)
         .collect();
     if devices.len() == 1 {
         devices
@@ -1710,6 +1728,7 @@ pub(crate) fn incoming_devices<'a>(
 pub(crate) fn computer_rows<'a>(
     computers: &'a [Computer],
     trust: &'a RemoteTrust,
+    device_matches: &HashMap<String, String>,
 ) -> Vec<ComputerRow<'a>> {
     let mut matched = HashSet::new();
     let mut rows = Vec::new();
@@ -1718,7 +1737,7 @@ pub(crate) fn computer_rows<'a>(
         .filter(|c| c.is_self)
         .chain(computers.iter().filter(|c| !c.is_self))
     {
-        let devices = incoming_devices(computer, computers, trust);
+        let devices = incoming_devices(computer, computers, trust, device_matches);
         for device in &devices {
             matched.insert(&device.fingerprint);
         }

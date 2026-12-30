@@ -672,7 +672,36 @@ impl TrustWrites {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    pub(super) fn clear_durable_host_bindings(&self) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.host_public_key = None;
+        policy.durable_bindings.clear();
+    }
+
+    pub(super) fn verified_durable_bindings_snapshot(
+        &self,
+    ) -> Option<(String, BTreeMap<String, String>)> {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let host_public_key = policy.host_public_key.as_ref()?.clone();
+        let bindings = policy
+            .durable_bindings
+            .iter()
+            .filter(|((host, pairing), installation)| {
+                host == &host_public_key
+                    && *installation != &host_public_key
+                    && !policy
+                        .pending_revokes
+                        .contains_key(&(host.clone(), pairing.clone()))
+                    && !policy
+                        .durable_revoked_keys
+                        .contains(&(host.clone(), pairing.clone()))
+            })
+            .map(|((_, pairing), installation)| (pairing.clone(), installation.clone()))
+            .collect();
+        Some((host_public_key, bindings))
+    }
+
+    #[cfg(test)]
     pub(super) fn durable_bindings_for_host(
         &self,
         host_public_key: &str,

@@ -72,6 +72,8 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::remote_pair_open { .. }
         | Request::remote_pair_close { .. }
         | Request::remote_revoke_device { .. }
+        | Request::remote_revoke_device_with_coverage { .. }
+        | Request::remote_device_matches { .. }
         | Request::remote_reset_identity { .. }
         | Request::remote_computers { .. }
         | Request::remote_pair { .. }
@@ -2872,6 +2874,10 @@ mod remote_deadline_tests {
             Request::remote_revoke_device {
                 fingerprint: "device".into(),
             },
+            Request::remote_revoke_device_with_coverage {
+                fingerprint: "device".into(),
+            },
+            Request::remote_device_matches {},
             Request::remote_reset_identity {},
             Request::remote_request {
                 computer: "computer".into(),

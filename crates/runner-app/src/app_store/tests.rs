@@ -4013,3 +4013,330 @@ fn discarded_stale_windows_refresh_skips_activity_wake_and_advances_queue() {
         "stale Windows refresh after epoch advance must not emit a second wake"
     );
 }
+
+#[test]
+fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconnect_and_prune() {
+    use runner_core::{
+        protocol::{
+            ClientError, ClientEvent, EventError, EventSubscription, Request, Response, Transport,
+        },
+        remote::{
+            Computer, PairedDevice, RemoteDeviceMatch, RemoteDeviceMatches, RemoteStatus,
+            RemoteTrust,
+        },
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    #[derive(Clone)]
+    enum TestEvent {
+        Event(ClientEvent),
+        Lagged(u64),
+    }
+
+    struct RemoteMatchFixture {
+        matches: Mutex<RemoteDeviceMatches>,
+        fail_matches: AtomicBool,
+        match_calls: AtomicUsize,
+        computer_calls: AtomicUsize,
+        trust: Mutex<RemoteTrust>,
+        tx: tokio::sync::broadcast::Sender<TestEvent>,
+    }
+    struct Sub(tokio::sync::broadcast::Receiver<TestEvent>);
+    impl EventSubscription for Sub {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ClientEvent, EventError>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                match self.0.recv().await {
+                    Ok(TestEvent::Event(event)) => Ok(event),
+                    Ok(TestEvent::Lagged(skipped)) => Err(EventError::Lagged(skipped)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        Err(EventError::Lagged(skipped))
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        Err(EventError::Closed)
+                    }
+                }
+            })
+        }
+    }
+    impl Transport for RemoteMatchFixture {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            Ok(match request {
+                Request::session_list { .. } => Response::session_list(Ok(Vec::new())),
+                Request::remote_status {} => Response::remote_status(Ok(RemoteStatus::default())),
+                Request::remote_trust {} => {
+                    Response::remote_trust(Ok(self.trust.lock().unwrap().clone()))
+                }
+                Request::remote_device_matches {} => {
+                    self.match_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_matches.load(Ordering::Acquire) {
+                        Response::remote_device_matches(Err(ClientError::msg("store unavailable")))
+                    } else {
+                        Response::remote_device_matches(Ok(self.matches.lock().unwrap().clone()))
+                    }
+                }
+                Request::remote_computers {} => {
+                    self.computer_calls.fetch_add(1, Ordering::SeqCst);
+                    Response::remote_computers(Ok(Vec::new()))
+                }
+                _ => return Err(ClientError::msg("unused in remote match test")),
+            })
+        }
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(Sub(self.tx.subscribe()))
+        }
+    }
+
+    let (tx, _) = tokio::sync::broadcast::channel(32);
+    let dev_fp = "1111 2222 3333 4444 5555".to_owned();
+    let comp_id = "aaaa bbbb cccc dddd eeee".to_owned();
+    let initial_trust = RemoteTrust {
+        fingerprint: Some("9999 8888 7777 6666 5555".into()),
+        devices: vec![PairedDevice {
+            fingerprint: dev_fp.clone(),
+            name: "MacBook Pro".into(),
+            public_key: "pub".into(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: false,
+            connected_route: None,
+            kind: runner_core::remote::DeviceKind::Computer,
+        }],
+        ..Default::default()
+    };
+    let fixture = Arc::new(RemoteMatchFixture {
+        matches: Mutex::new(RemoteDeviceMatches {
+            revision: 3,
+            matches: vec![RemoteDeviceMatch {
+                computer_id: comp_id.clone(),
+                device_fingerprint: dev_fp.clone(),
+            }],
+        }),
+        fail_matches: AtomicBool::new(false),
+        match_calls: AtomicUsize::new(0),
+        computer_calls: AtomicUsize::new(0),
+        trust: Mutex::new(initial_trust.clone()),
+        tx: tx.clone(),
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        store.remote_trust = Some(initial_trust.clone());
+    });
+
+    // 1. Stale revision and stale connection epoch replies are discarded.
+    let epoch_1 = store.read_with(&cx, |s, _| s.remote_matches_connection_epoch());
+    store.update(&mut cx, |store, _| {
+        store.apply_remote_device_matches(
+            epoch_1,
+            RemoteDeviceMatches {
+                revision: 5,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: dev_fp.clone(),
+                }],
+            },
+        );
+    });
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp.clone())
+    );
+    // Earlier revision (4 < 5) must NOT overwrite revision 5.
+    store.update(&mut cx, |store, _| {
+        store.apply_remote_device_matches(
+            epoch_1,
+            RemoteDeviceMatches {
+                revision: 4,
+                matches: Vec::new(),
+            },
+        );
+    });
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp.clone())
+    );
+    // Advancing epoch (disconnect/reset) clears matches and discards replies from epoch_1!
+    store.update(&mut cx, |store, _| {
+        store.clear_remote_device_matches(true);
+        store.apply_remote_device_matches(
+            epoch_1,
+            RemoteDeviceMatches {
+                revision: 99,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: dev_fp.clone(),
+                }],
+            },
+        );
+    });
+    assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+    // New epoch accepts fresh revision starting at 1.
+    let epoch_2 = store.read_with(&cx, |s, _| s.remote_matches_connection_epoch());
+    store.update(&mut cx, |store, _| {
+        store.apply_remote_device_matches(
+            epoch_2,
+            RemoteDeviceMatches {
+                revision: 1,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: dev_fp.clone(),
+                }],
+            },
+        );
+    });
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp.clone())
+    );
+
+    // 2. Routine refresh pruning: unpaired computer or removed device prunes match; host fp change clears all!
+    store.update(&mut cx, |store, _| {
+        store.prune_remote_device_matches_for_computers(&[Computer {
+            id: comp_id.clone(),
+            fingerprint: comp_id.clone(),
+            paired: false,
+            ..Default::default()
+        }]);
+    });
+    assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+
+    // Restore match and verify Trust update with changed host fingerprint clears all.
+    store.update(&mut cx, |store, _| {
+        store.apply_remote_device_matches(
+            epoch_2,
+            RemoteDeviceMatches {
+                revision: 2,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: dev_fp.clone(),
+                }],
+            },
+        );
+        let mut reset_trust = initial_trust.clone();
+        reset_trust.fingerprint = Some("0000 1111 2222 3333 4444".into());
+        store.apply_remote_trust(reset_trust, true);
+    });
+    assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+
+    // 3. Live remote event subscription on private invalidation (unchanged public RemoteTrust),
+    //    daemon/disconnected, daemon/reconnected, EventError::Lagged, and failed refresh!
+    let core = store.read_with(&cx, |s, _| s.test_core.clone());
+    let client = DaemonClient::new(fixture.clone());
+    let prepared = AppStore::prepare_initial(client.clone(), temp.path());
+    let live_store = cx.new(|cx| {
+        AppStore::from_prepared(
+            core,
+            client,
+            prepared,
+            None,
+            None,
+            temp.path().join("settings.json"),
+            AppSettings::default(),
+            None,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        live_store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp.clone())
+    );
+    assert_eq!(
+        fixture.computer_calls.load(Ordering::SeqCst),
+        0,
+        "refreshing verified matches must never contact Relay / remote_computers"
+    );
+
+    // Private invalidation with STRICTLY unchanged public RemoteTrust refreshes matches
+    // (no remote/trust event emitted!).
+    let dev_fp2 = "2222 3333 4444 5555 6666".to_owned();
+    {
+        // Both devices were already present in public trust before private binding arrived.
+        let mut trust = fixture.trust.lock().unwrap();
+        trust.devices.push(PairedDevice {
+            fingerprint: dev_fp2.clone(),
+            name: "Second".into(),
+            public_key: "pub2".into(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: false,
+            connected_route: None,
+            kind: runner_core::remote::DeviceKind::Computer,
+        });
+        let updated_trust = trust.clone();
+        drop(trust);
+        live_store.update(&mut cx, |s, _| {
+            s.remote_trust = Some(updated_trust);
+        });
+        *fixture.matches.lock().unwrap() = RemoteDeviceMatches {
+            revision: 4,
+            matches: vec![RemoteDeviceMatch {
+                computer_id: comp_id.clone(),
+                device_fingerprint: dev_fp2.clone(),
+            }],
+        };
+    }
+    let _ = tx.send(TestEvent::Event(ClientEvent {
+        name: runner_core::remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT.into(),
+        payload: serde_json::json!({ "revision": 4 }),
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        live_store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp2.clone())
+    );
+    assert_eq!(
+        fixture.computer_calls.load(Ordering::SeqCst),
+        0,
+        "private match invalidation must not call remote_computers / Relay"
+    );
+
+    // daemon/disconnected clears all matches immediately without extra fetches.
+    let calls_before_disconnect = fixture.match_calls.load(Ordering::SeqCst);
+    let _ = tx.send(TestEvent::Event(ClientEvent {
+        name: "daemon/disconnected".into(),
+        payload: serde_json::Value::Null,
+    }));
+    cx.run_until_parked();
+    assert!(live_store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+    assert_eq!(
+        fixture.match_calls.load(Ordering::SeqCst),
+        calls_before_disconnect,
+        "daemon/disconnected must clear matches without issuing remote_device_matches"
+    );
+
+    // daemon/reconnected refreshes matches cleanly even with a lower revision (new daemon epoch!).
+    fixture.matches.lock().unwrap().revision = 1;
+    let _ = tx.send(TestEvent::Event(ClientEvent {
+        name: "daemon/reconnected".into(),
+        payload: serde_json::json!({ "same_daemon": false }),
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        live_store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(dev_fp2)
+    );
+    assert_eq!(
+        fixture.match_calls.load(Ordering::SeqCst),
+        calls_before_disconnect + 1
+    );
+
+    // EventError::Lagged + failed match refresh clears matches even when ClientState refreshes!
+    fixture.fail_matches.store(true, Ordering::Release);
+    let _ = tx.send(TestEvent::Lagged(3));
+    cx.run_until_parked();
+    assert!(live_store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+    assert_eq!(
+        fixture.match_calls.load(Ordering::SeqCst),
+        calls_before_disconnect + 2
+    );
+}
