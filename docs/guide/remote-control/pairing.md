@@ -63,6 +63,14 @@ runner remote forget <computer-id>
 runner remote logout
 ```
 
+## Installation identity, direction matching, and re-pairing
+
+Runner reuses each installation's host key to recognize that installation in both directions, including when a computer has only connected out as a client (creating that identity on first use without enabling incoming listeners or showing a hosting fingerprint while hosting is off). Recognizing an installation never grants access on its own: each direction and each explicit pairing still issues its own independent client key, and adding, disabling, or reordering routes changes neither identity nor access.
+
+Upgrading either computer never requires pairing again—saved keys keep working immediately across mixed versions. Once both peers support installation verification, the host verifies and records the pairing's installation in the background during a normal authenticated connection with no prompt or second pairing notification. While one side is still on an older version, or until an upgraded peer reconnects as a client, its incoming and outgoing entries stay separate rows instead of combining into **Both ways**.
+
+Forgetting a host removes only this computer's outgoing key and does not revoke reverse access or delete the host's incoming record. Pairing the same installation again creates a fresh client key while preserving earlier incoming grants, so each incoming key keeps its own row and individual **Revoke incoming access** action; revoking extra keys until one verified incoming key remains combines the pair back into **Both ways**.
+
 ## Firewall and network checklist
 
 If a direct LAN connection times out or is refused:

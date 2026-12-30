@@ -23,6 +23,8 @@ If Runner repeatedly drops its local connection to a still-running background se
 - **Windows Defender Firewall:** Allow Runner on Private networks when prompted, or change the listening port from the **Local network → Listening** menu if another program holds the port.
 - **Tailscale not detected:** Confirm your OS Tailscale (or Headscale) client is running and connected, then click **Check again** in **Settings → Remote access**.
 - **Relay PIN locked or computer unrecognized:** Five wrong relay PIN attempts lock PIN entry until you click **Unlock** in **Settings → Remote access → Runner relay** (paired devices and one-time links keep working). If a connection reports that your computer is not recognized, verify the host fingerprint before choosing **Pair again** or **Forget**.
+- **Same computer shown as separate incoming and outgoing rows:** Runner displays **Both ways** only for a unique verified one-to-one match between an incoming installation and an outgoing host key, never by computer name alone. After upgrading both computers, reconnect from the other computer as a client so the host learns its verified installation in the background; if the same installation holds several incoming keys, revoke the extra keys so the remaining pair combines into **Both ways**.
+- **Revocation could not be saved:** If Runner cannot save a revocation to disk (for example because the trust file is busy or unreadable), access for that key stays blocked while Runner remains running and the row stays visible for retry, with a warning that a full daemon restart could lose the unsaved restriction until a retry saves cleanly.
 - **Logs:** Failed direct dials and route probes are logged in `runnerd.log`.
 
 ## Codex starts slowly or chat status is less detailed

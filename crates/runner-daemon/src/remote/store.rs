@@ -781,6 +781,132 @@ mod tests {
         }
     }
     #[test]
+    fn os_store_identity_migration_restart_and_reset_cleanup_marker_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let ns_primary = format!("com.wycstudios.runner.remote.test.{}", uuid::Uuid::new_v4());
+        let ns_legacy = format!("com.wycstudios.runner.remote.test.{}", uuid::Uuid::new_v4());
+        let origin = "https://os-store-upgrade-test.invalid";
+
+        struct Cleanup<'a>(&'a OsStore, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete(IDENTITY_NAME);
+                let _ = self.0.delete(CLIENT_KEYS_NAME);
+                let _ = self.0.delete(self.1);
+            }
+        }
+
+        // 1. Missing read, first write, restart reread, reset cleanup marker, and denied read wrapper.
+        let store_a = OsStore::named(root.path(), &ns_primary);
+        let _cleanup_a = Cleanup(&store_a, origin);
+        let (missing_id, missing_sec) = restore(&store_a, None, None).unwrap();
+        assert!(missing_id.is_none() && missing_sec.is_none());
+        assert_eq!(
+            Identity::check_reset_cleanup_marker(&store_a),
+            ResetCleanupMarker::Clear
+        );
+
+        let created = Identity::load_or_create(&store_a)
+            .expect("isolated test-namespace OS store write must succeed");
+        let restart_a = OsStore::named(root.path(), &ns_primary);
+        let reloaded = Identity::load_or_create(&restart_a).unwrap();
+        assert_eq!(
+            reloaded.host_key().unwrap().public,
+            created.host_key().unwrap().public
+        );
+
+        // Save reset_cleanup_pending = true and verify across fresh OsStore handle (restart).
+        let mut pending_reset = Identity::generate().unwrap();
+        pending_reset.reset_cleanup_pending = true;
+        pending_reset.save(&store_a).unwrap();
+        let restart_pending = OsStore::named(root.path(), &ns_primary);
+        assert_eq!(
+            Identity::check_reset_cleanup_marker(&restart_pending),
+            ResetCleanupMarker::Pending
+        );
+        let (restored_pending, restored_enrollment) =
+            restore(&restart_pending, Some(origin), None).unwrap();
+        assert!(restored_pending.unwrap().reset_cleanup_pending);
+        assert!(restored_enrollment.is_none());
+
+        // Clear marker and verify Clean across restart.
+        pending_reset.reset_cleanup_pending = false;
+        pending_reset.save(&restart_pending).unwrap();
+        let restart_clear = OsStore::named(root.path(), &ns_primary);
+        assert_eq!(
+            Identity::check_reset_cleanup_marker(&restart_clear),
+            ResetCleanupMarker::Clear
+        );
+
+        // Denied/locked OS store read must return Store error + Inconclusive without overwriting real item.
+        struct DeniedReadStore<'a>(&'a OsStore);
+        impl SecretStore for DeniedReadStore<'_> {
+            fn get(&self, _origin: &str) -> StoreResult<Option<Vec<u8>>> {
+                Err("OS credential store locked or denied")
+            }
+            fn put(&self, origin: &str, value: &[u8]) -> StoreResult<()> {
+                self.0.put(origin, value)
+            }
+            fn delete(&self, origin: &str) -> StoreResult<()> {
+                self.0.delete(origin)
+            }
+        }
+        let denied = DeniedReadStore(&store_a);
+        assert_eq!(
+            restore(&denied, None, None).unwrap_err(),
+            RestoreError::Store("OS credential store locked or denied")
+        );
+        assert_eq!(
+            Identity::check_reset_cleanup_marker(&denied),
+            ResetCleanupMarker::Inconclusive("OS credential store locked or denied")
+        );
+        assert_eq!(
+            Identity::load(&restart_clear)
+                .unwrap()
+                .unwrap()
+                .host_key()
+                .unwrap()
+                .public,
+            pending_reset.host_key().unwrap().public
+        );
+
+        // 2. Legacy v1 Relay enrollment adoption on real OS store adapter + restart verification.
+        let store_b = OsStore::named(root.path(), &ns_legacy);
+        let _cleanup_b = Cleanup(&store_b, origin);
+        let legacy = Identity::generate().unwrap();
+        let legacy_fp = runner_core::remote::fingerprint(&legacy.host_key().unwrap().public);
+        store_b
+            .put(
+                origin,
+                &serde_json::to_vec(&Secrets {
+                    v: 1,
+                    key: Some(legacy.key.clone()),
+                    credential: runner_core::remote::Secret(format!("rhc_{}", "k".repeat(43))),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let (adopted, enrollment) = restore(&store_b, Some(origin), Some(&legacy_fp)).unwrap();
+        assert_eq!(
+            adopted.unwrap().host_key().unwrap().public,
+            legacy.host_key().unwrap().public
+        );
+        assert_eq!(enrollment.unwrap().v, 2);
+
+        let restart_b = OsStore::named(root.path(), &ns_legacy);
+        let (again, enrollment_again) =
+            restore(&restart_b, Some(origin), Some(&legacy_fp)).unwrap();
+        assert_eq!(
+            again.unwrap().host_key().unwrap().public,
+            legacy.host_key().unwrap().public
+        );
+        assert_eq!(enrollment_again.unwrap().v, 2);
+        let raw_origin: serde_json::Value =
+            serde_json::from_slice(&restart_b.get(origin).unwrap().unwrap()).unwrap();
+        assert!(raw_origin.get("key").is_none());
+    }
+
+    #[test]
     fn dev_store_names_are_separate() {
         assert_ne!(
             OsStore::new(Path::new("unused"), true).namespace,
