@@ -4835,6 +4835,7 @@ async fn magicdns_confirm_verifier_and_host_admission_boundary() {
 async fn failed_revoke_stays_restricted_across_invalidation_metadata_and_restart() {
     let mut relay = Relay::new();
     let store = Arc::new(MemoryStore::default());
+    relay.machine.identity.as_mut().unwrap().pin = Some(remote::Secret("012345".into()));
     let host_id = relay.machine.identity.clone().unwrap();
     host_id.save(store.as_ref()).unwrap();
     let host_key = host_id.host_key().unwrap();
@@ -5292,4 +5293,350 @@ async fn recovered_bindings_restore_admission_block_and_writer_debug_is_redacted
         assert!(!dbg.contains(&pairing_pub), "leaked pairing_pub in {dbg}");
         assert!(!dbg.contains(&inst_pub), "leaked inst_pub in {dbg}");
     }
+}
+
+#[tokio::test]
+async fn actor_restart_reconciles_intervening_durable_revoke_and_pre_reset_generation_bump_merges_history(
+) {
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+
+    let dev_a = remote::HostKey::generate().unwrap();
+    let dev_b = remote::HostKey::generate().unwrap();
+    let dev_u = remote::HostKey::generate().unwrap();
+    let inst_b = remote::HostKey::generate().unwrap();
+    let key_a = remote::encode_key(&dev_a.public);
+    let fp_a = remote::fingerprint(&dev_a.public);
+    let key_b = remote::encode_key(&dev_b.public);
+    let key_u = remote::encode_key(&dev_u.public);
+    let inst_b_pub = remote::encode_key(&inst_b.public);
+
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_a.public,
+            "Dev A".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_b.public,
+            "Dev B".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    let gen1 = relay.machine.identity_generation;
+    relay.writes.reconcile_on_startup_from_disk(
+        gen1,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    // Part A: Actor prepares an older trust snapshot BEFORE a surviving gen1 metadata save
+    // commits dev_a's pending revoke and clears `pending_revokes`.
+    let mut stale_prepared = Trust::load(relay.root.path()).unwrap();
+    assert!(stale_prepared.devices.iter().any(|d| d.public_key == key_a));
+    assert!(stale_prepared.revocations.is_none());
+
+    relay
+        .writes
+        .register_pending_revoke(gen1, host_pub.clone(), key_a.clone(), fp_a, None);
+    relay.writes.set_fail_next_save(true);
+    assert!(relay
+        .writes
+        .commit_pending_revoke(
+            gen1,
+            host_pub.clone(),
+            key_a.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .is_err());
+
+    // Surviving gen1 save commits the pending revoke to disk and clears pending_revokes.
+    let intervening = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(intervening.durable_revoked_keys.contains(&key_a));
+
+    // Restarted actor (gen2) reconciles using the stale pre-commit snapshot: must fence older
+    // jobs, reload current trust under writer serialization, and keep dev_a revoked.
+    let gen2 = relay.machine.advance_identity_generation();
+    relay.writes.reconcile_on_startup_from_disk(
+        gen2,
+        &host_pub,
+        relay.root.path(),
+        &mut stale_prepared,
+    );
+    relay.machine.trust = stale_prepared;
+    assert!(
+        !relay
+            .machine
+            .trust
+            .devices
+            .iter()
+            .any(|d| d.public_key == key_a),
+        "startup reconciliation under writer lock must drop intervening revoked device"
+    );
+    assert!(relay.machine.trust.is_key_revoked(&host_pub, &key_a));
+    assert!(relay.writes.is_key_restricted(&host_pub, &key_a));
+
+    // Actual authorization rejects dev_a, and a subsequent gen2 save + reload preserves revocation.
+    let (_, connect_a) = BrowserConnect::start(
+        NoiseKeys {
+            private: &dev_a.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .open(61, &relay.machine)
+        .unwrap();
+    assert_eq!(
+        authorize(
+            relay.routes.as_mut().unwrap().entries.get_mut(&61).unwrap(),
+            &connect_a,
+            &mut relay.machine,
+            &relay.pairing_window,
+            &Clock::default(),
+            &mut None,
+            &HashMap::new(),
+            &relay.writes,
+        )
+        .unwrap_err(),
+        Reject::UnknownDevice
+    );
+    let _ = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    let after_gen2_save = Trust::load(relay.root.path()).unwrap();
+    assert!(after_gen2_save.is_key_revoked(&host_pub, &key_a));
+    assert!(!after_gen2_save
+        .devices
+        .iter()
+        .any(|d| d.public_key == key_a));
+
+    // Part B: Learn a sibling binding for dev_b at gen2 WITHOUT reconciling its receipt into
+    // machine.trust, add an unconfirmed row, advance_identity_generation() as ResetIdentity Step 1
+    // does, and run invalidate_pending. Must merge durable private state for the same actual host!
+    let (outcome, _) = relay
+        .writes
+        .learn_installation_binding(
+            gen2,
+            host_pub.clone(),
+            key_b.clone(),
+            inst_b_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, LearnOutcome::Inserted);
+    // Simulate actor not having received the binding receipt yet (stale machine.trust).
+    assert!(relay.machine.trust.installation_bindings.is_none());
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_u.public,
+            "Unconfirmed".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.writes.seed_unconfirmed(key_u.clone(), false);
+
+    let _gen3 = relay.machine.advance_identity_generation();
+    let (removed, receipt) = relay
+        .writes
+        .invalidate_pending(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+            PendingScope::All,
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed, vec![key_u.clone()]);
+    relay.writes.reconcile_receipt(&receipt, &mut relay.machine);
+
+    let on_disk = Trust::load(relay.root.path()).unwrap();
+    assert!(!on_disk.devices.iter().any(|d| d.public_key == key_u));
+    assert!(
+        on_disk.is_key_revoked(&host_pub, &key_a),
+        "pre-reset generation bump must preserve durable revocation history on disk"
+    );
+    assert_eq!(
+        on_disk.binding_for_key(&host_pub, &key_b),
+        super::super::trust::InstallationBindingLookup::Known(inst_b_pub),
+        "pre-reset generation bump must preserve durable sibling binding on disk"
+    );
+}
+
+#[tokio::test]
+async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback() {
+    // Part A: Hold the 5th failed PIN save at test_save_gate, then run ClosePairingWindow
+    // invalidation with NO unconfirmed rows -> must wait for the gated PIN lock rather than
+    // superseding it, so restart sees failed_pins=5 and pin_locked=true.
+    let mut relay = Relay::new();
+    let store = Arc::new(MemoryStore::default());
+    relay.machine.identity.as_mut().unwrap().pin = Some(remote::Secret("012345".into()));
+    let host_id = relay.machine.identity.clone().unwrap();
+    host_id.save(store.as_ref()).unwrap();
+    for _ in 0..4 {
+        relay.machine.trust.record_failed_pin();
+    }
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    let host_pub = relay.machine.host_public_key().unwrap();
+    relay.writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    let browser = relay.pair_pin_start(1, "999999").await;
+    let pair_reply = relay.frame(1).await;
+    let pin_gate = super::super::TestGate::new();
+    relay.writes.set_test_save_gate(Some(pin_gate.clone()));
+    let (_, finish, _) = browser.finish(&pair_reply, "Wrong PIN Peer").unwrap();
+    let (tx, rx) = oneshot::channel();
+    let instance = relay.routes.as_ref().unwrap().entries[&1].instance;
+    relay.routes.as_mut().unwrap().handle(
+        Event::Handshake {
+            channel: 1,
+            instance,
+            frame: finish,
+            reply: tx,
+        },
+        &mut relay.machine,
+        &relay.pairing_window,
+        relay.root.path(),
+        &Clock::default(),
+        &relay.events,
+    );
+    tokio::time::timeout(Duration::from_secs(5), pin_gate.entered())
+        .await
+        .expect("fifth failed PIN save must pause at test_save_gate");
+
+    // Start ClosePairingWindow invalidation (removed.is_empty()) while 5th failed PIN is gated.
+    let writes_inv = relay.writes.clone();
+    let machine_trust = relay.machine.trust.clone();
+    let inv_root = relay.root.path().to_path_buf();
+    let inv_gen = relay.machine.identity_generation;
+    let mut inv_machine = Machine::default();
+    inv_machine.identity_generation = inv_gen;
+    inv_machine.set_identity(relay.machine.identity.clone());
+    let inv_task = tokio::spawn(async move {
+        writes_inv
+            .invalidate_pending(&inv_machine, machine_trust, inv_root, PendingScope::Link)
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !inv_task.is_finished(),
+        "empty invalidation must wait for in-flight dirty 5th PIN save"
+    );
+
+    pin_gate.release();
+    let (removed, _) = inv_task.await.unwrap().unwrap();
+    assert!(removed.is_empty());
+    let completion = relay.writes.next().await;
+    relay.writes.complete(
+        completion,
+        relay.routes.as_mut(),
+        &mut relay.machine,
+        &relay.pairing_window,
+        relay.root.path(),
+        &relay.events,
+    );
+    assert!(matches!(
+        rx.await.unwrap(),
+        Decision::Reject(Reject::PinLocked)
+    ));
+
+    let reloaded = Trust::load(relay.root.path()).unwrap();
+    assert_eq!(reloaded.failed_pins, 5);
+    assert!(reloaded.pin_locked);
+
+    // Part B: Hold a queued rollback save (whose unconfirmed entry was just removed in
+    // complete_in_pools) at test_save_gate, then run Shutdown's empty invalidation -> rollback
+    // MUST commit to disk and remove the rolled-back device before invalidation returns.
+    let mut relay_b = Relay::new();
+    let store_b = Arc::new(MemoryStore::default());
+    relay_b
+        .machine
+        .identity
+        .as_ref()
+        .unwrap()
+        .save(store_b.as_ref())
+        .unwrap();
+    let completion_b = relay_b.saved_pending_pair(2).await;
+    // Bump pairing_generation without removing unconfirmed so complete_in_pools triggers rollback.
+    relay_b.machine.pairing_generation += 1;
+    let rollback_gate = super::super::TestGate::new();
+    relay_b
+        .writes
+        .set_test_save_gate(Some(rollback_gate.clone()));
+    relay_b.writes.complete(
+        completion_b,
+        relay_b.routes.as_mut(),
+        &mut relay_b.machine,
+        &relay_b.pairing_window,
+        relay_b.root.path(),
+        &relay_b.events,
+    );
+    tokio::time::timeout(Duration::from_secs(5), rollback_gate.entered())
+        .await
+        .expect("queued rollback save must pause at test_save_gate");
+
+    let writes_b = relay_b.writes.clone();
+    let trust_b = relay_b.machine.trust.clone();
+    let root_b = relay_b.root.path().to_path_buf();
+    let mut shutdown_machine = Machine::default();
+    shutdown_machine.identity_generation = relay_b.machine.identity_generation;
+    shutdown_machine.set_identity(relay_b.machine.identity.clone());
+    let shutdown_inv = tokio::spawn(async move {
+        writes_b
+            .invalidate_pending(&shutdown_machine, trust_b, root_b, PendingScope::All)
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !shutdown_inv.is_finished(),
+        "empty invalidation must wait for queued rollback save"
+    );
+    rollback_gate.release();
+    shutdown_inv.await.unwrap().unwrap();
+    let after_rollback = Trust::load(relay_b.root.path()).unwrap();
+    assert!(
+        after_rollback.devices.is_empty(),
+        "queued rollback must not be suppressed by empty invalidation on shutdown"
+    );
 }

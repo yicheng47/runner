@@ -7944,8 +7944,54 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
         err.contains("Keychain locked"),
         "expected inconclusive identity read error, got: {err}"
     );
+    assert!(
+        !err.contains("retry reset to clear old credentials"),
+        "inconclusive read must not tell user to finish a pending reset: {err}"
+    );
+    // Transient read failure recovers on recheck once store becomes readable.
+    store_a
+        .fail_identity_get
+        .store(false, std::sync::atomic::Ordering::Release);
+    let recovered_computers = handle_a.computers().await.unwrap();
+    assert_eq!(recovered_computers.len(), 1);
+    assert_eq!(recovered_computers[0].fingerprint, peer_fp);
     prep_gate.release();
     handle_a.shutdown().await;
+
+    // Part A2: Corrupt non-JSON host-identity enters Recovery with Inconclusive marker:
+    // fails closed with the distinct verification error (NOT pending-reset cleanup copy).
+    let root_a2 = tempfile::tempdir().unwrap();
+    let store_a2 = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_a2.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a2.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store_a2.put(store::IDENTITY_NAME, b"{corrupt").unwrap();
+    let handle_a2 = spawn_with_clock(
+        root_a2.path().into(),
+        store_a2,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_a2.wait_ready().await;
+    let corrupt_err = handle_a2
+        .computers()
+        .await
+        .expect_err("corrupt non-JSON host-identity must fail closed on reset verification");
+    assert!(
+        corrupt_err.contains("Could not verify whether a remote access reset is pending"),
+        "expected distinct verification error, got: {corrupt_err}"
+    );
+    assert!(
+        !corrupt_err.contains("retry reset to clear old credentials"),
+        "corrupt non-JSON recovery must not claim a confirmed pending reset: {corrupt_err}"
+    );
+    handle_a2.shutdown().await;
 
     // Part B: Replacement with `reset_cleanup_pending: true` + invalid `key` MUST stay blocked
     // (NOT mark startup verified as ordinary Recovery), and retry reset cleans up and unblocks.
@@ -8063,19 +8109,20 @@ async fn reset_applies_pending_invalidation_and_clears_enrolling_and_start_backo
             && service_b.starts.load(Ordering::SeqCst) >= 1
     })
     .await;
-    // Restore 200 so any stale enrollment retry would visibly succeed if reset failed to clear it.
-    service_b.start_status.store(200, Ordering::SeqCst);
-    let starts_b = service_b.starts.load(Ordering::SeqCst);
 
+    // Keep start_status=500 across reset so any randomized backoff tick before reset cannot race
+    // and complete enrollment; then restore 200 and sample starts AFTER reset completes.
     handle_b.reset_identity().await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), start_task)
         .await
         .expect("reset during Start backoff must resolve pending start caller");
+    service_b.start_status.store(200, Ordering::SeqCst);
+    let starts_after_reset = service_b.starts.load(Ordering::SeqCst);
     assert!(matches!(handle_b.status().state, RemoteState::Off));
     handle_b.request(Command::TestDeadline).await.unwrap();
     assert_eq!(
         service_b.starts.load(Ordering::SeqCst),
-        starts_b,
+        starts_after_reset,
         "reset during Start backoff must clear pending enrollment and deadline"
     );
     handle_b.shutdown().await;

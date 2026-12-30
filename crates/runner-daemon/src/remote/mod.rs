@@ -2347,11 +2347,22 @@ async fn run(
                 machine.set_identity(Some(identity));
                 machine.trust = trust;
                 if let Some(host_pub) = machine.host_public_key() {
-                    trust_writes.reconcile_on_startup(
-                        machine.identity_generation,
-                        &host_pub,
-                        &mut machine.trust,
-                    );
+                    let writes = trust_writes.clone();
+                    let host_gen = machine.identity_generation;
+                    let reconcile_root = root.clone();
+                    let mut current_trust = machine.trust.clone();
+                    let reconciled = tokio::task::spawn_blocking(move || {
+                        writes.reconcile_on_startup_from_disk(
+                            host_gen,
+                            &host_pub,
+                            &reconcile_root,
+                            &mut current_trust,
+                        );
+                        current_trust
+                    })
+                    .await
+                    .map_err(|error| format!("Remote trust reconciliation failed: {error}"))?;
+                    machine.trust = reconciled;
                 }
                 (machine, direct_config, initial, IdentityState::Ready, None)
             }
@@ -2379,10 +2390,13 @@ async fn run(
                 error,
                 reset_marker,
             } => {
+                // Only confirm startup clear when the reset marker is affirmatively absent/false.
+                // On an inconclusive read (e.g. corrupt non-JSON host-identity or transient store
+                // failure), leave startup unverified without marking a confirmed pending reset so
+                // `ensure_not_reset_pending` fails closed with the verification error and can
+                // recheck after recovery instead of instructing the user to finish a reset.
                 if reset_marker == store::ResetCleanupMarker::Clear {
                     inbox.reset_gate.mark_startup_verified();
-                } else {
-                    inbox.reset_gate.set_blocked(true);
                 }
                 let mut machine = Machine::restore_recovery(
                     saved,
@@ -3496,12 +3510,23 @@ async fn run(
                     // Reload prior state from disk/store; any completed Relay sign-out stays in effect.
                     let reload_store = store.clone();
                     let reload_root = root.clone();
+                    let reload_writes = trust_writes.clone();
+                    let reload_gen = machine.identity_generation;
                     if let Ok((reloaded_id, reloaded_trust)) =
                         tokio::task::spawn_blocking(move || {
-                            (
-                                Identity::load(reload_store.as_ref()).ok().flatten(),
-                                trust::Trust::load(&reload_root).ok(),
-                            )
+                            let reloaded_id = Identity::load(reload_store.as_ref()).ok().flatten();
+                            let mut reloaded_trust = trust::Trust::load(&reload_root).ok();
+                            if let (Some(id), Some(trust)) = (&reloaded_id, &mut reloaded_trust) {
+                                if let Ok(key) = id.host_key() {
+                                    reload_writes.reconcile_on_startup_from_disk(
+                                        reload_gen,
+                                        &remote::encode_key(&key.public),
+                                        &reload_root,
+                                        trust,
+                                    );
+                                }
+                            }
+                            (reloaded_id, reloaded_trust)
                         })
                         .await
                     {

@@ -19,12 +19,12 @@ use std::{
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
 use tokio::{
-    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore},
     task::AbortHandle,
     time::{Duration, Instant},
 };
@@ -257,6 +257,7 @@ pub(super) struct SavedTrustState {
     host_generation: u64,
     host_public_key: Option<String>,
     has_durable_state: bool,
+    last_durable_trust: Option<Trust>,
     revocations: Option<serde_json::Value>,
     installation_bindings: Option<serde_json::Value>,
     extra: BTreeMap<String, serde_json::Value>,
@@ -321,6 +322,8 @@ struct SaveRequest {
 pub(super) struct TrustWrites {
     issued: AtomicU64,
     saved: Mutex<SavedTrustState>,
+    in_flight_writes: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
     slots: Arc<Semaphore>,
     // Authorization and save completions must outlive relay loss and remote-task restarts.
     unconfirmed: Mutex<HashMap<String, PendingDevice>>,
@@ -333,6 +336,17 @@ pub(super) struct TrustWrites {
     test_save_gate: Mutex<Option<Arc<super::TestGate>>>,
     #[cfg(test)]
     fail_next_save: std::sync::atomic::AtomicBool,
+}
+struct InFlightWriteGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+impl Drop for InFlightWriteGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
 }
 struct PendingDevice {
     instance: u64,
@@ -347,6 +361,8 @@ impl Default for TrustWrites {
         Self {
             issued: AtomicU64::new(0),
             saved: Mutex::new(SavedTrustState::default()),
+            in_flight_writes: Arc::new(AtomicUsize::new(0)),
+            idle_notify: Arc::new(Notify::new()),
             slots: Arc::new(Semaphore::new(16)),
             unconfirmed: Mutex::new(HashMap::new()),
             policy: Mutex::new(TrustPolicyState::default()),
@@ -396,6 +412,7 @@ impl TrustWrites {
             saved.host_generation = saved.host_generation.max(host_generation);
             saved.host_public_key = Some(host_public_key.to_owned());
             saved.has_durable_state = false;
+            saved.last_durable_trust = None;
             saved.revocations = None;
             saved.installation_bindings = None;
             saved.extra.clear();
@@ -425,6 +442,7 @@ impl TrustWrites {
         saved.host_generation = saved.host_generation.max(new_host_generation);
         saved.host_public_key = Some(new_host_public_key.to_owned());
         saved.has_durable_state = false;
+        saved.last_durable_trust = None;
         saved.revocations = None;
         saved.installation_bindings = None;
         saved.extra.clear();
@@ -442,15 +460,49 @@ impl TrustWrites {
             .clear();
     }
 
+    #[cfg(test)]
     pub(super) fn reconcile_on_startup(
         &self,
         host_generation: u64,
         host_public_key: &str,
         trust: &mut Trust,
     ) {
+        self.reconcile_on_startup_inner(host_generation, host_public_key, None, trust);
+    }
+
+    /// Fences older-generation writer jobs and reloads the current `remote-trust.json` under
+    /// the writer's serialization lock before adopting the new host generation.
+    pub(super) fn reconcile_on_startup_from_disk(
+        &self,
+        host_generation: u64,
+        host_public_key: &str,
+        root: &Path,
+        trust: &mut Trust,
+    ) {
+        self.reconcile_on_startup_inner(host_generation, host_public_key, Some(root), trust);
+    }
+
+    fn reconcile_on_startup_inner(
+        &self,
+        host_generation: u64,
+        host_public_key: &str,
+        root: Option<&Path>,
+        trust: &mut Trust,
+    ) {
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         policy.host_generation = policy.host_generation.max(host_generation);
+        if let Some(root) = root {
+            if let Ok(disk_trust) = Trust::load_strict_existing(root) {
+                *trust = disk_trust;
+            } else if saved.has_durable_state
+                && saved.host_public_key.as_deref() == Some(host_public_key)
+            {
+                if let Some(ref latest) = saved.last_durable_trust {
+                    *trust = latest.clone();
+                }
+            }
+        }
         if policy.host_public_key.as_deref() != Some(host_public_key) {
             policy
                 .pending_revokes
@@ -469,14 +521,7 @@ impl TrustWrites {
                 .retain(|(host, _), _| host == host_public_key);
             policy.host_public_key = Some(host_public_key.to_owned());
         }
-        saved.host_generation = policy.host_generation;
-        saved.host_public_key = Some(host_public_key.to_owned());
-        saved.has_durable_state = true;
-        saved.revocations = trust.revocations.clone();
-        saved.installation_bindings = trust.installation_bindings.clone();
-        saved.extra = trust.extra.clone();
-
-        // Rebuild durable restrictions from disk.
+        // Rebuild durable restrictions from the authoritative on-disk snapshot under `saved` lock.
         policy
             .durable_revoked_keys
             .retain(|(host, _)| host != host_public_key);
@@ -495,7 +540,17 @@ impl TrustWrites {
                     .durable_blocked_installations
                     .insert((host_public_key.to_owned(), inst.clone()));
             }
+            trust
+                .devices
+                .retain(|device| !rev.revoked_keys.contains(&device.public_key));
         }
+        saved.host_generation = policy.host_generation;
+        saved.host_public_key = Some(host_public_key.to_owned());
+        saved.has_durable_state = true;
+        saved.last_durable_trust = Some(trust.clone());
+        saved.revocations = trust.revocations.clone();
+        saved.installation_bindings = trust.installation_bindings.clone();
+        saved.extra = trust.extra.clone();
         // Remove any pending revokes already durably satisfied on disk; keep unsaved ones restricted.
         policy
             .pending_revokes
@@ -698,8 +753,16 @@ impl TrustWrites {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(revision);
         }
+        self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
+        let guard = InFlightWriteGuard {
+            counter: self.in_flight_writes.clone(),
+            notify: self.idle_notify.clone(),
+        };
         let writes = self.clone();
-        tokio::task::spawn_blocking(move || writes.persist_request(revision, req))
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            writes.persist_request(revision, req)
+        })
     }
 
     fn persist_request(&self, revision: u64, req: SaveRequest) -> SaveJobResult {
@@ -733,6 +796,7 @@ impl TrustWrites {
         let mut coverage = RevokeCoverage::default();
         let mut revocations_unreadable = false;
         let mut binding_outcome = None;
+        let mut effective_revision = revision;
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation < policy.host_generation {
@@ -742,7 +806,13 @@ impl TrustWrites {
                     None,
                 ));
             }
+            let same_host_durable = saved.has_durable_state
+                && saved.host_public_key.is_some()
+                && saved.host_public_key == req.host_public_key
+                && req.host_generation >= saved.host_generation;
+            let is_binding_only = !req.is_reset && req.binding_change.is_some();
             if !req.is_reset
+                && !is_binding_only
                 && (revision <= saved.revision || revision < policy.latest_restrictive_revision)
             {
                 return Ok((
@@ -752,12 +822,21 @@ impl TrustWrites {
                 ));
             }
             if !req.is_reset {
-                // Merge the latest committed private state under the save lock so concurrent
-                // binding writes or stale metadata snapshots never erase committed history.
-                if saved.has_durable_state
-                    && saved.host_generation == req.host_generation
-                    && saved.host_public_key == req.host_public_key
-                {
+                if is_binding_only {
+                    // Pure private binding writes never overwrite newer public devices/PIN state:
+                    // always rebase onto the current durable Trust snapshot and revalidate.
+                    if same_host_durable {
+                        if let Some(ref latest) = saved.last_durable_trust {
+                            snapshot = latest.clone();
+                        }
+                    }
+                    if effective_revision <= saved.revision {
+                        effective_revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+                    }
+                } else if same_host_durable {
+                    // Merge the latest committed private state for the same actual host across
+                    // concurrent saves or pre-reset generation bumps so committed revocations,
+                    // sibling bindings, and #1867 fields are never erased.
                     snapshot.revocations = saved.revocations.clone();
                     snapshot.installation_bindings = saved.installation_bindings.clone();
                     snapshot.extra = saved.extra.clone();
@@ -789,7 +868,10 @@ impl TrustWrites {
                                 if !has_pending {
                                     policy.durable_bindings.insert(key, inst_key.clone());
                                     return Ok((
-                                        SaveReceipt::skipped(req.host_generation, revision),
+                                        SaveReceipt::skipped(
+                                            req.host_generation,
+                                            effective_revision,
+                                        ),
                                         coverage,
                                         binding_outcome,
                                     ));
@@ -879,10 +961,11 @@ impl TrustWrites {
             return Err(PersistError::Io("Simulated trust save failure"));
         }
         snapshot.save(&req.root).map_err(PersistError::Io)?;
-        saved.revision = revision;
+        saved.revision = effective_revision;
         saved.host_generation = req.host_generation;
         saved.host_public_key = req.host_public_key.clone();
         saved.has_durable_state = true;
+        saved.last_durable_trust = Some(snapshot.clone());
         saved.revocations = snapshot.revocations.clone();
         saved.installation_bindings = snapshot.installation_bindings.clone();
         saved.extra = snapshot.extra.clone();
@@ -892,6 +975,7 @@ impl TrustWrites {
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation >= policy.host_generation {
+                policy.host_generation = policy.host_generation.max(req.host_generation);
                 if req.is_reset {
                     policy.pending_revokes.clear();
                     policy.durable_revoked_keys.clear();
@@ -969,7 +1053,7 @@ impl TrustWrites {
         }
         let receipt = SaveReceipt {
             host_generation: req.host_generation,
-            revision,
+            revision: effective_revision,
             wrote_disk: true,
             durable_revoked_keys,
             updated_revocations: Some(snapshot.revocations),
@@ -1288,18 +1372,21 @@ impl TrustWrites {
             .map(|(public_key, _)| public_key.clone())
             .collect();
         if removed.is_empty() {
-            // Preserve the writer ordering barrier without rewriting remote-trust.json on
-            // never-hosted, idle, or recovery profiles.
-            let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
-            {
-                let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-                if machine.identity_generation >= policy.host_generation {
-                    policy.latest_restrictive_revision =
-                        policy.latest_restrictive_revision.max(revision);
+            // Drain already-queued dirty writes (such as a fifth failed PIN or a queued rollback)
+            // WITHOUT raising `latest_restrictive_revision` and WITHOUT rewriting remote-trust.json
+            // on untouched never-hosted, idle, or recovery profiles.
+            loop {
+                let notified = self.idle_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.in_flight_writes.load(Ordering::Acquire) == 0 {
+                    break;
                 }
+                notified.await;
             }
             let writes = self.clone();
             let host_generation = machine.identity_generation;
+            let revision = self.issued.load(Ordering::Relaxed);
             tokio::task::spawn_blocking(move || {
                 let _guard = writes.saved.lock();
             })
