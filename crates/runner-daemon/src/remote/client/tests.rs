@@ -1801,7 +1801,7 @@ async fn a_client_without_credit_does_not_stall_a_second_client() {
     let opened = fixture
         .pairing_window
         .open(chrono::Utc::now(), vec![remote::RouteKind::Relay]);
-    let (mut records, _, _) = route::pair(
+    let (mut records, _, _, _) = route::pair(
         &mut socket,
         &key,
         channel::PairMode::Link,

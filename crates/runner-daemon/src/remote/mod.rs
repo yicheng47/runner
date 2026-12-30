@@ -1953,8 +1953,7 @@ struct ActorReadyGuard {
 }
 impl Drop for ActorReadyGuard {
     fn drop(&mut self) {
-        self.flag
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
         self.tx.send_replace(false);
     }
 }
@@ -1977,11 +1976,10 @@ async fn ensure_host_identity(
         gate.wait().await;
     }
     let id_store = store.clone();
-    let identity =
-        tokio::task::spawn_blocking(move || Identity::load_or_create(id_store.as_ref()))
-            .await
-            .map_err(|_| "Host identity worker failed".to_owned())?
-            .map_err(String::from)?;
+    let identity = tokio::task::spawn_blocking(move || Identity::load_or_create(id_store.as_ref()))
+        .await
+        .map_err(|_| "Host identity worker failed".to_owned())?
+        .map_err(String::from)?;
     let host_key = identity.host_key().map_err(String::from)?;
     machine.set_identity(Some(identity));
     trust_writes.set_host_identity(
@@ -2064,7 +2062,9 @@ async fn finish_reset_cleanup(
                     // 3. Clear client keys, directory, cached routes and attachments, verifying
                     //    directory persistence before clearing the pending flag.
                     let client_res = match inbox.client.get() {
-                        Some(remote_client) => remote_client.finish_reset_storage(&reset_guard).await,
+                        Some(remote_client) => {
+                            remote_client.finish_reset_storage(&reset_guard).await
+                        }
                         None => Ok(()),
                     };
                     match client_res {
@@ -2113,7 +2113,8 @@ async fn finish_reset_cleanup(
                                             port: direct_config.direct_port,
                                         })
                                         .await;
-                                    let latest_direct = direct_status_rx.borrow_and_update().clone();
+                                    let latest_direct =
+                                        direct_status_rx.borrow_and_update().clone();
                                     machine.status.lan = latest_direct.lan;
                                     machine.status.tailscale = latest_direct.tailscale;
                                     machine.status.fingerprint = if direct_config.lan_enabled
@@ -3435,10 +3436,11 @@ async fn run(
                 replacement.reset_cleanup_pending = true;
                 let save_store = store.clone();
                 let to_save = replacement.clone();
-                let save_res = tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
-                    .await
-                    .map_err(|_| "Host identity worker failed")
-                    .and_then(|res| res);
+                let save_res =
+                    tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
+                        .await
+                        .map_err(|_| "Host identity worker failed")
+                        .and_then(|res| res);
                 if let Err(err) = save_res {
                     // Preserve original identity, trust, PIN, client keys and directory.
                     // Reload prior state from disk/store; any completed Relay sign-out stays in effect.

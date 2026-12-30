@@ -1,10 +1,21 @@
 mod cpace;
 mod handshake;
+mod proof;
 mod records;
 
 pub use cpace::Cpace;
 pub use handshake::{
-    connect, BrowserConnect, BrowserPair, HostPair, Identity, NoiseKeys, PairMode,
+    connect, connect_with_context, BrowserConnect, BrowserPair, HandshakeContext,
+    HandshakeOperation, HostPair, Identity, NoiseKeys, PairMode,
+};
+pub use proof::{
+    decode_pre_hello_proof_reply, decode_pre_hello_proof_request, encode_pre_hello_proof_reply,
+    encode_pre_hello_proof_request, installation_proof_prologue, verify_installation_proof,
+    InstallationProofInitiator, ProofError, VerifiedInstallationProof, INSTALLATION_PROOF_PATTERN,
+    INSTALLATION_PROOF_PURPOSE, INSTALLATION_PROOF_REPLY_BASE64_LEN, INSTALLATION_PROOF_REPLY_LEN,
+    INSTALLATION_PROOF_REQUEST_BASE64_LEN, INSTALLATION_PROOF_REQUEST_LEN,
+    PRE_HELLO_PROOF_REPLY_LEN, PRE_HELLO_PROOF_REPLY_MAGIC, PRE_HELLO_PROOF_REQUEST_LEN,
+    PRE_HELLO_PROOF_REQUEST_MAGIC,
 };
 pub use records::Records;
 pub use snow::TransportState as Transport;

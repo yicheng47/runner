@@ -2,16 +2,14 @@ use super::{
     direct_listener::{AcceptedDirect, HandshakeGuard},
     machine::Machine,
     pairing_window::{FinishGate, PairingWindow},
-    trust::{
-        FieldState, InstallationAdmissionCheck, LearnBindingError, LearnOutcome, Trust,
-    },
+    trust::{FieldState, InstallationAdmissionCheck, LearnBindingError, LearnOutcome, Trust},
     Clock,
 };
 use futures_util::FutureExt;
 use runner_core::{
     companion::{
         self,
-        channel::{self, HostPair, NoiseKeys, Records, Reject, Transport},
+        channel::{self, HandshakeContext, HostPair, NoiseKeys, Records, Reject, Transport},
     },
     remote::{self, Control, DirectEndpoint, RouteKind},
 };
@@ -143,6 +141,7 @@ pub(super) enum Decision {
     Reply(Vec<u8>),
     Open {
         transport: Box<Transport>,
+        context: HandshakeContext,
         reply: Option<Vec<u8>>,
         name: String,
         fingerprint: String,
@@ -289,7 +288,10 @@ impl Default for TrustWrites {
 impl TrustWrites {
     #[cfg(test)]
     pub(super) fn set_test_save_gate(&self, gate: Option<Arc<super::TestGate>>) {
-        *self.test_save_gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+        *self
+            .test_save_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = gate;
     }
 
     #[cfg(test)]
@@ -351,25 +353,25 @@ impl TrustWrites {
         }
         // Remove any pending revokes already durably satisfied on disk; keep unsaved ones restricted.
         let parsed_revocations = trust.parse_revocations(host_public_key);
-        policy.pending_revokes.retain(|(host, pairing_key), pending| {
-            if host != host_public_key {
-                return false;
-            }
-            let absent_from_devices = !trust
-                .devices
-                .iter()
-                .any(|d| d.public_key == *pairing_key);
-            let durable_on_disk = matches!(
-                &parsed_revocations,
-                FieldState::Valid(rev)
-                    if rev.revoked_keys.contains(pairing_key)
-                        && pending
-                            .installation_public_key
-                            .as_ref()
-                            .is_none_or(|inst| rev.blocked_installations.contains(inst))
-            );
-            !(absent_from_devices && durable_on_disk)
-        });
+        policy
+            .pending_revokes
+            .retain(|(host, pairing_key), pending| {
+                if host != host_public_key {
+                    return false;
+                }
+                let absent_from_devices =
+                    !trust.devices.iter().any(|d| d.public_key == *pairing_key);
+                let durable_on_disk = matches!(
+                    &parsed_revocations,
+                    FieldState::Valid(rev)
+                        if rev.revoked_keys.contains(pairing_key)
+                            && pending
+                                .installation_public_key
+                                .as_ref()
+                                .is_none_or(|inst| rev.blocked_installations.contains(inst))
+                );
+                !(absent_from_devices && durable_on_disk)
+            });
 
         // Rebuild durable bindings from disk while preserving in-memory known_bindings across actor restarts.
         policy
@@ -384,16 +386,17 @@ impl TrustWrites {
                     policy
                         .durable_bindings
                         .insert(key.clone(), installation_key.clone());
-                    policy
-                        .known_bindings
-                        .entry(key)
-                        .or_insert(installation_key);
+                    policy.known_bindings.entry(key).or_insert(installation_key);
                 }
             }
         }
     }
 
-    pub(super) fn is_key_restricted(&self, host_public_key: &str, pairing_public_key: &str) -> bool {
+    pub(super) fn is_key_restricted(
+        &self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+    ) -> bool {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         policy
             .pending_revokes
@@ -446,7 +449,10 @@ impl TrustWrites {
     }
 
     #[allow(dead_code)]
-    pub(super) fn durable_bindings_for_host(&self, host_public_key: &str) -> BTreeMap<String, String> {
+    pub(super) fn durable_bindings_for_host(
+        &self,
+        host_public_key: &str,
+    ) -> BTreeMap<String, String> {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         policy
             .durable_bindings
@@ -679,7 +685,10 @@ impl TrustWrites {
                         let key = (host_pub.to_owned(), pairing_key.clone());
                         if !revocations_unreadable
                             && !policy.pending_revokes.contains_key(&key)
-                            && snapshot.devices.iter().any(|d| d.public_key == *pairing_key)
+                            && snapshot
+                                .devices
+                                .iter()
+                                .any(|d| d.public_key == *pairing_key)
                         {
                             policy.durable_bindings.insert(key, inst_key.clone());
                         }
@@ -764,11 +773,7 @@ impl TrustWrites {
     }
 
     #[cfg(test)]
-    pub async fn save(
-        self: &Arc<Self>,
-        trust: Trust,
-        root: PathBuf,
-    ) -> Result<(), &'static str> {
+    pub async fn save(self: &Arc<Self>, trust: Trust, root: PathBuf) -> Result<(), &'static str> {
         let (host_generation, host_public_key) = {
             let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             (policy.host_generation, policy.host_public_key.clone())
@@ -1082,7 +1087,7 @@ impl TrustWrites {
         } = completion;
         let host_pub = machine.host_public_key();
         let present = match &completion.result {
-            Ok((Some(_), _, _, public_key)) => {
+            Ok(AuthorizedStep::Open { public_key, .. }) => {
                 let not_restricted = host_pub
                     .as_deref()
                     .is_none_or(|hp| !self.is_key_restricted(hp, public_key));
@@ -1131,12 +1136,8 @@ impl TrustWrites {
                     .trust
                     .devices
                     .retain(|d| d.public_key != device.public_key);
-                let job = self.job_for_machine(
-                    machine,
-                    machine.trust.clone(),
-                    root.to_path_buf(),
-                    true,
-                );
+                let job =
+                    self.job_for_machine(machine, machine.trust.clone(), root.to_path_buf(), true);
                 let receipt_tx = self.receipt_tx.clone();
                 tokio::spawn(async move {
                     if let Ok(Ok((receipt, _))) = job.await {
@@ -1187,11 +1188,18 @@ impl TrustWrites {
         };
         let linger = routes.linger.clone();
         let decision = match completion.result {
-            Ok((Some(transport), response, fingerprint, public_key)) => {
+            Ok(AuthorizedStep::Open {
+                transport,
+                context,
+                reply,
+                fingerprint,
+                public_key,
+            }) => {
                 let linger_token = linger.token(&fingerprint);
                 Decision::Open {
-                    transport: Box::new(transport),
-                    reply: response,
+                    transport,
+                    context,
+                    reply,
                     name: machine
                         .trust
                         .devices
@@ -1203,8 +1211,7 @@ impl TrustWrites {
                     linger_token,
                 }
             }
-            Ok((None, Some(response), _, _)) => Decision::Reply(response),
-            Ok(_) => Decision::Reject(Reject::BadHandshake),
+            Ok(AuthorizedStep::Reply(response)) => Decision::Reply(response),
             Err(reason) => {
                 log::info!(
                     "remote channel {channel}: handshake rejected ({})",
@@ -1738,14 +1745,16 @@ impl Channels {
                     &self.writes,
                 );
                 let mut pairing = None;
-                if let Ok((Some(_), _, fingerprint, public_key)) = &result {
+                if let Ok(AuthorizedStep::Open {
+                    fingerprint,
+                    public_key,
+                    ..
+                }) = &result
+                {
                     entry.fingerprint = Some(fingerprint.clone());
                     entry.public_key = Some(public_key.clone());
                     if let Some(meta) = paired {
-                        let token = if !previous
-                            .devices
-                            .iter()
-                            .any(|d| d.public_key == *public_key)
+                        let token = if !previous.devices.iter().any(|d| d.public_key == *public_key)
                         {
                             unconfirmed.insert(
                                 public_key.clone(),
@@ -1851,7 +1860,27 @@ fn random_cpace_scalar() -> [u8; 32] {
     scalar
 }
 
-type Authorized = Result<(Option<Transport>, Option<Vec<u8>>, String, String), Reject>;
+enum AuthorizedStep {
+    Reply(Vec<u8>),
+    Open {
+        transport: Box<Transport>,
+        context: HandshakeContext,
+        reply: Option<Vec<u8>>,
+        fingerprint: String,
+        public_key: String,
+    },
+}
+
+impl std::fmt::Debug for AuthorizedStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reply(_) => f.write_str("AuthorizedStep::Reply([redacted])"),
+            Self::Open { .. } => f.write_str("AuthorizedStep::Open([redacted])"),
+        }
+    }
+}
+
+type Authorized = Result<AuthorizedStep, Reject>;
 #[allow(clippy::too_many_arguments)]
 fn authorize(
     entry: &mut Entry,
@@ -1880,8 +1909,8 @@ fn authorize(
             if machine.trust.pin_locked {
                 return Err(Reject::PinLocked);
             }
-            match pair.finish(frame) {
-                Ok((transport, device)) => {
+            match pair.finish_with_context(frame) {
+                Ok((transport, device, context)) => {
                     let host_pub = machine.host_public_key().ok_or(Reject::BadHandshake)?;
                     let encoded = remote::encode_key(&device.public_key);
                     if writes.is_key_restricted(&host_pub, &encoded) {
@@ -1900,12 +1929,13 @@ fn authorize(
                         by_pin: true,
                         window_generation: None,
                     });
-                    Ok((
-                        Some(transport),
-                        None,
-                        remote::fingerprint(&device.public_key),
-                        encoded,
-                    ))
+                    Ok(AuthorizedStep::Open {
+                        transport: Box::new(transport),
+                        context,
+                        reply: None,
+                        fingerprint: remote::fingerprint(&device.public_key),
+                        public_key: encoded,
+                    })
                 }
                 Err(Reject::WrongPin) => {
                     machine.trust.record_failed_pin();
@@ -1934,8 +1964,8 @@ fn authorize(
             {
                 return Err(Reject::BadHandshake);
             }
-            match pair.finish(frame) {
-                Ok((transport, device)) => {
+            match pair.finish_with_context(frame) {
+                Ok((transport, device, context)) => {
                     let host_pub = machine.host_public_key().ok_or(Reject::BadHandshake)?;
                     let encoded = remote::encode_key(&device.public_key);
                     if writes.is_key_restricted(&host_pub, &encoded) {
@@ -1959,12 +1989,13 @@ fn authorize(
                         by_pin: false,
                         window_generation: Some(win_gen),
                     });
-                    Ok((
-                        Some(transport),
-                        None,
-                        remote::fingerprint(&device.public_key),
-                        encoded,
-                    ))
+                    Ok(AuthorizedStep::Open {
+                        transport: Box::new(transport),
+                        context,
+                        reply: None,
+                        fingerprint: remote::fingerprint(&device.public_key),
+                        public_key: encoded,
+                    })
                 }
                 Err(Reject::WrongPin) => {
                     pairing_window.record_failure(win_gen);
@@ -1996,7 +2027,7 @@ fn authorize(
                     pairing_generation: machine.pairing_generation,
                     pin_generation: machine.pin_generation,
                 });
-                Ok((None, Some(reply), String::new(), String::new()))
+                Ok(AuthorizedStep::Reply(reply))
             }
             // One-time link/QR opener (0x08): allowed on every route while a pairing window
             // is open, independent of PIN configuration or PIN lock state.
@@ -2016,7 +2047,7 @@ fn authorize(
                     link_generation: machine.link_generation,
                     window_generation: win_gen,
                 });
-                Ok((None, Some(reply), String::new(), String::new()))
+                Ok(AuthorizedStep::Reply(reply))
             }
             Some(1) => {
                 let identity = machine.identity.as_ref().ok_or(Reject::NoPin)?;
@@ -2026,18 +2057,25 @@ fn authorize(
                     private: &key.private,
                     fixed_ephemeral: None,
                 };
-                let (transport, accept, public) = channel::connect(keys, frame, |client_key| {
-                    let encoded = remote::encode_key(client_key);
-                    !writes.is_key_restricted(&host_pub, &encoded)
-                        && !machine.trust.is_key_revoked(&host_pub, &encoded)
-                        && machine.trust.devices.iter().any(|d| {
-                            d.public_key == encoded
-                                && unconfirmed.get(&d.public_key).is_none_or(|p| p.confirmed)
-                        })
-                })?;
+                let (transport, accept, public, context) =
+                    channel::connect_with_context(keys, frame, |client_key| {
+                        let encoded = remote::encode_key(client_key);
+                        !writes.is_key_restricted(&host_pub, &encoded)
+                            && !machine.trust.is_key_revoked(&host_pub, &encoded)
+                            && machine.trust.devices.iter().any(|d| {
+                                d.public_key == encoded
+                                    && unconfirmed.get(&d.public_key).is_none_or(|p| p.confirmed)
+                            })
+                    })?;
                 let encoded = remote::encode_key(&public);
                 let fingerprint = remote::fingerprint(&public);
-                Ok((Some(transport), Some(accept), fingerprint, encoded))
+                Ok(AuthorizedStep::Open {
+                    transport: Box::new(transport),
+                    context,
+                    reply: Some(accept),
+                    fingerprint,
+                    public_key: encoded,
+                })
             }
             _ => Err(Reject::BadHandshake),
         },
@@ -2073,7 +2111,13 @@ pub(super) fn transition(
     effects: &[super::machine::Effect],
     revoke: Option<&str>,
 ) -> Vec<Message> {
-    transition_with_key(channels, linger, machine, effects, revoke.map(|fp| (fp, None)))
+    transition_with_key(
+        channels,
+        linger,
+        machine,
+        effects,
+        revoke.map(|fp| (fp, None)),
+    )
 }
 
 pub(super) fn transition_with_key(
@@ -2150,6 +2194,7 @@ async fn serve(
                 Decision::Reply(frame) => sink.send(frame).await?,
                 Decision::Open {
                     transport,
+                    context,
                     reply,
                     name,
                     fingerprint,
@@ -2160,6 +2205,7 @@ async fn serve(
                     }
                     return Ok::<_, &'static str>(Some((
                         *transport,
+                        context,
                         name,
                         fingerprint,
                         linger_token,
@@ -2183,7 +2229,7 @@ async fn serve(
             }
         },
     };
-    let Some((transport, name, fingerprint, linger_token)) = transport else {
+    let Some((transport, _handshake_context, name, fingerprint, linger_token)) = transport else {
         return Ok(());
     };
     let mut records = Records::new(transport);

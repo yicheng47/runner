@@ -383,6 +383,7 @@ pub(super) struct InitialRoute {
     pub writer: Writer,
     pub incoming: futures_util::stream::SplitStream<transport::Socket>,
     pub records: Records,
+    pub handshake_context: channel::HandshakeContext,
     pub welcome: c::Welcome,
     pub http_generation: Option<u64>,
     pub admitted_sleep_gen: u64,
@@ -1465,22 +1466,22 @@ pub(super) async fn pair(
     name: &str,
     timeout: Duration,
     route: RouteKind,
-) -> std::result::Result<(Records, Vec<u8>, c::Welcome), RouteError> {
+) -> std::result::Result<(Records, Vec<u8>, c::Welcome, channel::HandshakeContext), RouteError> {
     let is_direct = route != RouteKind::Relay;
     tokio::time::timeout(timeout, async {
         let (pair, first) =
             BrowserPair::start_mode(keys(key), mode, &secret.0, rand::random(), rand::random())
                 .map_err(bad_handshake)?;
         send(socket, first).await?;
-        let (transport, finish, public) =
-            pair.finish(&read(socket, route).await?, name)
-                .map_err(|err| {
-                    if is_direct {
-                        RouteError::transport(direct_pairing_failed(route))
-                    } else {
-                        RouteError::protocol(bad_handshake(err))
-                    }
-                })?;
+        let (transport, finish, public, handshake_context) = pair
+            .finish_with_context(&read(socket, route).await?, name)
+            .map_err(|err| {
+                if is_direct {
+                    RouteError::transport(direct_pairing_failed(route))
+                } else {
+                    RouteError::protocol(bad_handshake(err))
+                }
+            })?;
         if let Some(expected) = expected_fingerprint {
             if remote::fingerprint(&public) != expected {
                 return Err(if is_direct {
@@ -1507,7 +1508,7 @@ pub(super) async fn pair(
                 }
                 err
             })?;
-        Ok((records, public, welcome))
+        Ok((records, public, welcome, handshake_context))
     })
     .await
     .map_err(|_| {
@@ -1609,7 +1610,7 @@ pub(super) async fn connect_handshake(
     public: &[u8],
     timeout: Duration,
     route: RouteKind,
-) -> std::result::Result<(Records, c::Welcome), RouteError> {
+) -> std::result::Result<(Records, c::Welcome, channel::HandshakeContext), RouteError> {
     let is_direct = route != RouteKind::Relay;
     tokio::time::timeout(timeout, async {
         let (connect, first) =
@@ -1622,15 +1623,17 @@ pub(super) async fn connect_handshake(
             })?;
         send(socket, first).await?;
         let reply = read(socket, route).await?;
-        let mut records = Records::new(connect.accept(&reply).map_err(|err| {
-            if is_direct {
-                RouteError::direct_failure(route, DirectProbeFailureKind::HostMismatch)
-            } else {
-                RouteError::protocol(bad_handshake(err))
-            }
-        })?);
+        let (transport, handshake_context) =
+            connect.accept_with_context(&reply).map_err(|err| {
+                if is_direct {
+                    RouteError::direct_failure(route, DirectProbeFailureKind::HostMismatch)
+                } else {
+                    RouteError::protocol(bad_handshake(err))
+                }
+            })?;
+        let mut records = Records::new(transport);
         let welcome = welcome(socket, &mut records, route).await?;
-        Ok::<_, RouteError>((records, welcome))
+        Ok::<_, RouteError>((records, welcome, handshake_context))
     })
     .await
     .map_err(|_| {
@@ -1820,7 +1823,7 @@ async fn connect_one_route(
         }
     };
     match handshake_res {
-        Ok(Ok((records, welcome))) => {
+        Ok(Ok((records, welcome, handshake_context))) => {
             if let Some(ep) = direct_endpoint {
                 client.clear_direct_diagnostic_for_endpoint(&probe_ctx.fingerprint, route, ep);
             }
@@ -1848,6 +1851,7 @@ async fn connect_one_route(
                 writer,
                 incoming,
                 records,
+                handshake_context,
                 welcome,
                 http_generation,
                 admitted_sleep_gen,
@@ -2641,6 +2645,7 @@ pub(super) fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
         | c::ClientMessage::Detach(_)
         | c::ClientMessage::StreamPriority(_)
         | c::ClientMessage::AttachmentFetch(_)
+        | c::ClientMessage::InstallationProof(_)
         | c::ClientMessage::Ping(_) => false,
     }
 }
@@ -2775,6 +2780,11 @@ fn required_feature_error(
         }
         c::ClientMessage::AttachmentFetch(_) if !features.contains(c::POST_ATTACHMENTS_FEATURE) => {
             return Some(runner_core::remote::POST_ATTACHMENTS_UNSUPPORTED_ERROR);
+        }
+        c::ClientMessage::InstallationProof(_)
+            if !features.contains(c::INSTALLATION_PROOF_FEATURE) =>
+        {
+            return Some("The remote computer does not support installation verification.");
         }
         _ => {}
     }
@@ -5047,6 +5057,7 @@ async fn run(
             mut writer,
             mut incoming,
             records,
+            handshake_context: _handshake_context,
             welcome,
             http_generation,
             admitted_sleep_gen: conn_sleep_gen,

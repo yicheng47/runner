@@ -81,6 +81,7 @@ const CLIENT_FIXTURES: &[&str] = &[
     "upload_cancel",
     "terminal_paste_uploads",
     "attachment_fetch",
+    "installation_proof",
     "v1_without_later_fields",
     "unknown_request",
     "unknown_control",
@@ -104,6 +105,7 @@ const HOST_FIXTURES: &[&str] = &[
     "result_upload_start",
     "result_terminal_paste_uploads",
     "result_attachment_fetch",
+    "result_installation_proof",
     "result_overview",
     "result_feed",
     "result_feed_include_all",
@@ -3336,4 +3338,96 @@ fn terminal_graphics_fixtures_negotiation_validation_and_redaction() {
             free_data: true,
         }
     ));
+}
+
+#[test]
+fn installation_proof_message_validation_and_redaction() {
+    let ClientMessage::InstallationProof(mut req) = decode("installation_proof") else {
+        panic!("expected installation_proof");
+    };
+    assert_eq!(req.id, 79);
+    assert_eq!(req.proof.0.len(), channel::INSTALLATION_PROOF_REQUEST_LEN);
+    let mut wrapped = ClientMessage::InstallationProof(req.clone());
+    assert_eq!(wrapped.id(), Some(79));
+    wrapped.set_id(88);
+    assert_eq!(wrapped.id(), Some(88));
+    req.id = 79;
+
+    let HostMessage::Result(res_msg) = decode("result_installation_proof") else {
+        panic!("expected result_installation_proof");
+    };
+    assert_eq!(res_msg.id, 79);
+    let parsed_reply = InstallationProofResult::decode_value(&res_msg.result).unwrap();
+    assert_eq!(
+        parsed_reply.reply.0.len(),
+        channel::INSTALLATION_PROOF_REPLY_LEN
+    );
+
+    // Debug output redacts proof and reply bytes completely.
+    let raw_req_b64 = fixture("installation_proof")["proof"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let raw_res_b64 = fixture("result_installation_proof")["result"]["reply"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for debug in [
+        format!("{req:?}"),
+        format!("{:?}", req.proof),
+        format!("{wrapped:?}"),
+        format!("{parsed_reply:?}"),
+        format!("{:?}", parsed_reply.reply),
+        format!("{:?}", HostMessage::Result(res_msg.clone())),
+    ] {
+        assert!(
+            !debug.contains(&raw_req_b64),
+            "leaked request proof: {debug}"
+        );
+        assert!(!debug.contains(&raw_res_b64), "leaked reply proof: {debug}");
+    }
+
+    // Invalid installationProof requests preserve numeric id and never echo proof bytes.
+    let oversized = "A".repeat(4096);
+    for (body, expected_id) in [
+        (json!({"type": "installationProof", "id": 11}), Some(11)),
+        (
+            json!({"type": "installationProof", "id": 12, "proof": 12345}),
+            Some(12),
+        ),
+        (
+            json!({"type": "installationProof", "id": 13, "proof": "short"}),
+            Some(13),
+        ),
+        (
+            json!({"type": "installationProof", "id": 14, "proof": oversized}),
+            Some(14),
+        ),
+        (
+            json!({"type": "installationProof", "id": 15, "proof": "!".repeat(128)}),
+            Some(15),
+        ),
+        (
+            json!({"type": "installationProof", "proof": raw_req_b64}),
+            None,
+        ),
+    ] {
+        let err = ClientMessage::decode(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.id, expected_id);
+        assert!(err.message.len() <= 120);
+        assert!(!err.message.contains("AAAA"));
+        assert!(!err.message.contains("!!!!"));
+    }
+
+    // Invalid InstallationProofResult payloads fail explicitly.
+    for bad in [
+        json!({}),
+        json!({"reply": 123}),
+        json!({"reply": "short"}),
+        json!({"reply": "A".repeat(65)}),
+        json!({"reply": "!".repeat(64)}),
+    ] {
+        assert!(InstallationProofResult::decode_value(&bad).is_err());
+    }
 }

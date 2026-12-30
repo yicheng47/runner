@@ -2976,7 +2976,7 @@ impl Client {
                     _ = test.cancel.cancelled() => break HandshakeStep::Cancelled,
                     _ = wait_for_power_change(&mut power_rx) => {}
                     res = &mut hs_fut => break match res {
-                        Ok((_records, _welcome)) => HandshakeStep::Ok,
+                        Ok((_records, _welcome, _context)) => HandshakeStep::Ok,
                         Err(err) => {
                             let (kind, msg) = classify_relay_test_handshake_failure(&err);
                             HandshakeStep::Failed(kind, msg)
@@ -3236,7 +3236,7 @@ impl Client {
                     _ = probe_cancel.cancelled() => break HandshakeStep::Cancelled,
                     _ = wait_for_power_change(&mut power_rx) => {}
                     res = &mut hs_fut => break match res {
-                        Ok((_records, _welcome)) => HandshakeStep::Ok,
+                        Ok((_records, _welcome, _context)) => HandshakeStep::Ok,
                         Err(err) => HandshakeStep::Failed(err.direct_failure_kind()),
                     },
                 }
@@ -3702,6 +3702,7 @@ impl Client {
             used_target: DialTarget,
             used_route: RouteKind,
             records: runner_core::companion::channel::Records,
+            handshake_context: runner_core::companion::channel::HandshakeContext,
             public: Vec<u8>,
             welcome: c::Welcome,
         }
@@ -3796,6 +3797,7 @@ impl Client {
                         runner_core::companion::channel::Records,
                         Vec<u8>,
                         c::Welcome,
+                        runner_core::companion::channel::HandshakeContext,
                     )>,
                 ),
                 Power(liveness::PowerSnapshot),
@@ -3855,13 +3857,14 @@ impl Client {
             };
             match pair_res {
                 PairStep::Paired(paired) => {
-                    let (records, public, welcome) = *paired;
+                    let (records, public, welcome, handshake_context) = *paired;
                     paired_result = Some(PairedChannel {
                         socket,
                         http_generation,
                         used_target: target.clone(),
                         used_route: target.kind(),
                         records,
+                        handshake_context,
                         public,
                         welcome,
                     });
@@ -3946,6 +3949,7 @@ impl Client {
             used_target,
             used_route,
             records,
+            handshake_context,
             public,
             welcome,
         } = match paired_result {
@@ -4134,6 +4138,7 @@ impl Client {
                         writer,
                         incoming,
                         records,
+                        handshake_context,
                         welcome,
                         http_generation,
                         admitted_sleep_gen: pair_start_sleep_gen,
@@ -4405,6 +4410,11 @@ impl Client {
         if matches!(request, c::ClientMessage::AttachmentFetch(_)) {
             return Err(ClientError::remote_unsent(
                 "Attachment fetch messages must use the dedicated remote attachment path.",
+            ));
+        }
+        if matches!(request, c::ClientMessage::InstallationProof(_)) {
+            return Err(ClientError::remote_unsent(
+                "Installation proof is managed automatically by the remote channel.",
             ));
         }
         let route = self

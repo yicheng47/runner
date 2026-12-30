@@ -1043,9 +1043,8 @@ pub fn restore(
                         reset_cleanup_pending: false,
                     };
                     adopted.save(store).map_err(RestoreError::Store)?;
-                    let verified = Identity::load_checked(store)?.ok_or(RestoreError::Store(
-                        "Could not verify saved host identity",
-                    ))?;
+                    let verified = Identity::load_checked(store)?
+                        .ok_or(RestoreError::Store("Could not verify saved host identity"))?;
                     let verified_key = verified.host_key().map_err(RestoreError::Recovery)?;
                     if verified_key.public != legacy_key.public {
                         return Err(RestoreError::Recovery(

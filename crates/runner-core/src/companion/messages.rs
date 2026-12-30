@@ -2,8 +2,8 @@ use serde::{de::DeserializeOwned, de::Error as _, Deserialize, Deserializer, Ser
 use serde_json::Value;
 
 use super::{
-    wire_enum, ErrorCode, ErrorMessage, Extensions, Overview, SessionStatus, TerminalBytes,
-    DEFAULT_HISTORY,
+    channel, wire_enum, ErrorCode, ErrorMessage, Extensions, Overview, ProofBytes, SessionStatus,
+    TerminalBytes, DEFAULT_HISTORY,
 };
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -28,6 +28,7 @@ pub enum ClientMessage {
     UploadCancel(UploadCancelRequest),
     TerminalPasteUploads(TerminalPasteUploadsRequest),
     AttachmentFetch(AttachmentFetchRequest),
+    InstallationProof(InstallationProofRequest),
     #[serde(untagged)]
     Unknown(UnknownRequest),
     #[serde(untagged)]
@@ -61,6 +62,7 @@ impl ClientMessage {
             Self::UploadCancel(r) => r.id,
             Self::TerminalPasteUploads(r) => r.id,
             Self::AttachmentFetch(r) => r.id,
+            Self::InstallationProof(r) => r.id,
             Self::Unknown(r) => r.id,
             Self::Action(r) => r.id(),
         })
@@ -84,6 +86,7 @@ impl ClientMessage {
             Self::UploadCancel(r) => r.id = value,
             Self::TerminalPasteUploads(r) => r.id = value,
             Self::AttachmentFetch(r) => r.id = value,
+            Self::InstallationProof(r) => r.id = value,
             Self::Unknown(r) => r.id = value,
             Self::Action(r) => r.set_id(value),
         }
@@ -245,6 +248,30 @@ impl ClientMessage {
                 variant: AttachmentFetchVariant => "thumbnail or original",
                 offset: u64 => "an unsigned 64-bit integer",
                 maxBytes: Option<u32> => "an unsigned 32-bit integer or null"),
+            "installationProof" => {
+                let Some(raw_proof) = value.get("proof") else {
+                    return Err(Self::bad_request(
+                        id,
+                        "installationProof: missing field proof.",
+                    ));
+                };
+                let Some(encoded) = raw_proof.as_str() else {
+                    return Err(Self::bad_request(
+                        id,
+                        "installationProof: field proof must be standard padded base64.",
+                    ));
+                };
+                if encoded.len() != channel::INSTALLATION_PROOF_REQUEST_BASE64_LEN {
+                    return Err(Self::bad_request(
+                        id,
+                        "installationProof: field proof must be a 96-byte installation proof.",
+                    ));
+                }
+                decode!(
+                    InstallationProof,
+                    proof: ProofBytes<{ channel::INSTALLATION_PROOF_REQUEST_LEN }> => "standard padded base64"
+                )
+            }
             name if super::ActionRequest::NAMES.contains(&name) => {
                 serde_json::from_value(value.clone())
                     .map(Self::Action)
@@ -626,6 +653,48 @@ impl std::fmt::Debug for AttachmentFetchResult {
             .field("bytes", &self.data.0.len())
             .field("eof", &self.eof)
             .field("media_type", &self.media_type)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallationProofRequest {
+    pub id: u64,
+    pub proof: ProofBytes<{ channel::INSTALLATION_PROOF_REQUEST_LEN }>,
+}
+
+impl std::fmt::Debug for InstallationProofRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallationProofRequest")
+            .field("id", &self.id)
+            .field("proof", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallationProofResult {
+    pub reply: ProofBytes<{ channel::INSTALLATION_PROOF_REPLY_LEN }>,
+}
+
+impl InstallationProofResult {
+    pub fn decode_value(value: &Value) -> Result<Self, &'static str> {
+        let Some(encoded) = value.get("reply").and_then(Value::as_str) else {
+            return Err("Invalid installation proof reply.");
+        };
+        if encoded.len() != channel::INSTALLATION_PROOF_REPLY_BASE64_LEN {
+            return Err("Invalid installation proof reply.");
+        }
+        serde_json::from_value(value.clone()).map_err(|_| "Invalid installation proof reply.")
+    }
+}
+
+impl std::fmt::Debug for InstallationProofResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallationProofResult")
+            .field("reply", &"[redacted]")
             .finish()
     }
 }

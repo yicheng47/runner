@@ -3262,6 +3262,14 @@ impl Adapter {
             | ClientMessage::Unfollow(_)
             | ClientMessage::Overview(_) => unreachable!(),
             ClientMessage::Hello(_) => return Err("unexpected hello"),
+            ClientMessage::InstallationProof(request) => {
+                id = request.id;
+                Err(Failure(
+                    ErrorCode::UnknownRequest,
+                    "The host does not serve that request.",
+                    None,
+                ))
+            }
             ClientMessage::Unknown(request) => {
                 id = request.id;
                 Err(Failure(

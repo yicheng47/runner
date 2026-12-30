@@ -1,6 +1,9 @@
 use super::{body, frame, Cpace, Kind, Reject, PAIR_LINK_PROLOGUE, PAIR_PROLOGUE};
 use serde::{Deserialize, Serialize};
-use snow::{Builder, HandshakeState, TransportState};
+use snow::{
+    resolvers::{CryptoResolver, DefaultResolver},
+    Builder, HandshakeState, TransportState,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairMode {
@@ -24,6 +27,58 @@ impl PairMode {
             Self::Link => PAIR_LINK_PROLOGUE,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeOperation {
+    PairPin,
+    PairLink,
+    Connect,
+    MagicDnsConfirm,
+}
+
+impl HandshakeOperation {
+    pub const fn tag(self) -> &'static [u8] {
+        match self {
+            Self::PairPin => b"pair-pin",
+            Self::PairLink => b"pair-link",
+            Self::Connect => b"connect",
+            Self::MagicDnsConfirm => b"magicdns-confirm",
+        }
+    }
+
+    pub const fn from_pair_mode(mode: PairMode) -> Self {
+        match mode {
+            PairMode::Pin => Self::PairPin,
+            PairMode::Link => Self::PairLink,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct HandshakeContext {
+    pub operation: HandshakeOperation,
+    pub host_public_key: [u8; 32],
+    pub client_pairing_public_key: [u8; 32],
+    pub handshake_hash: [u8; 32],
+}
+
+pub(super) fn derive_public_key(private: &[u8]) -> Result<[u8; 32], Reject> {
+    if private.len() != 32 {
+        return Err(Reject::BadHandshake);
+    }
+    let mut dh = DefaultResolver
+        .resolve_dh(&snow::params::DHChoice::Curve25519)
+        .ok_or(Reject::BadHandshake)?;
+    dh.set(private);
+    dh.pubkey().try_into().map_err(|_| Reject::BadHandshake)
+}
+
+fn handshake_hash(state: &HandshakeState) -> Result<[u8; 32], Reject> {
+    state
+        .get_handshake_hash()
+        .try_into()
+        .map_err(|_| Reject::BadHandshake)
 }
 
 pub struct NoiseKeys<'a> {
@@ -93,6 +148,8 @@ fn empty(state: &mut HandshakeState, bytes: &[u8]) -> Result<(), Reject> {
 pub struct HostPair {
     noise: HandshakeState,
     psk: zeroize::Zeroizing<[u8; 32]>,
+    mode: PairMode,
+    local_public_key: [u8; 32],
 }
 impl HostPair {
     pub fn start(
@@ -124,6 +181,7 @@ impl HostPair {
         if input.len() != 96 {
             return Err(Reject::BadHandshake);
         }
+        let local_public_key = derive_public_key(keys.private)?;
         let (sid, ya) = (&input[..16], input[16..48].try_into().unwrap());
         let cpace = Cpace::new(secret.as_bytes(), mode.prologue(), sid, scalar)?;
         let isk = zeroize::Zeroizing::new(cpace.isk(&ya, sid, false, b"", b"")?);
@@ -136,12 +194,22 @@ impl HostPair {
             Self {
                 noise,
                 psk: zeroize::Zeroizing::new(isk[..32].try_into().unwrap()),
+                mode,
+                local_public_key,
             },
             frame(Kind::PairReply, &reply_body),
         ))
     }
 
-    pub fn finish(mut self, input: &[u8]) -> Result<(TransportState, Identity), Reject> {
+    pub fn finish(self, input: &[u8]) -> Result<(TransportState, Identity), Reject> {
+        let (transport, identity, _) = self.finish_with_context(input)?;
+        Ok((transport, identity))
+    }
+
+    pub fn finish_with_context(
+        mut self,
+        input: &[u8],
+    ) -> Result<(TransportState, Identity, HandshakeContext), Reject> {
         let input = body(input, Kind::PairFinish)?;
         if input.len() < 64 {
             return Err(Reject::BadHandshake);
@@ -162,19 +230,28 @@ impl HostPair {
         if payload.name.is_empty() || payload.name.len() > 64 {
             return Err(Reject::BadHandshake);
         }
+        let client_pairing_public_key: [u8; 32] = self
+            .noise
+            .get_remote_static()
+            .ok_or(Reject::BadHandshake)?
+            .try_into()
+            .map_err(|_| Reject::BadHandshake)?;
         let identity = Identity {
             name: payload.name.chars().filter(|c| !c.is_control()).collect(),
-            public_key: self
-                .noise
-                .get_remote_static()
-                .ok_or(Reject::BadHandshake)?
-                .to_vec(),
+            public_key: client_pairing_public_key.to_vec(),
+        };
+        let context = HandshakeContext {
+            operation: HandshakeOperation::from_pair_mode(self.mode),
+            host_public_key: self.local_public_key,
+            client_pairing_public_key,
+            handshake_hash: handshake_hash(&self.noise)?,
         };
         Ok((
             self.noise
                 .into_transport_mode()
                 .map_err(|_| Reject::BadHandshake)?,
             identity,
+            context,
         ))
     }
 }
@@ -184,26 +261,44 @@ pub fn connect(
     input: &[u8],
     allowed: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(TransportState, Vec<u8>, Vec<u8>), Reject> {
+    let (transport, accept, device, _) = connect_with_context(keys, input, allowed)?;
+    Ok((transport, accept, device))
+}
+
+pub fn connect_with_context(
+    keys: NoiseKeys<'_>,
+    input: &[u8],
+    allowed: impl FnOnce(&[u8]) -> bool,
+) -> Result<(TransportState, Vec<u8>, Vec<u8>, HandshakeContext), Reject> {
     let input = body(input, Kind::Connect)?;
     if input.len() != 96 {
         return Err(Reject::BadHandshake);
     }
+    let host_public_key = derive_public_key(keys.private)?;
     let mut noise = keys.build(None, false, None)?;
     empty(&mut noise, input).map_err(|_| Reject::UnknownDevice)?;
-    let device = noise
+    let client_pairing_public_key: [u8; 32] = noise
         .get_remote_static()
         .ok_or(Reject::UnknownDevice)?
-        .to_vec();
-    if !allowed(&device) {
+        .try_into()
+        .map_err(|_| Reject::UnknownDevice)?;
+    if !allowed(&client_pairing_public_key) {
         return Err(Reject::UnknownDevice);
     }
     let accept = write(&mut noise, Kind::Accept, &[])?;
+    let context = HandshakeContext {
+        operation: HandshakeOperation::Connect,
+        host_public_key,
+        client_pairing_public_key,
+        handshake_hash: handshake_hash(&noise)?,
+    };
     Ok((
         noise
             .into_transport_mode()
             .map_err(|_| Reject::BadHandshake)?,
         accept,
-        device,
+        client_pairing_public_key.to_vec(),
+        context,
     ))
 }
 
@@ -211,6 +306,8 @@ pub struct BrowserPair {
     noise: HandshakeState,
     cpace: Cpace,
     sid: [u8; 16],
+    mode: PairMode,
+    local_public_key: [u8; 32],
 }
 impl BrowserPair {
     pub fn start(
@@ -238,19 +335,38 @@ impl BrowserPair {
         sid: [u8; 16],
         scalar: [u8; 32],
     ) -> Result<(Self, Vec<u8>), Reject> {
+        let local_public_key = derive_public_key(keys.private)?;
         let mut noise = keys.build(Some(mode), true, None)?;
         let cpace = Cpace::new(secret.as_bytes(), mode.prologue(), &sid, scalar)?;
         let first = write(&mut noise, mode.kind(), &[])?;
         let mut payload = sid.to_vec();
         payload.extend_from_slice(&cpace.share);
         payload.extend_from_slice(&first[1..]);
-        Ok((Self { noise, cpace, sid }, frame(mode.kind(), &payload)))
+        Ok((
+            Self {
+                noise,
+                cpace,
+                sid,
+                mode,
+                local_public_key,
+            },
+            frame(mode.kind(), &payload),
+        ))
     }
     pub fn finish(
-        mut self,
+        self,
         input: &[u8],
         name: &str,
     ) -> Result<(TransportState, Vec<u8>, Vec<u8>), Reject> {
+        let (transport, finish, host_key, _) = self.finish_with_context(input, name)?;
+        Ok((transport, finish, host_key))
+    }
+
+    pub fn finish_with_context(
+        mut self,
+        input: &[u8],
+        name: &str,
+    ) -> Result<(TransportState, Vec<u8>, Vec<u8>, HandshakeContext), Reject> {
         let input = body(input, Kind::PairReply)?;
         if input.len() != 128 {
             return Err(Reject::BadHandshake);
@@ -269,39 +385,74 @@ impl BrowserPair {
         let payload = serde_json::to_vec(&PairPayload { name: name.into() })
             .map_err(|_| Reject::BadHandshake)?;
         let finish = write(&mut self.noise, Kind::PairFinish, &payload)?;
-        let host_key = self
+        let host_public_key: [u8; 32] = self
             .noise
             .get_remote_static()
             .ok_or(Reject::BadHandshake)?
-            .to_vec();
+            .try_into()
+            .map_err(|_| Reject::BadHandshake)?;
+        let context = HandshakeContext {
+            operation: HandshakeOperation::from_pair_mode(self.mode),
+            host_public_key,
+            client_pairing_public_key: self.local_public_key,
+            handshake_hash: handshake_hash(&self.noise)?,
+        };
         Ok((
             self.noise
                 .into_transport_mode()
                 .map_err(|_| Reject::BadHandshake)?,
             finish,
-            host_key,
+            host_public_key.to_vec(),
+            context,
         ))
     }
 }
 
 pub struct BrowserConnect {
     noise: HandshakeState,
+    local_public_key: [u8; 32],
+    host_public_key: [u8; 32],
 }
 impl BrowserConnect {
     pub fn start(keys: NoiseKeys<'_>, host: &[u8]) -> Result<(Self, Vec<u8>), Reject> {
-        let mut noise = keys.build(None, true, Some(host))?;
+        let local_public_key = derive_public_key(keys.private)?;
+        let host_public_key: [u8; 32] = host.try_into().map_err(|_| Reject::BadHandshake)?;
+        let mut noise = keys.build(None, true, Some(&host_public_key))?;
         let input = write(&mut noise, Kind::Connect, &[])?;
-        Ok((Self { noise }, input))
+        Ok((
+            Self {
+                noise,
+                local_public_key,
+                host_public_key,
+            },
+            input,
+        ))
     }
-    pub fn accept(mut self, input: &[u8]) -> Result<TransportState, Reject> {
+    pub fn accept(self, input: &[u8]) -> Result<TransportState, Reject> {
+        let (transport, _) = self.accept_with_context(input)?;
+        Ok(transport)
+    }
+
+    pub fn accept_with_context(
+        mut self,
+        input: &[u8],
+    ) -> Result<(TransportState, HandshakeContext), Reject> {
         let input = body(input, Kind::Accept)?;
         if input.len() != 48 {
             return Err(Reject::BadHandshake);
         }
         empty(&mut self.noise, input)?;
-        self.noise
+        let context = HandshakeContext {
+            operation: HandshakeOperation::Connect,
+            host_public_key: self.host_public_key,
+            client_pairing_public_key: self.local_public_key,
+            handshake_hash: handshake_hash(&self.noise)?,
+        };
+        let transport = self
+            .noise
             .into_transport_mode()
-            .map_err(|_| Reject::BadHandshake)
+            .map_err(|_| Reject::BadHandshake)?;
+        Ok((transport, context))
     }
 }
 
@@ -312,6 +463,7 @@ macro_rules! redacted {
 }
 redacted!(
     NoiseKeys<'_>,
+    HandshakeContext,
     Identity,
     HostPair,
     BrowserPair,

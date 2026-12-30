@@ -1726,7 +1726,11 @@ async fn failed_reset_identity_save_preserves_trust_after_signout() {
             }
         }
     });
-    std::fs::write(&computers_path, serde_json::to_vec(&computers_json).unwrap()).unwrap();
+    std::fs::write(
+        &computers_path,
+        serde_json::to_vec(&computers_json).unwrap(),
+    )
+    .unwrap();
     let original_computers = std::fs::read(&computers_path).unwrap();
     let handle = spawn_with_store(
         root.path().into(),
@@ -6685,7 +6689,8 @@ async fn pausing_relay_with_enabled_but_unavailable_tailscale_sends_paused_and_c
 }
 
 #[tokio::test]
-async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin_and_offline_peer() {
+async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin_and_offline_peer()
+{
     // 1. Two-way + v1 Relay enrollment + locked PIN + offline peer + custom/disabled routes.
     let service = Service::new(vec!["approved"]).await;
     let root = tempfile::tempdir().unwrap();
@@ -6835,7 +6840,10 @@ async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin
     );
     handle.wait_ready().await;
     assert!(matches!(handle.status().state, RemoteState::Paused));
-    assert_eq!(handle.status().fingerprint.as_deref(), Some(host_fp.as_str()));
+    assert_eq!(
+        handle.status().fingerprint.as_deref(),
+        Some(host_fp.as_str())
+    );
 
     // Verify full host key, adopted identity, rewritten v2 secret, trust, locked PIN,
     // route priority, and both outgoing peers (including disabled route & offline peer).
@@ -6863,7 +6871,10 @@ async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin
     assert_eq!(handle.status().route_priority, dcfg.route_priority);
 
     let loaded_keys = store::ClientKeys::load(store.as_ref()).unwrap();
-    assert_eq!(loaded_keys.0[&peer_outgoing_fp].public, peer_outgoing_host.public);
+    assert_eq!(
+        loaded_keys.0[&peer_outgoing_fp].public,
+        peer_outgoing_host.public
+    );
     assert_eq!(loaded_keys.0[&peer_outgoing_fp].paired_at, paired_at_1);
     assert_eq!(loaded_keys.0[&offline_fp].public, offline_host.public);
     assert_eq!(loaded_keys.0[&offline_fp].paired_at, paired_at_2);
@@ -7063,17 +7074,35 @@ async fn conflicting_identity_and_fingerprint_mismatch_enter_recovery_without_de
         assert!(matches!(status.state, RemoteState::Off));
         assert!(status.last_error.as_deref().unwrap().contains("conflicts"));
         assert!(handle.set_tailscale(true, None).await.is_err());
-        assert!(handle.start(Some(service.origin.clone()), false).await.is_err());
-        assert!(handle.request_client_identity(Duration::from_secs(2)).await.is_none());
+        assert!(handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .is_err());
+        assert!(handle
+            .request_client_identity(Duration::from_secs(2))
+            .await
+            .is_none());
         // Outbound credentials stay usable in recovery.
         let computers = handle.computers().await.unwrap();
         assert_eq!(computers.len(), 1);
         assert_eq!(computers[0].fingerprint, out_fp);
         assert_eq!(store.writes(), 0);
-        assert_eq!(store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(), id_bytes);
-        assert_eq!(store.memory.get(&service.origin).unwrap().unwrap(), v1_bytes);
-        assert_eq!(std::fs::read(root.path().join("remote.json")).unwrap(), saved_bytes);
-        assert_eq!(std::fs::read(root.path().join("remote-trust.json")).unwrap(), trust_bytes);
+        assert_eq!(
+            store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(),
+            id_bytes
+        );
+        assert_eq!(
+            store.memory.get(&service.origin).unwrap().unwrap(),
+            v1_bytes
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("remote.json")).unwrap(),
+            saved_bytes
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("remote-trust.json")).unwrap(),
+            trust_bytes
+        );
         handle.shutdown().await;
     }
 
@@ -7092,7 +7121,10 @@ async fn conflicting_identity_and_fingerprint_mismatch_enter_recovery_without_de
     assert_eq!(service.signouts.load(Ordering::SeqCst), 1);
     assert!(!root.path().join("remote.json").exists());
     assert!(store.memory.get(&service.origin).unwrap().is_none());
-    assert_eq!(store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(), id_bytes);
+    assert_eq!(
+        store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(),
+        id_bytes
+    );
     let reset = handle.reset_identity().await.unwrap();
     assert!(reset.fingerprint.is_some());
     assert!(reset.devices.is_empty());
@@ -7102,101 +7134,72 @@ async fn conflicting_identity_and_fingerprint_mismatch_enter_recovery_without_de
 
 #[tokio::test]
 async fn absent_identity_with_prior_host_history_enters_recovery_across_restarts() {
-    let cases: Vec<(&str, Box<dyn Fn(&std::path::Path, &store::MemoryStore)>)> = vec![
-        (
-            "enabled_lan_listener",
-            Box::new(|root, _| {
-                let mut cfg = direct_config::DirectConfig::default();
-                cfg.set_lan(true, None).unwrap();
-                cfg.save(root).unwrap();
-            }),
-        ),
-        (
-            "enabled_tailscale_listener",
-            Box::new(|root, _| {
-                let mut cfg = direct_config::DirectConfig::default();
-                cfg.set_tailscale(true, None).unwrap();
-                cfg.save(root).unwrap();
-            }),
-        ),
-        (
-            "incoming_trust_device",
-            Box::new(|root, _| {
-                let mut trust = trust::Trust::default();
-                trust
-                    .record_paired(&[9; 32], "Device".into(), Utc::now())
-                    .unwrap();
-                trust.save(root).unwrap();
-            }),
-        ),
-        (
-            "pin_failure_history",
-            Box::new(|root, _| {
-                let mut trust = trust::Trust::default();
-                trust.record_failed_pin();
-                trust.save(root).unwrap();
-            }),
-        ),
-        (
-            "saved_enrollment_without_secret",
-            Box::new(|root, _| {
-                Saved {
-                    version: 1,
-                    origin: "https://relay.invalid".into(),
-                    host_id: "1".into(),
-                    relay_url: "wss://relay.invalid/relay/host".into(),
-                    account: remote::RemoteAccount::default(),
-                    host_name: "Studio".into(),
-                    fingerprint: "1111 2222 3333 4444 5555".into(),
-                    activated: true,
-                    claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
-                    paused: false,
-                    stopped: None,
-                }
-                .save(root)
+    type HistorySeed = (&'static str, fn(&std::path::Path, &store::MemoryStore));
+    let cases: Vec<HistorySeed> = vec![
+        ("enabled_lan_listener", |root, _| {
+            let mut cfg = direct_config::DirectConfig::default();
+            cfg.set_lan(true, None).unwrap();
+            cfg.save(root).unwrap();
+        }),
+        ("enabled_tailscale_listener", |root, _| {
+            let mut cfg = direct_config::DirectConfig::default();
+            cfg.set_tailscale(true, None).unwrap();
+            cfg.save(root).unwrap();
+        }),
+        ("incoming_trust_device", |root, _| {
+            let mut trust = trust::Trust::default();
+            trust
+                .record_paired(&[9; 32], "Device".into(), Utc::now())
                 .unwrap();
-            }),
-        ),
-        (
-            "leftover_default_origin_credential",
-            Box::new(|_, store| {
-                store
-                    .put(
-                        remote::DEFAULT_ORIGIN,
-                        &serde_json::to_vec(&Secrets {
-                            v: 2,
-                            key: None,
-                            credential: remote::Secret(format!("rhc_{}", "a".repeat(43))),
-                        })
-                        .unwrap(),
-                    )
-                    .unwrap();
-            }),
-        ),
-        (
-            "existing_bad_trust_file",
-            Box::new(|root, _| {
-                std::fs::write(root.join("remote-trust.json.bad"), "{").unwrap();
-            }),
-        ),
-        (
-            "newly_corrupt_remote_json_renamed_to_bad",
-            Box::new(|root, _| {
-                std::fs::write(root.join("remote.json"), "{").unwrap();
-            }),
-        ),
-        (
-            "newly_corrupt_direct_config_renamed_to_bad",
-            Box::new(|root, _| {
-                std::fs::write(root.join("remote-direct.json"), "{").unwrap();
-            }),
-        ),
-        (
-            "newly_corrupt_trust_renamed_to_bad",
-            Box::new(|root, _| {
-                std::fs::write(root.join("remote-trust.json"), "{").unwrap();
-            }),
-        ),
+            trust.save(root).unwrap();
+        }),
+        ("pin_failure_history", |root, _| {
+            let mut trust = trust::Trust::default();
+            trust.record_failed_pin();
+            trust.save(root).unwrap();
+        }),
+        ("saved_enrollment_without_secret", |root, _| {
+            Saved {
+                version: 1,
+                origin: "https://relay.invalid".into(),
+                host_id: "1".into(),
+                relay_url: "wss://relay.invalid/relay/host".into(),
+                account: remote::RemoteAccount::default(),
+                host_name: "Studio".into(),
+                fingerprint: "1111 2222 3333 4444 5555".into(),
+                activated: true,
+                claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+                paused: false,
+                stopped: None,
+            }
+            .save(root)
+            .unwrap();
+        }),
+        ("leftover_default_origin_credential", |_, store| {
+            store
+                .put(
+                    remote::DEFAULT_ORIGIN,
+                    &serde_json::to_vec(&Secrets {
+                        v: 2,
+                        key: None,
+                        credential: remote::Secret(format!("rhc_{}", "a".repeat(43))),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }),
+        ("existing_bad_trust_file", |root, _| {
+            std::fs::write(root.join("remote-trust.json.bad"), "{").unwrap();
+        }),
+        ("newly_corrupt_remote_json_renamed_to_bad", |root, _| {
+            std::fs::write(root.join("remote.json"), "{").unwrap();
+        }),
+        ("newly_corrupt_direct_config_renamed_to_bad", |root, _| {
+            std::fs::write(root.join("remote-direct.json"), "{").unwrap();
+        }),
+        ("newly_corrupt_trust_renamed_to_bad", |root, _| {
+            std::fs::write(root.join("remote-trust.json"), "{").unwrap();
+        }),
     ];
 
     for (name, setup) in cases {
@@ -7225,7 +7228,10 @@ async fn absent_identity_with_prior_host_history_enters_recovery_across_restarts
                 "case {name} boot {boot}: must refuse to create identity"
             );
             assert!(
-                handle.request_client_identity(Duration::from_secs(2)).await.is_none(),
+                handle
+                    .request_client_identity(Duration::from_secs(2))
+                    .await
+                    .is_none(),
                 "case {name} boot {boot}: optional client identity must stay unavailable"
             );
             assert!(
@@ -7291,7 +7297,10 @@ async fn client_identity_creation_serializes_with_host_enablement_and_handles_dr
     let stored = Identity::load(store.as_ref()).unwrap().unwrap();
     let stored_fp = remote::fingerprint(&stored.host_key().unwrap().public);
     assert_eq!(status.fingerprint.as_deref(), Some(stored_fp.as_str()));
-    assert_eq!(handle.trust().fingerprint.as_deref(), Some(stored_fp.as_str()));
+    assert_eq!(
+        handle.trust().fingerprint.as_deref(),
+        Some(stored_fp.as_str())
+    );
     let (client_key, _) = handle
         .request_client_identity(Duration::from_secs(5))
         .await
@@ -7422,7 +7431,10 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
         "resumed reset cleanup must keep the same replacement identity"
     );
     assert!(trust::Trust::load(root.path()).unwrap().devices.is_empty());
-    assert!(store::ClientKeys::load(store.as_ref()).unwrap().0.is_empty());
+    assert!(store::ClientKeys::load(store.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
     assert!(restarted.computers().await.unwrap().is_empty());
     restarted.shutdown().await;
 
@@ -7457,9 +7469,17 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
     // Clear directory failure and retry reset live: must reuse replacement_fp2!
     handle2.set_fail_directory_save(false);
     let retried = handle2.reset_identity().await.unwrap();
-    assert_eq!(retried.fingerprint.as_deref(), Some(replacement_fp2.as_str()));
+    assert_eq!(
+        retried.fingerprint.as_deref(),
+        Some(replacement_fp2.as_str())
+    );
     assert!(retried.devices.is_empty());
-    assert!(!Identity::load(store2.as_ref()).unwrap().unwrap().reset_cleanup_pending);
+    assert!(
+        !Identity::load(store2.as_ref())
+            .unwrap()
+            .unwrap()
+            .reset_cleanup_pending
+    );
     assert!(handle2.computers().await.unwrap().is_empty());
     handle2.shutdown().await;
 
@@ -7493,8 +7513,16 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
     let replacement_fp3 = remote::fingerprint(&pending_id3.host_key().unwrap().public);
     fail_clear.store(false, Ordering::Release);
     let retried3 = handle3.reset_identity().await.unwrap();
-    assert_eq!(retried3.fingerprint.as_deref(), Some(replacement_fp3.as_str()));
-    assert!(!Identity::load(store3.as_ref()).unwrap().unwrap().reset_cleanup_pending);
+    assert_eq!(
+        retried3.fingerprint.as_deref(),
+        Some(replacement_fp3.as_str())
+    );
+    assert!(
+        !Identity::load(store3.as_ref())
+            .unwrap()
+            .unwrap()
+            .reset_cleanup_pending
+    );
     handle3.shutdown().await;
 }
 
@@ -7551,11 +7579,14 @@ async fn offline_revoke_delayed_save_failed_revoke_and_actor_restart_preserve_re
 
     // Delay an older background save while a newer revoke fails, then release the older save.
     let older_gate = TestGate::new();
-    handle.trust_writes.set_test_save_gate(Some(older_gate.clone()));
+    handle
+        .trust_writes
+        .set_test_save_gate(Some(older_gate.clone()));
     let writes_for_older = handle.trust_writes.clone();
     let older_trust = trust::Trust::load(root.path()).unwrap();
     let older_root = root.path().to_path_buf();
-    let older_save = tokio::spawn(async move { writes_for_older.save(older_trust, older_root).await });
+    let older_save =
+        tokio::spawn(async move { writes_for_older.save(older_trust, older_root).await });
     tokio::time::timeout(Duration::from_secs(5), older_gate.entered())
         .await
         .expect("older save must pause at test_save_gate");
@@ -7573,11 +7604,10 @@ async fn offline_revoke_delayed_save_failed_revoke_and_actor_restart_preserve_re
         "failed revoke must keep row visible for retry"
     );
     assert!(
-        handle
+        !handle
             .trust_writes
             .durable_bindings_for_host(&host_pub)
-            .get(&key_a)
-            .is_none(),
+            .contains_key(&key_a),
         "pending revoked key must be omitted from durable matches immediately"
     );
     assert_eq!(
@@ -7628,7 +7658,10 @@ async fn offline_revoke_delayed_save_failed_revoke_and_actor_restart_preserve_re
         .reconcile_on_startup(0, &host_pub, &mut restarted_trust);
     assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_b));
     assert_eq!(
-        handle.trust_writes.known_binding(&host_pub, &key_b).as_deref(),
+        handle
+            .trust_writes
+            .known_binding(&host_pub, &key_b)
+            .as_deref(),
         Some(inst2_pub.as_str())
     );
     // Retry revoke now that disk writes succeed: persists BOTH exact key_b and in-memory inst2!
@@ -7673,7 +7706,8 @@ async fn unreadable_bindings_and_unreadable_revocations_survive_revoke_and_resta
     let dev2 = remote::HostKey::generate().unwrap();
     let k1 = remote::encode_key(&dev1.public);
     let fp1 = remote::fingerprint(&dev1.public);
-    let raw_bindings = serde_json::json!({"version": 99, "host_public_key": &host_pub, "future": true});
+    let raw_bindings =
+        serde_json::json!({"version": 99, "host_public_key": &host_pub, "future": true});
     let mut t = trust::Trust::default();
     t.record_paired_for_host(Some(&host_pub), &dev1.public, "Laptop".into(), Utc::now())
         .unwrap();
@@ -7748,8 +7782,13 @@ async fn unreadable_bindings_and_unreadable_revocations_survive_revoke_and_resta
     let mut t2 = trust::Trust::default();
     t2.record_paired_for_host(Some(&host_pub), &dev1.public, "Target".into(), Utc::now())
         .unwrap();
-    t2.record_paired_for_host(Some(&host_pub), &dev2.public, "Unrelated".into(), Utc::now())
-        .unwrap();
+    t2.record_paired_for_host(
+        Some(&host_pub),
+        &dev2.public,
+        "Unrelated".into(),
+        Utc::now(),
+    )
+    .unwrap();
     t2.revocations = Some(raw_rev.clone());
     t2.save(root2.path()).unwrap();
 
@@ -7772,7 +7811,10 @@ async fn unreadable_bindings_and_unreadable_revocations_survive_revoke_and_resta
         .trust_writes
         .is_key_restricted(&host_pub, &remote::encode_key(&dev2.public)));
     assert_eq!(
-        trust::Trust::load(root2.path()).unwrap().revocations.as_ref(),
+        trust::Trust::load(root2.path())
+            .unwrap()
+            .revocations
+            .as_ref(),
         Some(&raw_rev)
     );
     assert_eq!(trust::Trust::load(root2.path()).unwrap().devices.len(), 2);
@@ -7802,6 +7844,9 @@ async fn unreadable_bindings_and_unreadable_revocations_survive_revoke_and_resta
     let disk2 = trust::Trust::load(root2.path()).unwrap();
     assert!(disk2.is_key_revoked(&host_pub, &k1));
     assert_eq!(disk2.devices.len(), 1);
-    assert_eq!(disk2.devices[0].public_key, remote::encode_key(&dev2.public));
+    assert_eq!(
+        disk2.devices[0].public_key,
+        remote::encode_key(&dev2.public)
+    );
     h2_restarted.shutdown().await;
 }

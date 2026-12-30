@@ -305,7 +305,9 @@ impl Trust {
             .iter()
             .filter(|device| device.fingerprint == target_fingerprint);
         let Some(first) = matches.next() else {
-            return Err(format!("No paired device has fingerprint {target_fingerprint}."));
+            return Err(format!(
+                "No paired device has fingerprint {target_fingerprint}."
+            ));
         };
         if matches.next().is_some() {
             return Err(format!(
@@ -364,9 +366,10 @@ impl Trust {
                 Err(LearnBindingError::ConflictingBinding)
             };
         }
-        record
-            .bindings
-            .insert(pairing_public_key.to_owned(), installation_public_key.to_owned());
+        record.bindings.insert(
+            pairing_public_key.to_owned(),
+            installation_public_key.to_owned(),
+        );
         self.installation_bindings = Some(
             serde_json::to_value(&record)
                 .map_err(|_| LearnBindingError::Unreadable("Could not encode bindings"))?,
@@ -416,7 +419,9 @@ impl Trust {
         self.devices
             .retain(|device| device.public_key != pairing_public_key);
         let removed_device = self.devices.len() != before;
-        revocations.revoked_keys.insert(pairing_public_key.to_owned());
+        revocations
+            .revoked_keys
+            .insert(pairing_public_key.to_owned());
         let installation_blocked = if let Some(inst) = &blocked_installation {
             revocations.blocked_installations.insert(inst.clone());
             true
@@ -797,7 +802,10 @@ mod tests {
         let mutation = trust.apply_revoke_key(&host_pub, &k1, None).unwrap();
         assert!(mutation.removed_device);
         assert!(mutation.installation_blocked);
-        assert_eq!(mutation.blocked_installation.as_deref(), Some(inst_pub.as_str()));
+        assert_eq!(
+            mutation.blocked_installation.as_deref(),
+            Some(inst_pub.as_str())
+        );
         assert_eq!(trust.devices.len(), 1);
         assert_eq!(trust.devices[0].public_key, k2);
         assert!(trust.is_key_revoked(&host_pub, &k1));
@@ -884,7 +892,10 @@ mod tests {
             );
             let m = loaded.apply_revoke_key(&host_pub, &k1, None).unwrap();
             assert!(m.removed_device, "{label}");
-            assert!(!m.installation_blocked, "{label}: unknown binding must report false");
+            assert!(
+                !m.installation_blocked,
+                "{label}: unknown binding must report false"
+            );
             assert_eq!(
                 loaded.installation_bindings.as_ref(),
                 Some(raw_bindings),
@@ -925,7 +936,9 @@ mod tests {
                 "{label}: must refuse new grants while revocations are unreadable"
             );
             assert!(
-                loaded.apply_revoke_key(&host_pub, &k1, Some(&inst_pub)).is_err(),
+                loaded
+                    .apply_revoke_key(&host_pub, &k1, Some(&inst_pub))
+                    .is_err(),
                 "{label}: must fail revoke rather than dropping row without saving revocation"
             );
             assert_eq!(loaded.devices.len(), 1, "{label}: row must remain intact");

@@ -505,7 +505,7 @@ fn assert_fresh_load_refuses_pending_pair(
             &writes,
         );
         if allowed {
-            assert!(matches!(result, Ok((Some(_), _, _, _))));
+            assert!(matches!(result, Ok(AuthorizedStep::Open { .. })));
         } else {
             assert!(matches!(result, Err(Reject::UnknownDevice)));
         }
@@ -4611,5 +4611,222 @@ async fn disabling_tailscale_with_enabled_but_unavailable_lan_sends_paused_and_c
             HostMessage::Closing(ref c) if c.reason == ClosingReason::Paused
         ),
         "disabling Tailscale with LAN NoNetwork and Relay Off must send Closing(Paused), got {ts_closing:?}"
+    );
+}
+
+#[tokio::test]
+async fn installation_proof_feature_is_unadvertised_and_boundaries_reject_raw_requests() {
+    assert!(
+        !crate::companion::FEATURES.contains(&companion::INSTALLATION_PROOF_FEATURE),
+        "installationProofV1 must stay unadvertised until protocol review and channel wiring finish"
+    );
+
+    // Companion Adapter must reject ClientMessage::InstallationProof directly with UnknownRequest.
+    let host_key = remote::HostKey::from_private(&remote::encode_key(&[2; 32])).unwrap();
+    let pairing_key = remote::HostKey::from_private(&remote::encode_key(&[1; 32])).unwrap();
+    let install_key = remote::HostKey::from_private(&remote::encode_key(&[8; 32])).unwrap();
+    let (b, conn) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pairing_key.private,
+            fixed_ephemeral: Some(&[3; 32]),
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    let (_, accept, _, ctx) = channel::connect_with_context(
+        NoiseKeys {
+            private: &host_key.private,
+            fixed_ephemeral: Some(&[4; 32]),
+        },
+        &conn,
+        |_| true,
+    )
+    .unwrap();
+    let _ = b.accept_with_context(&accept).unwrap();
+    let (_, proof) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &install_key.private,
+            fixed_ephemeral: Some(&[9; 32]),
+        },
+        &ctx,
+    )
+    .unwrap();
+    let req = companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+        id: 404,
+        proof: companion::ProofBytes(proof),
+    });
+
+    let core: Arc<dyn crate::companion::core::Core> =
+        Arc::new(crate::companion::tests::Fake::default());
+    let mut adapter = crate::companion::Adapter::new(core, 1, "test".into()).unwrap();
+    adapter.initialize().await.unwrap();
+    adapter.request(req.clone()).await.unwrap();
+    let reply_bytes = adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .expect("adapter must emit UnknownRequest error for raw InstallationProof");
+    let reply: companion::HostMessage = serde_json::from_slice(&reply_bytes).unwrap();
+    match reply {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(404));
+            assert_eq!(err.code, companion::ErrorCode::UnknownRequest);
+        }
+        other => panic!("expected UnknownRequest error, got {other:?}"),
+    }
+
+    // Local Client::request must refuse raw InstallationProof before any dispatch.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let events = crate::events::EventChannel::new();
+    let (_, status_rx) = tokio::sync::watch::channel(remote::RemoteStatus::default());
+    let (_, power_rx) = tokio::sync::watch::channel(super::super::liveness::PowerSnapshot::awake());
+    let (_, wake_released_rx) = tokio::sync::watch::channel(0u64);
+    let client = super::super::client::Client::new(
+        dir.path().to_path_buf(),
+        store,
+        status_rx,
+        events,
+        tokio_util::sync::CancellationToken::new(),
+        super::super::transport::HttpClient::new(),
+        power_rx,
+        wake_released_rx,
+        Clock::default(),
+    );
+    let err = client
+        .request("any-computer".into(), req)
+        .await
+        .expect_err("Client::request must reject raw InstallationProof");
+    assert_eq!(
+        err.remote_dispatch.as_deref(),
+        Some(&runner_core::protocol::RemoteDispatch::Unsent)
+    );
+}
+
+#[tokio::test]
+async fn magicdns_confirm_verifier_and_host_admission_boundary() {
+    let host_key = remote::HostKey::from_private(&remote::encode_key(&[2; 32])).unwrap();
+    let other_host_key = remote::HostKey::from_private(&remote::encode_key(&[13; 32])).unwrap();
+    let pairing_key = remote::HostKey::from_private(&remote::encode_key(&[1; 32])).unwrap();
+    let install_key = remote::HostKey::from_private(&remote::encode_key(&[8; 32])).unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let install_pub = remote::encode_key(&install_key.public);
+    let existing_pairing_pub = remote::encode_key(&pairing_key.public);
+
+    let ctx = channel::HandshakeContext {
+        operation: channel::HandshakeOperation::MagicDnsConfirm,
+        host_public_key: host_key.public.clone().try_into().unwrap(),
+        client_pairing_public_key: pairing_key.public.clone().try_into().unwrap(),
+        handshake_hash: [0x5a; 32],
+    };
+
+    // Valid MagicDNS proof verifies cleanly via the shared verifier.
+    let (init, proof) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &install_key.private,
+            fixed_ephemeral: Some(&[9; 32]),
+        },
+        &ctx,
+    )
+    .unwrap();
+    let verified = channel::verify_installation_proof(
+        NoiseKeys {
+            private: &host_key.private,
+            fixed_ephemeral: Some(&[10; 32]),
+        },
+        &ctx,
+        &proof,
+    )
+    .unwrap();
+    assert_eq!(
+        remote::encode_key(verified.installation_public_key()),
+        install_pub
+    );
+    init.finish(verified.reply()).unwrap();
+
+    // Wrong host key fails before admission check.
+    assert_eq!(
+        channel::verify_installation_proof(
+            NoiseKeys {
+                private: &other_host_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+            &proof,
+        )
+        .unwrap_err(),
+        channel::ProofError::HostKeyMismatch
+    );
+
+    // 1. Clean state -> Allowed, and checking admission alone grants nothing in Trust.
+    let writes = Arc::new(TrustWrites::default());
+    writes.set_host_identity(1, &host_pub);
+    let trust = Trust::default();
+    assert_eq!(
+        writes.check_installation_admission(&host_pub, &install_pub, &trust),
+        InstallationAdmissionCheck::Allowed
+    );
+    assert!(
+        trust.devices.is_empty(),
+        "a clear installation check alone must never grant trust"
+    );
+
+    // 2. Pending in-memory revoke of an installation blocks admission immediately.
+    let mut trust_with_pending = Trust::default();
+    trust_with_pending
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pairing_key.public,
+            "MacBook".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    writes
+        .record_in_memory_binding(&host_pub, &existing_pairing_pub, &install_pub)
+        .unwrap();
+    writes.register_pending_revoke(
+        1,
+        host_pub.clone(),
+        existing_pairing_pub.clone(),
+        remote::fingerprint(&pairing_key.public),
+        Some(install_pub.clone()),
+    );
+    assert_eq!(
+        writes.check_installation_admission(&host_pub, &install_pub, &trust_with_pending),
+        InstallationAdmissionCheck::Blocked
+    );
+
+    // 3. Durable block in revocations blocks admission on a fresh TrustWrites (after restart).
+    let fresh_writes = Arc::new(TrustWrites::default());
+    fresh_writes.set_host_identity(1, &host_pub);
+    let mut durable_blocked = trust_with_pending.clone();
+    durable_blocked
+        .learn_installation_binding(&host_pub, &existing_pairing_pub, &install_pub)
+        .unwrap();
+    let _ = durable_blocked
+        .apply_revoke_key(&host_pub, &existing_pairing_pub, None)
+        .unwrap();
+    assert_eq!(
+        fresh_writes.check_installation_admission(&host_pub, &install_pub, &durable_blocked),
+        InstallationAdmissionCheck::Blocked
+    );
+
+    // 4. Unreadable bindings or unreadable revocations return distinct Unavailable.
+    let bad_bindings = Trust {
+        installation_bindings: Some(serde_json::json!({"version": 99})),
+        ..Trust::default()
+    };
+    assert_eq!(
+        fresh_writes.check_installation_admission(&host_pub, &install_pub, &bad_bindings),
+        InstallationAdmissionCheck::Unavailable
+    );
+
+    let bad_revocations = Trust {
+        revocations: Some(serde_json::json!({"version": 99})),
+        ..Trust::default()
+    };
+    assert_eq!(
+        fresh_writes.check_installation_admission(&host_pub, &install_pub, &bad_revocations),
+        InstallationAdmissionCheck::Unavailable
     );
 }
