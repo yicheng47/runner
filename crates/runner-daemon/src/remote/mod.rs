@@ -2417,7 +2417,7 @@ async fn run(
         let (saved, saved_bad) = Saved::load_checked(&prepare_root)?;
         let (direct_config, direct_bad) = direct_config::DirectConfig::load_checked(&prepare_root)?;
         let (trust, trust_bad) = trust::Trust::load_checked(&prepare_root)?;
-        let pending_file = store::ResetPendingFile::load_checked(&prepare_root)?;
+        let pending_file_res = store::ResetPendingFile::load_checked(&prepare_root);
         let reset_marker = store::Identity::check_reset_cleanup_marker(prepare_store.as_ref());
         let restored = store::restore(
             prepare_store.as_ref(),
@@ -2425,17 +2425,57 @@ async fn run(
             saved.as_ref().map(|s| s.fingerprint.as_str()),
         );
         match restored {
+            Ok((Some(identity), _)) if identity.reset_cleanup_pending => {
+                // Confirmed pending replacement drives idempotent cleanup even if the local
+                // `remote-reset-pending.json` marker was damaged or absent; step 4 deletes it last.
+                Ok(Prepared::PendingReset {
+                    identity: Some(identity),
+                    direct_config,
+                    error: None,
+                })
+            }
             Err(store::RestoreError::Store(err)) => Err(err),
             Err(store::RestoreError::Recovery(err))
-                if pending_file.is_some()
+                if pending_file_res.as_ref().is_ok_and(|f| f.is_some())
+                    || pending_file_res.is_err()
                     || reset_marker == store::ResetCleanupMarker::Pending =>
             {
+                let detail = match pending_file_res {
+                    Err(marker_err) if reset_marker != store::ResetCleanupMarker::Pending => {
+                        format!(
+                            "Could not verify whether a remote access reset is pending ({marker_err}). Retry reset to finish clearing old credentials."
+                        )
+                    }
+                    _ => format!(
+                        "Remote access reset did not finish ({err}). Retry reset to finish clearing old credentials."
+                    ),
+                };
+                Ok(Prepared::PendingReset {
+                    identity: None,
+                    direct_config,
+                    error: Some(detail),
+                })
+            }
+            _ if pending_file_res.is_err() => {
+                let marker_err = pending_file_res.unwrap_err();
                 Ok(Prepared::PendingReset {
                     identity: None,
                     direct_config,
                     error: Some(format!(
-                        "Remote access reset did not finish ({err}). Retry reset to finish clearing old credentials."
+                        "Could not verify whether a remote access reset is pending ({marker_err}). Retry reset to finish clearing old credentials."
                     )),
+                })
+            }
+            Ok((None, _)) if pending_file_res.as_ref().is_ok_and(|f| f.is_some()) => {
+                // Present reset marker with missing `host-identity` must stay blocked in retryable
+                // PendingReset so pre-reset credentials cannot reopen if the replacement vanished.
+                Ok(Prepared::PendingReset {
+                    identity: None,
+                    direct_config,
+                    error: Some(
+                        "Remote access reset did not finish (host identity is missing). Retry reset to finish clearing old credentials."
+                            .into(),
+                    ),
                 })
             }
             Err(store::RestoreError::Recovery(err)) => {
@@ -2450,18 +2490,25 @@ async fn run(
                     error: err.into(),
                 })
             }
-            Ok((Some(identity), _)) if identity.reset_cleanup_pending => {
-                Ok(Prepared::PendingReset {
-                    identity: Some(identity),
-                    direct_config,
-                    error: None,
-                })
-            }
             Ok((Some(identity), secrets)) => {
-                if pending_file.is_some() {
-                    // Either Step 2 crashed before replacing `host-identity`, or Step 3 already
-                    // cleared trust, client keys, and `reset_cleanup_pending` before unlinking
-                    // the local marker file.
+                if let Ok(Some(pending_file)) = pending_file_res {
+                    let current_fp = identity
+                        .host_key()
+                        .map(|key| remote::fingerprint(&key.public))
+                        .map_err(|_| "Invalid host identity")?;
+                    if current_fp == pending_file.replacement_fingerprint {
+                        // Step 3 already cleared trust, client keys, and `reset_cleanup_pending`
+                        // before crashing prior to unlinking `remote-reset-pending.json`.
+                        log::info!(
+                            "remote: removing leftover reset marker after completed cleanup"
+                        );
+                    } else {
+                        // Step 2 crashed after writing `remote-reset-pending.json` and before
+                        // replacing `host-identity`; original key and credentials remain intact.
+                        log::info!(
+                            "remote: removing stale reset marker from aborted pre-replacement reset"
+                        );
+                    }
                     store::ResetPendingFile::delete(&prepare_root)?;
                 }
                 Ok(Prepared::Ready {
@@ -2473,9 +2520,6 @@ async fn run(
                 })
             }
             Ok((None, None)) => {
-                if pending_file.is_some() {
-                    store::ResetPendingFile::delete(&prepare_root)?;
-                }
                 let prior_history_error = if saved.is_some() {
                     Some("Host identity is missing for saved remote enrollment.")
                 } else if direct_config.lan_enabled || direct_config.tailscale_enabled {
@@ -2505,18 +2549,13 @@ async fn run(
                     })
                 }
             }
-            Ok((None, Some(secrets))) => {
-                if pending_file.is_some() {
-                    store::ResetPendingFile::delete(&prepare_root)?;
-                }
-                Ok(Prepared::Recovery {
-                    saved,
-                    direct_config,
-                    readable_secrets: Some(secrets),
-                    trust,
-                    error: "Host identity is missing for existing enrollment".into(),
-                })
-            }
+            Ok((None, Some(secrets))) => Ok(Prepared::Recovery {
+                saved,
+                direct_config,
+                readable_secrets: Some(secrets),
+                trust,
+                error: "Host identity is missing for existing enrollment".into(),
+            }),
         }
     });
     let prepared = loop {

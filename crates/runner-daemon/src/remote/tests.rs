@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::protocol::Role;
 
+struct ReleaseGateOnDrop(Arc<TestGate>);
+impl Drop for ReleaseGateOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 struct Service {
     origin: String,
     task: tokio::task::JoinHandle<()>,
@@ -7526,6 +7533,159 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
             .reset_cleanup_pending
     );
     handle3.shutdown().await;
+
+    // Stage 4: Interrupted reset with present `remote-reset-pending.json` and missing
+    // replacement `host-identity`: old credentials MUST stay blocked across restart (marker
+    // must NOT be deleted) and retry reset finishes cleanup without manual file repair!
+    let root4 = tempfile::tempdir().unwrap();
+    let store4 = Arc::new(store::MemoryStore::default());
+    let (old_fp4, peer_fp4) = seed_state(root4.path(), store4.as_ref());
+    let hooks4 = TestHooks::default();
+    hooks4.fail_reset_trust_save.store(true, Ordering::Release);
+    let handle4 = spawn_with_signal(
+        root4.path().into(),
+        store4.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks4,
+    );
+    handle4.wait_ready().await;
+    assert_eq!(
+        handle4.trust().fingerprint.as_deref(),
+        Some(old_fp4.as_str())
+    );
+    assert!(handle4.reset_identity().await.is_err());
+    assert!(store::ResetPendingFile::load_checked(root4.path())
+        .unwrap()
+        .is_some());
+    handle4.shutdown().await;
+
+    // Remove the replacement `host-identity` while `remote-reset-pending.json` and old keys stay.
+    store4.delete(store::IDENTITY_NAME).unwrap();
+    let restarted4 = spawn_with_clock(
+        root4.path().into(),
+        store4.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    restarted4.wait_ready().await;
+    assert!(
+        store::ResetPendingFile::load_checked(root4.path())
+            .unwrap()
+            .is_some(),
+        "missing replacement identity must NOT delete remote-reset-pending.json"
+    );
+    assert!(
+        restarted4.computers().await.is_err(),
+        "present reset marker with missing identity must block old ClientKeys"
+    );
+    assert!(
+        restarted4.overview(peer_fp4.clone(), None).await.is_err(),
+        "present reset marker with missing identity must block old outbound routes"
+    );
+    let retried4 = restarted4.reset_identity().await.unwrap();
+    assert!(retried4.devices.is_empty());
+    assert!(store::ResetPendingFile::load_checked(root4.path())
+        .unwrap()
+        .is_none());
+    assert!(trust::Trust::load(root4.path()).unwrap().devices.is_empty());
+    assert!(store::ClientKeys::load(store4.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(restarted4.computers().await.unwrap().is_empty());
+    let final_id4 = Identity::load(store4.as_ref()).unwrap().unwrap();
+    assert!(!final_id4.reset_cleanup_pending);
+    restarted4.shutdown().await;
+
+    // Stage 5: Interrupted reset with a damaged `remote-reset-pending.json` AND an intact
+    // pending replacement in `host-identity`: pre-startup client stays blocked, startup
+    // automatically finishes idempotent cleanup with the SAME replacement identity, and
+    // deletes the damaged marker last without any manual file repair!
+    let root5 = tempfile::tempdir().unwrap();
+    let store5 = Arc::new(store::MemoryStore::default());
+    let (_old_fp5, peer_fp5) = seed_state(root5.path(), store5.as_ref());
+    let hooks5 = TestHooks::default();
+    hooks5.fail_reset_trust_save.store(true, Ordering::Release);
+    let handle5 = spawn_with_signal(
+        root5.path().into(),
+        store5.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks5,
+    );
+    handle5.wait_ready().await;
+    assert!(handle5.reset_identity().await.is_err());
+    let pending_id5 = Identity::load(store5.as_ref()).unwrap().unwrap();
+    assert!(pending_id5.reset_cleanup_pending);
+    let replacement_fp5 = remote::fingerprint(&pending_id5.host_key().unwrap().public);
+    handle5.shutdown().await;
+
+    // Corrupt `remote-reset-pending.json` on disk while leaving the valid pending replacement intact.
+    std::fs::write(store::ResetPendingFile::path(root5.path()), b"{corrupt").unwrap();
+    let cleanup_gate5 = TestGate::new();
+    let _cleanup_gate5_guard = ReleaseGateOnDrop(cleanup_gate5.clone());
+    let hooks5_re = TestHooks::default();
+    *hooks5_re.reset_cleanup_gate.lock().unwrap() = Some(cleanup_gate5.clone());
+    let restarted5 = spawn_with_signal(
+        root5.path().into(),
+        store5.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks5_re,
+    );
+    tokio::time::timeout(Duration::from_secs(5), cleanup_gate5.entered())
+        .await
+        .expect("damaged local marker with intact pending identity must still resume cleanup");
+    assert!(
+        restarted5.computers().await.is_err(),
+        "damaged reset marker must block old ClientKeys before cleanup completes"
+    );
+    assert!(
+        restarted5.overview(peer_fp5.clone(), None).await.is_err(),
+        "damaged reset marker must block old routes before cleanup completes"
+    );
+    cleanup_gate5.release();
+    restarted5.wait_ready().await;
+    assert!(restarted5.status().last_error.is_none());
+    assert!(
+        store::ResetPendingFile::load_checked(root5.path())
+            .unwrap()
+            .is_none(),
+        "completed cleanup must remove the damaged remote-reset-pending.json automatically"
+    );
+    let final_id5 = Identity::load(store5.as_ref()).unwrap().unwrap();
+    assert!(!final_id5.reset_cleanup_pending);
+    assert_eq!(
+        remote::fingerprint(&final_id5.host_key().unwrap().public),
+        replacement_fp5,
+        "resumed cleanup must preserve the exact pending replacement identity"
+    );
+    assert!(trust::Trust::load(root5.path()).unwrap().devices.is_empty());
+    assert!(store::ClientKeys::load(store5.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(restarted5.computers().await.unwrap().is_empty());
+    restarted5.shutdown().await;
 }
 
 #[tokio::test]
@@ -7947,8 +8107,8 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
     prep_gate.release();
     handle_a.shutdown().await;
 
-    // Part A1: Corrupt/unreadable `remote-reset-pending.json` fails closed before startup and
-    // recovers once the invalid marker is cleared.
+    // Part A1: Corrupt/unreadable `remote-reset-pending.json` fails closed before startup AND
+    // enters retryable PendingReset so `reset_identity()` recovers without manual file repair.
     let root_a1 = tempfile::tempdir().unwrap();
     let store_a1 = Arc::new(store::MemoryStore::default());
     ckeys.save(store_a1.as_ref()).unwrap();
@@ -7959,11 +8119,12 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
     .unwrap();
     std::fs::write(store::ResetPendingFile::path(root_a1.path()), b"{corrupt").unwrap();
     let prep_gate_a1 = TestGate::new();
+    let _prep_gate_a1_guard = ReleaseGateOnDrop(prep_gate_a1.clone());
     let hooks_a1 = TestHooks::default();
     *hooks_a1.preparation_gate.lock().unwrap() = Some(prep_gate_a1.clone());
     let handle_a1 = spawn_with_signal(
         root_a1.path().into(),
-        store_a1,
+        store_a1.clone(),
         crate::events::EventChannel::new(),
         Clock {
             wall: None,
@@ -7985,11 +8146,18 @@ async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged
         !marker_err.contains("retry reset to clear old credentials"),
         "inconclusive marker must not claim a confirmed pending reset: {marker_err}"
     );
-    store::ResetPendingFile::delete(root_a1.path()).unwrap();
-    let recovered_a1 = handle_a1.computers().await.unwrap();
-    assert_eq!(recovered_a1.len(), 1);
-    assert_eq!(recovered_a1[0].fingerprint, peer_fp);
     prep_gate_a1.release();
+    handle_a1.wait_ready().await;
+    assert!(
+        handle_a1.computers().await.is_err(),
+        "corrupt reset-pending marker must keep old ClientKeys blocked after startup"
+    );
+    let recovered_a1_trust = handle_a1.reset_identity().await.unwrap();
+    assert!(recovered_a1_trust.devices.is_empty());
+    assert!(store::ResetPendingFile::load_checked(root_a1.path())
+        .unwrap()
+        .is_none());
+    assert!(handle_a1.computers().await.unwrap().is_empty());
     handle_a1.shutdown().await;
 
     // Part A2: Corrupt non-JSON host-identity with NO pending reset marker enters Recovery for
@@ -9422,6 +9590,102 @@ async fn installation_proof_delays_saturation_and_optional_failure_never_block_t
     client_a.wait_ready().await;
     client_a.shutdown().await;
 
+    // Part A2: Stalled `IDENTITY_NAME` read (simulating an OS Keychain prompt on host-identity
+    // while `ClientKeys` remains readable): `computers()`, authenticated `overview()`, and
+    // `attach_remote()` MUST all complete immediately BEFORE releasing the identity-read gate!
+    struct StalledIdentityReadStore {
+        memory: store::MemoryStore,
+        entered_tx: watch::Sender<bool>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl SecretStore for StalledIdentityReadStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            if name == store::IDENTITY_NAME {
+                let _ = self.entered_tx.send(true);
+                let (lock, cvar) = &*self.release;
+                let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*released {
+                    released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.memory.delete(name)
+        }
+    }
+    struct ReleaseStalledIdentity(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseStalledIdentity {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+    let pair_a2 = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_a2.public.to_vec(), "Stalled Identity Read".into())
+        .await
+        .unwrap();
+    let root_a2 = tempfile::tempdir().unwrap();
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release_guard = ReleaseStalledIdentity(release_gate.clone());
+    let store_a2 = Arc::new(StalledIdentityReadStore {
+        memory: store::MemoryStore::default(),
+        entered_tx,
+        release: release_gate.clone(),
+    });
+    seed_client(root_a2.path(), &store_a2.memory, &pair_a2);
+    let client_a2 = spawn_with_clock(
+        root_a2.path().into(),
+        store_a2,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|&v| v))
+        .await
+        .expect("actor startup must reach the stalled IDENTITY_NAME read")
+        .unwrap();
+    let listed_a2 = tokio::time::timeout(Duration::from_secs(5), client_a2.computers())
+        .await
+        .expect("computers() must not wait on a stalled IDENTITY_NAME read")
+        .unwrap();
+    assert_eq!(listed_a2.len(), 1);
+    assert_eq!(listed_a2[0].fingerprint, host_fp);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_a2.overview(host_fp.clone(), None),
+    )
+    .await
+    .expect("authenticated overview() must not wait on a stalled IDENTITY_NAME read")
+    .unwrap();
+    let att_a2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_a2.attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-stalled-id".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        }),
+    )
+    .await
+    .expect("terminal attach must not wait on a stalled IDENTITY_NAME read")
+    .unwrap();
+    assert_eq!(att_a2.snapshot.cols, 80);
+    drop(release_guard);
+    client_a2.wait_ready().await;
+    client_a2.shutdown().await;
+
     // Part B: Delayed secret-store work (identity_save_gate held):
     // terminal and overview work immediately while proof waits in background, then finishes once released!
     let pair_b = remote::HostKey::generate().unwrap();
@@ -10609,13 +10873,6 @@ async fn device_matches_and_revoke_coverage_verify_one_to_one_matching_private_i
 #[tokio::test]
 async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_and_reset_rollback() {
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct ReleaseGateOnDrop(Arc<TestGate>);
-    impl Drop for ReleaseGateOnDrop {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
 
     // 1. Client proof cancellation on Forget while identity creation is gated + clean retry on
     //    reconnect, plus stale identity_generation invalidation on reset!

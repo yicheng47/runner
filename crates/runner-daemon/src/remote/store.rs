@@ -960,40 +960,19 @@ mod tests {
     #[test]
     fn reset_pending_file_decouples_unreadable_identity_from_pending_reset_checks() {
         let root = tempfile::tempdir().unwrap();
-        let store = MemoryStore::default();
         let id = Identity::generate().unwrap();
         let fp = runner_core::remote::fingerprint(&id.host_key().unwrap().public);
 
+        // Absent local marker is Clear without touching any SecretStore.
         assert_eq!(
-            check_reset_cleanup_state(root.path(), &store),
+            check_reset_pending_file(root.path()),
             ResetCleanupMarker::Clear
         );
 
-        // Corrupt or unreadable host-identity with absent reset-pending marker stays Clear so
-        // usable outbound ClientKeys survive optional identity failure.
-        store.put(IDENTITY_NAME, b"{corrupt").unwrap();
-        assert_eq!(
-            check_reset_cleanup_state(root.path(), &store),
-            ResetCleanupMarker::Clear
-        );
-
-        // Readable host-identity with reset_cleanup_pending=true still blocks even without file.
-        store
-            .put(
-                IDENTITY_NAME,
-                br#"{"v":1,"key":"bad","pin":null,"reset_cleanup_pending":true}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            check_reset_cleanup_state(root.path(), &store),
-            ResetCleanupMarker::Pending
-        );
-
-        // Explicit reset-pending file blocks even when host-identity is unreadable or corrupt.
-        store.put(IDENTITY_NAME, b"{corrupt").unwrap();
+        // Present local marker blocks preflight as Pending.
         let marker = ResetPendingFile {
             v: 1,
-            replacement_fingerprint: fp.clone(),
+            replacement_fingerprint: fp,
         };
         marker.save(root.path()).unwrap();
         assert_eq!(
@@ -1001,14 +980,14 @@ mod tests {
             Some(marker)
         );
         assert_eq!(
-            check_reset_cleanup_state(root.path(), &store),
+            check_reset_pending_file(root.path()),
             ResetCleanupMarker::Pending
         );
 
-        // Corrupt reset-pending file fails closed as Inconclusive.
+        // Corrupt local marker fails closed as Inconclusive.
         std::fs::write(ResetPendingFile::path(root.path()), b"{bad").unwrap();
         assert!(matches!(
-            check_reset_cleanup_state(root.path(), &store),
+            check_reset_pending_file(root.path()),
             ResetCleanupMarker::Inconclusive(_)
         ));
 
@@ -1017,7 +996,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(
-            check_reset_cleanup_state(root.path(), &store),
+            check_reset_pending_file(root.path()),
             ResetCleanupMarker::Clear
         );
     }
@@ -1176,7 +1155,13 @@ impl ResetPendingFile {
         loop {
             attempts -= 1;
             match file.persist(&path) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    #[cfg(unix)]
+                    if let Ok(dir) = std::fs::File::open(root) {
+                        let _ = dir.sync_all();
+                    }
+                    return Ok(());
+                }
                 Err(error) if attempts > 0 => {
                     file = error.file;
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1192,7 +1177,13 @@ impl ResetPendingFile {
         loop {
             attempts -= 1;
             match std::fs::remove_file(&path) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    if let Ok(dir) = std::fs::File::open(root) {
+                        let _ = dir.sync_all();
+                    }
+                    return Ok(());
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(_) if attempts > 0 => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1203,25 +1194,18 @@ impl ResetPendingFile {
     }
 }
 
-/// Evaluates whether a deliberate remote-access reset left cleanup pending before allowing
-/// independent outbound client operations.
+/// Preflight guard for independent outbound client operations.
 ///
-/// `ResetIdentity` durably writes `remote-reset-pending.json` before replacing `host-identity`
-/// and deletes it only after clearing `host-identity.reset_cleanup_pending`. Because the marker
-/// file is independent of `host-identity`, an unreadable or corrupt optional `host-identity`
-/// leaves working outbound credentials usable when `remote-reset-pending.json` is confirmed
-/// absent, while an interrupted reset (or an unreadable/corrupt reset marker file itself)
-/// remains blocked.
-pub fn check_reset_cleanup_state(root: &Path, store: &dyn SecretStore) -> ResetCleanupMarker {
+/// Inspects only the durable local `remote-reset-pending.json` marker so optional `host-identity`
+/// I/O (including slow or prompted OS secret-store reads) never enters the saved-client critical
+/// path. `ResetIdentity` durably persists this marker before replacing `host-identity` and removes
+/// it only after clearing `host-identity.reset_cleanup_pending`; `remote::run` still checks the
+/// secret flag itself and drives pending cleanup on startup.
+pub fn check_reset_pending_file(root: &Path) -> ResetCleanupMarker {
     match ResetPendingFile::load_checked(root) {
         Ok(Some(_)) => ResetCleanupMarker::Pending,
+        Ok(None) => ResetCleanupMarker::Clear,
         Err(err) => ResetCleanupMarker::Inconclusive(err),
-        Ok(None) => match Identity::check_reset_cleanup_marker(store) {
-            ResetCleanupMarker::Pending => ResetCleanupMarker::Pending,
-            ResetCleanupMarker::Clear | ResetCleanupMarker::Inconclusive(_) => {
-                ResetCleanupMarker::Clear
-            }
-        },
     }
 }
 
