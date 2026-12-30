@@ -80,6 +80,17 @@
     "proofHostEphemeral": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
     "sid": "05050505050505050505050505050505"
   },
+  "negativeCases": {
+    "pairingKeyUsedAsInstallation": {
+      "expectedError": "pairingKeyUsedAsInstallation",
+      "installationStatic": "0101010101010101010101010101010101010101010101010101010101010101",
+      "operation": "connect",
+      "outerHandshakeHash": "39750da8e384ee892f894af09ca734351d6aa051822ac61288469c8dc3542f23",
+      "prologue": "72756e6e65722d696e7374616c6c6174696f6e2d70726f6f662d76310007636f6e6e656374ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a20939750da8e384ee892f894af09ca734351d6aa051822ac61288469c8dc3542f23",
+      "proofBase64": "V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CFXhwc6dxNseVO4um+19FvPFx1fLI20DDZ+kIqz17oB+oHhUuao1t8dKwkViCjut+hT878VqXCnFhxXG0Q3gtff",
+      "proofHex": "57db4b359f23ae5e146e4e2512056704722506348c150c14753d0c933d04d4215787073a77136c7953b8ba6fb5f45bcf171d5f2c8db40c367e908ab3d7ba01fa81e152e6a8d6df1d2b09158828eeb7e853f3bf15a970a7161c571b443782d7df"
+    }
+  },
   "pattern": "Noise_IK_25519_ChaChaPoly_SHA256",
   "preHelloReplyMagic": "5201",
   "preHelloRequestMagic": "5001",

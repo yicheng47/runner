@@ -20,6 +20,7 @@ pub enum ProofError {
     InvalidKey,
     HostKeyMismatch,
     SelfProof,
+    PairingKeyUsedAsInstallation,
     InvalidProof,
 }
 
@@ -30,6 +31,9 @@ impl fmt::Display for ProofError {
             Self::InvalidKey => "Invalid installation proof key.",
             Self::HostKeyMismatch => "Installation proof host key mismatch.",
             Self::SelfProof => "An installation cannot prove itself to itself.",
+            Self::PairingKeyUsedAsInstallation => {
+                "The outer pairing key cannot be used as the installation identity."
+            }
             Self::InvalidProof => "Invalid installation proof.",
         })
     }
@@ -91,11 +95,17 @@ impl InstallationProofInitiator {
     ) -> Result<(Self, [u8; INSTALLATION_PROOF_REQUEST_LEN]), ProofError> {
         let local_public =
             derive_public_key(installation_keys.private).map_err(|_| ProofError::InvalidKey)?;
-        if local_public == [0; 32] || context.host_public_key == [0; 32] {
+        if local_public == [0; 32]
+            || context.host_public_key == [0; 32]
+            || context.client_pairing_public_key == [0; 32]
+        {
             return Err(ProofError::InvalidKey);
         }
         if local_public == context.host_public_key {
             return Err(ProofError::SelfProof);
+        }
+        if local_public == context.client_pairing_public_key {
+            return Err(ProofError::PairingKeyUsedAsInstallation);
         }
         let prologue = installation_proof_prologue(context);
         let mut noise = build_noise_ik(
@@ -159,7 +169,10 @@ pub fn verify_installation_proof(
         return Err(ProofError::InvalidLength);
     }
     let host_public = derive_public_key(host_keys.private).map_err(|_| ProofError::InvalidKey)?;
-    if host_public == [0; 32] || context.host_public_key == [0; 32] {
+    if host_public == [0; 32]
+        || context.host_public_key == [0; 32]
+        || context.client_pairing_public_key == [0; 32]
+    {
         return Err(ProofError::InvalidKey);
     }
     if host_public != context.host_public_key {
@@ -184,6 +197,9 @@ pub fn verify_installation_proof(
     }
     if installation_public_key == context.host_public_key {
         return Err(ProofError::SelfProof);
+    }
+    if installation_public_key == context.client_pairing_public_key {
+        return Err(ProofError::PairingKeyUsedAsInstallation);
     }
     let mut reply = [0u8; INSTALLATION_PROOF_REPLY_LEN];
     let written = noise

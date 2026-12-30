@@ -7082,10 +7082,12 @@ async fn conflicting_identity_and_fingerprint_mismatch_enter_recovery_without_de
             .request_client_identity(Duration::from_secs(2))
             .await
             .is_none());
-        // Outbound credentials stay usable in recovery.
+        // Outbound credentials stay usable in recovery (both local LAN and Relay account listing).
         let computers = handle.computers().await.unwrap();
-        assert_eq!(computers.len(), 1);
-        assert_eq!(computers[0].fingerprint, out_fp);
+        assert!(
+            computers.iter().any(|c| c.fingerprint == out_fp),
+            "expected preserved local outbound target {out_fp} in {computers:?}"
+        );
         assert_eq!(store.writes(), 0);
         assert_eq!(
             store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(),
@@ -7625,12 +7627,12 @@ async fn offline_revoke_delayed_save_failed_revoke_and_actor_restart_preserve_re
     assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_a));
 
     // A later durable save (e.g., pairing dev_c) applies the pending revoke atomically and removes
-    // the row once the receipt reconciles!
+    // the row once the receipt reconciles, while keeping dev_a durably restricted!
     handle
         .record_paired(dev_c.public.to_vec(), "New Peer".into())
         .await
         .unwrap();
-    assert!(!handle.trust_writes.is_key_restricted(&host_pub, &key_a));
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_a));
     assert!(!handle.trust().devices.iter().any(|d| d.public_key == key_a));
     let on_disk = trust::Trust::load(root.path()).unwrap();
     assert!(!on_disk.devices.iter().any(|d| d.public_key == key_a));
@@ -7849,4 +7851,738 @@ async fn unreadable_bindings_and_unreadable_revocations_survive_revoke_and_resta
         remote::encode_key(&dev2.public)
     );
     h2_restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged_pending_reset() {
+    struct IdentityReadFailStore {
+        memory: store::MemoryStore,
+        fail_identity_get: std::sync::atomic::AtomicBool,
+    }
+    impl store::SecretStore for IdentityReadFailStore {
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+            if name == store::IDENTITY_NAME
+                && self
+                    .fail_identity_get
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err("Keychain locked");
+            }
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), &'static str> {
+            self.memory.put(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<(), &'static str> {
+            self.memory.delete(name)
+        }
+    }
+
+    let peer = remote::HostKey::generate().unwrap();
+    let peer_fp = remote::fingerprint(&peer.public);
+    let peer_client = remote::HostKey::generate().unwrap();
+
+    // Part A: Delayed startup with an identity-only read failure and readable outgoing ClientKeys
+    // MUST block loading old outgoing keys instead of treating the read error as Clear.
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(IdentityReadFailStore {
+        memory: store::MemoryStore::default(),
+        fail_identity_get: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        peer_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&peer_client.private)),
+            public: peer.public.to_vec(),
+            name: "Old Peer".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(&store_a.memory).unwrap();
+    std::fs::write(
+        root_a.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &peer_fp: {
+                    "name": "Old Peer",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-20T08:00:00Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": 1 }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let prep_gate = TestGate::new();
+    let hooks = TestHooks::default();
+    *hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
+    let handle_a = spawn_with_signal(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    let err = handle_a
+        .computers()
+        .await
+        .expect_err("inconclusive host-identity read must block old ClientKeys before startup");
+    assert!(
+        err.contains("Keychain locked"),
+        "expected inconclusive identity read error, got: {err}"
+    );
+    prep_gate.release();
+    handle_a.shutdown().await;
+
+    // Part B: Replacement with `reset_cleanup_pending: true` + invalid `key` MUST stay blocked
+    // (NOT mark startup verified as ordinary Recovery), and retry reset cleans up and unblocks.
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_b.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_b.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store_b
+        .put(
+            store::IDENTITY_NAME,
+            br#"{"v":1,"key":"not-a-valid-key","pin":null,"reset_cleanup_pending":true}"#,
+        )
+        .unwrap();
+
+    let handle_b = spawn_with_clock(
+        root_b.path().into(),
+        store_b.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_b.wait_ready().await;
+    assert!(
+        handle_b.computers().await.is_err(),
+        "damaged replacement with reset_cleanup_pending=true must block old outgoing routes"
+    );
+    assert!(
+        handle_b.overview(peer_fp.clone(), None).await.is_err(),
+        "old outgoing route must stay blocked until reset finishes"
+    );
+    // Retrying reset generates a valid replacement, finishes cleanup, and unblocks!
+    let reset_trust = handle_b.reset_identity().await.unwrap();
+    assert!(reset_trust.devices.is_empty());
+    assert!(handle_b.computers().await.unwrap().is_empty());
+    assert!(store::ClientKeys::load(store_b.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    let final_id = store::Identity::load(store_b.as_ref()).unwrap().unwrap();
+    assert!(!final_id.reset_cleanup_pending);
+    handle_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn reset_applies_pending_invalidation_and_clears_enrolling_and_start_backoff() {
+    // Part A: Reset during Enrolling (when saved/secrets are absent) must clear Machine.enrollment
+    // and deadline so subsequent deadlines never restart the old enrollment.
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(store::MemoryStore::default());
+    store::Identity::generate()
+        .unwrap()
+        .save(store_a.as_ref())
+        .unwrap();
+    let service_a = Service::new(vec!["pending"]).await;
+    let handle_a = spawn_with_clock(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_a.wait_ready().await;
+    let enrolling = handle_a
+        .start(Some(service_a.origin.clone()), false)
+        .await
+        .unwrap();
+    assert!(matches!(enrolling.state, RemoteState::Enrolling { .. }));
+    let starts_before_reset = service_a.starts.load(Ordering::SeqCst);
+
+    handle_a.reset_identity().await.unwrap();
+    assert!(matches!(handle_a.status().state, RemoteState::Off));
+    // Firing TestDeadline after reset must NOT restart enrollment!
+    handle_a.request(Command::TestDeadline).await.unwrap();
+    assert_eq!(
+        service_a.starts.load(Ordering::SeqCst),
+        starts_before_reset,
+        "reset during Enrolling must clear enrollment and deadline"
+    );
+    handle_a.shutdown().await;
+
+    // Part B: Reset during Start backoff (Start returned HTTP 500 -> enrollment.device empty,
+    // deadline armed, saved/secrets absent) must also clear enrollment and deadline!
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    store::Identity::generate()
+        .unwrap()
+        .save(store_b.as_ref())
+        .unwrap();
+    let service_b = Service::new(vec!["pending"]).await;
+    service_b.start_status.store(500, Ordering::SeqCst);
+    let handle_b = spawn_with_clock(
+        root_b.path().into(),
+        store_b.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_b.wait_ready().await;
+    let start_handle = handle_b.clone();
+    let origin_b = service_b.origin.clone();
+    let start_task = tokio::spawn(async move { start_handle.start(Some(origin_b), false).await });
+    let _ = until(&handle_b, |s| {
+        matches!(s.state, RemoteState::Off)
+            && s.last_error.is_some()
+            && service_b.starts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    // Restore 200 so any stale enrollment retry would visibly succeed if reset failed to clear it.
+    service_b.start_status.store(200, Ordering::SeqCst);
+    let starts_b = service_b.starts.load(Ordering::SeqCst);
+
+    handle_b.reset_identity().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), start_task)
+        .await
+        .expect("reset during Start backoff must resolve pending start caller");
+    assert!(matches!(handle_b.status().state, RemoteState::Off));
+    handle_b.request(Command::TestDeadline).await.unwrap();
+    assert_eq!(
+        service_b.starts.load(Ordering::SeqCst),
+        starts_b,
+        "reset during Start backoff must clear pending enrollment and deadline"
+    );
+    handle_b.shutdown().await;
+
+    // Part C: Reset with an unconfirmed pending pairing + failed replacement identity save MUST
+    // apply the pending removal before Logout so Logout cannot write it back and failure reload
+    // does not resurrect the unconfirmed key.
+    struct FailIdentityPutStore {
+        memory: store::MemoryStore,
+        fail_identity_put: std::sync::atomic::AtomicBool,
+    }
+    impl store::SecretStore for FailIdentityPutStore {
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), &'static str> {
+            if name == store::IDENTITY_NAME
+                && self
+                    .fail_identity_put
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err("Keychain write failed");
+            }
+            self.memory.put(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<(), &'static str> {
+            self.memory.delete(name)
+        }
+    }
+    let root_c = tempfile::tempdir().unwrap();
+    let store_c = Arc::new(FailIdentityPutStore {
+        memory: store::MemoryStore::default(),
+        fail_identity_put: std::sync::atomic::AtomicBool::new(false),
+    });
+    let host_c = store::Identity::generate().unwrap();
+    let host_c_pub = remote::encode_key(&host_c.host_key().unwrap().public);
+    host_c.save(&store_c.memory).unwrap();
+    let service_c = Service::new(vec!["pending"]).await;
+    let cred_c = format!("rhc_{}", "c".repeat(43));
+    store_c
+        .memory
+        .put(
+            &service_c.origin,
+            &serde_json::to_vec(&Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(cred_c),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: service_c.origin.clone(),
+        host_id: "50".into(),
+        relay_url: format!(
+            "{}/relay/host",
+            service_c.origin.replacen("http:", "ws:", 1)
+        ),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Host C".into(),
+        fingerprint: remote::fingerprint(&host_c.host_key().unwrap().public),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root_c.path())
+    .unwrap();
+    let confirmed_dev = remote::HostKey::generate().unwrap();
+    let unconfirmed_dev = remote::HostKey::generate().unwrap();
+    let unconfirmed_key = remote::encode_key(&unconfirmed_dev.public);
+    let confirmed_key = remote::encode_key(&confirmed_dev.public);
+    let mut trust_c = trust::Trust::default();
+    trust_c
+        .record_paired_for_host(
+            Some(&host_c_pub),
+            &confirmed_dev.public,
+            "Confirmed".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    trust_c
+        .record_paired_for_host(
+            Some(&host_c_pub),
+            &unconfirmed_dev.public,
+            "Pending".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    trust_c.save(root_c.path()).unwrap();
+
+    let handle_c = spawn_with_clock(
+        root_c.path().into(),
+        store_c.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_c.wait_ready().await;
+    handle_c
+        .trust_writes
+        .seed_unconfirmed(unconfirmed_key.clone(), false);
+    store_c
+        .fail_identity_put
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(handle_c.reset_identity().await.is_err());
+
+    // Confirmed device stays preserved after failed replacement save, while unconfirmed pending
+    // device was dropped before Logout and must NOT exist in memory or on disk.
+    assert!(
+        !handle_c
+            .trust()
+            .devices
+            .iter()
+            .any(|d| d.public_key == unconfirmed_key),
+        "unconfirmed pending device must stay removed after failed reset"
+    );
+    assert!(handle_c
+        .trust()
+        .devices
+        .iter()
+        .any(|d| d.public_key == confirmed_key));
+    let disk_c = trust::Trust::load(root_c.path()).unwrap();
+    assert!(!disk_c
+        .devices
+        .iter()
+        .any(|d| d.public_key == unconfirmed_key));
+    assert!(disk_c.devices.iter().any(|d| d.public_key == confirmed_key));
+    handle_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_preserves_outbound_relay_reconnect_provisional_records_and_shutdown_skips_noop_trust_write(
+) {
+    // Part A: Real Relay-only outbound reconnect in Recovery (ZERO direct routes!).
+    let remote_host = remote::HostKey::generate().unwrap();
+    let remote_host_fp = remote::fingerprint(&remote_host.public);
+    let client_pair_key = remote::HostKey::generate().unwrap();
+    let remote_host_priv = remote_host.private.clone();
+    let client_pair_pub = client_pair_key.public.clone();
+    let remote_host_fp_srv = remote_host_fp.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay_origin = format!("http://{addr}");
+    let relay_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let remote_host_priv = remote_host_priv.clone();
+            let client_pair_pub = client_pair_pub.clone();
+            let remote_host_fp_srv = remote_host_fp_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]);
+                if req.starts_with("POST /api/runner_server.v1.HostClientService/ListAccountHosts ")
+                {
+                    let body = serde_json::json!({
+                        "hosts": [{
+                            "id": "901",
+                            "name": "Relay Peer",
+                            "fingerprint": remote_host_fp_srv,
+                            "online": true
+                        }]
+                    })
+                    .to_string();
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    return;
+                }
+                if req.starts_with("GET /relay/client") {
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                                .map(|(_, v)| v.trim())
+                        })
+                        .unwrap();
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                        key.as_bytes(),
+                    );
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: runner-client.v1\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        Role::Server,
+                        None,
+                    )
+                    .await;
+                    let Some(Ok(Message::Binary(first))) = ws.next().await else {
+                        return;
+                    };
+                    let (transport, accept_frame, _, _) =
+                        runner_core::companion::channel::connect_with_context(
+                            runner_core::companion::channel::NoiseKeys {
+                                private: &remote_host_priv,
+                                fixed_ephemeral: None,
+                            },
+                            &first,
+                            |pk| pk == client_pair_pub.as_slice(),
+                        )
+                        .unwrap();
+                    let _ = ws.send(Message::Binary(accept_frame.into())).await;
+                    let mut records = runner_core::companion::channel::Records::new(transport);
+                    while let Some(Ok(Message::Binary(frame))) = ws.next().await {
+                        if let Ok(Some(bytes)) = records.receive(&frame) {
+                            records.handled();
+                            match runner_core::companion::ClientMessage::decode(&bytes) {
+                                Ok(runner_core::companion::ClientMessage::Hello(_)) => {
+                                    let welcome = runner_core::companion::HostMessage::Welcome(
+                                        runner_core::companion::Welcome {
+                                            version: 1,
+                                            name: "Relay Peer".into(),
+                                            runner_version: "0.23.1".into(),
+                                            platform: "macos".into(),
+                                            features: vec!["overview".into()],
+                                            lan: None,
+                                            tailscale: None,
+                                        },
+                                    );
+                                    records
+                                        .queue(serde_json::to_vec(&welcome).unwrap())
+                                        .unwrap();
+                                }
+                                Ok(runner_core::companion::ClientMessage::Overview(o)) => {
+                                    let res = runner_core::companion::HostMessage::Result(
+                                        runner_core::companion::ResultMessage {
+                                            id: o.id,
+                                            result: serde_json::to_value(
+                                                runner_core::companion::Overview {
+                                                    projects: Vec::new(),
+                                                    tabs: Vec::new(),
+                                                    missions: Vec::new(),
+                                                    sessions: std::collections::BTreeMap::new(),
+                                                    sidebar: None,
+                                                    terminal_palette: None,
+                                                },
+                                            )
+                                            .unwrap(),
+                                        },
+                                    );
+                                    records.queue(serde_json::to_vec(&res).unwrap()).unwrap();
+                                }
+                                _ => {}
+                            }
+                            while let Some(out) = records.next_frame().unwrap() {
+                                let _ = ws.send(Message::Binary(out.into())).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    // Seed conflicting v1/v2 host keys -> enters Recovery, while keeping activated Saved + valid
+    // Relay credential + a Relay-only paired peer (NO LAN/Tailscale routes!).
+    let id_a = store::Identity::generate().unwrap();
+    let key_b = remote::HostKey::generate().unwrap();
+    id_a.save(store.as_ref()).unwrap();
+    store
+        .put(
+            &relay_origin,
+            &serde_json::to_vec(&Secrets {
+                v: 1,
+                key: Some(remote::Secret(remote::encode_key(&key_b.private))),
+                credential: remote::Secret(format!("rhc_{}", "z".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: relay_origin.clone(),
+        host_id: "100".into(),
+        relay_url: format!("{}/relay/host", relay_origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Local Mac".into(),
+        fingerprint: remote::fingerprint(&key_b.public),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root.path())
+    .unwrap();
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        remote_host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&client_pair_key.private)),
+            public: remote_host.public.to_vec(),
+            name: "Relay Peer".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(store.as_ref()).unwrap();
+    std::fs::write(
+        root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &remote_host_fp: {
+                    "name": "Relay Peer",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-20T08:00:00Z",
+                    "last_seen_at": null,
+                    "relay": { "origin": &relay_origin, "host_id": "901" },
+                    "lan": null,
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Noncanonical legacy trust JSON to verify Shutdown never rewrites it in recovery.
+    let legacy_trust_bytes =
+        b"{\n  \"version\": 1,\n  \"devices\": [],\n  \"failed_pins\": 0,\n  \"pin_locked\": false\n}\n"
+            .to_vec();
+    std::fs::write(root.path().join("remote-trust.json"), &legacy_trust_bytes).unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    assert!(matches!(handle.status().state, RemoteState::Off));
+    assert!(handle.status().last_error.is_some());
+
+    // Actually connect to the Relay-only peer (ZERO direct routes!) and fetch Overview.
+    let overview = handle.overview(remote_host_fp.clone(), None).await.unwrap();
+    assert!(overview.projects.is_empty() && overview.missions.is_empty());
+    handle.shutdown().await;
+    relay_server.abort();
+    assert_eq!(
+        std::fs::read(root.path().join("remote-trust.json")).unwrap(),
+        legacy_trust_bytes,
+        "shutdown in recovery must not rewrite noncanonical legacy remote-trust.json"
+    );
+
+    // Part B: Provisional enrollment past claim_expires_at in Recovery must survive Probe/Sleep.
+    let root_prov = tempfile::tempdir().unwrap();
+    let store_prov = Arc::new(store::MemoryStore::default());
+    id_a.save(store_prov.as_ref()).unwrap();
+    let prov_origin = "https://provisional-recovery.invalid".to_owned();
+    let prov_secret_bytes = serde_json::to_vec(&Secrets {
+        v: 1,
+        key: Some(remote::Secret(remote::encode_key(&key_b.private))),
+        credential: remote::Secret(format!("rhc_{}", "p".repeat(43))),
+    })
+    .unwrap();
+    store_prov.put(&prov_origin, &prov_secret_bytes).unwrap();
+    Saved {
+        version: 1,
+        origin: prov_origin.clone(),
+        host_id: "101".into(),
+        relay_url: "wss://provisional-recovery.invalid/relay/host".into(),
+        account: remote::RemoteAccount::default(),
+        host_name: "Provisional".into(),
+        fingerprint: remote::fingerprint(&key_b.public),
+        activated: false,
+        claim_expires_at: Utc::now() - chrono::Duration::hours(2),
+        paused: false,
+        stopped: None,
+    }
+    .save(root_prov.path())
+    .unwrap();
+    let prov_saved_bytes = std::fs::read(root_prov.path().join("remote.json")).unwrap();
+    let signal = Arc::new(liveness::Signal::default());
+    let handle_prov = spawn_with_signal(
+        root_prov.path().into(),
+        store_prov.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        signal.clone(),
+        TestHooks::default(),
+    );
+    handle_prov.wait_ready().await;
+    signal.fire();
+    signal.enter_sleep(liveness::SleepOrigin::WillSleep, None, None);
+    signal.enter_wake();
+    handle_prov.request(Command::TestDeadline).await.unwrap();
+    assert_eq!(
+        std::fs::read(root_prov.path().join("remote.json")).unwrap(),
+        prov_saved_bytes,
+        "provisional enrollment in recovery must not expire or delete remote.json"
+    );
+    assert_eq!(
+        store_prov.get(&prov_origin).unwrap().unwrap(),
+        prov_secret_bytes
+    );
+    handle_prov.shutdown().await;
+
+    // Part C: Never-hosted client-only profile shutdown must NOT create remote-trust.json.
+    let root_never = tempfile::tempdir().unwrap();
+    let store_never = Arc::new(store::MemoryStore::default());
+    let handle_never = spawn_with_clock(
+        root_never.path().into(),
+        store_never,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_never.wait_ready().await;
+    handle_never.shutdown().await;
+    assert!(
+        !root_never.path().join("remote-trust.json").exists(),
+        "shutdown on never-hosted profile must not create remote-trust.json"
+    );
+}
+
+#[tokio::test]
+async fn retry_revoke_rejects_missing_or_damaged_trust_file_when_revocations_unreadable() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let host_id = store::Identity::generate().unwrap();
+    let host_pub = remote::encode_key(&host_id.host_key().unwrap().public);
+    host_id.save(store.as_ref()).unwrap();
+
+    let dev = remote::HostKey::generate().unwrap();
+    let fp = remote::fingerprint(&dev.public);
+    let mut t = trust::Trust::default();
+    t.record_paired_for_host(Some(&host_pub), &dev.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    t.revocations = Some(serde_json::json!({"version": 99}));
+    t.save(root.path()).unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+
+    // Initial revoke fails cleanly because revocations are unreadable.
+    assert!(handle.revoke_device(fp.clone()).await.is_err());
+
+    // Deleting remote-trust.json must NOT trick retry revoke into treating revocations as empty!
+    std::fs::remove_file(root.path().join("remote-trust.json")).unwrap();
+    assert!(
+        handle.revoke_device(fp.clone()).await.is_err(),
+        "missing remote-trust.json must not be treated as repaired revocations"
+    );
+    assert!(!root.path().join("remote-trust.json").exists());
+
+    // Corrupting remote-trust.json must ALSO fail closed without creating .bad or overwriting.
+    std::fs::write(root.path().join("remote-trust.json"), "{broken").unwrap();
+    assert!(
+        handle.revoke_device(fp.clone()).await.is_err(),
+        "damaged remote-trust.json must not be treated as repaired revocations"
+    );
+    assert!(!root.path().join("remote-trust.json.bad").exists());
+    handle.shutdown().await;
 }

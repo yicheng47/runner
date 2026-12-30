@@ -762,11 +762,20 @@ pub struct UnknownPush {
     pub extensions: Extensions,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResultMessage {
     pub id: u64,
     pub result: Value,
+}
+
+impl std::fmt::Debug for ResultMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResultMessage")
+            .field("id", &self.id)
+            .field("result", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

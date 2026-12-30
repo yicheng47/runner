@@ -122,6 +122,8 @@ pub struct Machine {
     pub(super) pairing_generation: u64,
     pub(super) pin_generation: u64,
     pub(super) link_generation: u64,
+    pub(super) trust_reconciled_revision: u64,
+    pub(super) in_recovery: bool,
     pub status: RemoteStatus,
     pub saved: Option<Saved>,
     pub secrets: Option<Secrets>,
@@ -164,7 +166,22 @@ impl Machine {
         self.pairing_generation = next_pairing_generation();
         self.pin_generation = next_pairing_generation();
         self.link_generation = next_pairing_generation();
+        self.trust_reconciled_revision = 0;
         self.identity_generation
+    }
+
+    pub fn has_pending_enrollment(&self) -> bool {
+        self.enrollment.is_some() || self.deadline.is_some()
+    }
+
+    pub fn clear_for_reset(&mut self) {
+        self.off();
+        self.in_recovery = false;
+        self.trust = super::trust::Trust::default();
+        self.status.state = RemoteState::Off;
+        self.status.account = None;
+        self.status.host_id = None;
+        self.status.fingerprint = None;
     }
 
     pub fn trust(&self) -> RemoteTrust {
@@ -224,15 +241,19 @@ impl Machine {
             pairing_generation: next_pairing_generation(),
             pin_generation: next_pairing_generation(),
             link_generation: next_pairing_generation(),
+            trust_reconciled_revision: 0,
+            in_recovery: true,
             sleeping,
             ..Self::default()
         };
         if let Some(s) = &m.saved {
             m.status.origin = s.origin.clone();
             m.status.account = Some(s.account.clone());
-            m.status.host_id = Some(s.host_id.clone());
             m.status.host_name = Some(s.host_name.clone());
             m.status.fingerprint = Some(s.fingerprint.clone());
+            if s.activated && s.stopped.is_none() && m.secrets.is_some() {
+                m.status.host_id = Some(s.host_id.clone());
+            }
         }
         m.status.state = RemoteState::Off;
         m.status.last_error = Some(error);
@@ -319,10 +340,11 @@ impl Machine {
             self.timeout_start();
             return Ok((effects, self.deadline));
         }
-        if self
-            .saved
-            .as_ref()
-            .is_some_and(|s| !s.activated && now >= s.claim_expires_at)
+        if !self.in_recovery
+            && self
+                .saved
+                .as_ref()
+                .is_some_and(|s| !s.activated && now >= s.claim_expires_at)
             && !matches!(
                 input,
                 Input::Command(
@@ -1152,6 +1174,7 @@ impl Machine {
         self.secrets = None;
         self.deadline = None;
         self.attempt = 0;
+        self.poll_attempt = 0;
         self.welcome_at = None;
         self.last_frame = None;
         self.awaiting_pong = false;

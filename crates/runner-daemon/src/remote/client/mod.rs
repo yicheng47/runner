@@ -725,13 +725,21 @@ impl Client {
         }
         if !self.0.reset_gate.is_startup_verified() {
             let store = self.0.store.clone();
-            let pending = tokio::task::spawn_blocking(move || {
-                super::store::Identity::is_reset_cleanup_pending(store.as_ref())
+            let marker = tokio::task::spawn_blocking(move || {
+                super::store::Identity::check_reset_cleanup_marker(store.as_ref())
             })
             .await
             .map_err(|_| "Remote identity check failed".to_owned())?;
-            if pending {
-                return Err("Remote access reset is still completing; try again.".into());
+            match marker {
+                super::store::ResetCleanupMarker::Clear => {}
+                super::store::ResetCleanupMarker::Pending => {
+                    return Err("Remote access reset is still completing; try again.".into());
+                }
+                super::store::ResetCleanupMarker::Inconclusive(err) => {
+                    return Err(format!(
+                        "Could not verify whether a remote access reset is pending ({err}); try again."
+                    ));
+                }
             }
         }
         Ok(())
@@ -4990,7 +4998,11 @@ fn signed_in(status: &RemoteStatus) -> bool {
             | RemoteState::Connecting { .. }
             | RemoteState::Reconnecting { .. }
             | RemoteState::Paused
-    )
+    ) || (matches!(status.state, RemoteState::Off)
+        && status.host_id.is_some()
+        && status.account.is_some()
+        && !status.origin.is_empty()
+        && status.last_error.is_some())
 }
 
 #[cfg(test)]

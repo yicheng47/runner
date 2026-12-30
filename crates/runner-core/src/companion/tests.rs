@@ -3378,6 +3378,7 @@ fn installation_proof_message_validation_and_redaction() {
         format!("{wrapped:?}"),
         format!("{parsed_reply:?}"),
         format!("{:?}", parsed_reply.reply),
+        format!("{res_msg:?}"),
         format!("{:?}", HostMessage::Result(res_msg.clone())),
     ] {
         assert!(

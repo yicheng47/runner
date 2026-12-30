@@ -3,26 +3,43 @@ use runner_core::remote::{decode_key, encode_key, fingerprint, DeviceKind, Paire
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     io::Write,
     path::Path,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallationBindingsRecord {
     pub version: u8,
     pub host_public_key: String,
-    #[serde(default)]
     pub bindings: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for InstallationBindingsRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstallationBindingsRecord")
+            .field("version", &self.version)
+            .field("bindings", &self.bindings.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationsRecord {
     pub version: u8,
     pub host_public_key: String,
-    #[serde(default)]
     pub revoked_keys: BTreeSet<String>,
-    #[serde(default)]
     pub blocked_installations: BTreeSet<String>,
+}
+
+impl fmt::Debug for RevocationsRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevocationsRecord")
+            .field("version", &self.version)
+            .field("revoked_keys", &self.revoked_keys.len())
+            .field("blocked_installations", &self.blocked_installations.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +61,7 @@ pub enum LearnOutcome {
 pub enum LearnBindingError {
     InvalidKey(&'static str),
     SelfBinding,
+    PairingKeyAsInstallation,
     DeviceNotTrusted,
     KeyRevoked,
     ConflictingBinding,
@@ -58,32 +76,90 @@ pub enum InstallationAdmissionCheck {
     Unavailable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum InstallationBindingLookup {
     Known(String),
     Unknown,
     Unavailable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for InstallationBindingLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(_) => f.write_str("InstallationBindingLookup::Known([redacted])"),
+            Self::Unknown => f.write_str("InstallationBindingLookup::Unknown"),
+            Self::Unavailable => f.write_str("InstallationBindingLookup::Unavailable"),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct RevokeMutation {
     pub removed_device: bool,
     pub installation_blocked: bool,
     pub blocked_installation: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl fmt::Debug for RevokeMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevokeMutation")
+            .field("removed_device", &self.removed_device)
+            .field("installation_blocked", &self.installation_blocked)
+            .field(
+                "has_blocked_installation",
+                &self.blocked_installation.is_some(),
+            )
+            .finish()
+    }
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Trust {
     pub version: u8,
     pub devices: Vec<PairedDevice>,
     pub failed_pins: u8,
     pub pin_locked: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub installation_bindings: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub revocations: Option<serde_json::Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl fmt::Debug for Trust {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Trust")
+            .field("version", &self.version)
+            .field("devices", &self.devices.len())
+            .field("failed_pins", &self.failed_pins)
+            .field("pin_locked", &self.pin_locked)
+            .field(
+                "installation_bindings",
+                &self.installation_bindings.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "revocations",
+                &self.revocations.as_ref().map(|_| "[redacted]"),
+            )
+            .field("extra_keys", &self.extra.len())
+            .finish()
+    }
 }
 impl Default for Trust {
     fn default() -> Self {
@@ -101,6 +177,24 @@ impl Default for Trust {
 impl Trust {
     pub fn load(root: &Path) -> Result<Self, &'static str> {
         Self::load_checked(root).map(|(trust, _)| trust)
+    }
+    /// Strict read-only loader used when checking whether a previously unreadable trust file
+    /// has been genuinely repaired on disk. Never renames files and never treats missing or
+    /// damaged files as empty default state.
+    pub fn load_strict_existing(root: &Path) -> Result<Self, &'static str> {
+        let path = root.join("remote-trust.json");
+        let bytes = std::fs::read(&path).map_err(|_| "Could not read remote-trust.json")?;
+        let mut value = serde_json::from_slice::<Self>(&bytes)
+            .ok()
+            .filter(|v| {
+                v.version == 1 && v.failed_pins <= 5 && (v.failed_pins == 5) == v.pin_locked
+            })
+            .ok_or("Invalid remote-trust.json")?;
+        for device in &mut value.devices {
+            device.connected = false;
+            device.connected_route = None;
+        }
+        Ok(value)
     }
     pub fn load_checked(root: &Path) -> Result<(Self, bool), &'static str> {
         let path = root.join("remote-trust.json");
@@ -208,6 +302,7 @@ impl Trust {
             if decode_key(pairing_key).is_err()
                 || decode_key(installation_key).is_err()
                 || installation_key == host_public_key
+                || installation_key == pairing_key
             {
                 return FieldState::Unreadable("Invalid key in installation bindings");
             }
@@ -280,22 +375,33 @@ impl Trust {
         {
             return InstallationAdmissionCheck::Unavailable;
         }
-        if matches!(
-            self.parse_installation_bindings(host_public_key),
-            FieldState::Unreadable(_)
-        ) {
-            return InstallationAdmissionCheck::Unavailable;
-        }
+        let bindings = match self.parse_installation_bindings(host_public_key) {
+            FieldState::Unreadable(_) => return InstallationAdmissionCheck::Unavailable,
+            FieldState::Absent => None,
+            FieldState::Valid(record) => Some(record),
+        };
         match self.parse_revocations(host_public_key) {
             FieldState::Unreadable(_) => InstallationAdmissionCheck::Unavailable,
-            FieldState::Valid(record)
+            FieldState::Valid(record) => {
                 if record
                     .blocked_installations
-                    .contains(installation_public_key) =>
-            {
-                InstallationAdmissionCheck::Blocked
+                    .contains(installation_public_key)
+                {
+                    return InstallationAdmissionCheck::Blocked;
+                }
+                // Reconcile any recovered binding for an already-revoked pairing key before
+                // permitting automatic admission.
+                if let Some(bindings) = bindings {
+                    if bindings.bindings.iter().any(|(pairing_key, bound_inst)| {
+                        bound_inst == installation_public_key
+                            && record.revoked_keys.contains(pairing_key)
+                    }) {
+                        return InstallationAdmissionCheck::Blocked;
+                    }
+                }
+                InstallationAdmissionCheck::Allowed
             }
-            FieldState::Absent | FieldState::Valid(_) => InstallationAdmissionCheck::Allowed,
+            FieldState::Absent => InstallationAdmissionCheck::Allowed,
         }
     }
 
@@ -339,6 +445,9 @@ impl Trust {
         }
         if installation_public_key == host_public_key {
             return Err(LearnBindingError::SelfBinding);
+        }
+        if installation_public_key == pairing_public_key {
+            return Err(LearnBindingError::PairingKeyAsInstallation);
         }
         if !self
             .devices
@@ -943,6 +1052,182 @@ mod tests {
             );
             assert_eq!(loaded.devices.len(), 1, "{label}: row must remain intact");
             assert_eq!(loaded.revocations.as_ref(), Some(raw_revocations));
+        }
+    }
+
+    #[test]
+    fn damaged_null_incomplete_records_pairing_key_rejection_recovered_block_and_redaction() {
+        let root = tempfile::tempdir().unwrap();
+        let host = runner_core::remote::HostKey::generate().unwrap();
+        let inst = runner_core::remote::HostKey::generate().unwrap();
+        let key1 = runner_core::remote::HostKey::generate().unwrap();
+        let host_pub = encode_key(&host.public);
+        let inst_pub = encode_key(&inst.public);
+        let k1 = encode_key(&key1.public);
+
+        // 1. Explicit JSON null is preserved as Unreadable (never interpreted as Absent).
+        let null_json = serde_json::json!({
+            "version": 1,
+            "devices": [],
+            "failed_pins": 0,
+            "pin_locked": false,
+            "installation_bindings": null,
+            "revocations": null
+        });
+        std::fs::write(
+            root.path().join("remote-trust.json"),
+            serde_json::to_vec(&null_json).unwrap(),
+        )
+        .unwrap();
+        let loaded_null = Trust::load(root.path()).unwrap();
+        assert_eq!(
+            loaded_null.installation_bindings,
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(loaded_null.revocations, Some(serde_json::Value::Null));
+        assert!(matches!(
+            loaded_null.parse_installation_bindings(&host_pub),
+            FieldState::Unreadable(_)
+        ));
+        assert!(matches!(
+            loaded_null.parse_revocations(&host_pub),
+            FieldState::Unreadable(_)
+        ));
+        assert_eq!(
+            loaded_null.check_installation_admission(&host_pub, &inst_pub),
+            InstallationAdmissionCheck::Unavailable
+        );
+        loaded_null.save(root.path()).unwrap();
+        let saved_null: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("remote-trust.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved_null.get("installation_bindings"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            saved_null.get("revocations"),
+            Some(&serde_json::Value::Null)
+        );
+
+        // 2. Incomplete v1 records missing required collections are Unreadable (never empty).
+        for incomplete in [
+            serde_json::json!({"version": 1, "host_public_key": &host_pub}),
+            serde_json::json!({"version": 1, "host_public_key": &host_pub, "bindings": null}),
+        ] {
+            let t = Trust {
+                installation_bindings: Some(incomplete),
+                ..Trust::default()
+            };
+            assert!(matches!(
+                t.parse_installation_bindings(&host_pub),
+                FieldState::Unreadable(_)
+            ));
+        }
+        for incomplete in [
+            serde_json::json!({"version": 1, "host_public_key": &host_pub}),
+            serde_json::json!({"version": 1, "host_public_key": &host_pub, "revoked_keys": []}),
+            serde_json::json!({"version": 1, "host_public_key": &host_pub, "blocked_installations": []}),
+        ] {
+            let t = Trust {
+                revocations: Some(incomplete),
+                ..Trust::default()
+            };
+            assert!(matches!(
+                t.parse_revocations(&host_pub),
+                FieldState::Unreadable(_)
+            ));
+        }
+
+        // 3. load_strict_existing fails closed on missing or corrupt file without creating .bad.
+        let strict_root = tempfile::tempdir().unwrap();
+        assert!(Trust::load_strict_existing(strict_root.path()).is_err());
+        std::fs::write(strict_root.path().join("remote-trust.json"), "{").unwrap();
+        assert!(Trust::load_strict_existing(strict_root.path()).is_err());
+        assert!(!strict_root.path().join("remote-trust.json.bad").exists());
+
+        // 4. Pairing key cannot equal installation key in learn or persisted bindings.
+        let mut trust = Trust::default();
+        trust
+            .record_paired_for_host(Some(&host_pub), &key1.public, "Laptop".into(), Utc::now())
+            .unwrap();
+        assert_eq!(
+            trust
+                .learn_installation_binding(&host_pub, &k1, &k1)
+                .unwrap_err(),
+            LearnBindingError::PairingKeyAsInstallation
+        );
+        let mut bad_self_pair_binding = BTreeMap::new();
+        bad_self_pair_binding.insert(k1.clone(), k1.clone());
+        let bad_binding_trust = Trust {
+            installation_bindings: Some(
+                serde_json::to_value(InstallationBindingsRecord {
+                    version: 1,
+                    host_public_key: host_pub.clone(),
+                    bindings: bad_self_pair_binding,
+                })
+                .unwrap(),
+            ),
+            ..Trust::default()
+        };
+        assert!(matches!(
+            bad_binding_trust.parse_installation_bindings(&host_pub),
+            FieldState::Unreadable(_)
+        ));
+
+        // 5. Recovered binding for an already-revoked pairing key restores Blocked admission.
+        let mut recovered = Trust::default();
+        let mut bindings = BTreeMap::new();
+        bindings.insert(k1.clone(), inst_pub.clone());
+        recovered.installation_bindings = Some(
+            serde_json::to_value(InstallationBindingsRecord {
+                version: 1,
+                host_public_key: host_pub.clone(),
+                bindings,
+            })
+            .unwrap(),
+        );
+        let mut revoked_keys = BTreeSet::new();
+        revoked_keys.insert(k1.clone());
+        recovered.revocations = Some(
+            serde_json::to_value(RevocationsRecord {
+                version: 1,
+                host_public_key: host_pub.clone(),
+                revoked_keys,
+                blocked_installations: BTreeSet::new(),
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            recovered.check_installation_admission(&host_pub, &inst_pub),
+            InstallationAdmissionCheck::Blocked
+        );
+
+        // 6. Debug output for Trust and private records redacts keys and private values.
+        let bindings_rec = match recovered.parse_installation_bindings(&host_pub) {
+            FieldState::Valid(r) => r,
+            other => panic!("expected valid bindings, got {other:?}"),
+        };
+        let rev_rec = match recovered.parse_revocations(&host_pub) {
+            FieldState::Valid(r) => r,
+            other => panic!("expected valid revocations, got {other:?}"),
+        };
+        let lookup = InstallationBindingLookup::Known(inst_pub.clone());
+        let mutation = RevokeMutation {
+            removed_device: true,
+            installation_blocked: true,
+            blocked_installation: Some(inst_pub.clone()),
+        };
+        for dbg in [
+            format!("{recovered:?}"),
+            format!("{bindings_rec:?}"),
+            format!("{rev_rec:?}"),
+            format!("{lookup:?}"),
+            format!("{mutation:?}"),
+        ] {
+            assert!(!dbg.contains(&host_pub), "leaked host_pub in {dbg}");
+            assert!(!dbg.contains(&k1), "leaked pairing key in {dbg}");
+            assert!(!dbg.contains(&inst_pub), "leaked inst_pub in {dbg}");
         }
     }
 }

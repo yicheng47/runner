@@ -14,7 +14,8 @@ use runner_core::{
     remote::{self, Control, DirectEndpoint, RouteKind},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    fmt,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
@@ -181,7 +182,7 @@ pub(super) struct Channels {
     pub(super) features: Vec<&'static str>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct PendingRevoke {
     pub host_public_key: String,
     pub pairing_public_key: String,
@@ -190,13 +191,26 @@ pub(super) struct PendingRevoke {
     pub restrictive_revision: u64,
 }
 
+impl fmt::Debug for PendingRevoke {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRevoke")
+            .field("fingerprint", &self.fingerprint)
+            .field(
+                "has_installation_binding",
+                &self.installation_public_key.is_some(),
+            )
+            .field("restrictive_revision", &self.restrictive_revision)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RevokeCoverage {
     pub installation_blocked: bool,
     pub tailscale_node_blocked: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct SaveReceipt {
     pub host_generation: u64,
     pub revision: u64,
@@ -204,6 +218,23 @@ pub(super) struct SaveReceipt {
     pub durable_revoked_keys: BTreeSet<String>,
     pub updated_revocations: Option<Option<serde_json::Value>>,
     pub updated_bindings: Option<Option<serde_json::Value>>,
+    pub updated_extra: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+impl fmt::Debug for SaveReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveReceipt")
+            .field("host_generation", &self.host_generation)
+            .field("revision", &self.revision)
+            .field("wrote_disk", &self.wrote_disk)
+            .field("durable_revoked_keys", &self.durable_revoked_keys.len())
+            .field(
+                "has_revocations_update",
+                &self.updated_revocations.is_some(),
+            )
+            .field("has_bindings_update", &self.updated_bindings.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SaveReceipt {
@@ -215,8 +246,20 @@ impl SaveReceipt {
             durable_revoked_keys: BTreeSet::new(),
             updated_revocations: None,
             updated_bindings: None,
+            updated_extra: None,
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct SavedTrustState {
+    revision: u64,
+    host_generation: u64,
+    host_public_key: Option<String>,
+    has_durable_state: bool,
+    revocations: Option<serde_json::Value>,
+    installation_bindings: Option<serde_json::Value>,
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -225,8 +268,41 @@ struct TrustPolicyState {
     host_public_key: Option<String>,
     latest_restrictive_revision: u64,
     pending_revokes: HashMap<(String, String), PendingRevoke>,
+    durable_revoked_keys: HashSet<(String, String)>,
+    durable_blocked_installations: HashSet<(String, String)>,
     known_bindings: HashMap<(String, String), String>,
     durable_bindings: HashMap<(String, String), String>,
+}
+
+#[derive(Debug)]
+enum PersistError {
+    Io(&'static str),
+    Binding(LearnBindingError),
+}
+
+type SaveJobResult = Result<(SaveReceipt, RevokeCoverage, Option<LearnOutcome>), PersistError>;
+
+impl PersistError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Io(reason) => reason,
+            Self::Binding(LearnBindingError::InvalidKey(reason))
+            | Self::Binding(LearnBindingError::Unreadable(reason)) => reason,
+            Self::Binding(LearnBindingError::SelfBinding) => {
+                "An installation cannot bind to itself"
+            }
+            Self::Binding(LearnBindingError::PairingKeyAsInstallation) => {
+                "The outer pairing key cannot be used as the installation identity"
+            }
+            Self::Binding(LearnBindingError::DeviceNotTrusted) => {
+                "Paired device is no longer trusted"
+            }
+            Self::Binding(LearnBindingError::KeyRevoked) => "Paired device key is revoked",
+            Self::Binding(LearnBindingError::ConflictingBinding) => {
+                "Paired device is already bound to a different installation"
+            }
+        }
+    }
 }
 
 struct SaveRequest {
@@ -244,15 +320,15 @@ struct SaveRequest {
 
 pub(super) struct TrustWrites {
     issued: AtomicU64,
-    saved: Mutex<u64>,
+    saved: Mutex<SavedTrustState>,
     slots: Arc<Semaphore>,
     // Authorization and save completions must outlive relay loss and remote-task restarts.
     unconfirmed: Mutex<HashMap<String, PendingDevice>>,
     policy: Mutex<TrustPolicyState>,
     tx: mpsc::Sender<Completion>,
     rx: tokio::sync::Mutex<mpsc::Receiver<Completion>>,
-    receipt_tx: mpsc::Sender<SaveReceipt>,
-    receipt_rx: tokio::sync::Mutex<mpsc::Receiver<SaveReceipt>>,
+    receipt_tx: mpsc::UnboundedSender<SaveReceipt>,
+    receipt_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<SaveReceipt>>,
     #[cfg(test)]
     test_save_gate: Mutex<Option<Arc<super::TestGate>>>,
     #[cfg(test)]
@@ -267,10 +343,10 @@ struct PendingDevice {
 impl Default for TrustWrites {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(16);
-        let (receipt_tx, receipt_rx) = mpsc::channel(64);
+        let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
         Self {
             issued: AtomicU64::new(0),
-            saved: Mutex::new(0),
+            saved: Mutex::new(SavedTrustState::default()),
             slots: Arc::new(Semaphore::new(16)),
             unconfirmed: Mutex::new(HashMap::new()),
             policy: Mutex::new(TrustPolicyState::default()),
@@ -299,13 +375,39 @@ impl TrustWrites {
         self.fail_next_save.store(fail, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_unconfirmed(&self, public_key: String, by_pin: bool) {
+        self.unconfirmed.lock().unwrap().insert(
+            public_key,
+            PendingDevice {
+                instance: 1,
+                count: 1,
+                confirmed: false,
+                by_pin,
+            },
+        );
+    }
+
     pub(super) fn set_host_identity(&self, host_generation: u64, host_public_key: &str) {
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         policy.host_generation = policy.host_generation.max(host_generation);
         if policy.host_public_key.as_deref() != Some(host_public_key) {
+            saved.host_generation = saved.host_generation.max(host_generation);
+            saved.host_public_key = Some(host_public_key.to_owned());
+            saved.has_durable_state = false;
+            saved.revocations = None;
+            saved.installation_bindings = None;
+            saved.extra.clear();
             policy
                 .pending_revokes
                 .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_revoked_keys
+                .retain(|(host, _)| host == host_public_key);
+            policy
+                .durable_blocked_installations
+                .retain(|(host, _)| host == host_public_key);
             policy
                 .known_bindings
                 .retain(|(host, _), _| host == host_public_key);
@@ -318,11 +420,20 @@ impl TrustWrites {
 
     pub(super) fn begin_reset(&self, new_host_generation: u64, new_host_public_key: &str) {
         let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        saved.host_generation = saved.host_generation.max(new_host_generation);
+        saved.host_public_key = Some(new_host_public_key.to_owned());
+        saved.has_durable_state = false;
+        saved.revocations = None;
+        saved.installation_bindings = None;
+        saved.extra.clear();
         policy.host_generation = policy.host_generation.max(new_host_generation);
         policy.host_public_key = Some(new_host_public_key.to_owned());
         policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(revision);
         policy.pending_revokes.clear();
+        policy.durable_revoked_keys.clear();
+        policy.durable_blocked_installations.clear();
         policy.known_bindings.clear();
         policy.durable_bindings.clear();
         self.unconfirmed
@@ -337,12 +448,19 @@ impl TrustWrites {
         host_public_key: &str,
         trust: &mut Trust,
     ) {
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         policy.host_generation = policy.host_generation.max(host_generation);
         if policy.host_public_key.as_deref() != Some(host_public_key) {
             policy
                 .pending_revokes
                 .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_revoked_keys
+                .retain(|(host, _)| host == host_public_key);
+            policy
+                .durable_blocked_installations
+                .retain(|(host, _)| host == host_public_key);
             policy
                 .known_bindings
                 .retain(|(host, _), _| host == host_public_key);
@@ -351,8 +469,34 @@ impl TrustWrites {
                 .retain(|(host, _), _| host == host_public_key);
             policy.host_public_key = Some(host_public_key.to_owned());
         }
-        // Remove any pending revokes already durably satisfied on disk; keep unsaved ones restricted.
+        saved.host_generation = policy.host_generation;
+        saved.host_public_key = Some(host_public_key.to_owned());
+        saved.has_durable_state = true;
+        saved.revocations = trust.revocations.clone();
+        saved.installation_bindings = trust.installation_bindings.clone();
+        saved.extra = trust.extra.clone();
+
+        // Rebuild durable restrictions from disk.
+        policy
+            .durable_revoked_keys
+            .retain(|(host, _)| host != host_public_key);
+        policy
+            .durable_blocked_installations
+            .retain(|(host, _)| host != host_public_key);
         let parsed_revocations = trust.parse_revocations(host_public_key);
+        if let FieldState::Valid(ref rev) = parsed_revocations {
+            for key in &rev.revoked_keys {
+                policy
+                    .durable_revoked_keys
+                    .insert((host_public_key.to_owned(), key.clone()));
+            }
+            for inst in &rev.blocked_installations {
+                policy
+                    .durable_blocked_installations
+                    .insert((host_public_key.to_owned(), inst.clone()));
+            }
+        }
+        // Remove any pending revokes already durably satisfied on disk; keep unsaved ones restricted.
         policy
             .pending_revokes
             .retain(|(host, pairing_key), pending| {
@@ -373,16 +517,28 @@ impl TrustWrites {
                 !(absent_from_devices && durable_on_disk)
             });
 
-        // Rebuild durable bindings from disk while preserving in-memory known_bindings across actor restarts.
+        // Rebuild durable bindings from disk while preserving in-memory known_bindings across
+        // actor restarts, and reconcile any recovered bindings for already-revoked keys into
+        // blocked installations.
         policy
             .durable_bindings
             .retain(|(host, _), _| host != host_public_key);
         if let FieldState::Valid(bindings) = trust.parse_installation_bindings(host_public_key) {
             for (pairing_key, installation_key) in bindings.bindings {
                 let key = (host_public_key.to_owned(), pairing_key.clone());
-                if !policy.pending_revokes.contains_key(&key)
-                    && !trust.is_key_revoked(host_public_key, &pairing_key)
-                {
+                let revoked_on_disk = policy.durable_revoked_keys.contains(&key);
+                if revoked_on_disk || policy.pending_revokes.contains_key(&key) {
+                    if revoked_on_disk {
+                        policy
+                            .durable_blocked_installations
+                            .insert((host_public_key.to_owned(), installation_key.clone()));
+                    }
+                    if let Some(pending) = policy.pending_revokes.get_mut(&key) {
+                        if pending.installation_public_key.is_none() {
+                            pending.installation_public_key = Some(installation_key);
+                        }
+                    }
+                } else {
                     policy
                         .durable_bindings
                         .insert(key.clone(), installation_key.clone());
@@ -398,9 +554,8 @@ impl TrustWrites {
         pairing_public_key: &str,
     ) -> bool {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-        policy
-            .pending_revokes
-            .contains_key(&(host_public_key.to_owned(), pairing_public_key.to_owned()))
+        let key = (host_public_key.to_owned(), pairing_public_key.to_owned());
+        policy.pending_revokes.contains_key(&key) || policy.durable_revoked_keys.contains(&key)
     }
 
     pub(super) fn known_binding(
@@ -427,6 +582,9 @@ impl TrustWrites {
     ) -> Result<(), LearnBindingError> {
         if installation_public_key == host_public_key {
             return Err(LearnBindingError::SelfBinding);
+        }
+        if installation_public_key == pairing_public_key {
+            return Err(LearnBindingError::PairingKeyAsInstallation);
         }
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         let key = (host_public_key.to_owned(), pairing_public_key.to_owned());
@@ -479,6 +637,12 @@ impl TrustWrites {
             return base;
         }
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if policy.durable_blocked_installations.contains(&(
+            host_public_key.to_owned(),
+            installation_public_key.to_owned(),
+        )) {
+            return InstallationAdmissionCheck::Blocked;
+        }
         if policy.pending_revokes.values().any(|pending| {
             pending.host_public_key == host_public_key
                 && pending.installation_public_key.as_deref() == Some(installation_public_key)
@@ -528,7 +692,7 @@ impl TrustWrites {
         self: &Arc<Self>,
         req: SaveRequest,
         restrictive: bool,
-    ) -> tokio::task::JoinHandle<Result<(SaveReceipt, RevokeCoverage), &'static str>> {
+    ) -> tokio::task::JoinHandle<SaveJobResult> {
         let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
         if restrictive {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
@@ -538,11 +702,7 @@ impl TrustWrites {
         tokio::task::spawn_blocking(move || writes.persist_request(revision, req))
     }
 
-    fn persist_request(
-        &self,
-        revision: u64,
-        req: SaveRequest,
-    ) -> Result<(SaveReceipt, RevokeCoverage), &'static str> {
+    fn persist_request(&self, revision: u64, req: SaveRequest) -> SaveJobResult {
         #[cfg(test)]
         if req.allow_test_gate {
             let gate = self
@@ -563,29 +723,86 @@ impl TrustWrites {
                 }
             }
         }
-        let mut saved = self.saved.lock().map_err(|_| "Trust writer failed")?;
+        let mut saved = self
+            .saved
+            .lock()
+            .map_err(|_| PersistError::Io("Trust writer failed"))?;
         let mut snapshot = req.trust;
         let mut included_revokes: Vec<(String, Option<String>, u64)> = Vec::new();
+        let mut stripped_revoked_keys: Vec<String> = Vec::new();
         let mut coverage = RevokeCoverage::default();
         let mut revocations_unreadable = false;
+        let mut binding_outcome = None;
         {
-            let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation < policy.host_generation {
                 return Ok((
                     SaveReceipt::skipped(req.host_generation, revision),
                     coverage,
+                    None,
                 ));
             }
             if !req.is_reset
-                && (revision <= *saved || revision < policy.latest_restrictive_revision)
+                && (revision <= saved.revision || revision < policy.latest_restrictive_revision)
             {
                 return Ok((
                     SaveReceipt::skipped(req.host_generation, revision),
                     coverage,
+                    None,
                 ));
             }
             if !req.is_reset {
+                // Merge the latest committed private state under the save lock so concurrent
+                // binding writes or stale metadata snapshots never erase committed history.
+                if saved.has_durable_state
+                    && saved.host_generation == req.host_generation
+                    && saved.host_public_key == req.host_public_key
+                {
+                    snapshot.revocations = saved.revocations.clone();
+                    snapshot.installation_bindings = saved.installation_bindings.clone();
+                    snapshot.extra = saved.extra.clone();
+                }
                 if let Some(host_pub) = req.host_public_key.as_deref() {
+                    snapshot.devices.retain(|device| {
+                        let revoked = policy
+                            .durable_revoked_keys
+                            .contains(&(host_pub.to_owned(), device.public_key.clone()));
+                        if revoked {
+                            stripped_revoked_keys.push(device.public_key.clone());
+                        }
+                        !revoked
+                    });
+                    if let Some((ref pairing_key, ref inst_key)) = req.binding_change {
+                        let key = (host_pub.to_owned(), pairing_key.clone());
+                        if policy.pending_revokes.contains_key(&key)
+                            || policy.durable_revoked_keys.contains(&key)
+                        {
+                            return Err(PersistError::Binding(LearnBindingError::KeyRevoked));
+                        }
+                        match snapshot.learn_installation_binding(host_pub, pairing_key, inst_key) {
+                            Ok(LearnOutcome::AlreadyBound) => {
+                                binding_outcome = Some(LearnOutcome::AlreadyBound);
+                                let has_pending = policy
+                                    .pending_revokes
+                                    .values()
+                                    .any(|pending| pending.host_public_key == host_pub);
+                                if !has_pending {
+                                    policy.durable_bindings.insert(key, inst_key.clone());
+                                    return Ok((
+                                        SaveReceipt::skipped(req.host_generation, revision),
+                                        coverage,
+                                        binding_outcome,
+                                    ));
+                                }
+                            }
+                            Ok(LearnOutcome::Inserted) => {
+                                binding_outcome = Some(LearnOutcome::Inserted);
+                            }
+                            Err(err) => {
+                                return Err(PersistError::Binding(err));
+                            }
+                        }
+                    }
                     let pending_for_host: Vec<PendingRevoke> = policy
                         .pending_revokes
                         .values()
@@ -593,13 +810,14 @@ impl TrustWrites {
                         .cloned()
                         .collect();
                     if !pending_for_host.is_empty() {
-                        // If in-memory revocations were unreadable, check whether disk was repaired
-                        // before refusing a retry.
+                        // If in-memory revocations were unreadable, require a genuinely readable
+                        // existing file on disk before accepting a retry; never treat a missing
+                        // or damaged file as repaired empty history.
                         if matches!(
                             snapshot.parse_revocations(host_pub),
                             FieldState::Unreadable(_)
                         ) {
-                            if let Ok(disk_trust) = Trust::load(&req.root) {
+                            if let Ok(disk_trust) = Trust::load_strict_existing(&req.root) {
                                 if !matches!(
                                     disk_trust.parse_revocations(host_pub),
                                     FieldState::Unreadable(_)
@@ -624,16 +842,18 @@ impl TrustWrites {
                             FieldState::Unreadable(reason) => {
                                 revocations_unreadable = true;
                                 if req.require_revocations_writable {
-                                    return Err(reason);
+                                    return Err(PersistError::Io(reason));
                                 }
                             }
                             FieldState::Absent | FieldState::Valid(_) => {
                                 for pending in pending_for_host {
-                                    let mutation = snapshot.apply_revoke_key(
-                                        host_pub,
-                                        &pending.pairing_public_key,
-                                        pending.installation_public_key.as_deref(),
-                                    )?;
+                                    let mutation = snapshot
+                                        .apply_revoke_key(
+                                            host_pub,
+                                            &pending.pairing_public_key,
+                                            pending.installation_public_key.as_deref(),
+                                        )
+                                        .map_err(PersistError::Io)?;
                                     if req.target_revoke_key.as_deref()
                                         == Some(pending.pairing_public_key.as_str())
                                     {
@@ -642,7 +862,9 @@ impl TrustWrites {
                                     }
                                     included_revokes.push((
                                         pending.pairing_public_key,
-                                        pending.installation_public_key,
+                                        mutation
+                                            .blocked_installation
+                                            .or(pending.installation_public_key),
                                         pending.restrictive_revision,
                                     ));
                                 }
@@ -654,25 +876,41 @@ impl TrustWrites {
         }
         #[cfg(test)]
         if self.fail_next_save.swap(false, Ordering::AcqRel) {
-            return Err("Simulated trust save failure");
+            return Err(PersistError::Io("Simulated trust save failure"));
         }
-        snapshot.save(&req.root)?;
-        *saved = revision;
+        snapshot.save(&req.root).map_err(PersistError::Io)?;
+        saved.revision = revision;
+        saved.host_generation = req.host_generation;
+        saved.host_public_key = req.host_public_key.clone();
+        saved.has_durable_state = true;
+        saved.revocations = snapshot.revocations.clone();
+        saved.installation_bindings = snapshot.installation_bindings.clone();
+        saved.extra = snapshot.extra.clone();
 
-        let mut durable_revoked_keys = BTreeSet::new();
+        let mut durable_revoked_keys: BTreeSet<String> =
+            stripped_revoked_keys.into_iter().collect();
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation >= policy.host_generation {
                 if req.is_reset {
                     policy.pending_revokes.clear();
+                    policy.durable_revoked_keys.clear();
+                    policy.durable_blocked_installations.clear();
                     policy.known_bindings.clear();
                     policy.durable_bindings.clear();
                 } else if let Some(host_pub) = req.host_public_key.as_deref() {
                     for (pairing_key, included_inst, rev) in included_revokes {
                         let key = (host_pub.to_owned(), pairing_key.clone());
+                        policy.durable_revoked_keys.insert(key.clone());
+                        if let Some(ref inst) = included_inst {
+                            policy
+                                .durable_blocked_installations
+                                .insert((host_pub.to_owned(), inst.clone()));
+                        }
                         let satisfied = policy.pending_revokes.get(&key).is_some_and(|current| {
                             current.restrictive_revision <= rev
-                                && current.installation_public_key == included_inst
+                                && (current.installation_public_key.is_none()
+                                    || current.installation_public_key == included_inst)
                         });
                         if satisfied {
                             policy.pending_revokes.remove(&key);
@@ -681,10 +919,23 @@ impl TrustWrites {
                         policy.known_bindings.remove(&key);
                         durable_revoked_keys.insert(pairing_key);
                     }
+                    if let FieldState::Valid(ref rev) = snapshot.parse_revocations(host_pub) {
+                        for k in &rev.revoked_keys {
+                            policy
+                                .durable_revoked_keys
+                                .insert((host_pub.to_owned(), k.clone()));
+                        }
+                        for inst in &rev.blocked_installations {
+                            policy
+                                .durable_blocked_installations
+                                .insert((host_pub.to_owned(), inst.clone()));
+                        }
+                    }
                     if let Some((ref pairing_key, ref inst_key)) = req.binding_change {
                         let key = (host_pub.to_owned(), pairing_key.clone());
                         if !revocations_unreadable
                             && !policy.pending_revokes.contains_key(&key)
+                            && !policy.durable_revoked_keys.contains(&key)
                             && snapshot
                                 .devices
                                 .iter()
@@ -701,7 +952,11 @@ impl TrustWrites {
                             .retain(|(host, _), _| host != host_pub);
                         for (pairing_key, installation_key) in bindings.bindings {
                             let key = (host_pub.to_owned(), pairing_key.clone());
-                            if !policy.pending_revokes.contains_key(&key)
+                            if policy.durable_revoked_keys.contains(&key) {
+                                policy
+                                    .durable_blocked_installations
+                                    .insert((host_pub.to_owned(), installation_key));
+                            } else if !policy.pending_revokes.contains_key(&key)
                                 && !snapshot.is_key_revoked(host_pub, &pairing_key)
                                 && snapshot.devices.iter().any(|d| d.public_key == pairing_key)
                             {
@@ -712,17 +967,17 @@ impl TrustWrites {
                 }
             }
         }
-        Ok((
-            SaveReceipt {
-                host_generation: req.host_generation,
-                revision,
-                wrote_disk: true,
-                durable_revoked_keys,
-                updated_revocations: Some(snapshot.revocations),
-                updated_bindings: Some(snapshot.installation_bindings),
-            },
-            coverage,
-        ))
+        let receipt = SaveReceipt {
+            host_generation: req.host_generation,
+            revision,
+            wrote_disk: true,
+            durable_revoked_keys,
+            updated_revocations: Some(snapshot.revocations),
+            updated_bindings: Some(snapshot.installation_bindings),
+            updated_extra: Some(snapshot.extra),
+        };
+        let _ = self.receipt_tx.send(receipt.clone());
+        Ok((receipt, coverage, binding_outcome))
     }
 
     fn job_for_machine(
@@ -732,7 +987,7 @@ impl TrustWrites {
         root: PathBuf,
         restrictive: bool,
     ) -> tokio::task::JoinHandle<Result<(SaveReceipt, RevokeCoverage), &'static str>> {
-        self.enqueue_save(
+        let handle = self.enqueue_save(
             SaveRequest {
                 host_generation: machine.identity_generation,
                 host_public_key: machine.host_public_key(),
@@ -746,7 +1001,14 @@ impl TrustWrites {
                 allow_test_gate: true,
             },
             restrictive,
-        )
+        );
+        tokio::spawn(async move {
+            let (receipt, coverage, _) = handle
+                .await
+                .map_err(|_| "Trust writer failed")?
+                .map_err(|err| err.message())?;
+            Ok((receipt, coverage))
+        })
     }
 
     #[cfg(test)]
@@ -755,20 +1017,22 @@ impl TrustWrites {
             let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             (policy.host_generation, policy.host_public_key.clone())
         };
-        let _ = self.persist_request(
-            generation,
-            SaveRequest {
-                host_generation,
-                host_public_key,
-                trust: trust.clone(),
-                root: root.to_path_buf(),
-                is_reset: false,
-                require_revocations_writable: false,
-                target_revoke_key: None,
-                binding_change: None,
-                allow_test_gate: false,
-            },
-        )?;
+        let _ = self
+            .persist_request(
+                generation,
+                SaveRequest {
+                    host_generation,
+                    host_public_key,
+                    trust: trust.clone(),
+                    root: root.to_path_buf(),
+                    is_reset: false,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: None,
+                    allow_test_gate: false,
+                },
+            )
+            .map_err(|err| err.message())?;
         Ok(())
     }
 
@@ -794,7 +1058,8 @@ impl TrustWrites {
                 false,
             )
             .await
-            .map_err(|_| "Trust writer failed")??;
+            .map_err(|_| "Trust writer failed")?
+            .map_err(|err| err.message())?;
         Ok(())
     }
 
@@ -818,7 +1083,7 @@ impl TrustWrites {
         trust: Trust,
         root: PathBuf,
     ) -> Result<SaveReceipt, &'static str> {
-        let (receipt, _) = self
+        let (receipt, _, _) = self
             .enqueue_save(
                 SaveRequest {
                     host_generation,
@@ -835,7 +1100,8 @@ impl TrustWrites {
                 true,
             )
             .await
-            .map_err(|_| "Trust writer failed")??;
+            .map_err(|_| "Trust writer failed")?
+            .map_err(|err| err.message())?;
         Ok(receipt)
     }
 
@@ -847,7 +1113,7 @@ impl TrustWrites {
         trust: Trust,
         root: PathBuf,
     ) -> Result<(SaveReceipt, RevokeCoverage), &'static str> {
-        let (receipt, coverage) = self
+        let (receipt, coverage, _) = self
             .enqueue_save(
                 SaveRequest {
                     host_generation,
@@ -864,7 +1130,8 @@ impl TrustWrites {
                 true,
             )
             .await
-            .map_err(|_| "Trust writer failed")??;
+            .map_err(|_| "Trust writer failed")?
+            .map_err(|err| err.message())?;
         if !receipt.wrote_disk {
             return Err("Revocation was superseded before reaching disk");
         }
@@ -878,88 +1145,76 @@ impl TrustWrites {
         host_public_key: String,
         pairing_public_key: String,
         installation_public_key: String,
-        mut trust: Trust,
+        trust: Trust,
         root: PathBuf,
     ) -> Result<(LearnOutcome, Option<SaveReceipt>), LearnBindingError> {
         if self.is_key_restricted(&host_public_key, &pairing_public_key) {
             return Err(LearnBindingError::KeyRevoked);
         }
-        match trust.learn_installation_binding(
+        // Validate keys and record in-memory evidence BEFORE awaiting disk so a concurrent Revoke
+        // still blocks this verified installation even if the binding write fails or bindings on
+        // disk are unreadable.
+        if remote::decode_key(&host_public_key).is_err()
+            || remote::decode_key(&pairing_public_key).is_err()
+            || remote::decode_key(&installation_public_key).is_err()
+        {
+            return Err(LearnBindingError::InvalidKey("Invalid public key"));
+        }
+        if !trust
+            .devices
+            .iter()
+            .any(|device| device.public_key == pairing_public_key)
+        {
+            return Err(LearnBindingError::DeviceNotTrusted);
+        }
+        self.record_in_memory_binding(
             &host_public_key,
             &pairing_public_key,
             &installation_public_key,
-        ) {
-            Ok(LearnOutcome::AlreadyBound) => {
-                self.record_in_memory_binding(
-                    &host_public_key,
-                    &pairing_public_key,
-                    &installation_public_key,
-                )?;
-                let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-                let key = (host_public_key.clone(), pairing_public_key.clone());
-                if !policy.pending_revokes.contains_key(&key) {
-                    policy.durable_bindings.insert(key, installation_public_key);
-                }
-                Ok((LearnOutcome::AlreadyBound, None))
-            }
-            Ok(LearnOutcome::Inserted) => {
-                // Record in-memory evidence BEFORE awaiting disk so a concurrent Revoke still
-                // blocks this verified installation even if the binding write fails.
-                self.record_in_memory_binding(
-                    &host_public_key,
-                    &pairing_public_key,
-                    &installation_public_key,
-                )?;
-                let (receipt, _) = self
-                    .enqueue_save(
-                        SaveRequest {
-                            host_generation,
-                            host_public_key: Some(host_public_key.clone()),
-                            trust,
-                            root,
-                            is_reset: false,
-                            require_revocations_writable: false,
-                            target_revoke_key: None,
-                            binding_change: Some((
-                                pairing_public_key.clone(),
-                                installation_public_key.clone(),
-                            )),
-                            #[cfg(test)]
-                            allow_test_gate: true,
-                        },
-                        false,
-                    )
-                    .await
-                    .map_err(|_| LearnBindingError::Unreadable("Trust writer failed"))?
-                    .map_err(LearnBindingError::Unreadable)?;
-                if !receipt.wrote_disk
-                    || receipt.durable_revoked_keys.contains(&pairing_public_key)
-                    || self.is_key_restricted(&host_public_key, &pairing_public_key)
-                {
-                    return Err(LearnBindingError::KeyRevoked);
-                }
+        )?;
+        let (receipt, _, outcome) = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key: Some(host_public_key.clone()),
+                    trust,
+                    root,
+                    is_reset: false,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: Some((
+                        pairing_public_key.clone(),
+                        installation_public_key.clone(),
+                    )),
+                    #[cfg(test)]
+                    allow_test_gate: true,
+                },
+                false,
+            )
+            .await
+            .map_err(|_| LearnBindingError::Unreadable("Trust writer failed"))?
+            .map_err(|err| match err {
+                PersistError::Binding(err) => err,
+                PersistError::Io(reason) => LearnBindingError::Unreadable(reason),
+            })?;
+        if receipt.durable_revoked_keys.contains(&pairing_public_key)
+            || self.is_key_restricted(&host_public_key, &pairing_public_key)
+        {
+            return Err(LearnBindingError::KeyRevoked);
+        }
+        match outcome {
+            Some(LearnOutcome::AlreadyBound) => Ok((
+                LearnOutcome::AlreadyBound,
+                receipt.wrote_disk.then_some(receipt),
+            )),
+            Some(LearnOutcome::Inserted) if receipt.wrote_disk => {
                 Ok((LearnOutcome::Inserted, Some(receipt)))
             }
-            Err(LearnBindingError::Unreadable(reason)) => {
-                // Keep in-memory verified installation evidence for any future Revoke without
-                // modifying the unreadable on-disk field or publishing an unpersisted match.
-                let _ = self.record_in_memory_binding(
-                    &host_public_key,
-                    &pairing_public_key,
-                    &installation_public_key,
-                );
-                Err(LearnBindingError::Unreadable(reason))
-            }
-            Err(err) => Err(err),
+            _ => Err(LearnBindingError::KeyRevoked),
         }
     }
 
-    pub(super) fn reconcile_receipt(
-        &self,
-        receipt: &SaveReceipt,
-        machine: &mut Machine,
-        last_reconciled_revision: &mut u64,
-    ) -> bool {
+    pub(super) fn reconcile_receipt(&self, receipt: &SaveReceipt, machine: &mut Machine) -> bool {
         if !receipt.wrote_disk || receipt.host_generation != machine.identity_generation {
             return false;
         }
@@ -974,8 +1229,8 @@ impl TrustWrites {
                 changed = true;
             }
         }
-        if receipt.revision >= *last_reconciled_revision {
-            *last_reconciled_revision = receipt.revision;
+        if receipt.revision >= machine.trust_reconciled_revision {
+            machine.trust_reconciled_revision = receipt.revision;
             if let Some(ref revocations) = receipt.updated_revocations {
                 if machine.trust.revocations != *revocations {
                     machine.trust.revocations = revocations.clone();
@@ -985,6 +1240,24 @@ impl TrustWrites {
             if let Some(ref bindings) = receipt.updated_bindings {
                 if machine.trust.installation_bindings != *bindings {
                     machine.trust.installation_bindings = bindings.clone();
+                    changed = true;
+                }
+            }
+            if let Some(ref extra) = receipt.updated_extra {
+                if machine.trust.extra != *extra {
+                    machine.trust.extra = extra.clone();
+                    changed = true;
+                }
+            }
+        }
+        if let Some(host_pub) = machine.host_public_key() {
+            if let FieldState::Valid(rev) = machine.trust.parse_revocations(&host_pub) {
+                let before = machine.trust.devices.len();
+                machine
+                    .trust
+                    .devices
+                    .retain(|d| !rev.revoked_keys.contains(&d.public_key));
+                if machine.trust.devices.len() != before {
                     changed = true;
                 }
             }
@@ -1014,6 +1287,26 @@ impl TrustWrites {
             })
             .map(|(public_key, _)| public_key.clone())
             .collect();
+        if removed.is_empty() {
+            // Preserve the writer ordering barrier without rewriting remote-trust.json on
+            // never-hosted, idle, or recovery profiles.
+            let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+            {
+                let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+                if machine.identity_generation >= policy.host_generation {
+                    policy.latest_restrictive_revision =
+                        policy.latest_restrictive_revision.max(revision);
+                }
+            }
+            let writes = self.clone();
+            let host_generation = machine.identity_generation;
+            tokio::task::spawn_blocking(move || {
+                let _guard = writes.saved.lock();
+            })
+            .await
+            .map_err(|_| "Trust writer failed")?;
+            return Ok((Vec::new(), SaveReceipt::skipped(host_generation, revision)));
+        }
         trust
             .devices
             .retain(|device| !removed.contains(&device.public_key));
@@ -1079,8 +1372,7 @@ impl TrustWrites {
         events: &crate::events::EventChannel,
     ) {
         if let Some(ref receipt) = completion.receipt {
-            let mut dummy_rev = 0;
-            self.reconcile_receipt(receipt, machine, &mut dummy_rev);
+            self.reconcile_receipt(receipt, machine);
         }
         let Completion {
             channel, instance, ..
@@ -1138,13 +1430,8 @@ impl TrustWrites {
                     .retain(|d| d.public_key != device.public_key);
                 let job =
                     self.job_for_machine(machine, machine.trust.clone(), root.to_path_buf(), true);
-                let receipt_tx = self.receipt_tx.clone();
                 tokio::spawn(async move {
-                    if let Ok(Ok((receipt, _))) = job.await {
-                        if receipt.wrote_disk {
-                            let _ = receipt_tx.try_send(receipt);
-                        }
-                    }
+                    let _ = job.await;
                 });
             }
         }
@@ -1678,16 +1965,10 @@ impl Channels {
                         root.to_path_buf(),
                         false,
                     );
-                    let receipt_tx = self.writes.receipt_tx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        match job.await {
-                            Ok(Ok((receipt, _))) => {
-                                if receipt.wrote_disk {
-                                    let _ = receipt_tx.try_send(receipt);
-                                }
-                            }
-                            _ => log::warn!("remote channel: could not save last seen"),
+                        if !matches!(job.await, Ok(Ok(_))) {
+                            log::warn!("remote channel: could not save last seen");
                         }
                     });
                 }

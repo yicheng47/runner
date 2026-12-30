@@ -1729,10 +1729,11 @@ async fn apply_input(
         None
     };
     if let Some(scope) = scope {
-        let (removed, _receipt) = trust_writes
+        let (removed, receipt) = trust_writes
             .invalidate_pending(machine, machine.trust.clone(), root.to_path_buf(), scope)
             .await
             .map_err(ApplyError::Persistence)?;
+        trust_writes.reconcile_receipt(&receipt, machine);
         machine
             .trust
             .devices
@@ -1783,7 +1784,7 @@ async fn invalidate_pending_link_trust(
     trust_writes: &Arc<channels::TrustWrites>,
 ) -> Result<(), &'static str> {
     machine.invalidate_link_pairing();
-    let (removed, _receipt) = trust_writes
+    let (removed, receipt) = trust_writes
         .invalidate_pending(
             machine,
             machine.trust.clone(),
@@ -1791,6 +1792,7 @@ async fn invalidate_pending_link_trust(
             channels::PendingScope::Link,
         )
         .await?;
+    trust_writes.reconcile_receipt(&receipt, machine);
     machine
         .trust
         .devices
@@ -1940,10 +1942,12 @@ enum Prepared {
         readable_secrets: Option<store::Secrets>,
         trust: trust::Trust,
         error: String,
+        reset_marker: store::ResetCleanupMarker,
     },
     PendingReset {
-        identity: Identity,
+        identity: Option<Identity>,
         direct_config: direct_config::DirectConfig,
+        error: Option<String>,
     },
 }
 
@@ -2095,13 +2099,8 @@ async fn finish_reset_cleanup(
                             match flag_res {
                                 Err(err) => Some(err),
                                 Ok(()) => {
+                                    machine.clear_for_reset();
                                     machine.set_identity(Some(final_identity));
-                                    machine.trust = trust::Trust::default();
-                                    machine.saved = None;
-                                    machine.secrets = None;
-                                    machine.status.state = remote::RemoteState::Off;
-                                    machine.status.account = None;
-                                    machine.status.host_id = None;
                                     machine.status.last_error = signout_warning;
                                     *identity_state = IdentityState::Ready;
                                     reset_guard.commit();
@@ -2139,14 +2138,8 @@ async fn finish_reset_cleanup(
     let retryable = format!(
         "Remote access reset did not finish ({err}). Retry reset to finish clearing old credentials."
     );
+    machine.clear_for_reset();
     machine.set_identity(Some(replacement));
-    machine.trust = trust::Trust::default();
-    machine.saved = None;
-    machine.secrets = None;
-    machine.status.state = remote::RemoteState::Off;
-    machine.status.account = None;
-    machine.status.host_id = None;
-    machine.status.fingerprint = None;
     machine.status.last_error = Some(retryable.clone());
     *identity_state = IdentityState::ResetCleanupPending(retryable.clone());
     reset_guard.leave_pending();
@@ -2206,6 +2199,7 @@ async fn run(
         let (saved, saved_bad) = Saved::load_checked(&prepare_root)?;
         let (direct_config, direct_bad) = direct_config::DirectConfig::load_checked(&prepare_root)?;
         let (trust, trust_bad) = trust::Trust::load_checked(&prepare_root)?;
+        let reset_marker = store::Identity::check_reset_cleanup_marker(prepare_store.as_ref());
         let restored = store::restore(
             prepare_store.as_ref(),
             saved.as_ref().map(|s| s.origin.as_str()),
@@ -2213,6 +2207,17 @@ async fn run(
         );
         match restored {
             Err(store::RestoreError::Store(err)) => Err(err),
+            Err(store::RestoreError::Recovery(err))
+                if reset_marker == store::ResetCleanupMarker::Pending =>
+            {
+                Ok(Prepared::PendingReset {
+                    identity: None,
+                    direct_config,
+                    error: Some(format!(
+                        "Remote access reset did not finish ({err}). Retry reset to finish clearing old credentials."
+                    )),
+                })
+            }
             Err(store::RestoreError::Recovery(err)) => {
                 let readable_secrets = saved.as_ref().and_then(|s| {
                     store::load_enrollment_secret_readonly(prepare_store.as_ref(), &s.origin)
@@ -2223,12 +2228,14 @@ async fn run(
                     readable_secrets,
                     trust,
                     error: err.into(),
+                    reset_marker,
                 })
             }
             Ok((Some(identity), _)) if identity.reset_cleanup_pending => {
                 Ok(Prepared::PendingReset {
-                    identity,
+                    identity: Some(identity),
                     direct_config,
+                    error: None,
                 })
             }
             Ok((Some(identity), secrets)) => Ok(Prepared::Ready {
@@ -2251,12 +2258,16 @@ async fn run(
                     None
                 };
                 if let Some(error) = prior_history_error {
+                    let readable_secrets = saved.as_ref().and_then(|s| {
+                        store::load_enrollment_secret_readonly(prepare_store.as_ref(), &s.origin)
+                    });
                     Ok(Prepared::Recovery {
                         saved,
                         direct_config,
-                        readable_secrets: None,
+                        readable_secrets,
                         trust,
                         error: error.into(),
+                        reset_marker,
                     })
                 } else {
                     Ok(Prepared::EligibleForFirstUse {
@@ -2265,12 +2276,13 @@ async fn run(
                     })
                 }
             }
-            Ok((None, Some(_))) => Ok(Prepared::Recovery {
+            Ok((None, Some(secrets))) => Ok(Prepared::Recovery {
                 saved,
                 direct_config,
-                readable_secrets: None,
+                readable_secrets: Some(secrets),
                 trust,
                 error: "Host identity is missing for existing enrollment".into(),
+                reset_marker,
             }),
         }
     });
@@ -2365,8 +2377,13 @@ async fn run(
                 readable_secrets,
                 trust,
                 error,
+                reset_marker,
             } => {
-                inbox.reset_gate.mark_startup_verified();
+                if reset_marker == store::ResetCleanupMarker::Clear {
+                    inbox.reset_gate.mark_startup_verified();
+                } else {
+                    inbox.reset_gate.set_blocked(true);
+                }
                 let mut machine = Machine::restore_recovery(
                     saved,
                     readable_secrets,
@@ -2385,20 +2402,22 @@ async fn run(
             Prepared::PendingReset {
                 identity,
                 direct_config,
+                error,
             } => {
                 inbox.reset_gate.set_blocked(true);
                 let (mut machine, _) =
                     Machine::restore_with_sleep(None, None, clock.now(), initial_snap.sleeping);
-                machine.set_identity(Some(identity.clone()));
+                let message =
+                    error.unwrap_or_else(|| "Remote access reset is still completing.".into());
+                machine.set_identity(identity.clone());
                 machine.trust = trust::Trust::default();
+                machine.status.last_error = Some(message.clone());
                 (
                     machine,
                     direct_config,
                     Vec::new(),
-                    IdentityState::ResetCleanupPending(
-                        "Remote access reset is still completing.".into(),
-                    ),
-                    Some(identity),
+                    IdentityState::ResetCleanupPending(message),
+                    identity,
                 )
             }
         };
@@ -2546,7 +2565,6 @@ async fn run(
     machine.status.lan = initial_direct_status.lan;
     machine.status.tailscale = initial_direct_status.tailscale;
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
-    let mut last_reconciled_revision: u64 = 0;
     machine.status.pairing_window = inbox.pairing_window.status();
     publish(&machine, &events, &status_tx);
     inbox
@@ -3006,11 +3024,7 @@ async fn run(
             }
             Wake::TrustReceipt(receipt) => {
                 let receipt = *receipt;
-                if trust_writes.reconcile_receipt(
-                    &receipt,
-                    &mut machine,
-                    &mut last_reconciled_revision,
-                ) {
+                if trust_writes.reconcile_receipt(&receipt, &mut machine) {
                     channels::sync_devices(
                         &mut machine,
                         channels.as_ref(),
@@ -3305,16 +3319,39 @@ async fn run(
                 core.cancel_all_uploads();
             }
             let (replacement, signout_warning) = if identity_state.is_reset_pending() {
-                let existing = machine
-                    .identity
-                    .clone()
-                    .ok_or_else(|| "Pending replacement identity is unavailable".to_owned())?;
-                (existing, None)
+                if let Some(existing) = machine.identity.clone() {
+                    (existing, None)
+                } else {
+                    // Pending reset had an unreadable/invalid replacement key; persist a valid
+                    // replacement with `reset_cleanup_pending: true` so cleanup can finish cleanly.
+                    let mut replacement = proposed;
+                    replacement.pin = None;
+                    replacement.reset_cleanup_pending = true;
+                    let save_store = store.clone();
+                    let to_save = replacement.clone();
+                    let save_res =
+                        tokio::task::spawn_blocking(move || to_save.save(save_store.as_ref()))
+                            .await
+                            .map_err(|_| "Host identity worker failed")
+                            .and_then(|res| res);
+                    match save_res {
+                        Ok(()) => (replacement, None),
+                        Err(err) => {
+                            if let Some(guard) = reset_guard {
+                                guard.leave_pending();
+                            }
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(err.into()));
+                            }
+                            continue;
+                        }
+                    }
+                }
             } else {
                 // Step 1: advance generation, close channels, invalidate pending trust writes,
                 // and perform existing Relay sign-out while keeping stored identity/trust/client intact.
                 machine.advance_identity_generation();
-                if let Err(err) = trust_writes
+                match trust_writes
                     .invalidate_pending(
                         &machine,
                         machine.trust.clone(),
@@ -3323,16 +3360,28 @@ async fn run(
                     )
                     .await
                 {
-                    if let Some(guard) = reset_guard {
-                        guard.rollback();
+                    Ok((removed, receipt)) => {
+                        trust_writes.reconcile_receipt(&receipt, &mut machine);
+                        machine
+                            .trust
+                            .devices
+                            .retain(|device| !removed.contains(&device.public_key));
                     }
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(err.into()));
+                    Err(err) => {
+                        if let Some(guard) = reset_guard {
+                            guard.rollback();
+                        }
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(err.into()));
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 let mut signout_warning = None;
-                if machine.secrets.is_some() || machine.saved.is_some() {
+                if machine.secrets.is_some()
+                    || machine.saved.is_some()
+                    || machine.has_pending_enrollment()
+                {
                     let logout_effects = match apply_input(
                         &mut machine,
                         Input::Command(Command::Logout),
@@ -3362,6 +3411,7 @@ async fn run(
                             return Err(err.into());
                         }
                     };
+                    resolve_pending_start(&machine, &mut pending_start);
                     let _ = channels::transition(
                         &mut channels,
                         &linger.0,
@@ -3507,13 +3557,14 @@ async fn run(
                     .map_err(|_| "Host identity worker failed".to_owned())
                     .and_then(|r| r.map_err(String::from))
                     .map(|()| {
+                        machine.clear_for_reset();
                         machine.set_identity(Some(final_identity));
-                        machine.trust = trust::Trust::default();
                         identity_state = IdentityState::Ready;
                         publish(&machine, &events, &status_tx);
                         machine.trust()
                     })
             };
+            resolve_pending_start(&machine, &mut pending_start);
             if let Some(reply) = reply {
                 let _ = reply.send(res.map(Reply::Trust));
             }
@@ -3766,11 +3817,7 @@ async fn run(
                 .await
             {
                 Ok((receipt, _coverage)) => {
-                    trust_writes.reconcile_receipt(
-                        &receipt,
-                        &mut machine,
-                        &mut last_reconciled_revision,
-                    );
+                    trust_writes.reconcile_receipt(&receipt, &mut machine);
                     channels::sync_devices(
                         &mut machine,
                         channels.as_ref(),
@@ -5012,8 +5059,7 @@ async fn perform(
                 let trust = machine.trust.clone();
                 let root = root.to_path_buf();
                 let receipt = trust_writes.save_for_machine(machine, trust, root).await?;
-                let mut dummy_rev = 0;
-                trust_writes.reconcile_receipt(&receipt, machine, &mut dummy_rev);
+                trust_writes.reconcile_receipt(&receipt, machine);
                 None
             }
             Effect::SaveIdentity => {

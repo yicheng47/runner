@@ -789,6 +789,36 @@ fn installation_proof_vectors() -> Value {
         .unwrap(),
     });
 
+    // Negative fixture: outer client pairing key ([1; 32]) reused as inner installation key.
+    let mut rogue_pairing_as_install =
+        snow::Builder::new(INSTALLATION_PROOF_PATTERN.parse().unwrap())
+            .local_private_key(&[1; 32])
+            .fixed_ephemeral_key_for_testing_only(&[9; 32])
+            .remote_public_key(&ctx_conn_host.host_public_key)
+            .prologue(&installation_proof_prologue(&ctx_conn_host))
+            .build_initiator()
+            .unwrap();
+    let mut rogue_pairing_proof = [0u8; INSTALLATION_PROOF_REQUEST_LEN];
+    let n = rogue_pairing_as_install
+        .write_message(&[], &mut rogue_pairing_proof)
+        .unwrap();
+    assert_eq!(n, INSTALLATION_PROOF_REQUEST_LEN);
+    assert_eq!(
+        InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &[1; 32],
+                fixed_ephemeral: Some(&[9; 32]),
+            },
+            &ctx_conn_client,
+        )
+        .unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
+    );
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx_conn_host, &rogue_pairing_proof).unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
+    );
+
     json!({
         "format": 1,
         "pattern": INSTALLATION_PROOF_PATTERN,
@@ -850,6 +880,17 @@ fn installation_proof_vectors() -> Value {
                 "preHelloReplyPlaintext": hex(&pre_hello_reply),
                 "preHelloReplyFrame": hex(&pre_hello_reply_frame),
                 "helloFrame": hex(&hello_frame),
+            },
+        },
+        "negativeCases": {
+            "pairingKeyUsedAsInstallation": {
+                "operation": std::str::from_utf8(ctx_conn_host.operation.tag()).unwrap(),
+                "outerHandshakeHash": hex(&ctx_conn_host.handshake_hash),
+                "prologue": hex(&installation_proof_prologue(&ctx_conn_host)),
+                "installationStatic": hex(&[1; 32]),
+                "proofHex": hex(&rogue_pairing_proof),
+                "proofBase64": encode_key(&rogue_pairing_proof),
+                "expectedError": "pairingKeyUsedAsInstallation",
             },
         },
     })
@@ -996,6 +1037,35 @@ fn installation_proof_rejects_self_tampering_invalid_lengths_and_outer_cross_rep
     assert_eq!(
         verify_installation_proof(proof_keys(2), &ctx, &rogue_proof).unwrap_err(),
         ProofError::SelfProof
+    );
+
+    // 2b. Both initiator and responder refuse using the outer pairing key as the installation key.
+    assert_eq!(
+        InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &[1; 32],
+                fixed_ephemeral: Some(&[16; 32]),
+            },
+            &ctx,
+        )
+        .unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
+    );
+    let mut rogue_pairing = snow::Builder::new(INSTALLATION_PROOF_PATTERN.parse().unwrap())
+        .local_private_key(&[1; 32])
+        .fixed_ephemeral_key_for_testing_only(&[16; 32])
+        .remote_public_key(&ctx.host_public_key)
+        .prologue(&prologue)
+        .build_initiator()
+        .unwrap();
+    let mut rogue_pairing_proof = [0u8; INSTALLATION_PROOF_REQUEST_LEN];
+    let n = rogue_pairing
+        .write_message(&[], &mut rogue_pairing_proof)
+        .unwrap();
+    assert_eq!(n, INSTALLATION_PROOF_REQUEST_LEN);
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx, &rogue_pairing_proof).unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
     );
 
     // 3. Tampered proof & reply bytes, and invalid lengths.

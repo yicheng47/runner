@@ -900,6 +900,13 @@ pub struct Identity {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reset_cleanup_pending: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetCleanupMarker {
+    Pending,
+    Clear,
+    Inconclusive(&'static str),
+}
+
 impl Identity {
     pub fn generate() -> StoreResult<Self> {
         let key = runner_core::remote::HostKey::generate()
@@ -932,8 +939,24 @@ impl Identity {
     pub fn load(store: &dyn SecretStore) -> StoreResult<Option<Self>> {
         Self::load_checked(store).map_err(|error| error.message())
     }
-    pub fn is_reset_cleanup_pending(store: &dyn SecretStore) -> bool {
-        matches!(Self::load(store), Ok(Some(identity)) if identity.reset_cleanup_pending)
+    /// Inspects `reset_cleanup_pending` independently of validating the host private key or
+    /// version, distinguishing confirmed absence (`Clear`) from a pending reset (`Pending`) and
+    /// an unreadable/corrupt record (`Inconclusive`).
+    pub fn check_reset_cleanup_marker(store: &dyn SecretStore) -> ResetCleanupMarker {
+        match store.get(IDENTITY_NAME) {
+            Err(err) => ResetCleanupMarker::Inconclusive(err),
+            Ok(None) => ResetCleanupMarker::Clear,
+            Ok(Some(bytes)) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(serde_json::Value::Object(map)) => match map.get("reset_cleanup_pending") {
+                    Some(serde_json::Value::Bool(true)) => ResetCleanupMarker::Pending,
+                    Some(serde_json::Value::Bool(false)) | None => ResetCleanupMarker::Clear,
+                    Some(_) => {
+                        ResetCleanupMarker::Inconclusive("Could not read host identity reset state")
+                    }
+                },
+                _ => ResetCleanupMarker::Inconclusive("Could not read host identity reset state"),
+            },
+        }
     }
     /// Returns the existing host identity, or creates and saves one only when no
     /// identity is stored (`Ok(None)`). Any load error is surfaced and never replaced.
