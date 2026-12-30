@@ -9,6 +9,9 @@ impl NativeRoot {
         self.usage.close();
         self.sidebar_switcher.close_without_focus();
         self.sidebar_team_add_menu.close_without_focus();
+        if !keep_same_host_archive_confirm {
+            self.update_popover.close_without_focus();
+        }
         self.remote_client.usage_popover = None;
         self.start_chat_modal = None;
         self.clear_template_import_modal();
@@ -170,7 +173,7 @@ impl NativeRoot {
             );
         } else {
             if !new_window {
-                self.exit_all_hosts_for_remote_single_host(cx);
+                self.exit_all_hosts_for_remote_single_host(window, cx);
                 self.clear_template_import_modal();
             }
             self.remote_client.open_computer(computer, new_window, cx);
@@ -202,7 +205,11 @@ impl NativeRoot {
         self.sync_palette_context(cx);
     }
 
-    fn exit_all_hosts_for_remote_single_host(&mut self, cx: &mut Context<Self>) {
+    fn exit_all_hosts_for_remote_single_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.all_hosts_mode {
             return;
         }
@@ -211,6 +218,9 @@ impl NativeRoot {
         self.all_hosts_mode = false;
         self.all_hosts_follows.clear();
         self.sidebar_switcher.close_without_focus();
+        if self.update_popover.open {
+            self.close_update_popover(window, cx);
+        }
         if let Some(sidebar) = self.remote_client.sidebar() {
             sidebar.update(cx, |sidebar, cx| sidebar.ensure_single_host_view_ready(cx));
         }
@@ -228,7 +238,10 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.exit_all_hosts_for_remote_single_host(cx);
+        self.exit_all_hosts_for_remote_single_host(window, cx);
+        if self.update_popover.open {
+            self.close_update_popover(window, cx);
+        }
         self.visit_computer_inner(computer, None, false, window, cx);
     }
 

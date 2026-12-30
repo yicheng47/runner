@@ -1,7 +1,7 @@
 use super::*;
 
 impl NativeRoot {
-    pub(crate) fn handle_app_store_update(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_app_store_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(test)]
         crate::render_counts::count_render("wake:root-store", cx);
         let _turn = crate::stall_watchdog::enter_turn("root.store_update");
@@ -75,6 +75,9 @@ impl NativeRoot {
                 ))
             {
                 self.all_hosts_mode = false;
+                if self.is_single_host_remote() && self.update_popover.open {
+                    self.close_update_popover(window, cx);
+                }
                 self.sync_remote_all_hosts_chrome(cx);
                 self.sync_sidebar_shortcut_rows(cx);
             }

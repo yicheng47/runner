@@ -502,7 +502,7 @@ impl NativeRoot {
 
     pub(crate) fn reconcile_all_hosts_availability(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let clients = self.app_store.read(cx).remote_clients.clone();
@@ -527,6 +527,9 @@ impl NativeRoot {
         let mut changed = false;
         if self.all_hosts_mode {
             self.all_hosts_mode = false;
+            if self.is_single_host_remote() && self.update_popover.open {
+                self.close_update_popover(window, cx);
+            }
             changed = true;
         }
         if !self.all_hosts_follows.is_empty() {
