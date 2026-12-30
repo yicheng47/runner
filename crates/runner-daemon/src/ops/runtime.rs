@@ -434,6 +434,7 @@ pub fn runtime_set_override(
             .map_err(persistence_error)?;
         if let Ok(mut discovery) = state.runtime_discovery.write() {
             discovery.versions.clear_runtime_probe(runtime);
+            discovery.pending_install_recovery.remove(&runtime);
         }
     } else {
         let shell_env = state
@@ -445,15 +446,18 @@ pub fn runtime_set_override(
             crate::runtime_status::validate_and_probe_override(runtime, path, &shell_env)?;
         crate::db::set_runtime_override(&state.db, runtime.key(), Some(path))
             .map_err(persistence_error)?;
-        if let Some(validated) = validated {
-            if let Ok(mut discovery) = state.runtime_discovery.write() {
+        if let Ok(mut discovery) = state.runtime_discovery.write() {
+            discovery.pending_install_recovery.remove(&runtime);
+            if let Some(validated) = validated.as_ref() {
                 discovery.versions.record_override_probe(
                     runtime,
                     path.to_owned(),
-                    validated.fingerprint,
+                    validated.fingerprint.clone(),
                     validated.version.clone(),
                 );
             }
+        }
+        if let Some(validated) = validated {
             let min_version = crate::runtimes::adapter(runtime)
                 .catalog()
                 .and_then(|catalog| catalog.min_version);
@@ -543,6 +547,7 @@ pub fn runtime_clear_override(state: &AppCore, runtime: Runtime) -> Result<Runti
     crate::db::set_runtime_override(&state.db, runtime.key(), None)?;
     if let Ok(mut discovery) = state.runtime_discovery.write() {
         discovery.versions.clear_runtime_probe(runtime);
+        discovery.pending_install_recovery.remove(&runtime);
     }
     invalidate_override_help_flags(state, runtime, previous.as_deref());
     log::info!("runtime override cleared: runtime={runtime}");
@@ -930,12 +935,10 @@ pub fn runtime_refresh(
     model_runtimes: &[Runtime],
 ) -> Result<RuntimeStatusResponse> {
     state.wsl.invalidate_status_cache();
-    crate::runtime_status::refresh_background_discovery(
-        state.events.clone(),
-        Arc::clone(&state.db),
-        Arc::clone(&state.runtime_shell_env),
-        Arc::clone(&state.runtime_discovery),
+    crate::runtime_status::refresh_background_discovery_for_core(
+        state,
         model_runtimes.to_vec(),
+        true,
     )?;
     let wsl_runtimes = wsl_preferred_runtimes(state, model_runtimes);
     if !wsl_runtimes.is_empty() {

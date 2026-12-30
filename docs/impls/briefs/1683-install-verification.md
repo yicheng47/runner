@@ -1,0 +1,23 @@
+# #1683 — Finish Windows install verification on PR #1870
+
+The neon trio owns the follow-up on [PR #1870](https://github.com/yicheng47/runner/pull/1870) for [#1683](https://github.com/yicheng47/runner/issues/1683). All slots use `.worktrees/fix-1683-windows` on `fix/1683-windows`, starting at Agn4869's original commit `fe2c1f01b5ecd9e9e99cac3bd6f4827e43881dff`. Review the complete PR from its parent `fba8a219` through the final candidate. The contributor has been thanked and the maintainer has taken over.
+
+## Behavior
+
+WinGet can add Copilot to the Windows registry PATH after runnerd starts. The previous code refreshed discovery only after verification against the old PATH succeeded. Copilot's first extraction can also exceed five seconds. Keep the fresh Windows install lookup, normal command precedence and isolation, a bounded 30-second Copilot post-install probe and ordinary five-second probes. Confirm successful verification reaches discovery and fills both starter slots when Copilot is the only eligible agent, without a restart or Recheck. Check that the extended timeout also applies if verification falls back to a cached path.
+
+The new Setup row filter hides a recovered failure but leaves the failed task in place. `setup.rs` still excludes it from the count via `agent_install::pending_install`. Settings uses the same pending check and the background task pill still reports failure. In a Copilot-only setup the header can say “None found yet” above a working agent. Resolve this once in shared behavior so the row, count, crew, Settings list and detail, and background task agree after a successful Recheck. Prefer retiring only the matching stale task through existing task handling. Avoid duplicate filters, stale results clearing a newer attempt, and synthetic success side effects.
+
+Only a failed native install with exit 0 and no verified version can recover this way, after fresh discovery verifies a supported version. Detection alone is insufficient. Preserve active tasks, actual errors, nonzero exits, unsupported versions, updates and WSL isolation. Keep the current UI design. Update the relevant English and Chinese guide text about verification and Recheck in `reference/supported-agents.md`.
+
+## Evidence
+
+- Add regression coverage for the full recovery state including the count and shared task, retained genuine failures and the Windows verification path. Exercise the cold-start timeout policy without a fixed sleep. The existing Windows test calls the helper directly, and isolated test cores bypass it in `finish`. Verify the integration as well. Run relevant daemon tests, runner-app tests, workspace Clippy, formatting, translation and diff checks. Follow AGENTS.md for 20 nextest iterations on tests involving real background work.
+- Reviewer checks the complete change, test sensitivity, task identity and event ordering. QA alone takes the QA lock and uses computer use on the reviewed Windows development build. Exercise the relevant parts of SET-SETUP-01 and SET-SETUP-04 in a disposable profile with a controlled installer. Leave host PATH, registry and installed tools untouched.
+- Verify a newly visible PATH entry with a first version call longer than five seconds leads to automatic success and both starter slots. Separately delay discovery until after a clean missing-command failure. Check Retry while missing, then Recheck and verify the count, row, crew, Settings list and detail and background tasks agree. Check that a nonzero exit and unsupported version still fail. Record before/after evidence, revision, results and any gaps in `docs/tests/runs/1683-install-verification-win.md`, preserving the contributor's notes. Keep private data out of evidence.
+
+## Delivery
+
+Jason authorized this neon trio to commit and push follow-up work to the existing PR #1870 only. Fold this local brief into the maintainer follow-up after review and QA. Preserve the original commit SHA and attribution. Never amend or rebase the contributor's commit, merge main, force-push, push to origin, open a replacement PR, close or merge. Verify the remote head and ancestry before each fast-forward push with `git push git@github.com:Agn4869/runner.git HEAD:refs/heads/fix/1683-windows`. If the head diverges or publication is refused, preserve the work and report back.
+
+Verify the published head on `yicheng47/runner` #1870. Keep the contributor's description, evidence and `Fixes #1683`, append maintainer results, follow the review and live-test label rules, and drive CI green. Report the final head, review, Windows evidence, CI and outstanding gaps through Runner. Leave the PR open for Jason.

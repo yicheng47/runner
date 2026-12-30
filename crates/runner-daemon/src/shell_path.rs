@@ -7,10 +7,13 @@
 
 #[cfg(any(windows, test))]
 use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::fmt;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::sync::mpsc;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
@@ -55,6 +58,91 @@ pub use runner_core::protocol::discovery::DiscoveryOutcome;
 pub use runner_core::protocol::discovery::DiscoveryResult;
 
 #[derive(Debug, Clone)]
+pub(crate) struct PendingInstallRecovery {
+    pub(crate) task_id: String,
+    pub(crate) min_probe_generation: Option<u64>,
+}
+
+type InstallRecoveryFn = dyn Fn(crate::model::Runtime, &crate::runtime_status::SharedDiscoveryState, bool) -> bool
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+pub(crate) struct InstallRecoverySink(Arc<InstallRecoveryFn>);
+
+impl InstallRecoverySink {
+    pub(crate) fn new(
+        reconcile: impl Fn(crate::model::Runtime, &crate::runtime_status::SharedDiscoveryState, bool) -> bool
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self(Arc::new(reconcile))
+    }
+
+    pub(crate) fn reconcile(
+        &self,
+        runtime: crate::model::Runtime,
+        discovery: &crate::runtime_status::SharedDiscoveryState,
+        emit_runtime_changed_on_retire: bool,
+    ) -> bool {
+        (self.0)(runtime, discovery, emit_runtime_changed_on_retire)
+    }
+}
+
+impl fmt::Debug for InstallRecoverySink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InstallRecoverySink(..)")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedRefresh {
+    pub(crate) model_runtimes: Vec<crate::model::Runtime>,
+    pub(crate) recoverable: Vec<(crate::model::Runtime, String)>,
+    pub(crate) sink: Option<InstallRecoverySink>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub(crate) struct TestEnvResolver(Arc<dyn Fn() -> DiscoveryResult + Send + Sync>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestEnvResolver {
+    pub(crate) fn resolve(&self) -> DiscoveryResult {
+        (self.0)()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl fmt::Debug for TestEnvResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TestEnvResolver(..)")
+    }
+}
+
+#[cfg(test)]
+type TestProbeHookFn = dyn Fn(crate::model::Runtime, &str) + Send + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestProbeHook(Arc<TestProbeHookFn>);
+
+#[cfg(test)]
+impl TestProbeHook {
+    pub(crate) fn call(&self, runtime: crate::model::Runtime, command: &str) {
+        (self.0)(runtime, command);
+    }
+}
+
+#[cfg(test)]
+impl fmt::Debug for TestProbeHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TestProbeHook(..)")
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DiscoveryState {
     pub checking: bool,
     pub result: Option<DiscoveryResult>,
@@ -62,6 +150,17 @@ pub struct DiscoveryState {
     pub last_known_good_captured_at: Option<String>,
     pub(crate) models: crate::runtime_status::models::ModelDiscovery,
     pub(crate) versions: crate::runtime_status::versions::VersionDiscovery,
+    pub(crate) pending_install_recovery: HashMap<crate::model::Runtime, PendingInstallRecovery>,
+    pub(crate) install_recovery_sink: Option<InstallRecoverySink>,
+    pub(crate) queued_refresh: Option<QueuedRefresh>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) test_env_resolver: Option<TestEnvResolver>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) probe_settled_seq: HashMap<crate::model::Runtime, u64>,
+    #[cfg(test)]
+    pub(crate) test_after_async_probe_command: Option<TestProbeHook>,
+    #[cfg(test)]
+    pub(crate) test_after_sync_probe_command: Option<TestProbeHook>,
 }
 
 impl DiscoveryState {
@@ -76,7 +175,52 @@ impl DiscoveryState {
             last_known_good_captured_at,
             models: Default::default(),
             versions: Default::default(),
+            pending_install_recovery: HashMap::new(),
+            install_recovery_sink: None,
+            queued_refresh: None,
+            #[cfg(any(test, feature = "test-support"))]
+            test_env_resolver: None,
+            #[cfg(any(test, feature = "test-support"))]
+            probe_settled_seq: HashMap::new(),
+            #[cfg(test)]
+            test_after_async_probe_command: None,
+            #[cfg(test)]
+            test_after_sync_probe_command: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_env_resolver(
+        &mut self,
+        resolver: impl Fn() -> DiscoveryResult + Send + Sync + 'static,
+    ) {
+        self.test_env_resolver = Some(TestEnvResolver(Arc::new(resolver)));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_in_flight_version_probe(&self, runtime: crate::model::Runtime) -> bool {
+        self.versions.has_in_flight_async(runtime)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn probe_settled_seq(&self, runtime: crate::model::Runtime) -> u64 {
+        self.probe_settled_seq.get(&runtime).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_async_probe_command(
+        &mut self,
+        hook: Option<impl Fn(crate::model::Runtime, &str) + Send + Sync + 'static>,
+    ) {
+        self.test_after_async_probe_command = hook.map(|f| TestProbeHook(Arc::new(f)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_sync_probe_command(
+        &mut self,
+        hook: Option<impl Fn(crate::model::Runtime, &str) + Send + Sync + 'static>,
+    ) {
+        self.test_after_sync_probe_command = hook.map(|f| TestProbeHook(Arc::new(f)));
     }
 
     #[cfg(test)]

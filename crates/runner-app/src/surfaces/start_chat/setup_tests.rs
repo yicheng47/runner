@@ -110,6 +110,20 @@ fn install_task(runtime: Runtime, state: RuntimeUpdateState) -> RuntimeUpdateTas
     }
 }
 
+#[test]
+fn setup_install_task_does_not_hide_unretired_failures_with_a_row_only_filter() {
+    let mut task = install_task(Runtime::Copilot, RuntimeUpdateState::Failed);
+    task.exit_code = Some(0);
+    // Until the shared daemon task is retired, Setup keeps the failure visible so row, count,
+    // Settings, and Background tasks stay in sync.
+    assert!(active_setup_install_task(Some(&task), true).is_some());
+    assert!(active_setup_install_task(Some(&task), false).is_some());
+
+    let succeeded = install_task(Runtime::Copilot, RuntimeUpdateState::Succeeded);
+    assert!(active_setup_install_task(Some(&succeeded), true).is_none());
+    assert!(active_setup_install_task(Some(&succeeded), false).is_some());
+}
+
 fn two_slot_proposal() -> StarterCrewProposal {
     StarterCrewProposal {
         name: "Pair coding".into(),
@@ -556,7 +570,7 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
     assert!(visual.debug_bounds("SETUP_GUIDE_pi").is_some());
 
     // Even once the executable appears on PATH (e.g. npm symlink mid-install or leftover after
-    // failure), active/input-needed/failed Install tasks win until Succeeded.
+    // failure), keep active tasks and genuine failures visible.
     handle
         .update(&mut visual, |root, _, cx| {
             let mut detected = make_runtimes();
@@ -598,6 +612,30 @@ fn setup_renders_agent_states_overflow_and_install_actions() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_some());
     assert!(visual.debug_bounds("SETUP_OPEN_TERMINAL_pi").is_none());
+
+    // Until the daemon retires a failed task, Setup keeps Retry visible rather than hiding only the row.
+    handle
+        .update(&mut visual, |root, _, cx| {
+            let mut task = install_task(Runtime::Pi, RuntimeUpdateState::Failed);
+            task.exit_code = Some(0);
+            root.agent_tasks.apply(vec![task]);
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_some());
+    assert!(visual.debug_bounds("SETUP_OPEN_TERMINAL_pi").is_none());
+
+    // Once the daemon retires the task, the row transitions to the installed state.
+    handle
+        .update(&mut visual, |root, _, cx| {
+            root.agent_tasks.apply(Vec::new());
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_none());
+    assert!(visual.debug_bounds("SETUP_OPEN_TERMINAL_pi").is_some());
 
     handle
         .update(&mut visual, |root, _, cx| {
@@ -2291,4 +2329,389 @@ fn setup_wsl_ignores_windows_sign_in_and_install_tasks() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("SETUP_WSL_INSTALL_pi").is_none());
     assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_pi").is_none());
+}
+
+fn write_test_runtime_binary(dir: &std::path::Path, command: &str, version: &str) {
+    #[cfg(windows)]
+    {
+        std::fs::write(
+            dir.join(format!("{command}.cmd")),
+            format!("@echo off\r\necho {version}\r\n"),
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(command);
+        std::fs::write(&path, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn wait_until_timeout(
+    visual: &mut VisualTestContext,
+    timeout: std::time::Duration,
+    label: &str,
+    mut predicate: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        visual.run_until_parked();
+        if predicate(visual) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn setup_recheck_retires_stale_missing_command_install_across_setup_settings_and_pill() {
+    use runner_daemon::shell_path::{DiscoveryOutcome, DiscoveryResult, LoginShellEnv};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let tools_bin = temp.path().join("tools");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&tools_bin).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    // Provide the platform's installer tool so Copilot has `can_install == true`
+    // and exposes the Retry button while the PATH stays isolated from the host.
+    #[cfg(windows)]
+    write_test_runtime_binary(&tools_bin, "winget", "1.0.0");
+    #[cfg(unix)]
+    {
+        write_test_runtime_binary(&tools_bin, "curl", "8.0.0");
+        write_test_runtime_binary(&tools_bin, "tar", "1.35");
+        write_test_runtime_binary(&tools_bin, "bash", "5.0.0");
+    }
+
+    let initial_path = tools_bin.display().to_string();
+    let resolved_path = Arc::new(Mutex::new(initial_path.clone()));
+    let resolve_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut cx = TestAppContext::single();
+    let (store, handle, mut visual) = open_test_root(&temp, &mut cx, |root, cx| {
+        let core = root.app_store.read(cx).test_core.clone();
+        core.runtime_discovery.write().unwrap().checking = false;
+        {
+            let mut env = core.runtime_shell_env.write().unwrap();
+            env.path = Some(initial_path.clone());
+            env.vars
+                .insert("__RUNNER_TEST_ISOLATE_PATH".into(), "1".into());
+        }
+        let resolved_path = Arc::clone(&resolved_path);
+        let resolve_calls = Arc::clone(&resolve_calls);
+        core.runtime_discovery
+            .write()
+            .unwrap()
+            .set_test_env_resolver(move || {
+                resolve_calls.fetch_add(1, Ordering::AcqRel);
+                let mut vars = std::collections::BTreeMap::new();
+                vars.insert("__RUNNER_TEST_ISOLATE_PATH".into(), "1".into());
+                DiscoveryResult {
+                    shell: None,
+                    env: LoginShellEnv {
+                        path: Some(resolved_path.lock().unwrap().clone()),
+                        vars,
+                    },
+                    duration_ms: 0,
+                    outcome: if cfg!(windows) {
+                        DiscoveryOutcome::WindowsRegistry
+                    } else {
+                        DiscoveryOutcome::Ok
+                    },
+                }
+            });
+        root.setup.expand_more_agents();
+        root.setup.refresh(&root.app_store, cx);
+    });
+
+    let wait_limit = std::time::Duration::from_secs(10);
+    wait_until_timeout(&mut visual, wait_limit, "initial Setup load", |visual| {
+        handle
+            .read_with(visual, |root, _| {
+                !root.setup.loading && root.setup.status.is_some() && root.setup.proposal.is_some()
+            })
+            .unwrap()
+    });
+
+    // Seed the stale missing-command install failure in the daemon (clean exit 0, no verified version).
+    let mut stale_task = install_task(Runtime::Copilot, RuntimeUpdateState::Failed);
+    stale_task.exit_code = Some(0);
+    stale_task.message = Some("The installer finished, but copilot was not found.".into());
+    store.update(&mut visual, |store, _| {
+        runner_daemon::ops::runtime_tasks::seed_test_task(&store.test_core, stale_task.clone());
+    });
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "stale failure visible in Setup and pill",
+        |visual| {
+            handle
+                .read_with(visual, |root, _| {
+                    root.agent_tasks
+                        .task(Runtime::Copilot)
+                        .is_some_and(|t| t.id == stale_task.id)
+                })
+                .unwrap()
+                && visual.debug_bounds("BACKGROUND_TASK_PILL").is_some()
+                && visual.debug_bounds("SETUP_INSTALL_RETRY_copilot").is_some()
+        },
+    );
+
+    // Before Recheck: Setup row, count, starter crew, and background task pill all report failure.
+    assert!(visual.debug_bounds("BACKGROUND_TASK_ICON:Failed").is_some());
+    assert!(visual.debug_bounds("SETUP_STARTER_TOGGLE").is_none());
+    handle
+        .read_with(&visual, |root, cx| {
+            let runtimes = root.setup.status.as_ref().unwrap().runtimes.as_slice();
+            assert_eq!(setup_installed_count(runtimes, &root.agent_tasks.tasks), 0);
+            assert!(root.setup.proposal.as_ref().unwrap().slots.is_empty());
+            assert!(!root.setup.can_start(root.settings(cx)));
+        })
+        .unwrap();
+
+    // Settings -> Agents list and detail also agree on Not installed + Retry before Recheck.
+    handle
+        .update(&mut visual, |root, window, cx| {
+            root.enter_settings_route(Some("agents"), window, cx);
+        })
+        .unwrap();
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Settings list Not installed + Retry before Recheck",
+        |visual| {
+            visual.debug_bounds("AGENT_INSTALL_ROW_copilot").is_some()
+                && visual.debug_bounds("AGENT_TASK_RETRY_copilot").is_some()
+                && visual.debug_bounds("AGENTS_INSTALLED_EMPTY").is_some()
+        },
+    );
+    handle
+        .update(&mut visual, |root, _, cx| {
+            root.agents_pane_for_test()
+                .unwrap()
+                .update(cx, |pane, cx| pane.open_runtime(Runtime::Copilot, cx));
+        })
+        .unwrap();
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Settings detail Not installed + Retry before Recheck",
+        |visual| {
+            visual.debug_bounds("AGENT_PAGE_copilot").is_some()
+                && visual.debug_bounds("AGENT_INSTALL_copilot").is_some()
+                && visual.debug_bounds("AGENT_TASK_RETRY_copilot").is_some()
+        },
+    );
+
+    // Return to Setup, expose a working Copilot CLI on PATH, and click Recheck.
+    handle
+        .update(&mut visual, |root, window, cx| {
+            root.open_setup(window, cx);
+            root.setup.expand_more_agents();
+        })
+        .unwrap();
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Setup reopened with Retry visible",
+        |visual| {
+            visual.debug_bounds("SETUP_RECHECK").is_some()
+                && visual.debug_bounds("SETUP_INSTALL_RETRY_copilot").is_some()
+        },
+    );
+
+    write_test_runtime_binary(&bin, "copilot", "GitHub Copilot CLI 1.0.125.");
+    let with_copilot = std::env::join_paths([tools_bin.as_path(), bin.as_path()])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    *resolved_path.lock().unwrap() = with_copilot;
+    click_selector(&mut visual, "SETUP_RECHECK");
+
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Recheck recovery across Setup and tasks",
+        |visual| {
+            handle
+                .read_with(visual, |root, _| {
+                    !root.setup.rechecking
+                        && !root.setup.loading
+                        && root.agent_tasks.tasks.is_empty()
+                        && root.setup.status.as_ref().is_some_and(|status| {
+                            !status.shell.checking
+                                && status.runtimes.iter().any(|entry| {
+                                    entry.name == Runtime::Copilot
+                                        && entry.state == RuntimeRowState::Detected
+                                        && entry.installed_version.as_deref() == Some("1.0.125")
+                                })
+                        })
+                        && root
+                            .setup
+                            .proposal
+                            .as_ref()
+                            .is_some_and(|proposal| proposal.slots.len() == 2)
+                })
+                .unwrap()
+        },
+    );
+
+    // After Recheck: Setup row, count, starter crew, and background task pill all agree.
+    assert!(visual.debug_bounds("BACKGROUND_TASK_PILL").is_none());
+    assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_copilot").is_none());
+    assert!(visual.debug_bounds("SETUP_STARTER_SLOT_0").is_some());
+    assert!(visual.debug_bounds("SETUP_STARTER_SLOT_1").is_some());
+    assert!(visual.debug_bounds("SETUP_STARTER_TOGGLE").is_some());
+    handle
+        .read_with(&visual, |root, cx| {
+            let runtimes = root.setup.status.as_ref().unwrap().runtimes.as_slice();
+            assert_eq!(setup_installed_count(runtimes, &root.agent_tasks.tasks), 1);
+            let slots = &root.setup.proposal.as_ref().unwrap().slots;
+            assert_eq!(slots[0].runtime, Runtime::Copilot);
+            assert_eq!(slots[1].runtime, Runtime::Copilot);
+            assert!(root.setup.can_start(root.settings(cx)));
+        })
+        .unwrap();
+
+    // Settings -> Agents list and detail also agree that Copilot is Installed (no Retry).
+    handle
+        .update(&mut visual, |root, window, cx| {
+            root.enter_settings_route(Some("agents"), window, cx);
+        })
+        .unwrap();
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Settings list Installed after Recheck",
+        |visual| {
+            visual.debug_bounds("AGENT_TOGGLE_copilot").is_some()
+                && visual.debug_bounds("AGENT_INSTALL_ROW_copilot").is_none()
+                && visual.debug_bounds("AGENTS_INSTALLED_EMPTY").is_none()
+        },
+    );
+    handle
+        .update(&mut visual, |root, _, cx| {
+            root.agents_pane_for_test()
+                .unwrap()
+                .update(cx, |pane, cx| pane.open_runtime(Runtime::Copilot, cx));
+        })
+        .unwrap();
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Settings detail Installed after Recheck",
+        |visual| {
+            visual.debug_bounds("AGENT_PAGE_copilot").is_some()
+                && visual.debug_bounds("AGENT_INSTALL_copilot").is_none()
+                && visual.debug_bounds("AGENT_TASK_RETRY_copilot").is_none()
+        },
+    );
+
+    // A genuine nonzero-exit failure stays failed across Recheck across every surface.
+    let mut nonzero_task = install_task(Runtime::Copilot, RuntimeUpdateState::Failed);
+    nonzero_task.id = "install-copilot-exit-23".into();
+    nonzero_task.exit_code = Some(23);
+    nonzero_task.message = Some("Exited with code 23.".into());
+    store.update(&mut visual, |store, _| {
+        runner_daemon::ops::runtime_tasks::seed_test_task(&store.test_core, nonzero_task.clone());
+    });
+    handle
+        .update(&mut visual, |root, window, cx| {
+            root.open_setup(window, cx);
+            root.setup.expand_more_agents();
+        })
+        .unwrap();
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Setup showing nonzero-exit failure before Recheck",
+        |visual| {
+            visual.debug_bounds("SETUP_RECHECK").is_some()
+                && visual.debug_bounds("SETUP_INSTALL_RETRY_copilot").is_some()
+                && visual.debug_bounds("BACKGROUND_TASK_PILL").is_some()
+        },
+    );
+
+    // Bump the fixture version to 1.0.126 so previous 1.0.125 state cannot satisfy the wait.
+    write_test_runtime_binary(&bin, "copilot", "GitHub Copilot CLI 1.0.126.");
+    let before_nonzero_recheck = resolve_calls.load(Ordering::Acquire);
+    let before_nonzero_probe_seq = store.read_with(&visual, |store, _| {
+        store
+            .test_core
+            .runtime_discovery
+            .read()
+            .unwrap()
+            .probe_settled_seq(Runtime::Copilot)
+    });
+    click_selector(&mut visual, "SETUP_RECHECK");
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Recheck completes without retiring nonzero-exit failure",
+        |visual| {
+            resolve_calls.load(Ordering::Acquire) > before_nonzero_recheck
+                && handle
+                    .read_with(visual, |root, cx| {
+                        let core = &root.app_store.read(cx).test_core;
+                        let disc = core.runtime_discovery.read().unwrap();
+                        disc.probe_settled_seq(Runtime::Copilot) > before_nonzero_probe_seq
+                            && !root.setup.rechecking
+                            && !root.setup.loading
+                            && !disc.checking
+                            && !disc.has_in_flight_version_probe(Runtime::Copilot)
+                            && root.setup.status.as_ref().is_some_and(|status| {
+                                !status.shell.checking
+                                    && status.runtimes.iter().any(|entry| {
+                                        entry.name == Runtime::Copilot
+                                            && entry.installed_version.as_deref() == Some("1.0.126")
+                                    })
+                            })
+                    })
+                    .unwrap()
+        },
+    );
+
+    assert!(visual.debug_bounds("BACKGROUND_TASK_PILL").is_some());
+    assert!(visual.debug_bounds("BACKGROUND_TASK_ICON:Failed").is_some());
+    assert!(visual.debug_bounds("SETUP_INSTALL_RETRY_copilot").is_some());
+    assert!(visual.debug_bounds("SETUP_STARTER_TOGGLE").is_none());
+    handle
+        .read_with(&visual, |root, cx| {
+            let runtimes = root.setup.status.as_ref().unwrap().runtimes.as_slice();
+            assert_eq!(setup_installed_count(runtimes, &root.agent_tasks.tasks), 0);
+            assert!(root.setup.proposal.as_ref().unwrap().slots.is_empty());
+            assert!(!root.setup.can_start(root.settings(cx)));
+            assert_eq!(
+                root.agent_tasks
+                    .task(Runtime::Copilot)
+                    .map(|t| t.id.as_str()),
+                Some("install-copilot-exit-23")
+            );
+        })
+        .unwrap();
+
+    // Settings -> Agents list also retains the nonzero-exit failure in Not installed.
+    handle
+        .update(&mut visual, |root, window, cx| {
+            root.enter_settings_route(Some("agents"), window, cx);
+        })
+        .unwrap();
+    wait_until_timeout(
+        &mut visual,
+        wait_limit,
+        "Settings list retains nonzero-exit failure",
+        |visual| {
+            visual.debug_bounds("AGENT_INSTALL_ROW_copilot").is_some()
+                && visual.debug_bounds("AGENT_TASK_RETRY_copilot").is_some()
+                && visual.debug_bounds("AGENTS_INSTALLED_EMPTY").is_some()
+        },
+    );
 }

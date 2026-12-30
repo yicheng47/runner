@@ -854,7 +854,7 @@ fn run_process(query: Query<'_>, merge_stderr: bool) -> std::io::Result<Vec<u8>>
         cmd
     } else {
         let path = direct_chat_path(query.env);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if query
             .env
             .vars

@@ -79,6 +79,20 @@ pub(crate) fn setup_row_installed(runtime: &RuntimeExecutableStatus) -> bool {
     )
 }
 
+pub(crate) fn setup_installed_count(
+    runtimes: &[RuntimeExecutableStatus],
+    tasks: &[RuntimeUpdateTask],
+) -> usize {
+    runtimes
+        .iter()
+        .filter(|runtime| {
+            setup_row_installed(runtime)
+                && (agent_install::runtime_uses_wsl(runtime)
+                    || agent_install::pending_install(tasks, runtime.name).is_none())
+        })
+        .count()
+}
+
 fn setup_row_version(runtime: &RuntimeExecutableStatus) -> Option<&str> {
     if agent_install::runtime_uses_wsl(runtime) {
         runtime.wsl.as_ref()?.installed_version.as_deref()
@@ -709,14 +723,7 @@ impl SetupState {
             || status.is_some_and(|s| s.shell.checking)
             || (self.loading && status.is_none());
         let runtimes = status.map(|s| s.runtimes.as_slice()).unwrap_or(&[]);
-        let installed_count = runtimes
-            .iter()
-            .filter(|runtime| {
-                setup_row_installed(runtime)
-                    && (agent_install::runtime_uses_wsl(runtime)
-                        || agent_install::pending_install(tasks, runtime.name).is_none())
-            })
-            .count();
+        let installed_count = setup_installed_count(runtimes, tasks);
         let count_label = if installed_count > 0 {
             crate::i18n::tf(
                 "onboarding.agents_found",

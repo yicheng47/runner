@@ -209,12 +209,10 @@ impl UsageService {
                 model_runtimes,
             );
         } else {
-            let _ = crate::runtime_status::refresh_background_discovery(
-                core.events.clone(),
-                core.db.clone(),
-                core.runtime_shell_env.clone(),
-                core.runtime_discovery.clone(),
+            let _ = crate::runtime_status::refresh_background_discovery_for_core(
+                &core,
                 model_runtimes,
+                false,
             );
         }
     }

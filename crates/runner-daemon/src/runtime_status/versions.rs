@@ -19,7 +19,7 @@ use crate::model::Runtime;
 
 use crate::shell_path::LoginShellEnv;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const LATEST_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, Default)]
@@ -94,11 +94,18 @@ struct Probe {
     command: String,
     fingerprint: Option<ExecutableFingerprint>,
     version: Option<String>,
+    generation: u64,
 }
 
 impl Probe {
     fn matches(&self, command: &str, fingerprint: Option<&ExecutableFingerprint>) -> bool {
         self.command == command && self.fingerprint.as_ref() == fingerprint
+    }
+
+    fn same_result(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.fingerprint == other.fingerprint
+            && self.version == other.version
     }
 }
 
@@ -142,7 +149,37 @@ impl LatestSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeFinish {
+    changed: bool,
+    committed: bool,
+}
+
 impl VersionDiscovery {
+    pub(crate) fn current_probe_generation(&self) -> u64 {
+        self.next_probe
+    }
+
+    pub(crate) fn has_active_probe(&self, runtime: Runtime) -> bool {
+        self.probing.contains_key(&runtime)
+    }
+
+    pub(crate) fn installed_generation(&self, runtime: Runtime) -> Option<u64> {
+        self.installed.get(&runtime).map(|probe| probe.generation)
+    }
+
+    pub(crate) fn installed_matching(
+        &self,
+        runtime: Runtime,
+        command: &str,
+        fingerprint: Option<&ExecutableFingerprint>,
+    ) -> Option<&str> {
+        self.installed
+            .get(&runtime)
+            .filter(|probe| probe.matches(command, fingerprint))
+            .and_then(|probe| probe.version.as_deref())
+    }
+
     #[cfg(test)]
     pub(crate) fn set_installed(&mut self, runtime: Runtime, command: &str, version: Option<&str>) {
         self.installed.insert(
@@ -151,6 +188,7 @@ impl VersionDiscovery {
                 command: command.into(),
                 fingerprint: executable_fingerprint(command),
                 version: version.map(str::to_owned),
+                generation: 0,
             },
         );
     }
@@ -169,7 +207,7 @@ impl VersionDiscovery {
             .and_then(|probe| probe.version.as_deref())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn has_in_flight_async(&self, runtime: Runtime) -> bool {
         self.in_flight_async.contains_key(&runtime)
     }
@@ -184,7 +222,9 @@ impl VersionDiscovery {
 
     fn commit_probe(&mut self, runtime: Runtime, probe: Probe) -> bool {
         let previous = self.installed.insert(runtime, probe.clone());
-        let changed = previous.as_ref() != Some(&probe);
+        let changed = previous
+            .as_ref()
+            .is_none_or(|prev| !prev.same_result(&probe));
         if changed {
             let binary_replaced = previous.as_ref().is_some_and(|prev| {
                 prev.command == probe.command && prev.fingerprint != probe.fingerprint
@@ -206,6 +246,7 @@ impl VersionDiscovery {
         version: Option<String>,
     ) -> bool {
         self.next_probe += 1;
+        let generation = self.next_probe;
         self.probing.remove(&runtime);
         self.in_flight_async.remove(&runtime);
         self.pending_async_notify.remove(&runtime);
@@ -215,6 +256,7 @@ impl VersionDiscovery {
                 command,
                 fingerprint,
                 version,
+                generation,
             },
         )
     }
@@ -237,6 +279,7 @@ impl VersionDiscovery {
         Some(generation)
     }
 
+    #[cfg(test)]
     fn finish_sync_probe(
         &mut self,
         runtime: Runtime,
@@ -245,11 +288,29 @@ impl VersionDiscovery {
         version: Option<String>,
         has_events: bool,
     ) -> bool {
+        self.finish_sync_probe_outcome(runtime, generation, command, version, has_events)
+            .changed
+    }
+
+    fn finish_sync_probe_outcome(
+        &mut self,
+        runtime: Runtime,
+        generation: u64,
+        command: String,
+        version: Option<String>,
+        has_events: bool,
+    ) -> ProbeFinish {
         let Some(active) = self.probing.get(&runtime) else {
-            return false;
+            return ProbeFinish {
+                changed: false,
+                committed: false,
+            };
         };
         if active.generation != generation {
-            return false;
+            return ProbeFinish {
+                changed: false,
+                committed: false,
+            };
         }
         let fingerprint = active.fingerprint.clone();
         self.probing.remove(&runtime);
@@ -257,11 +318,15 @@ impl VersionDiscovery {
             command,
             fingerprint,
             version,
+            generation,
         };
         let changed = self.commit_probe(runtime, probe.clone());
         if has_events {
             let pending = self.pending_async_notify.remove(&runtime).is_some();
-            return changed || pending;
+            return ProbeFinish {
+                changed: changed || pending,
+                committed: true,
+            };
         }
         if let Some(async_probe) = self
             .in_flight_async
@@ -273,7 +338,10 @@ impl VersionDiscovery {
                     .insert(runtime, async_probe.generation);
             }
         }
-        false
+        ProbeFinish {
+            changed: false,
+            committed: true,
+        }
     }
 
     /// The npm `latest` version when it is newer than `installed`.
@@ -326,6 +394,7 @@ impl VersionDiscovery {
     /// whether the shown version changed. A superseded probe — an override
     /// set while it ran, a later forced probe, or a newer sync probe — is
     /// discarded without evicting the newer probe's state.
+    #[cfg(test)]
     fn finish_probe(
         &mut self,
         runtime: Runtime,
@@ -333,6 +402,17 @@ impl VersionDiscovery {
         command: String,
         version: Option<String>,
     ) -> bool {
+        self.finish_probe_outcome(runtime, generation, command, version)
+            .changed
+    }
+
+    fn finish_probe_outcome(
+        &mut self,
+        runtime: Runtime,
+        generation: u64,
+        command: String,
+        version: Option<String>,
+    ) -> ProbeFinish {
         if self
             .in_flight_async
             .get(&runtime)
@@ -341,26 +421,30 @@ impl VersionDiscovery {
             self.in_flight_async.remove(&runtime);
         }
         let Some(active) = self.probing.get(&runtime) else {
-            if self
+            let pending = self
                 .pending_async_notify
                 .get(&runtime)
-                .is_some_and(|pending| *pending == generation)
-            {
+                .is_some_and(|pending| *pending == generation);
+            if pending {
                 self.pending_async_notify.remove(&runtime);
-                return true;
             }
-            return false;
+            return ProbeFinish {
+                changed: pending,
+                committed: false,
+            };
         };
         if active.generation != generation {
-            if self
+            let pending = self
                 .pending_async_notify
                 .get(&runtime)
-                .is_some_and(|pending| *pending == generation)
-            {
+                .is_some_and(|pending| *pending == generation);
+            if pending {
                 self.pending_async_notify.remove(&runtime);
-                return true;
             }
-            return false;
+            return ProbeFinish {
+                changed: pending,
+                committed: false,
+            };
         }
         let fingerprint = active.fingerprint.clone();
         self.probing.remove(&runtime);
@@ -371,9 +455,13 @@ impl VersionDiscovery {
                 command,
                 fingerprint,
                 version,
+                generation,
             },
         );
-        changed || pending
+        ProbeFinish {
+            changed: changed || pending,
+            committed: true,
+        }
     }
 
     pub(crate) fn clear_runtime_probe(&mut self, runtime: Runtime) -> bool {
@@ -534,26 +622,75 @@ pub(crate) fn ensure_probed(
     };
     let env = shell_env.read().map(|env| env.clone()).unwrap_or_default();
     let version = probe_command_version(command, &env);
+    #[cfg(test)]
+    if let Some(hook) = discovery
+        .read()
+        .ok()
+        .and_then(|state| state.test_after_sync_probe_command.clone())
+    {
+        hook.call(runtime, command);
+    }
     log::info!(
         "runtime version sync probe: runtime={runtime} version={}",
         version.as_deref().unwrap_or("unknown")
     );
-    let changed = generation.is_some_and(|generation| {
-        discovery.write().is_ok_and(|mut state| {
-            state.versions.finish_sync_probe(
-                runtime,
-                generation,
-                command.to_owned(),
-                version.clone(),
-                events.is_some(),
-            )
+    let (changed, reconcile_sink, settled_without_reconcile) = generation
+        .and_then(|generation| {
+            discovery.write().ok().map(|mut state| {
+                let finish = state.versions.finish_sync_probe_outcome(
+                    runtime,
+                    generation,
+                    command.to_owned(),
+                    version.clone(),
+                    events.is_some(),
+                );
+                // Never lock `runtime_updates` inline from arbitrary `ensure_probed` callers
+                // (e.g. `start_task` holds it while building update specs). If a post-discovery
+                // sync probe superseded an async probe, reconcile on a detached thread.
+                let sink = if finish.committed
+                    && state
+                        .pending_install_recovery
+                        .get(&runtime)
+                        .is_some_and(|pending| {
+                            pending
+                                .min_probe_generation
+                                .is_some_and(|min_gen| generation > min_gen)
+                        }) {
+                    state.install_recovery_sink.clone()
+                } else {
+                    None
+                };
+                let settled =
+                    finish.committed && sink.is_none() && !state.versions.has_active_probe(runtime);
+                (finish.changed, sink, settled)
+            })
         })
-    });
+        .unwrap_or((false, None, false));
+    if let Some(sink) = reconcile_sink {
+        let discovery = Arc::clone(discovery);
+        std::thread::spawn(move || {
+            let _ = sink.reconcile(runtime, &discovery, true);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Ok(mut state) = discovery.write() {
+                if !state.versions.has_active_probe(runtime) {
+                    *state.probe_settled_seq.entry(runtime).or_insert(0) += 1;
+                }
+            }
+        });
+    }
     if changed {
         if let Some(events) = events {
             events.emit("runtime/changed", &());
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
+    if settled_without_reconcile && let Ok(mut state) = discovery.write() {
+        if !state.versions.has_active_probe(runtime) {
+            *state.probe_settled_seq.entry(runtime).or_insert(0) += 1;
+        }
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = settled_without_reconcile;
     version
 }
 
@@ -568,7 +705,31 @@ pub(crate) fn request_probes(
     force: bool,
 ) {
     for &runtime in runtimes {
+        let armed_recovery = if force {
+            discovery.read().ok().and_then(|state| {
+                let pending = state.pending_install_recovery.get(&runtime)?;
+                let min_gen = pending.min_probe_generation?;
+                Some((pending.task_id.clone(), min_gen))
+            })
+        } else {
+            None
+        };
         let Some(command) = installed_command(runtime, pool, shell_env, discovery) else {
+            if let Some((expected_task_id, expected_min_gen)) = armed_recovery
+                && let Ok(mut state) = discovery.write()
+            {
+                let still_matches =
+                    state
+                        .pending_install_recovery
+                        .get(&runtime)
+                        .is_some_and(|pending| {
+                            pending.task_id == expected_task_id
+                                && pending.min_probe_generation == Some(expected_min_gen)
+                        });
+                if still_matches {
+                    state.pending_install_recovery.remove(&runtime);
+                }
+            }
             continue;
         };
         let Some(generation) = discovery
@@ -583,7 +744,14 @@ pub(crate) fn request_probes(
         let events = events.clone();
         std::thread::spawn(move || {
             run_probe(
-                runtime, generation, command, &shell_env, &discovery, &events,
+                runtime,
+                generation,
+                command,
+                &shell_env,
+                &discovery,
+                &events,
+                PROBE_TIMEOUT,
+                true,
             );
         });
     }
@@ -598,12 +766,36 @@ pub(crate) fn probe_now(
     discovery: &SharedDiscoveryState,
     events: &EventChannel,
 ) -> Option<String> {
+    probe_now_with_timeout(runtime, pool, shell_env, discovery, events, PROBE_TIMEOUT)
+}
+
+pub(crate) fn probe_now_with_timeout(
+    runtime: Runtime,
+    pool: &DbPool,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: &EventChannel,
+    timeout: Duration,
+) -> Option<String> {
     let command = installed_command(runtime, pool, shell_env, discovery)?;
+    probe_resolved(runtime, command, shell_env, discovery, events, timeout)
+}
+
+pub(crate) fn probe_resolved(
+    runtime: Runtime,
+    command: String,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: &EventChannel,
+    timeout: Duration,
+) -> Option<String> {
     let generation = discovery
         .write()
         .ok()
         .and_then(|mut state| state.versions.begin_probe(runtime, &command, true))?;
-    run_probe(runtime, generation, command, shell_env, discovery, events)
+    run_probe(
+        runtime, generation, command, shell_env, discovery, events, timeout, false,
+    )
 }
 
 pub(crate) fn starts_now(
@@ -675,6 +867,7 @@ pub(crate) fn probe_help_flags_with(
     flags
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_probe(
     runtime: Runtime,
     generation: u64,
@@ -682,21 +875,53 @@ fn run_probe(
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
     events: &EventChannel,
+    timeout: Duration,
+    allow_install_recovery: bool,
 ) -> Option<String> {
     let env = shell_env.read().map(|env| env.clone()).unwrap_or_default();
-    let version = super::models::command_output(&command, &["--version"], &env, PROBE_TIMEOUT)
+    let version = super::models::command_output(&command, &["--version"], &env, timeout)
         .and_then(|output| parse_version(&output));
+    #[cfg(test)]
+    if allow_install_recovery
+        && let Some(hook) = discovery
+            .read()
+            .ok()
+            .and_then(|state| state.test_after_async_probe_command.clone())
+    {
+        hook.call(runtime, &command);
+    }
     log::info!(
         "runtime version probe: runtime={runtime} version={}",
         version.as_deref().unwrap_or("unknown")
     );
-    let changed = discovery.write().is_ok_and(|mut state| {
-        state
-            .versions
-            .finish_probe(runtime, generation, command, version.clone())
-    });
-    if changed {
+    let (changed, reconcile_sink) = discovery
+        .write()
+        .ok()
+        .map(|mut state| {
+            let finish =
+                state
+                    .versions
+                    .finish_probe_outcome(runtime, generation, command, version.clone());
+            let sink = if allow_install_recovery
+                && !state.versions.has_active_probe(runtime)
+                && state.pending_install_recovery.contains_key(&runtime)
+            {
+                state.install_recovery_sink.clone()
+            } else {
+                None
+            };
+            (finish.changed, sink)
+        })
+        .unwrap_or((false, None));
+    let retired = reconcile_sink.is_some_and(|sink| sink.reconcile(runtime, discovery, false));
+    if changed || retired {
         events.emit("runtime/changed", &());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if allow_install_recovery && let Ok(mut state) = discovery.write() {
+        if !state.versions.has_active_probe(runtime) {
+            *state.probe_settled_seq.entry(runtime).or_insert(0) += 1;
+        }
     }
     version
 }
@@ -715,7 +940,7 @@ pub(crate) fn request_latest(
     events: &EventChannel,
     force: bool,
 ) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if super::is_path_isolated(shell_env) {
         return;
     }
@@ -1628,6 +1853,8 @@ mod tests {
                 &shell_env,
                 &discovery,
                 &events,
+                PROBE_TIMEOUT,
+                false,
             )
         };
         write("#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho 'codex-cli 0.153.4'\n");

@@ -478,13 +478,13 @@ use runner_core::protocol::runtime_paths::validate_executable_path;
 
 use runner_core::protocol::runtime_paths::validation_error;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const TEST_ISOLATE_PATH_ENV: &str = "__RUNNER_TEST_ISOLATE_PATH";
 
 #[cfg(test)]
 pub(crate) const TEST_FALLBACK_PATH_ENV: &str = "__RUNNER_TEST_FALLBACK_PATH";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn is_path_isolated(shell_env: &SharedShellEnv) -> bool {
     shell_env.read().is_ok_and(|env| {
         env.vars
@@ -525,7 +525,7 @@ pub(crate) fn installer_tool(tool: &str, path: &str) -> Option<std::path::PathBu
 }
 
 pub fn direct_chat_path(shell_env: &LoginShellEnv) -> String {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if shell_env
         .vars
         .get(TEST_ISOLATE_PATH_ENV)
@@ -566,8 +566,24 @@ pub fn apply_discovery_result(
     discovery: &SharedDiscoveryState,
     result: DiscoveryResult,
 ) -> Result<()> {
+    let (_, persistence_error) =
+        apply_discovery_result_inner(pool, shell_env, discovery, result, false)?;
+    match persistence_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn apply_discovery_result_inner(
+    pool: &DbPool,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    result: DiscoveryResult,
+    take_queued: bool,
+) -> Result<(Option<Vec<Runtime>>, Option<Error>)> {
     let mut persistence_error = None;
-    let captured_at = if result.outcome.is_success() {
+    let outcome_ok = result.outcome.is_success();
+    let captured_at = if outcome_ok {
         let captured_at = chrono::Utc::now().to_rfc3339();
         *shell_env
             .write()
@@ -589,8 +605,7 @@ pub fn apply_discovery_result(
     let mut state = discovery
         .write()
         .map_err(|_| Error::msg("runtime discovery lock poisoned"))?;
-    state.checking = false;
-    state.seeded_shell = if result.outcome.is_success() {
+    state.seeded_shell = if outcome_ok {
         result.shell.clone()
     } else {
         result.shell.clone().or_else(|| state.seeded_shell.clone())
@@ -599,11 +614,63 @@ pub fn apply_discovery_result(
     if let Some(captured_at) = captured_at {
         state.last_known_good_captured_at = Some(captured_at);
     }
+
+    let queued = if take_queued {
+        state.queued_refresh.take()
+    } else {
+        None
+    };
+    let next_models = match queued {
+        Some(queued) => {
+            state.checking = true;
+            state.versions.clear_probes();
+            if queued.sink.is_some() {
+                state.install_recovery_sink = queued.sink;
+            }
+            state.pending_install_recovery = queued
+                .recoverable
+                .into_iter()
+                .map(|(runtime, task_id)| {
+                    (
+                        runtime,
+                        crate::shell_path::PendingInstallRecovery {
+                            task_id,
+                            min_probe_generation: None,
+                        },
+                    )
+                })
+                .collect();
+            Some(queued.model_runtimes)
+        }
+        None => {
+            state.checking = false;
+            if outcome_ok {
+                let min_gen = state.versions.current_probe_generation();
+                for pending in state.pending_install_recovery.values_mut() {
+                    if pending.min_probe_generation.is_none() {
+                        pending.min_probe_generation = Some(min_gen);
+                    }
+                }
+            } else {
+                state.pending_install_recovery.clear();
+            }
+            None
+        }
+    };
     drop(state);
-    match persistence_error {
-        Some(error) => Err(error),
-        None => Ok(()),
+    Ok((next_models, persistence_error))
+}
+
+fn resolve_fresh_env(_discovery: &SharedDiscoveryState) -> DiscoveryResult {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(resolver) = _discovery
+        .read()
+        .ok()
+        .and_then(|state| state.test_env_resolver.clone())
+    {
+        return resolver.resolve();
     }
+    crate::shell_path::resolve_login_shell_env()
 }
 
 /// Runs executable discovery in the background. `model_runtimes` are the
@@ -617,12 +684,33 @@ pub fn start_background_discovery(
     force_models: bool,
     model_runtimes: Vec<Runtime>,
 ) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    if discovery
+        .read()
+        .ok()
+        .and_then(|state| state.test_env_resolver.clone())
+        .is_some()
+    {
+        let discovery_for_resolve = Arc::clone(&discovery);
+        std::thread::spawn(move || {
+            run_discovery_loop(
+                events,
+                pool,
+                shell_env,
+                discovery,
+                force_models,
+                model_runtimes,
+                move || resolve_fresh_env(&discovery_for_resolve),
+            );
+        });
+        return;
+    }
+    #[cfg(any(test, feature = "test-support"))]
     if is_path_isolated(&shell_env) {
         return;
     }
     std::thread::spawn(move || {
-        run_background_discovery_with(
+        run_discovery_loop(
             events,
             pool,
             shell_env,
@@ -634,41 +722,70 @@ pub fn start_background_discovery(
     });
 }
 
-pub(crate) fn run_background_discovery_with(
+fn run_discovery_loop(
     events: EventChannel,
     pool: Arc<DbPool>,
     shell_env: SharedShellEnv,
     discovery: SharedDiscoveryState,
-    force_models: bool,
-    model_runtimes: Vec<Runtime>,
-    resolve_env: impl FnOnce() -> DiscoveryResult,
+    mut force_models: bool,
+    mut model_runtimes: Vec<Runtime>,
+    first_resolve: impl FnOnce() -> DiscoveryResult,
 ) {
     // Persisted catalogs publish before the shell probe, so model fields
     // never wait on discovery to show what they already know.
     models::load_cached(&pool, &discovery, &events);
-    let result = resolve_env();
-    if let Err(error) = apply_discovery_result(&pool, &shell_env, &discovery, result) {
-        log::warn!("runtime discovery state update failed: {error}");
-        if let Ok(mut state) = discovery.write() {
-            state.checking = false;
+    let mut first_resolve = Some(first_resolve);
+    loop {
+        let result = if let Some(resolve_env) = first_resolve.take() {
+            resolve_env()
+        } else {
+            resolve_fresh_env(&discovery)
+        };
+        let queued_models =
+            match apply_discovery_result_inner(&pool, &shell_env, &discovery, result, true) {
+                Ok((queued_models, persistence_error)) => {
+                    if let Some(error) = persistence_error {
+                        log::warn!("runtime discovery state update failed: {error}");
+                    }
+                    queued_models
+                }
+                Err(error) => {
+                    log::warn!("runtime discovery state update failed: {error}");
+                    if let Ok(mut state) = discovery.write() {
+                        state.checking = false;
+                        state.queued_refresh = None;
+                    }
+                    None
+                }
+            };
+        if let Some(next_models) = queued_models {
+            force_models = true;
+            for runtime in next_models {
+                if !model_runtimes.contains(&runtime) {
+                    model_runtimes.push(runtime);
+                }
+            }
+            events.emit("runtime/changed", &());
+            continue;
         }
+        log_runtime_paths(&pool, &shell_env);
+        events.emit("runtime/changed", &());
+        let runtimes: Vec<_> = crate::runtimes::catalogs()
+            .iter()
+            .map(|runtime| runtime.name)
+            .collect();
+        versions::request_probes(&pool, &shell_env, &discovery, &events, &runtimes, true);
+        versions::run_deferred_latest(&pool, &shell_env, &discovery, &events);
+        models::request(
+            &pool,
+            &shell_env,
+            &discovery,
+            &events,
+            &model_runtimes,
+            force_models,
+        );
+        break;
     }
-    log_runtime_paths(&pool, &shell_env);
-    events.emit("runtime/changed", &());
-    let runtimes: Vec<_> = crate::runtimes::catalogs()
-        .iter()
-        .map(|runtime| runtime.name)
-        .collect();
-    versions::request_probes(&pool, &shell_env, &discovery, &events, &runtimes, true);
-    versions::run_deferred_latest(&pool, &shell_env, &discovery, &events);
-    models::request(
-        &pool,
-        &shell_env,
-        &discovery,
-        &events,
-        &model_runtimes,
-        force_models,
-    );
 }
 
 pub fn refresh_background_discovery(
@@ -678,7 +795,26 @@ pub fn refresh_background_discovery(
     discovery: SharedDiscoveryState,
     model_runtimes: Vec<Runtime>,
 ) -> Result<bool> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(resolver) = discovery
+        .read()
+        .ok()
+        .and_then(|state| state.test_env_resolver.clone())
+    {
+        return refresh_background_discovery_with_recovery(
+            events,
+            pool,
+            shell_env,
+            discovery,
+            model_runtimes,
+            Vec::new(),
+            None,
+            false,
+            move || resolver.resolve(),
+        )
+        .map(|worker| worker.is_some());
+    }
+    #[cfg(any(test, feature = "test-support"))]
     if is_path_isolated(&shell_env) {
         return Ok(false);
     }
@@ -693,6 +829,112 @@ pub fn refresh_background_discovery(
     .map(|worker| worker.is_some())
 }
 
+fn make_install_recovery_sink(core: &crate::AppCore) -> crate::shell_path::InstallRecoverySink {
+    let sessions = Arc::downgrade(&core.sessions);
+    let db = Arc::clone(&core.db);
+    let shell_env = Arc::clone(&core.runtime_shell_env);
+    let events = core.events.clone();
+    crate::shell_path::InstallRecoverySink::new(
+        move |runtime, discovery, emit_runtime_changed_on_retire| {
+            let Some(sessions) = sessions.upgrade() else {
+                return false;
+            };
+            let current_command = versions::installed_command(runtime, &db, &shell_env, discovery);
+            let current_fingerprint = current_command
+                .as_deref()
+                .and_then(versions::executable_fingerprint);
+            let candidate = discovery.write().ok().and_then(|mut state| {
+                if state.versions.has_active_probe(runtime) {
+                    return None;
+                }
+                let min_gen = state
+                    .pending_install_recovery
+                    .get(&runtime)
+                    .and_then(|pending| pending.min_probe_generation)?;
+                let committed_gen = state.versions.installed_generation(runtime)?;
+                if committed_gen <= min_gen {
+                    return None;
+                }
+                let pending = state.pending_install_recovery.remove(&runtime)?;
+                let discovery_ok = state
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result.outcome.is_success());
+                if !discovery_ok {
+                    return None;
+                }
+                let current_command = current_command.as_deref()?;
+                let version = state
+                    .versions
+                    .installed_matching(runtime, current_command, current_fingerprint.as_ref())?
+                    .to_owned();
+                Some((pending.task_id, version))
+            });
+            let Some((task_id, verified_version)) = candidate else {
+                return false;
+            };
+            let retired = crate::ops::runtime_tasks::retire_recovered_install(
+                &sessions,
+                &db,
+                &events,
+                runtime,
+                &task_id,
+                &verified_version,
+            );
+            if retired && emit_runtime_changed_on_retire {
+                events.emit("runtime/changed", &());
+            }
+            retired
+        },
+    )
+}
+
+pub(crate) fn refresh_background_discovery_for_core(
+    core: &crate::AppCore,
+    model_runtimes: Vec<Runtime>,
+    queue_if_checking: bool,
+) -> Result<bool> {
+    let recoverable = crate::ops::runtime_tasks::recoverable_missing_command_installs(core);
+    let sink = Some(make_install_recovery_sink(core));
+
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(resolver) = core
+        .runtime_discovery
+        .read()
+        .ok()
+        .and_then(|state| state.test_env_resolver.clone())
+    {
+        return refresh_background_discovery_with_recovery(
+            core.events.clone(),
+            Arc::clone(&core.db),
+            Arc::clone(&core.runtime_shell_env),
+            Arc::clone(&core.runtime_discovery),
+            model_runtimes,
+            recoverable,
+            sink,
+            queue_if_checking,
+            move || resolver.resolve(),
+        )
+        .map(|worker| worker.is_some());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if is_path_isolated(&core.runtime_shell_env) {
+        return Ok(false);
+    }
+    refresh_background_discovery_with_recovery(
+        core.events.clone(),
+        Arc::clone(&core.db),
+        Arc::clone(&core.runtime_shell_env),
+        Arc::clone(&core.runtime_discovery),
+        model_runtimes,
+        recoverable,
+        sink,
+        queue_if_checking,
+        crate::shell_path::resolve_login_shell_env,
+    )
+    .map(|worker| worker.is_some())
+}
+
 fn refresh_background_discovery_with(
     events: EventChannel,
     pool: Arc<DbPool>,
@@ -701,19 +943,90 @@ fn refresh_background_discovery_with(
     model_runtimes: Vec<Runtime>,
     resolve_env: impl FnOnce() -> DiscoveryResult + Send + 'static,
 ) -> Result<Option<std::thread::JoinHandle<()>>> {
+    refresh_background_discovery_with_recovery(
+        events,
+        pool,
+        shell_env,
+        discovery,
+        model_runtimes,
+        Vec::new(),
+        None,
+        false,
+        resolve_env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_background_discovery_with_recovery(
+    events: EventChannel,
+    pool: Arc<DbPool>,
+    shell_env: SharedShellEnv,
+    discovery: SharedDiscoveryState,
+    model_runtimes: Vec<Runtime>,
+    recoverable: Vec<(Runtime, String)>,
+    sink: Option<crate::shell_path::InstallRecoverySink>,
+    queue_if_checking: bool,
+    resolve_env: impl FnOnce() -> DiscoveryResult + Send + 'static,
+) -> Result<Option<std::thread::JoinHandle<()>>> {
     {
         let mut state = discovery
             .write()
             .map_err(|_| Error::msg("runtime discovery lock poisoned"))?;
         if state.checking {
+            if queue_if_checking {
+                match state.queued_refresh.as_mut() {
+                    Some(queued) => {
+                        for runtime in model_runtimes {
+                            if !queued.model_runtimes.contains(&runtime) {
+                                queued.model_runtimes.push(runtime);
+                            }
+                        }
+                        for (runtime, task_id) in recoverable {
+                            if let Some((_, existing_id)) = queued
+                                .recoverable
+                                .iter_mut()
+                                .find(|(existing, _)| *existing == runtime)
+                            {
+                                *existing_id = task_id;
+                            } else {
+                                queued.recoverable.push((runtime, task_id));
+                            }
+                        }
+                        if sink.is_some() {
+                            queued.sink = sink;
+                        }
+                    }
+                    None => {
+                        state.queued_refresh = Some(crate::shell_path::QueuedRefresh {
+                            model_runtimes,
+                            recoverable,
+                            sink,
+                        });
+                    }
+                }
+            }
             return Ok(None);
         }
         state.checking = true;
+        state.queued_refresh = None;
         state.versions.clear_probes();
+        state.install_recovery_sink = sink;
+        state.pending_install_recovery = recoverable
+            .into_iter()
+            .map(|(runtime, task_id)| {
+                (
+                    runtime,
+                    crate::shell_path::PendingInstallRecovery {
+                        task_id,
+                        min_probe_generation: None,
+                    },
+                )
+            })
+            .collect();
     }
     events.emit("runtime/changed", &());
     Ok(Some(std::thread::spawn(move || {
-        run_background_discovery_with(
+        run_discovery_loop(
             events,
             pool,
             shell_env,
@@ -771,19 +1084,15 @@ mod tests {
     }
 
     fn completed_discovery() -> SharedDiscoveryState {
-        Arc::new(RwLock::new(DiscoveryState {
-            checking: false,
-            result: Some(DiscoveryResult {
-                shell: Some("/bin/zsh".into()),
-                outcome: DiscoveryOutcome::Ok,
-                duration_ms: 10,
-                env: LoginShellEnv::default(),
-            }),
-            seeded_shell: None,
-            last_known_good_captured_at: None,
-            models: Default::default(),
-            versions: Default::default(),
-        }))
+        let mut state = DiscoveryState::startup(None, None);
+        state.checking = false;
+        state.result = Some(DiscoveryResult {
+            shell: Some("/bin/zsh".into()),
+            outcome: DiscoveryOutcome::Ok,
+            duration_ms: 10,
+            env: LoginShellEnv::default(),
+        });
+        Arc::new(RwLock::new(state))
     }
 
     #[test]
