@@ -990,11 +990,11 @@ impl NativeRoot {
         self.settings_page.remote.error = None;
         let client = self.core(cx).clone();
         let task = cx.background_spawn(async move {
-            match client
-                .remote_reset_identity()
-                .and_then(|_| client.remote_status())
-            {
-                Ok(status) => Ok(status),
+            match client.remote_reset_identity().and_then(|trust| {
+                let status = client.remote_status()?;
+                Ok((trust, status))
+            }) {
+                Ok(ok) => Ok(ok),
                 Err(error) => {
                     let trust = client.remote_trust().ok();
                     let matches = client.remote_device_matches().ok();
@@ -1010,11 +1010,19 @@ impl NativeRoot {
                 }
                 root.settings_page.remote.busy = false;
                 match result {
-                    Ok(status) => {
+                    Ok((trust, status)) => {
+                        root.settings_page.remote.popover = None;
                         root.app_store.update(cx, |store, cx| {
+                            store.apply_remote_trust(trust, false);
                             store.apply_remote_status(status, true);
+                            store.clear_remote_device_matches(true);
+                            store
+                                .remote_clients
+                                .update(cx, |clients, cx| clients.clear_for_reset(cx));
                             cx.notify();
                         });
+                        root.remote_client.prune_computer_route_page(cx);
+                        root.remote_client.refresh_computers(cx);
                     }
                     Err((error, trust, matches)) => {
                         root.settings_page.remote.error = Some(error.message);
@@ -1022,6 +1030,7 @@ impl NativeRoot {
                             store.apply_guarded_remote_refresh(refresh_token, trust, matches);
                             cx.notify();
                         });
+                        root.remote_client.refresh_computers(cx);
                     }
                 }
                 cx.notify();

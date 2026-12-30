@@ -8,7 +8,10 @@ use runner_core::{
     protocol::{ClientEvent, DaemonClient, EventError},
     remote::{Computer, DeviceKind, PairedDevice, RemoteStatus, RemoteTrust, RouteKind},
 };
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 pub(crate) fn agent_status(status: &SessionStatus) -> runner_core::protocol::AgentStatus {
     use runner_core::protocol::{
@@ -144,8 +147,8 @@ pub(crate) enum Command {
 
 pub(super) enum Update {
     UsageWatch(String, bool, bool),
-    Access(bool),
-    Computers(Result<Vec<Computer>, ()>),
+    Access(u64, bool),
+    Computers(u64, Result<Vec<Computer>, ()>),
     LoadStarted(String, u64),
     Overview(String, u64, Overview),
     Connection(String, u64, Connection),
@@ -320,6 +323,8 @@ pub(crate) struct ClientState {
     capability_generation: u64,
     pub(super) pair_epochs: HashMap<String, u64>,
     signed_in: Option<bool>,
+    computers_epoch: Arc<AtomicU64>,
+    reset_epoch: u64,
     attention_follows: HashMap<String, Follow>,
     pub(super) commands: mpsc::UnboundedSender<Command>,
     _tasks: Vec<gpui::Task<()>>,
@@ -333,6 +338,7 @@ impl ClientState {
     ) -> Self {
         let (commands, requests) = mpsc::unbounded();
         let (updates, mut responses) = mpsc::unbounded();
+        let computers_epoch = Arc::new(AtomicU64::new(0));
         let event_updates = updates.clone();
         let mut events = client.subscribe();
         let reconnect = commands.clone();
@@ -370,10 +376,11 @@ impl ClientState {
             }
         });
         let executor = cx.background_executor().clone();
-        let command_task = cx.background_spawn(run_commands(
+        let command_task = cx.background_spawn(run_commands_with_epoch(
             client.clone(),
             requests,
             updates,
+            computers_epoch.clone(),
             move |job| {
                 executor.spawn(job).detach();
             },
@@ -382,21 +389,23 @@ impl ClientState {
             while let Some(update) = responses.next().await {
                 if weak
                     .update(cx, |state, cx| {
-                        if let Update::Computers(Ok(computers)) = &update {
-                            let _ = store.update(cx, |store, cx| {
-                                store.prune_remote_device_matches_for_computers(computers);
-                                if state.signed_in == Some(true)
-                                    && computers
-                                        .iter()
-                                        .any(|c| c.is_self || c.relay_host_id.is_some())
-                                {
-                                    store.update_settings(
-                                        |settings| settings.migrate_remote_computers(computers),
-                                        true,
-                                        cx,
-                                    );
-                                }
-                            });
+                        if let Update::Computers(epoch, Ok(computers)) = &update {
+                            if *epoch >= state.computers_epoch.load(Ordering::Acquire) {
+                                let _ = store.update(cx, |store, cx| {
+                                    store.prune_remote_device_matches_for_computers(computers);
+                                    if state.signed_in == Some(true)
+                                        && computers
+                                            .iter()
+                                            .any(|c| c.is_self || c.relay_host_id.is_some())
+                                    {
+                                        store.update_settings(
+                                            |settings| settings.migrate_remote_computers(computers),
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
                         }
                         match state.apply(update) {
                             ApplyOutcome::StateChanged => {
@@ -453,6 +462,8 @@ impl ClientState {
             capability_generation: 0,
             pair_epochs: HashMap::new(),
             signed_in: None,
+            computers_epoch,
+            reset_epoch: 0,
             attention_follows: HashMap::new(),
             commands,
             _tasks: vec![event_task, command_task, response_task, usage_task],
@@ -562,6 +573,55 @@ impl ClientState {
             self.send(Command::Refresh);
             cx.notify();
         }
+    }
+
+    pub(crate) fn reset_epoch(&self) -> u64 {
+        self.reset_epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_computers_for_test(
+        &mut self,
+        epoch: u64,
+        computers: Result<Vec<Computer>, ()>,
+    ) -> bool {
+        !matches!(
+            self.apply(Update::Computers(epoch, computers)),
+            ApplyOutcome::Unchanged
+        )
+    }
+
+    pub(crate) fn clear_for_reset(&mut self, cx: &mut Context<Self>) {
+        self.computers_epoch.fetch_add(1, Ordering::AcqRel);
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        for access in self.capabilities.values() {
+            access.invalidate();
+        }
+        self.computers.clear();
+        self.computers_loaded = true;
+        self.overviews.clear();
+        self.overview_revisions.clear();
+        self.host_worktrees.clear();
+        self.data_revisions.clear();
+        self.status_epochs.clear();
+        self.connection_revisions.clear();
+        self.loads.clear();
+        self.connections.clear();
+        self.active_routes.clear();
+        self.channel_generations.clear();
+        self.latencies.clear();
+        self.link_qualities.clear();
+        self.usage.clear();
+        self.usage_polling.clear();
+        self.changed_identities.clear();
+        self.capabilities.clear();
+        self.directory_error = false;
+        self.loading = false;
+        self.action_failed = false;
+        self.signed_in = Some(false);
+        self.sync_remote_worktrees();
+        self.sync_attention_follows();
+        cx.notify();
     }
     pub(crate) fn follow(&self, computer: String) -> Follow {
         self.send(Command::Acquire(computer.clone()));
@@ -685,10 +745,16 @@ impl ClientState {
             Update::UsageWatch(computer, popover, acquire) => {
                 self.update_usage_watch(computer, popover, acquire)
             }
-            Update::Access(enabled) => {
+            Update::Access(epoch, enabled) => {
+                if epoch < self.computers_epoch.load(Ordering::Acquire) {
+                    return ApplyOutcome::Unchanged;
+                }
                 self.signed_in = Some(enabled);
             }
-            Update::Computers(result) => {
+            Update::Computers(epoch, result) => {
+                if epoch < self.computers_epoch.load(Ordering::Acquire) {
+                    return ApplyOutcome::Unchanged;
+                }
                 self.loading = false;
                 self.directory_error = result.is_err();
                 if let Ok(mut computers) = result {
@@ -1482,10 +1548,28 @@ enum ComputerCommand {
     Forget,
 }
 
+#[cfg(test)]
 pub(super) async fn run_commands(
+    client: DaemonClient,
+    requests: mpsc::UnboundedReceiver<Command>,
+    updates: mpsc::UnboundedSender<Update>,
+    spawn: impl FnMut(BoxFuture<'static, ()>),
+) {
+    run_commands_with_epoch(
+        client,
+        requests,
+        updates,
+        Arc::new(AtomicU64::new(0)),
+        spawn,
+    )
+    .await;
+}
+
+pub(super) async fn run_commands_with_epoch(
     client: DaemonClient,
     mut requests: mpsc::UnboundedReceiver<Command>,
     updates: mpsc::UnboundedSender<Update>,
+    computers_epoch: Arc<AtomicU64>,
     mut spawn: impl FnMut(BoxFuture<'static, ()>),
 ) {
     let (directory, mut refreshes) = mpsc::unbounded::<()>();
@@ -1494,16 +1578,17 @@ pub(super) async fn run_commands(
     spawn(
         async move {
             while refreshes.next().await.is_some() {
+                let epoch = computers_epoch.load(Ordering::Acquire);
                 let computers = match directory_client.remote_status() {
                     Ok(status) => {
                         let enabled =
                             crate::surfaces::settings::remote::account::signed_in(&status);
-                        let _ = directory_updates.unbounded_send(Update::Access(enabled));
+                        let _ = directory_updates.unbounded_send(Update::Access(epoch, enabled));
                         directory_client.remote_computers().map_err(|_| ())
                     }
                     Err(_) => Err(()),
                 };
-                let _ = directory_updates.unbounded_send(Update::Computers(computers));
+                let _ = directory_updates.unbounded_send(Update::Computers(epoch, computers));
             }
         }
         .boxed(),

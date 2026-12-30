@@ -6280,11 +6280,11 @@ fn slow_overview_and_directory_do_not_block_other_computers() {
     commands.unbounded_send(Command::Refresh).unwrap();
     assert!(matches!(
         results.recv_timeout(timeout).unwrap(),
-        model::Update::Access(true)
+        model::Update::Access(_, true)
     ));
     assert!(matches!(
         results.recv_timeout(timeout).unwrap(),
-        model::Update::Computers(Ok(_))
+        model::Update::Computers(_, Ok(_))
     ));
     let (release_directory, block_directory) = mpsc::channel();
     let (directory_started, directory_entered) = mpsc::channel();

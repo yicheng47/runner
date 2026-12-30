@@ -640,7 +640,12 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     )));
                 }
                 *status = RemoteStatus::default();
-                Response::remote_reset_identity(Ok(RemoteTrust::default()))
+                self.computers.lock().unwrap().clear();
+                let mut trust = self.trust.lock().unwrap();
+                trust.devices.clear();
+                trust.pin_set = false;
+                trust.pin_locked = false;
+                Response::remote_reset_identity(Ok(trust.clone()))
             }
             Request::remote_computers {} => {
                 Response::remote_computers(Ok(self.computers.lock().unwrap().clone()))
@@ -8409,5 +8414,139 @@ fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_tr
             Some(fp_keep),
             "failed Settings reset must recover optimistically cleared verified matches"
         );
+
+        // 3D: Successful Settings Reset immediately clears outgoing paired rows and closes any
+        // open paired-computer detail page WITHOUT manual Refresh!
+        requests
+            .fail_reset
+            .store(false, std::sync::atomic::Ordering::Release);
+        let paired_peer = runner_core::remote::Computer {
+            id: comp_keep.clone(),
+            fingerprint: comp_keep.clone(),
+            name: "LAN Peer".into(),
+            paired: true,
+            online: true,
+            lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                address: "192.168.1.50".into(),
+                port: 41920,
+            }),
+            ..Default::default()
+        };
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &paired_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                assert!(
+                    root.remote_client.ui.computer_page.is_some(),
+                    "precondition: paired detail page is open before reset"
+                );
+                root.settings_page.remote.confirm = true;
+                root.settings_page.remote.reset_identity = true;
+                root.confirm_remote_action(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "successful Settings reset must immediately clear outgoing paired rows without manual Refresh"
+        );
+        assert!(
+            store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()),
+            "successful Settings reset must keep verified matches empty"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.remote_client.ui.computer_page.is_none(),
+                    "successful Settings reset must close any open paired-computer detail page"
+                );
+            })
+            .unwrap();
+
+        // Stale pre-reset `Update::Computers` reply must NEVER restore cleared rows!
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, _| {
+                let applied = clients.apply_computers_for_test(0, Ok(vec![paired_peer.clone()]));
+                assert!(!applied);
+                assert!(
+                    clients.computers.is_empty(),
+                    "stale pre-reset computers reply must not restore cleared rows"
+                );
+            });
+        });
+
+        // 3E: Live host-identity replacement pushed via `remote/trust` (e.g. CLI `runner remote
+        // reset`) also clears outgoing rows and closes an open detail page without manual Refresh!
+        *requests.computers.lock().unwrap() = vec![];
+        store.update(&mut cx, |store, cx| {
+            store.remote_trust = Some(RemoteTrust {
+                fingerprint: Some("aaaa bbbb cccc dddd eeee".into()),
+                ..Default::default()
+            });
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &paired_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                assert!(root.remote_client.ui.computer_page.is_some());
+            })
+            .unwrap();
+        let replacement_trust = RemoteTrust {
+            fingerprint: Some("1111 2222 3333 4444 5555".into()),
+            ..Default::default()
+        };
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit("remote/trust", &replacement_trust);
+        });
+        cx.run_until_parked();
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "live replacement remote/trust event must clear outgoing paired rows automatically"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.remote_client.ui.computer_page.is_none(),
+                    "live replacement remote/trust event must close any open detail page"
+                );
+            })
+            .unwrap();
     });
 }

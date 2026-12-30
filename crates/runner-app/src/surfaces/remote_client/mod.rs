@@ -44,6 +44,7 @@ pub(crate) struct RemoteClient {
     workspace: Option<RemoteWindow>,
     next_archive_token: u64,
     pending_archives: Vec<PendingRemoteArchive>,
+    observed_reset_epoch: u64,
     app_store: Entity<AppStore>,
     root_focus: FocusHandle,
     usage_popover: Option<usage::UsageWatch>,
@@ -58,7 +59,22 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> Self {
         let clients = app_store.read(cx).remote_clients.clone();
+        let observed_reset_epoch = clients.read(cx).reset_epoch();
         let subscription = cx.observe_in(&clients, window, |root, clients, window, cx| {
+            let reset_epoch = clients.read(cx).reset_epoch();
+            if reset_epoch != root.remote_client.observed_reset_epoch {
+                root.remote_client.observed_reset_epoch = reset_epoch;
+                root.remote_client
+                    .close_computer_route_page(Some(window), cx);
+                if root.remote_client.ui.pair.take().is_some() {
+                    root.remote_client.ui.pair_generation += 1;
+                }
+                root.remote_client.ui.picker_open = false;
+                root.remote_client.ui.picker_signed_in = false;
+                if root.remote_client.is_active() {
+                    root.return_to_this_computer(window, cx);
+                }
+            }
             let forgotten = root.remote_client.workspace.as_ref().is_some_and(|remote| {
                 clients.read(cx).connection(&remote.computer.id) == Connection::Forgotten
             });
@@ -125,6 +141,7 @@ impl RemoteClient {
             workspace: None,
             next_archive_token: 0,
             pending_archives: Vec::new(),
+            observed_reset_epoch,
             usage_popover: None,
             app_store,
             root_focus,
