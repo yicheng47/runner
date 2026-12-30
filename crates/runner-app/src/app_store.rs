@@ -343,6 +343,7 @@ pub(crate) struct RemoteMatchesFetchToken {
 enum RemoteUpdate {
     Status(Box<runner_core::remote::RemoteStatus>),
     Trust(runner_core::remote::RemoteTrust),
+    IdentityReset(runner_core::remote::RemoteTrust),
     DeviceMatches {
         connection_epoch: u64,
         clear_seq: u64,
@@ -405,6 +406,9 @@ pub(crate) struct AppStore {
     pub(crate) pair_window_requests: Arc<crate::surfaces::settings::remote::PairWindowRequests>,
     pub(crate) remote_trust: Option<runner_core::remote::RemoteTrust>,
     remote_trust_generation: u64,
+    remote_status_generation: u64,
+    remote_reset_seq: u64,
+    last_applied_reset_fingerprint: Option<String>,
     pub(crate) remote_device_matches: HashMap<String, String>,
     remote_device_matches_revision: u64,
     remote_device_matches_min_revision: Arc<AtomicU64>,
@@ -423,6 +427,10 @@ pub(crate) struct AppStore {
     pub(crate) test_core: runner_daemon::AppCore,
     #[cfg(test)]
     pub(crate) revoke_reply_gate: Option<crate::test_support::StagedReplyGate>,
+    #[cfg(test)]
+    pub(crate) reset_reply_gate: Option<crate::test_support::StagedReplyGate>,
+    #[cfg(test)]
+    pub(crate) route_policy_reply_gate: Option<crate::test_support::StagedReplyGate>,
     pub(crate) sessions: Vec<DirectSessionEntry>,
     pub(crate) sessions_loaded: bool,
     pub(crate) session_details: BTreeMap<String, DirectSessionEntry>,
@@ -572,7 +580,37 @@ impl AppStore {
         trust: runner_core::remote::RemoteTrust,
         live: bool,
     ) {
-        self.apply_remote_update(RemoteUpdate::Trust(trust), live);
+        let _ = self.apply_remote_update(RemoteUpdate::Trust(trust), live);
+    }
+
+    pub(crate) fn remote_reset_seq(&self) -> u64 {
+        self.remote_reset_seq
+    }
+
+    pub(crate) fn remote_status_generation(&self) -> u64 {
+        self.remote_status_generation
+    }
+
+    /// Processes a confirmed remote-identity reset once across both the Settings RPC reply and
+    /// live daemon events. Deduplicates duplicate notifications carrying the same replacement
+    /// fingerprint so a delayed reply or event never clears a newer pairing/workspace.
+    pub(crate) fn apply_remote_identity_reset(
+        &mut self,
+        trust: runner_core::remote::RemoteTrust,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if trust.fingerprint.is_some() && self.last_applied_reset_fingerprint == trust.fingerprint {
+            return false;
+        }
+        self.last_applied_reset_fingerprint = trust.fingerprint.clone();
+        self.remote_reset_seq = self.remote_reset_seq.wrapping_add(1);
+        let _ = self.apply_remote_update(RemoteUpdate::Trust(trust), false);
+        self.clear_remote_device_matches(true);
+        self.remote_clients.update(cx, |clients, cx| {
+            clients.clear_for_reset(cx);
+            clients.refresh(cx);
+        });
+        true
     }
 
     pub(crate) fn begin_remote_matches_fetch(&self) -> RemoteMatchesFetchToken {
@@ -709,7 +747,7 @@ impl AppStore {
         let was_signed_in = self.remote_signed_in();
         let mut reset_detected = false;
         let warning = match update {
-            RemoteUpdate::Paired(_) => return false,
+            RemoteUpdate::Paired(_) | RemoteUpdate::IdentityReset(_) => return false,
             RemoteUpdate::DeviceMatches {
                 connection_epoch,
                 clear_seq,
@@ -763,6 +801,7 @@ impl AppStore {
                         &status,
                     ))
                 .then(|| RemoteWarning::Stopped(Box::new(status.clone())));
+                self.remote_status_generation = self.remote_status_generation.wrapping_add(1);
                 self.remote_status = Some(status);
                 warning
             }
@@ -1328,6 +1367,15 @@ impl AppStore {
                             }
                         }
                     }
+                    Ok(event) if event.name == runner_core::remote::REMOTE_IDENTITY_RESET_EVENT => {
+                        let trust = serde_json::from_value(event.payload).unwrap_or_default();
+                        if remote_tx
+                            .unbounded_send((RemoteUpdate::IdentityReset(trust), true))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Ok(event)
                         if event.name
                             == runner_core::remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT =>
@@ -1440,13 +1488,17 @@ impl AppStore {
                     .update(cx, |store, cx| {
                         match update {
                             RemoteUpdate::Paired(pairing) => cx.emit(pairing),
-                            update => {
-                                if store.apply_remote_update(update, live) {
-                                    store.remote_clients.update(cx, |clients, cx| {
-                                        clients.clear_for_reset(cx);
-                                        clients.refresh(cx);
-                                    });
+                            RemoteUpdate::IdentityReset(trust) => {
+                                let _ = store.apply_remote_identity_reset(trust, cx);
+                            }
+                            RemoteUpdate::Trust(trust) => {
+                                let replacement = trust.clone();
+                                if store.apply_remote_update(RemoteUpdate::Trust(trust), live) {
+                                    let _ = store.apply_remote_identity_reset(replacement, cx);
                                 }
+                            }
+                            update => {
+                                let _ = store.apply_remote_update(update, live);
                             }
                         }
                         cx.notify();
@@ -1467,6 +1519,9 @@ impl AppStore {
             pair_window_requests: Arc::default(),
             remote_trust: None,
             remote_trust_generation: 0,
+            remote_status_generation: 0,
+            remote_reset_seq: 0,
+            last_applied_reset_fingerprint: None,
             remote_device_matches: HashMap::new(),
             remote_device_matches_revision: 0,
             remote_device_matches_min_revision,
@@ -1485,6 +1540,10 @@ impl AppStore {
             test_core: core.clone(),
             #[cfg(test)]
             revoke_reply_gate: None,
+            #[cfg(test)]
+            reset_reply_gate: None,
+            #[cfg(test)]
+            route_policy_reply_gate: None,
             sessions: Vec::new(),
             sessions_loaded: false,
             session_details: BTreeMap::new(),

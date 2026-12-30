@@ -287,8 +287,10 @@ struct RemoteRequests {
     revoke_error: std::sync::Mutex<Option<String>>,
     revoke_installation_blocked: std::sync::atomic::AtomicBool,
     fail_trust: std::sync::atomic::AtomicBool,
+    fail_status: std::sync::atomic::AtomicBool,
     fail_device_matches: std::sync::atomic::AtomicBool,
     fail_reset: std::sync::atomic::AtomicBool,
+    next_reset_fingerprint: std::sync::Mutex<Option<String>>,
     next_test_result: std::sync::Mutex<Option<runner_core::remote::DirectEndpointTestResult>>,
     test_results_by_address: std::sync::Mutex<
         std::collections::HashMap<String, runner_core::remote::DirectEndpointTestResult>,
@@ -483,7 +485,15 @@ impl runner_core::protocol::Transport for RemoteRequests {
         let mut status = self.status.lock().unwrap();
         let mut calls = self.calls.lock().unwrap();
         Ok(match request {
-            Request::remote_status {} => Response::remote_status(Ok(status.clone())),
+            Request::remote_status {} => {
+                if self.fail_status.load(std::sync::atomic::Ordering::Acquire) {
+                    Response::remote_status(Err(runner_core::protocol::ClientError::msg(
+                        "status refresh unavailable",
+                    )))
+                } else {
+                    Response::remote_status(Ok(status.clone()))
+                }
+            }
             Request::remote_trust {} => {
                 calls.push("trust");
                 if self.fail_trust.load(std::sync::atomic::Ordering::Acquire) {
@@ -645,6 +655,9 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 trust.devices.clear();
                 trust.pin_set = false;
                 trust.pin_locked = false;
+                if let Some(fp) = self.next_reset_fingerprint.lock().unwrap().take() {
+                    trust.fingerprint = Some(fp);
+                }
                 Response::remote_reset_identity(Ok(trust.clone()))
             }
             Request::remote_computers {} => {
@@ -8495,14 +8508,117 @@ fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_tr
             });
         });
 
-        // 3E: Live host-identity replacement pushed via `remote/trust` (e.g. CLI `runner remote
-        // reset`) also clears outgoing rows and closes an open detail page without manual Refresh!
+        // 3E: External CLI reset on a client-only profile (`None -> Some` via
+        // `remote/identity_reset`) clears outgoing rows and closes an open detail page, while
+        // ordinary first-use identity creation (`None -> Some` via `remote/trust` only) retains
+        // the paired row, open detail page, and healthy workspace!
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_trust = Some(RemoteTrust {
+                fingerprint: None,
+                ..Default::default()
+            });
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.visit_computer(paired_peer.clone(), window, cx);
+                root.remote_client.open_computer_route_page(
+                    &paired_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                assert!(root.remote_client.ui.computer_page.is_some());
+                assert!(
+                    root.remote_client.is_active(),
+                    "precondition: remote workspace is active before first-use identity creation"
+                );
+            })
+            .unwrap();
+        let first_use_trust = RemoteTrust {
+            fingerprint: Some("aaaa bbbb cccc dddd eeee".into()),
+            ..Default::default()
+        };
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit("remote/trust", &first_use_trust);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.len()),
+            1,
+            "normal first-use None -> Some trust update must NOT clear outgoing pairings"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.remote_client.ui.computer_page.is_some(),
+                    "normal first-use None -> Some trust update must keep detail page open"
+                );
+                assert!(
+                    root.remote_client.is_active(),
+                    "normal first-use None -> Some trust update must retain an active remote workspace"
+                );
+            })
+            .unwrap();
+
+        // Now reset that client-only profile from `None` fingerprint via `remote/identity_reset`:
         *requests.computers.lock().unwrap() = vec![];
         store.update(&mut cx, |store, cx| {
             store.remote_trust = Some(RemoteTrust {
-                fingerprint: Some("aaaa bbbb cccc dddd eeee".into()),
+                fingerprint: None,
                 ..Default::default()
             });
+            cx.notify();
+        });
+        let client_only_reset_trust = RemoteTrust {
+            fingerprint: Some("1111 2222 3333 4444 5555".into()),
+            ..Default::default()
+        };
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &client_only_reset_trust,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "external CLI reset on a client-only profile (None -> Some) must clear outgoing rows"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.remote_client.ui.computer_page.is_none(),
+                    "external CLI reset must close any open detail page"
+                );
+                assert!(
+                    !root.remote_client.is_active(),
+                    "external CLI reset must return an active remote workspace to this computer"
+                );
+            })
+            .unwrap();
+
+        // 3F: Successful Settings Reset followed by a FAILED `remote_status()` read must NOT
+        // report a failed reset and MUST still clear outgoing rows and close detail page!
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        *requests.next_reset_fingerprint.lock().unwrap() = Some("2222 3333 4444 5555 6666".into());
+        requests
+            .fail_status
+            .store(true, std::sync::atomic::Ordering::Release);
+        store.update(&mut cx, |store, cx| {
             store.remote_clients.update(cx, |clients, cx| {
                 clients.computers = vec![paired_peer.clone()];
                 clients.computers_loaded = true;
@@ -8525,28 +8641,216 @@ fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_tr
                     window,
                     cx,
                 );
-                assert!(root.remote_client.ui.computer_page.is_some());
+                root.settings_page.remote.confirm = true;
+                root.settings_page.remote.reset_identity = true;
+                root.confirm_remote_action(cx);
             })
             .unwrap();
-        let replacement_trust = RemoteTrust {
-            fingerprint: Some("1111 2222 3333 4444 5555".into()),
-            ..Default::default()
-        };
-        store.read_with(&cx, |s, _| {
-            s.test_core.events.emit("remote/trust", &replacement_trust);
-        });
         cx.run_until_parked();
+        requests
+            .fail_status
+            .store(false, std::sync::atomic::Ordering::Release);
         assert!(
             store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
-            "live replacement remote/trust event must clear outgoing paired rows automatically"
+            "successful reset followed by failed status read must still clear outgoing rows"
         );
         window
             .read_with(&cx, |root, _| {
                 assert!(
-                    root.remote_client.ui.computer_page.is_none(),
-                    "live replacement remote/trust event must close any open detail page"
+                    root.settings_page.remote.error.is_none(),
+                    "successful reset followed by failed status read must not report reset failure"
+                );
+                assert!(root.remote_client.ui.computer_page.is_none());
+            })
+            .unwrap();
+
+        // 3G: Event-before-reply race: when `remote/identity_reset` already cleared clients and a
+        // new computer was paired afterward, a delayed `confirm_remote_action` RPC reply must NOT
+        // clear the new pairing or bump `reset_epoch` a second time!
+        let new_peer_id = "9999 8888 7777 6666 5555".to_owned();
+        let new_peer = runner_core::remote::Computer {
+            id: new_peer_id.clone(),
+            fingerprint: new_peer_id.clone(),
+            name: "Fresh Post-Reset Peer".into(),
+            paired: true,
+            online: true,
+            lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                address: "192.168.1.99".into(),
+                port: 41920,
+            }),
+            ..Default::default()
+        };
+        let fp_event_first = "3333 4444 5555 6666 7777".to_owned();
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        *requests.next_reset_fingerprint.lock().unwrap() = Some(fp_event_first.clone());
+        let (reset_gate, reset_handle) = crate::test_support::StagedReplyGate::pair();
+        store.update(&mut cx, |store, cx| {
+            store.reset_reply_gate = Some(reset_gate);
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.settings_page.remote.confirm = true;
+                root.settings_page.remote.reset_identity = true;
+                root.confirm_remote_action(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(reset_handle.is_entered());
+        // Live event arrives BEFORE the staged RPC reply and processes the reset once!
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some(fp_event_first.clone()),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert!(store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()));
+        let epoch_after_event =
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).reset_epoch());
+        // Simulate a fresh pairing added after the live reset completed!
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                cx.notify();
+            });
+        });
+        let reset_ack = reset_handle.release();
+        cx.run_until_parked();
+        assert!(reset_ack.is_applied());
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).reset_epoch()),
+            epoch_after_event,
+            "delayed Settings reset reply must not re-run reset cleanup after live event"
+        );
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.len()),
+            1,
+            "delayed Settings reset reply must not wipe a new pairing created after the live reset"
+        );
+
+        // 3H: Delayed pre-reset route-policy save returning AFTER reset must NOT reinsert the
+        // deleted paired row, while ordinary page close without reset still updates ClientState!
+        let (route_gate, route_handle) = crate::test_support::StagedReplyGate::pair();
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.route_policy_reply_gate = Some(route_gate);
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &new_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                root.remote_client.save_computer_routes_policy(
+                    runner_core::remote::ComputerRoutePolicy {
+                        turned_off: true,
+                        ..Default::default()
+                    },
+                    cx,
                 );
             })
             .unwrap();
+        cx.run_until_parked();
+        assert!(route_handle.is_entered());
+        // Now trigger reset while the route-policy save callback is still in flight!
+        *requests.computers.lock().unwrap() = vec![];
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some("4444 5555 6666 7777 8888".into()),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert!(store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()));
+        // Release the delayed pre-reset route-policy reply: must NOT reinsert `new_peer`!
+        let route_ack = route_handle.release();
+        cx.run_until_parked();
+        assert!(route_ack.is_applied());
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "delayed pre-reset route save must not reinsert a deleted paired row after reset"
+        );
+
+        // Ordinary page-close without reset still preserves the route update in ClientState!
+        let (route_gate_ok, route_handle_ok) = crate::test_support::StagedReplyGate::pair();
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.route_policy_reply_gate = Some(route_gate_ok);
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &new_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                root.remote_client.save_computer_routes_policy(
+                    runner_core::remote::ComputerRoutePolicy {
+                        turned_off: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                root.remote_client
+                    .close_computer_route_page(Some(window), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(route_handle_ok.is_entered());
+        let route_ok_ack = route_handle_ok.release();
+        cx.run_until_parked();
+        assert!(route_ok_ack.is_applied());
+        assert!(
+            store.read_with(&cx, |s, cx| s
+                .remote_clients
+                .read(cx)
+                .computers
+                .iter()
+                .find(|c| c.id == new_peer_id)
+                .is_some_and(|c| c.is_turned_off())),
+            "ordinary page close without reset must still apply completed route update"
+        );
     });
 }

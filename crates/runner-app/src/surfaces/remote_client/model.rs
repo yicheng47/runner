@@ -534,6 +534,19 @@ impl ClientState {
         access
     }
 
+    pub(crate) fn upsert_computer_if_epoch(
+        &mut self,
+        expected_reset_epoch: u64,
+        updated: Computer,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.reset_epoch != expected_reset_epoch {
+            return false;
+        }
+        self.upsert_computer(updated, cx);
+        true
+    }
+
     pub(crate) fn upsert_computer(&mut self, updated: Computer, cx: &mut Context<Self>) {
         self.computers_loaded = true;
         let id = updated.id.clone();

@@ -7403,13 +7403,15 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
     handle.shutdown().await;
 
     // Restart with cleanup delayed by `reset_cleanup_gate`: an early client request MUST be rejected.
+    let restart_events = crate::events::EventChannel::new();
+    let mut restart_events_rx = restart_events.subscribe();
     let restart_hooks = TestHooks::default();
     let cleanup_gate = TestGate::new();
     *restart_hooks.reset_cleanup_gate.lock().unwrap() = Some(cleanup_gate.clone());
     let restarted = spawn_with_signal(
         root.path().into(),
         store.clone(),
-        crate::events::EventChannel::new(),
+        restart_events,
         Clock {
             wall: None,
             disable_native_watch: true,
@@ -7431,6 +7433,18 @@ async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempo
     );
     cleanup_gate.release();
     restarted.wait_ready().await;
+    let reset_event_fp = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = restart_events_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_IDENTITY_RESET_EVENT {
+                let trust: RemoteTrust = serde_json::from_value(ev.payload).unwrap();
+                break trust.fingerprint;
+            }
+        }
+    })
+    .await
+    .expect("completed reset must emit remote/identity_reset");
+    assert_eq!(reset_event_fp.as_deref(), Some(replacement_fp.as_str()));
     assert!(restarted.status().last_error.is_none());
     let finished_id = Identity::load(store.as_ref()).unwrap().unwrap();
     assert!(!finished_id.reset_cleanup_pending);

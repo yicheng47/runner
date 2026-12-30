@@ -205,6 +205,7 @@ pub struct PairedDevice {
 }
 
 pub const REMOTE_DEVICE_MATCHES_CHANGED_EVENT: &str = "remote/device_matches_changed";
+pub const REMOTE_IDENTITY_RESET_EVENT: &str = "remote/identity_reset";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteDeviceMatch {

@@ -843,6 +843,7 @@ impl RemoteClient {
             cx.notify();
         });
         let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
         let target = computer.id.clone();
         let expected_fingerprint = computer.fingerprint.clone();
         let task = cx.background_spawn(async move {
@@ -863,6 +864,9 @@ impl RemoteClient {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
                 if result.is_ok() {
                     state(&root.app_store, cx).update(cx, |clients, cx| {
                         if let Some(row) = clients.computers.iter_mut().find(|row| {
@@ -997,6 +1001,7 @@ impl RemoteClient {
             field.set_validation(FieldValidation::Valid, field_cx);
         });
         let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
         let task = cx.background_spawn(async move {
             let status = match client.remote_status() {
                 Ok(status) => status,
@@ -1049,6 +1054,9 @@ impl RemoteClient {
         cx.spawn_in(window, async move |weak, cx| {
             let (forgot_target, result) = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
                 if let Ok(paired) = &result {
                     state(&root.app_store, cx).update(cx, |clients, cx| {
                         if let Some(row) =

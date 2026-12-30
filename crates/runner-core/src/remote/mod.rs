@@ -460,7 +460,7 @@ pub use status::{
     shows_hosting_fingerprint, DeviceKind, LanListenerStatus, PairedDevice, PairingWindowOpen,
     PairingWindowStatus, RemoteAccount, RemoteDeviceMatch, RemoteDeviceMatches, RemoteLogout,
     RemoteRevokeResult, RemoteState, RemoteStatus, RemoteTrust, TailscaleListenerStatus,
-    REMOTE_DEVICE_MATCHES_CHANGED_EVENT,
+    REMOTE_DEVICE_MATCHES_CHANGED_EVENT, REMOTE_IDENTITY_RESET_EVENT,
 };
 
 pub fn valid_credential(value: &str) -> bool {

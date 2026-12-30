@@ -1373,6 +1373,7 @@ impl RemoteClient {
         });
 
         let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
         let target_addr = normalized.address.clone();
         let target_port = normalized.port;
 
@@ -1389,6 +1390,9 @@ impl RemoteClient {
             cx.spawn_in(window, async move |weak, cx| {
                 let result = task.await;
                 let _ = weak.update_in(cx, |root, _, cx| {
+                    if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                        return;
+                    }
                     let matches = root
                         .remote_client
                         .ui
@@ -1408,7 +1412,7 @@ impl RemoteClient {
                         Ok(DirectEndpointSaveResult::Saved { rtt_ms, computer }) => {
                             let updated = *computer;
                             state(&root.app_store, cx).update(cx, |clients, cx| {
-                                clients.upsert_computer(updated.clone(), cx);
+                                clients.upsert_computer_if_epoch(reset_epoch, updated.clone(), cx);
                             });
                             let observed_route = state(&root.app_store, cx)
                                 .read(cx)
@@ -1508,6 +1512,9 @@ impl RemoteClient {
             cx.spawn_in(window, async move |weak, cx| {
                 let result = task.await;
                 let _ = weak.update_in(cx, |root, _, cx| {
+                    if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                        return;
+                    }
                     let matches = root
                         .remote_client
                         .ui
@@ -1828,6 +1835,11 @@ impl RemoteClient {
         page.policy = next.clone();
         page.busy = true;
         page.error = None;
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
+        #[cfg(test)]
+        let route_policy_reply_gate = self
+            .app_store
+            .update(cx, |store, _| store.route_policy_reply_gate.take());
         let client = self.core(cx).clone();
         for (route, attempt_id) in cancel_probes {
             let cancel_client = client.clone();
@@ -1845,7 +1857,16 @@ impl RemoteClient {
             .background_spawn(async move { client.remote_set_computer_routes(computer_id, next) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
+            #[cfg(test)]
+            let _gate_ack = if let Some(gate) = route_policy_reply_gate {
+                Some(gate.wait().await)
+            } else {
+                None
+            };
             let _ = weak.update(cx, |root, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
                 let matches = root
                     .remote_client
                     .ui
@@ -1855,7 +1876,7 @@ impl RemoteClient {
                 match result {
                     Ok(updated) => {
                         state(&root.app_store, cx).update(cx, |clients, cx| {
-                            clients.upsert_computer(updated.clone(), cx);
+                            clients.upsert_computer_if_epoch(reset_epoch, updated.clone(), cx);
                         });
                         if matches {
                             if let Some(page) = root.remote_client.ui.computer_page.as_mut() {
@@ -2063,6 +2084,7 @@ impl RemoteClient {
                 .update(cx, |field, field_cx| field.set_disabled(true, field_cx));
         }
         let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
         let ParsedImportLink {
             fingerprint,
             lan,
@@ -2075,6 +2097,9 @@ impl RemoteClient {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
                 let matches = root
                     .remote_client
                     .ui
@@ -2089,7 +2114,7 @@ impl RemoteClient {
                 match result {
                     Ok(updated) => {
                         state(&root.app_store, cx).update(cx, |clients, cx| {
-                            clients.upsert_computer(updated.clone(), cx);
+                            clients.upsert_computer_if_epoch(reset_epoch, updated.clone(), cx);
                         });
                         let mut cancel_probe: Option<(String, RouteKind, u64)> = None;
                         if let Some(page) = root

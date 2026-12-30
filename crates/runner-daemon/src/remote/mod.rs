@@ -2342,7 +2342,9 @@ async fn finish_reset_cleanup(
                                     };
                                     publish(machine, events, status_tx);
                                     emit_device_matches_changed(events, &inbox.match_revision);
-                                    return Ok(machine.trust());
+                                    let trust = machine.trust();
+                                    events.emit(remote::REMOTE_IDENTITY_RESET_EVENT, &trust);
+                                    return Ok(trust);
                                 }
                             }
                         }
@@ -3945,7 +3947,9 @@ async fn run(
                     machine.set_identity(Some(final_identity));
                     identity_state = IdentityState::Ready;
                     publish(&machine, &events, &status_tx);
-                    machine.trust()
+                    let trust = machine.trust();
+                    events.emit(remote::REMOTE_IDENTITY_RESET_EVENT, &trust);
+                    trust
                 })
             };
             resolve_pending_start(&machine, &mut pending_start);
