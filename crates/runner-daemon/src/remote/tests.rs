@@ -11772,8 +11772,14 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
         ws.send(Message::Binary(first.into())).await.unwrap();
         let accept = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(Ok(Message::Binary(bytes))) = ws.next().await {
-                    break bytes;
+                match ws.next().await {
+                    Some(Ok(Message::Binary(bytes))) => break bytes,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(other)) => {
+                        panic!("unexpected frame waiting for Noise accept: {other:?}")
+                    }
+                    Some(Err(err)) => panic!("WebSocket error waiting for Noise accept: {err}"),
+                    None => panic!("WebSocket reached EOF waiting for Noise accept"),
                 }
             }
         })
@@ -11792,14 +11798,20 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
         }
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(Ok(Message::Binary(bytes))) = ws.next().await {
-                    if let Some(plain) = records.receive(&bytes).unwrap() {
-                        let hm: c::HostMessage = serde_json::from_slice(&plain).unwrap();
-                        records.handled();
-                        if matches!(hm, c::HostMessage::Welcome(_)) {
-                            break;
+                match ws.next().await {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Some(plain) = records.receive(&bytes).unwrap() {
+                            let hm: c::HostMessage = serde_json::from_slice(&plain).unwrap();
+                            records.handled();
+                            if matches!(hm, c::HostMessage::Welcome(_)) {
+                                break;
+                            }
                         }
                     }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(other)) => panic!("unexpected frame waiting for Welcome: {other:?}"),
+                    Some(Err(err)) => panic!("WebSocket error waiting for Welcome: {err}"),
+                    None => panic!("WebSocket reached EOF waiting for Welcome"),
                 }
             }
         })
@@ -11831,18 +11843,29 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
             }
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    if let Some(Ok(Message::Binary(bytes))) = ws.next().await {
-                        if let Some(plain) = records.receive(&bytes).unwrap() {
-                            let hm: c::HostMessage = serde_json::from_slice(&plain).unwrap();
-                            records.handled();
-                            if let c::HostMessage::Result(res) = hm {
-                                assert_eq!(res.id, 501);
-                                let parsed = c::InstallationProofResult::decode_value(&res.result)
-                                    .expect("#1924 installation proof must succeed");
-                                proof_init.finish(&parsed.reply.0).unwrap();
-                                break;
+                    match ws.next().await {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            if let Some(plain) = records.receive(&bytes).unwrap() {
+                                let hm: c::HostMessage = serde_json::from_slice(&plain).unwrap();
+                                records.handled();
+                                if let c::HostMessage::Result(res) = hm {
+                                    assert_eq!(res.id, 501);
+                                    let parsed =
+                                        c::InstallationProofResult::decode_value(&res.result)
+                                            .expect("#1924 installation proof must succeed");
+                                    proof_init.finish(&parsed.reply.0).unwrap();
+                                    break;
+                                }
                             }
                         }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                        Some(Ok(other)) => {
+                            panic!("unexpected frame waiting for installation proof: {other:?}")
+                        }
+                        Some(Err(err)) => {
+                            panic!("WebSocket error waiting for installation proof: {err}")
+                        }
+                        None => panic!("WebSocket reached EOF waiting for installation proof"),
                     }
                 }
             })
@@ -11862,16 +11885,22 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
         }
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Some(Ok(Message::Binary(bytes))) = ws.next().await {
-                    if let Some(plain) = records.receive(&bytes).unwrap() {
-                        let hm: c::HostMessage = serde_json::from_slice(&plain).unwrap();
-                        records.handled();
-                        if let c::HostMessage::Result(res) = hm {
-                            if res.id == 777 {
-                                break;
+                match ws.next().await {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Some(plain) = records.receive(&bytes).unwrap() {
+                            let hm: c::HostMessage = serde_json::from_slice(&plain).unwrap();
+                            records.handled();
+                            if let c::HostMessage::Result(res) = hm {
+                                if res.id == 777 {
+                                    break;
+                                }
                             }
                         }
                     }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(other)) => panic!("unexpected frame waiting for Overview: {other:?}"),
+                    Some(Err(err)) => panic!("WebSocket error waiting for Overview: {err}"),
+                    None => panic!("WebSocket reached EOF waiting for Overview"),
                 }
             }
         })
@@ -11927,7 +11956,9 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
             "pin_locked": true,
         });
         let legacy_inst_key = if baseline == "#1924" {
-            let legacy_inst = remote::HostKey::generate().unwrap();
+            let client_id = store::Identity::generate().unwrap();
+            client_id.save(client_store.as_ref()).unwrap();
+            let legacy_inst = client_id.host_key().unwrap();
             let rev_key = remote::HostKey::generate().unwrap();
             host_trust["installation_bindings"] = serde_json::json!({
                 "version": 1,
@@ -12153,10 +12184,44 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
                 );
                 assert_eq!(comp.paired_at, Some(fx.paired_at.to_rfc3339()));
 
+                let proof_rx_a = fx.legacy_inst_key.as_ref().map(|_| {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    *client
+                        .client()
+                        .unwrap()
+                        .hooks_for_test()
+                        .installation_proof_finished
+                        .lock()
+                        .unwrap() = Some(tx);
+                    rx
+                });
                 client
                     .overview(fx.host_fp.clone(), None)
                     .await
                     .expect("upgraded client Overview must succeed strictly over existing pairing");
+                if let (Some(mut rx), Some(legacy_inst)) = (proof_rx_a, fx.legacy_inst_key.as_ref())
+                {
+                    let res = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                        .await
+                        .expect("#1924 background installation proof must finish")
+                        .unwrap();
+                    assert!(
+                        res.is_ok(),
+                        "#1924 background installation proof must succeed with seeded identity, got {res:?}"
+                    );
+                    let expected_inst_pub = remote::encode_key(&legacy_inst.public);
+                    let disk_t = trust::Trust::load(fx.host_root.path()).unwrap();
+                    match disk_t.parse_installation_bindings(&fx.host_pub) {
+                        trust::FieldState::Valid(bindings) => {
+                            assert_eq!(
+                                bindings.bindings.get(&fx.existing_client_pub),
+                                Some(&expected_inst_pub),
+                                "#1924 installation binding must be preserved after host-first upgrade"
+                            );
+                        }
+                        other => panic!("expected Valid installation bindings, got {other:?}"),
+                    }
+                }
 
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
@@ -12269,10 +12334,41 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
                     Some(vec![remote::RouteKind::Lan])
                 );
                 assert_eq!(comp2.paired_at, Some(fx.paired_at.to_rfc3339()));
+                let proof_rx_a2 = fx.legacy_inst_key.as_ref().map(|_| {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    *client2
+                        .client()
+                        .unwrap()
+                        .hooks_for_test()
+                        .installation_proof_finished
+                        .lock()
+                        .unwrap() = Some(tx);
+                    rx
+                });
                 client2
                     .overview(fx.host_fp.clone(), None)
                     .await
                     .expect("restarted host+client Overview must succeed strictly");
+                if let (Some(mut rx), Some(legacy_inst)) =
+                    (proof_rx_a2, fx.legacy_inst_key.as_ref())
+                {
+                    let res = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                        .await
+                        .expect("#1924 background proof must finish after restart")
+                        .unwrap();
+                    assert!(res.is_ok(), "#1924 proof after restart failed: {res:?}");
+                    let expected_inst_pub = remote::encode_key(&legacy_inst.public);
+                    let disk_t = trust::Trust::load(fx.host_root.path()).unwrap();
+                    match disk_t.parse_installation_bindings(&fx.host_pub) {
+                        trust::FieldState::Valid(bindings) => {
+                            assert_eq!(
+                                bindings.bindings.get(&fx.existing_client_pub),
+                                Some(&expected_inst_pub)
+                            );
+                        }
+                        other => panic!("expected Valid installation bindings, got {other:?}"),
+                    }
+                }
 
                 client2.shutdown().await;
                 host2.shutdown().await;
@@ -12379,10 +12475,45 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
                 assert_eq!(comp.paired_at, Some(fx.paired_at.to_rfc3339()));
 
                 // Authenticated Overview succeeds strictly against the old host!
+                let proof_rx_b1 = fx.legacy_inst_key.as_ref().map(|_| {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    *upgraded_client
+                        .client()
+                        .unwrap()
+                        .hooks_for_test()
+                        .installation_proof_finished
+                        .lock()
+                        .unwrap() = Some(tx);
+                    rx
+                });
                 upgraded_client
                     .overview(fx.host_fp.clone(), None)
                     .await
                     .expect("upgraded client Overview against legacy host must succeed strictly");
+                if let (Some(mut rx), Some(legacy_inst)) =
+                    (proof_rx_b1, fx.legacy_inst_key.as_ref())
+                {
+                    let res = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                        .await
+                        .expect("#1924 client-first background proof must finish")
+                        .unwrap();
+                    assert!(
+                        res.is_ok(),
+                        "#1924 client-first background proof must succeed, got {res:?}"
+                    );
+                    let expected_inst_pub = remote::encode_key(&legacy_inst.public);
+                    let disk_t = trust::Trust::load(fx.host_root.path()).unwrap();
+                    match disk_t.parse_installation_bindings(&fx.host_pub) {
+                        trust::FieldState::Valid(bindings) => {
+                            assert_eq!(
+                                bindings.bindings.get(&fx.existing_client_pub),
+                                Some(&expected_inst_pub),
+                                "#1924 installation binding must be preserved in client-first stage 1"
+                            );
+                        }
+                        other => panic!("expected Valid installation bindings, got {other:?}"),
+                    }
+                }
 
                 // Preview against old v0.23.1 or #1924 host returns HostDeclined (NEVER AccessRevoked!).
                 let old_preview = upgraded_client
@@ -12495,10 +12626,45 @@ async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders(
                     Some(vec![remote::RouteKind::Lan])
                 );
                 assert_eq!(comp_post.paired_at, Some(fx.paired_at.to_rfc3339()));
+                let proof_rx_b2 = fx.legacy_inst_key.as_ref().map(|_| {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    *client_restarted
+                        .client()
+                        .unwrap()
+                        .hooks_for_test()
+                        .installation_proof_finished
+                        .lock()
+                        .unwrap() = Some(tx);
+                    rx
+                });
                 client_restarted
                     .overview(fx.host_fp.clone(), None)
                     .await
                     .expect("restarted client-first upgrade Overview must succeed strictly");
+                if let (Some(mut rx), Some(legacy_inst)) =
+                    (proof_rx_b2, fx.legacy_inst_key.as_ref())
+                {
+                    let res = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                        .await
+                        .expect("#1924 client-first restarted proof must finish")
+                        .unwrap();
+                    assert!(
+                        res.is_ok(),
+                        "#1924 client-first restarted proof failed: {res:?}"
+                    );
+                    let expected_inst_pub = remote::encode_key(&legacy_inst.public);
+                    let disk_t = trust::Trust::load(fx.host_root.path()).unwrap();
+                    match disk_t.parse_installation_bindings(&fx.host_pub) {
+                        trust::FieldState::Valid(bindings) => {
+                            assert_eq!(
+                                bindings.bindings.get(&fx.existing_client_pub),
+                                Some(&expected_inst_pub),
+                                "#1924 installation binding must stay preserved after client-first restart"
+                            );
+                        }
+                        other => panic!("expected Valid installation bindings, got {other:?}"),
+                    }
+                }
 
                 client_restarted.shutdown().await;
                 host_upgraded.shutdown().await;
@@ -13928,7 +14094,8 @@ async fn magicdns_client_confirm_second_probe_scope_switch_cancel_sides_handle_o
         assert!(host.trust().devices.is_empty());
     }
 
-    // 4. Pre-proof RPC deadline prevents starting proof once the pre-proof budget expires!
+    // 4. Pre-proof RPC deadline prevents starting proof once the pre-proof budget expires
+    //    (injected deterministically right after entering the pre-flush gate, zero sleeps)!
     {
         let handle52 = match client
             .tailscale_preview_owned(1, remote::Secret(format!("host5:{port}")), 52)
@@ -13938,13 +14105,6 @@ async fn magicdns_client_confirm_second_probe_scope_switch_cancel_sides_handle_o
             remote::MagicDnsPreviewResult::Review { review_handle, .. } => review_handle,
             other => panic!("expected Review, got {other:?}"),
         };
-        *client
-            .client()
-            .unwrap()
-            .hooks_for_test()
-            .magicdns_confirm_budget_override
-            .lock()
-            .unwrap() = Some((Duration::from_millis(120), Duration::from_millis(400)));
         let deadline_gate = TestGate::new();
         *client
             .client()
@@ -13957,7 +14117,12 @@ async fn magicdns_client_confirm_second_probe_scope_switch_cancel_sides_handle_o
         let confirm_task =
             tokio::spawn(async move { c_task.tailscale_confirm_owned(1, handle52, 52).await });
         deadline_gate.entered().await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        client
+            .client()
+            .unwrap()
+            .hooks_for_test()
+            .magicdns_expire_pre_proof_deadline
+            .store(true, Ordering::Release);
         deadline_gate.release();
         let timed_out = confirm_task.await.unwrap().unwrap();
         assert!(
@@ -14015,7 +14180,7 @@ async fn magicdns_client_confirm_second_probe_scope_switch_cancel_sides_handle_o
     }
 
     // 6. Uncertain host completion (Finding 1 end-to-end): withhold `TailscalePreHelloProofDone`
-    //    AFTER the host's actual disk save, trigger tight client post-proof budget -> client
+    //    AFTER the host's actual disk save, trigger deterministic post-proof deadline -> client
     //    receives `Interrupted { attempted_fingerprint }` (NEVER `safe_to_retry = true`) and disk
     //    holds the exact committed key!
     {
@@ -14040,17 +14205,19 @@ async fn magicdns_client_confirm_second_probe_scope_switch_cancel_sides_handle_o
         let commit_gate = TestGate::new();
         host.trust_writes
             .set_after_magicdns_commit_gate(Some(commit_gate.clone()));
+        let post_deadline = Arc::new(tokio::sync::Notify::new());
         *client
             .client()
             .unwrap()
             .hooks_for_test()
-            .magicdns_confirm_budget_override
+            .magicdns_post_proof_deadline_notify
             .lock()
-            .unwrap() = Some((Duration::from_secs(5), Duration::from_millis(400)));
+            .unwrap() = Some(post_deadline.clone());
         let c_task = client.clone();
         let confirm_task =
             tokio::spawn(async move { c_task.tailscale_confirm_owned(1, handle54, 54).await });
         commit_gate.entered().await;
+        post_deadline.notify_one();
         let uncertain = confirm_task.await.unwrap().unwrap();
         let fp = match uncertain {
             remote::MagicDnsConfirmResult::Interrupted {
@@ -14068,6 +14235,92 @@ async fn magicdns_client_confirm_second_probe_scope_switch_cancel_sides_handle_o
             "exact attempted_fingerprint must already be durable on host disk"
         );
         commit_gate.release();
+    }
+
+    // 7. Bounded local `save_paired` (Finding 3): gate `update_key_gate` after durable host commit
+    //    and Welcome, trigger post-proof deadline -> `tailscale_confirm` returns
+    //    `Interrupted { attempted_fingerprint, local_save_failed: true }` promptly while the
+    //    detached task keeps `pairing` locked; releasing the gate completes cache reconciliation
+    //    and releases the pairing lock!
+    {
+        host.reset_identity().await.unwrap();
+        let p = host.tailscale_probe().await.unwrap();
+        host.set_tailscale_admission(
+            true,
+            true,
+            Some(port),
+            Some(p.verified_owner.unwrap().probe_ref),
+        )
+        .await
+        .unwrap();
+        let host_fp = host.status().fingerprint.unwrap();
+        let handle55 = match client
+            .tailscale_preview_owned(1, remote::Secret(format!("host5:{port}")), 55)
+            .await
+            .unwrap()
+        {
+            remote::MagicDnsPreviewResult::Review { review_handle, .. } => review_handle,
+            other => panic!("expected Review, got {other:?}"),
+        };
+        let save_gate = TestGate::new();
+        *client
+            .client()
+            .unwrap()
+            .hooks_for_test()
+            .update_key_gate
+            .lock()
+            .unwrap() = Some(save_gate.clone());
+        let post_deadline = Arc::new(tokio::sync::Notify::new());
+        *client
+            .client()
+            .unwrap()
+            .hooks_for_test()
+            .magicdns_post_proof_deadline_notify
+            .lock()
+            .unwrap() = Some(post_deadline.clone());
+        let c_task = client.clone();
+        let confirm_task =
+            tokio::spawn(async move { c_task.tailscale_confirm_owned(1, handle55, 55).await });
+        save_gate.entered().await;
+        post_deadline.notify_one();
+        let timed_out = confirm_task.await.unwrap().unwrap();
+        let attempted_fp = match timed_out {
+            remote::MagicDnsConfirmResult::Interrupted {
+                attempted_fingerprint,
+                local_save_failed: true,
+                ..
+            } => attempted_fingerprint,
+            other => {
+                panic!("slow save_paired timeout must return Interrupted(local_save_failed=true), got {other:?}")
+            }
+        };
+        assert!(
+            host.trust()
+                .devices
+                .iter()
+                .any(|d| d.fingerprint == attempted_fp),
+            "host must already hold attempted_fingerprint when local save times out"
+        );
+        assert!(
+            client.client().unwrap().is_pairing_locked_for_test(),
+            "detached save_paired task must keep pairing lock held until reconciliation finishes"
+        );
+        save_gate.release();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !client.client().unwrap().is_pairing_locked_for_test() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pairing lock must release after late save_paired completes");
+        let comps = client.computers().await.unwrap();
+        assert!(
+            comps.iter().any(|c| c.fingerprint == host_fp && c.paired),
+            "late save_paired completion must reconcile client.computers() cache"
+        );
     }
 
     client.shutdown().await;
@@ -14226,6 +14479,423 @@ async fn magicdns_reset_persists_first_use_marker_before_flag_clear_and_recovery
                 .contains_key(trust::TAILSCALE_ADMISSION_FIELD),
             "grant remained on disk while disable reported retryable error"
         );
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn magicdns_stale_probe_invalidation_idempotent_disable_failed_clear_and_pairing_window_routes(
+) {
+    let pick_free_port = || -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    // 1. Finding 1: Delayed `SetAdmissionVerify` vs listener-only choice AND vs 403 denial /
+    //    profile switch without a grant.
+    {
+        let port = pick_free_port();
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nRaceHost",
+            "racehost.tail1a2b.ts.net",
+            "100.64.0.10",
+            "nRaceCli",
+            "racecli.tail1a2b.ts.net",
+            "100.64.0.20",
+        ));
+        let host = spawn_with_signal_and_options(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Race Host".into()),
+            None,
+            TestHooks {
+                tailscale_provider: Some(provider.clone()),
+                loopback_tailscale: Some((
+                    "racehost.tail1a2b.ts.net".into(),
+                    Arc::new(AtomicBool::new(true)),
+                )),
+                ..Default::default()
+            },
+        );
+        host.wait_ready().await;
+
+        // 1a. Delayed allow recheck vs listener-only choice:
+        let probe1 = host.tailscale_probe().await.unwrap();
+        let ref1 = probe1.verified_owner.unwrap().probe_ref;
+        let allow_gate = TestGate::new();
+        *provider.probe_gate.lock().unwrap() = Some(allow_gate.clone());
+        let h_allow = host.clone();
+        let allow_task = tokio::spawn(async move {
+            h_allow
+                .set_tailscale_admission(true, true, Some(port), Some(ref1))
+                .await
+        });
+        allow_gate.entered().await;
+        let listener_only = host
+            .set_tailscale_admission(true, false, Some(port), None)
+            .await
+            .unwrap();
+        assert!(!listener_only.status.tailscale_admission.saved_allowed);
+        allow_gate.release();
+        let stale_allow = allow_task.await.unwrap();
+        assert!(
+            stale_allow.is_err(),
+            "delayed allow recheck must fail after listener-only choice, got {stale_allow:?}"
+        );
+        assert!(
+            !host.status().tailscale_admission.saved_allowed,
+            "listener-only choice must not be overridden by delayed allow"
+        );
+        assert!(host.trust_writes.tailscale_grant().is_none());
+
+        // 1b. Delayed allow recheck AND delayed ProbeCommand vs newer 403 ProfileAccessDenied:
+        let probe2 = host.tailscale_probe().await.unwrap();
+        let ref2 = probe2.verified_owner.unwrap().probe_ref;
+        let allow_gate2 = TestGate::new();
+        *provider.probe_gate.lock().unwrap() = Some(allow_gate2.clone());
+        // Queue Ok for the gated allow recheck, then 403 for the racing probe.
+        {
+            let ok_local = provider.local.lock().unwrap().clone();
+            let mut overrides = provider.local_overrides.lock().unwrap();
+            overrides.push_back(ok_local);
+            overrides.push_back(Err(
+                tailscale::TailscaleIdentityUnavailable::ProfileAccessDenied,
+            ));
+        }
+        let h_allow2 = host.clone();
+        let allow_task2 = tokio::spawn(async move {
+            h_allow2
+                .set_tailscale_admission(true, true, Some(port), Some(ref2))
+                .await
+        });
+        allow_gate2.entered().await;
+        let denied_probe = host.tailscale_probe().await.unwrap();
+        assert_eq!(
+            denied_probe.unavailable_reason,
+            Some(remote::TailscaleOwnerUnavailableReason::ProfileAccessDenied)
+        );
+        allow_gate2.release();
+        let stale_allow2 = allow_task2.await.unwrap();
+        assert!(
+            stale_allow2.is_err(),
+            "delayed allow Ok must fail after newer 403 denial, got {stale_allow2:?}"
+        );
+        assert!(!host.status().tailscale_admission.saved_allowed);
+        assert!(host.trust_writes.tailscale_grant().is_none());
+
+        // 1c. Delayed ProbeCommand Ok vs newer profile switch without a grant:
+        // First settle Verified on profile A, then race gated Ok(A) against fast Ok(B).
+        let _settled_a = host.tailscale_probe().await.unwrap();
+        let probe_gate_c = TestGate::new();
+        *provider.probe_gate.lock().unwrap() = Some(probe_gate_c.clone());
+        {
+            let ok_a = provider.local.lock().unwrap().clone();
+            let mut ok_b = ok_a.clone().unwrap();
+            ok_b.scope.profile_id = "prof-switched-b".into();
+            let mut overrides = provider.local_overrides.lock().unwrap();
+            overrides.push_back(ok_a);
+            overrides.push_back(Ok(ok_b.clone()));
+            *provider.local.lock().unwrap() = Ok(ok_b);
+        }
+        let h_probe_old = host.clone();
+        let old_probe_task = tokio::spawn(async move { h_probe_old.tailscale_probe().await });
+        probe_gate_c.entered().await;
+        let new_probe = host.tailscale_probe().await.unwrap();
+        assert!(new_probe.verified_owner.is_some());
+        probe_gate_c.release();
+        let stale_probe = old_probe_task.await.unwrap().unwrap();
+        assert!(
+            stale_probe.verified_owner.is_none(),
+            "stale ProbeCommand Ok after profile switch must not issue a fresh probe_ref, got {stale_probe:?}"
+        );
+        host.shutdown().await;
+    }
+
+    // 2. Finding 2: Idempotent no-op disable twice on a legacy host then enable succeeds; AND
+    //    failed owner-change clear stays restricted, visible (`can_disable == true`,
+    //    `saved_allowed == true`, `Unavailable`), survives actor restart, and clears on retry!
+    {
+        let port = pick_free_port();
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        // Legacy host identity + trust file with NO `tailscale_admission` field!
+        let host_id = store::Identity::generate().unwrap();
+        host_id.save(store.as_ref()).unwrap();
+        let host_pub = remote::encode_key(&host_id.host_key().unwrap().public);
+        std::fs::write(
+            root.path().join("remote-trust.json"),
+            serde_json::json!({ "version": 1, "devices": [] }).to_string(),
+        )
+        .unwrap();
+        let provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nLegHost",
+            "leghost.tail1a2b.ts.net",
+            "100.64.0.10",
+            "nLegCli",
+            "legcli.tail1a2b.ts.net",
+            "100.64.0.20",
+        ));
+        let prep_gate_slot = Arc::new(std::sync::Mutex::new(None));
+        let host = spawn_with_signal_and_options(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Legacy Host".into()),
+            None,
+            TestHooks {
+                preparation_gate: prep_gate_slot.clone(),
+                tailscale_provider: Some(provider.clone()),
+                loopback_tailscale: Some((
+                    "leghost.tail1a2b.ts.net".into(),
+                    Arc::new(AtomicBool::new(true)),
+                )),
+                ..Default::default()
+            },
+        );
+        host.wait_ready().await;
+
+        // Disable twice on a legacy host with absent `tailscale_admission` -> both succeed and
+        // subsequent enable MUST succeed!
+        let d1 = host.disable_tailscale_admission().await.unwrap();
+        assert_eq!(
+            d1.tailscale_admission.state,
+            remote::TailscaleAdmissionState::Off
+        );
+        let d2 = host.disable_tailscale_admission().await.unwrap();
+        assert_eq!(
+            d2.tailscale_admission.state,
+            remote::TailscaleAdmissionState::Off
+        );
+        assert!(!host.trust_writes.has_pending_grant_clear());
+        let p = host.tailscale_probe().await.unwrap();
+        let enabled = host
+            .set_tailscale_admission(
+                true,
+                true,
+                Some(port),
+                Some(p.verified_owner.unwrap().probe_ref),
+            )
+            .await
+            .unwrap();
+        assert!(
+            enabled.consent_error.is_none(),
+            "enable after two no-op disables must succeed: {:?}",
+            enabled.consent_error
+        );
+        assert_eq!(
+            enabled.status.tailscale_admission.state,
+            remote::TailscaleAdmissionState::Active
+        );
+
+        // Now fail the async owner-change clear on disk (`fail_next_save = true`), switch owner
+        // profile, and trigger a probe -> grant clear fails on disk, admission MUST stay
+        // restricted, visible (`Unavailable`, `saved_allowed == true`, `can_disable == true`),
+        // survive startup reconciliation (actor restart), and clear cleanly on retry!
+        host.trust_writes.set_fail_next_save(true);
+        {
+            let mut next_owner = provider.local.lock().unwrap().as_ref().unwrap().clone();
+            next_owner.scope.profile_id = "prof-owner-switched".into();
+            *provider.local.lock().unwrap() = Ok(next_owner);
+        }
+        let _ = host.tailscale_probe().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let st = host.status().tailscale_admission;
+                if st.state == remote::TailscaleAdmissionState::Unavailable
+                    && st.saved_allowed
+                    && st.can_disable
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed owner-change clear must surface Unavailable + saved_allowed + can_disable");
+        assert!(
+            host.trust_writes.tailscale_grant().is_none(),
+            "admission must remain restricted in memory when owner-change clear fails on disk"
+        );
+        // Verify old grant is still on disk.
+        assert!(matches!(
+            trust::Trust::load(root.path())
+                .unwrap()
+                .parse_tailscale_admission(&host_pub),
+            trust::FieldState::Valid(ts) if ts.owner_grant.is_some()
+        ));
+
+        // Simulate actor restart reconciliation while disk still holds the old grant:
+        // `reconcile_on_startup_from_disk` keeps `pending_grant_clear_failed == true` and
+        // `tailscale_grant() == None`!
+        let mut restarted_trust = trust::Trust::default();
+        host.trust_writes.reconcile_on_startup_from_disk(
+            1,
+            &host_pub,
+            root.path(),
+            &mut restarted_trust,
+        );
+        assert!(host.trust_writes.tailscale_grant().is_none());
+        assert!(host.trust_writes.has_failed_grant_clear());
+
+        // Trigger a REAL supervisor actor restart while disk fails once more so startup retry
+        // fails -> restarted actor STILL reports Unavailable + saved_allowed + can_disable!
+        let mut restarts = host.restarts.clone();
+        let restart_prep_gate = TestGate::new();
+        *prep_gate_slot.lock().unwrap() = Some(restart_prep_gate.clone());
+        host.trust_writes.set_fail_next_save(true);
+        let _ = host.unlock_pin().await;
+        tokio::time::timeout(Duration::from_secs(5), restarts.wait_for(|&n| n >= 1))
+            .await
+            .expect("simulated persistence failure must trigger actor restart")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), restart_prep_gate.entered())
+            .await
+            .expect("restarted actor must pause deterministically at preparation_gate");
+        // Make the startup retry fail too so we verify post-restart visibility & manual retry.
+        host.trust_writes.set_fail_next_save(true);
+        restart_prep_gate.release();
+        host.wait_ready().await;
+        let st_restarted = host.status().tailscale_admission;
+        assert_eq!(
+            st_restarted.state,
+            remote::TailscaleAdmissionState::Unavailable
+        );
+        assert!(st_restarted.saved_allowed);
+        assert!(st_restarted.can_disable);
+        assert!(host.trust_writes.tailscale_grant().is_none());
+
+        // Retry disabling -> persists clear to disk and returns to Off!
+        let cleared = host.disable_tailscale_admission().await.unwrap();
+        assert_eq!(
+            cleared.tailscale_admission.state,
+            remote::TailscaleAdmissionState::Off
+        );
+        assert!(!cleared.tailscale_admission.saved_allowed);
+        assert!(!cleared.tailscale_admission.can_disable);
+        assert!(!host.trust_writes.has_pending_grant_clear());
+        let disk_after_clear = trust::Trust::load(root.path())
+            .unwrap()
+            .parse_tailscale_admission(&host_pub);
+        assert!(
+            matches!(disk_after_clear, trust::FieldState::Absent)
+                || matches!(disk_after_clear, trust::FieldState::Valid(ref ts) if ts.owner_grant.is_none()),
+            "grant must be cleared on disk after retry disable, got {disk_after_clear:?}"
+        );
+        host.shutdown().await;
+    }
+
+    // 3. Finding 4: Open LAN pairing window gains Tailscale route immediately when Tailscale is
+    //    enabled (via both `set_tailscale` and `set_tailscale_admission`), and drops stale
+    //    Tailscale route on a failed port change (`PortConflict`)!
+    {
+        let port = pick_free_port();
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nWinHost",
+            "winhost.tail1a2b.ts.net",
+            "100.64.0.10",
+            "nWinCli",
+            "wincli.tail1a2b.ts.net",
+            "100.64.0.20",
+        ));
+        let host = spawn_with_signal_and_options(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            true,
+            Some("Window Host".into()),
+            None,
+            TestHooks {
+                tailscale_provider: Some(provider),
+                loopback_tailscale: Some((
+                    "winhost.tail1a2b.ts.net".into(),
+                    Arc::new(AtomicBool::new(true)),
+                )),
+                ..Default::default()
+            },
+        );
+        host.wait_ready().await;
+
+        let _ = host.set_lan(true, Some(port)).await.unwrap();
+        let _ = host.open_pairing_window().await.unwrap();
+        match &host.status().pairing_window {
+            remote::PairingWindowStatus::Open { routes, .. } => {
+                assert!(routes.contains(&remote::RouteKind::Lan));
+                assert!(!routes.contains(&remote::RouteKind::Tailscale));
+            }
+            other => panic!("expected open pairing window, got {other:?}"),
+        }
+
+        // Enable Tailscale via `set_tailscale_admission(true, false, ...)` -> pairing window must
+        // include Tailscale immediately!
+        let adm = host
+            .set_tailscale_admission(true, false, Some(port), None)
+            .await
+            .unwrap();
+        match &adm.status.pairing_window {
+            remote::PairingWindowStatus::Open { routes, .. } => {
+                assert!(
+                    routes.contains(&remote::RouteKind::Tailscale),
+                    "open LAN pairing window must gain Tailscale route on set_tailscale_admission, got {routes:?}"
+                );
+            }
+            other => panic!("expected open pairing window, got {other:?}"),
+        }
+
+        // Turn Tailscale off, then re-enable via legacy `set_tailscale(true, ...)` -> pairing
+        // window must again gain Tailscale immediately!
+        let _ = host.set_tailscale(false, None).await.unwrap();
+        let st_ts = host.set_tailscale(true, Some(port)).await.unwrap();
+        match &st_ts.pairing_window {
+            remote::PairingWindowStatus::Open { routes, .. } => {
+                assert!(
+                    routes.contains(&remote::RouteKind::Tailscale),
+                    "open LAN pairing window must gain Tailscale route on set_tailscale, got {routes:?}"
+                );
+            }
+            other => panic!("expected open pairing window, got {other:?}"),
+        }
+
+        // Failed port change (occupy Tailscale's loopback address on target port) -> must drop
+        // stale Tailscale route while keeping the pairing window honest!
+        let blocker = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+        let st_conflict = host.set_tailscale(true, Some(busy_port)).await.unwrap();
+        assert!(matches!(
+            st_conflict.tailscale,
+            remote::TailscaleListenerStatus::PortConflict { .. }
+        ));
+        if let remote::PairingWindowStatus::Open { routes, .. } = &st_conflict.pairing_window {
+            assert!(
+                !routes.contains(&remote::RouteKind::Tailscale),
+                "failed port change must not retain stale Tailscale route in pairing_window, got {routes:?}"
+            );
+        }
+        drop(blocker);
         host.shutdown().await;
     }
 }

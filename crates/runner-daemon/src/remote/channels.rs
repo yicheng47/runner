@@ -482,6 +482,7 @@ struct TrustPolicyState {
     latest_restrictive_revision: u64,
     tailscale_policy_generation: u64,
     pending_grant_clear: Option<u64>,
+    pending_grant_clear_failed: bool,
     durable_tailscale_grant: Option<TailscaleOwnerGrant>,
     tailscale_history_unreadable: bool,
     tailscale_reconciliation_pending: bool,
@@ -505,6 +506,7 @@ impl Default for TrustPolicyState {
             latest_restrictive_revision: 0,
             tailscale_policy_generation: 1,
             pending_grant_clear: None,
+            pending_grant_clear_failed: false,
             durable_tailscale_grant: None,
             tailscale_history_unreadable: false,
             tailscale_reconciliation_pending: false,
@@ -767,6 +769,39 @@ impl TrustWrites {
         policy.durable_tailscale_grant.clone()
     }
 
+    pub(super) fn has_pending_grant_clear(&self) -> bool {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.pending_grant_clear.is_some()
+    }
+
+    pub(super) fn has_failed_grant_clear(&self) -> bool {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.pending_grant_clear.is_some() && policy.pending_grant_clear_failed
+    }
+
+    pub(super) fn mark_grant_clear_failed(&self, host_generation: u64) {
+        let should_notify = {
+            let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            if host_generation >= policy.host_generation && policy.pending_grant_clear.is_some() {
+                let changed = !policy.pending_grant_clear_failed;
+                policy.pending_grant_clear_failed = true;
+                changed
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            let commit_revision = self
+                .saved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_revision;
+            let mut receipt = SaveReceipt::skipped(host_generation, commit_revision);
+            receipt.tailscale_admission_changed = true;
+            let _ = self.receipt_tx.send(receipt);
+        }
+    }
+
     pub(super) fn tailscale_history_unreadable(&self) -> bool {
         let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         policy.tailscale_history_unreadable
@@ -837,6 +872,7 @@ impl TrustWrites {
                 .retain(|(host, _), _| host == host_public_key);
             policy.durable_tailscale_grant = None;
             policy.pending_grant_clear = None;
+            policy.pending_grant_clear_failed = false;
             policy.tailscale_history_unreadable = false;
             policy.tailscale_reconciliation_pending = false;
             policy.host_public_key = Some(host_public_key.to_owned());
@@ -861,6 +897,7 @@ impl TrustWrites {
         policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(revision);
         policy.tailscale_policy_generation = policy.tailscale_policy_generation.saturating_add(1);
         policy.pending_grant_clear = None;
+        policy.pending_grant_clear_failed = false;
         policy.durable_tailscale_grant = None;
         policy.tailscale_history_unreadable = false;
         policy.tailscale_reconciliation_pending = false;
@@ -956,6 +993,7 @@ impl TrustWrites {
                 .retain(|(host, _), _| host == host_public_key);
             policy.durable_tailscale_grant = None;
             policy.pending_grant_clear = None;
+            policy.pending_grant_clear_failed = false;
             policy.tailscale_history_unreadable = false;
             policy.tailscale_reconciliation_pending = false;
             policy.host_public_key = Some(host_public_key.to_owned());
@@ -1009,6 +1047,11 @@ impl TrustWrites {
                 if policy.pending_grant_clear.is_some() {
                     if ts.owner_grant.is_none() {
                         policy.pending_grant_clear = None;
+                        policy.pending_grant_clear_failed = false;
+                    } else {
+                        // A prior in-memory clear never reached disk; keep admission restricted
+                        // and visibly retryable until startup or the user clears it on disk.
+                        policy.pending_grant_clear_failed = true;
                     }
                     policy.durable_tailscale_grant = None;
                 } else {
@@ -1055,9 +1098,13 @@ impl TrustWrites {
             FieldState::Absent => {
                 policy.durable_tailscale_grant = None;
                 policy.pending_grant_clear = None;
+                policy.pending_grant_clear_failed = false;
             }
             FieldState::Unreadable(_) => {
                 policy.durable_tailscale_grant = None;
+                if policy.pending_grant_clear.is_some() {
+                    policy.pending_grant_clear_failed = true;
+                }
             }
         }
 
@@ -1716,20 +1763,31 @@ impl TrustWrites {
                                     .set_tailscale_owner_grant(host_pub, grant)
                                     .map_err(PersistError::Io)?;
                                 if !changed
-                                    && policy.pending_grant_clear.is_none()
                                     && !policy
                                         .pending_revokes
                                         .values()
                                         .any(|pending| pending.host_public_key == host_pub)
                                 {
-                                    return Ok((
-                                        SaveReceipt::skipped(
+                                    let cleared = cleared_grant_rev.is_some_and(|clear_rev| {
+                                        if policy
+                                            .pending_grant_clear
+                                            .is_some_and(|pending| pending <= clear_rev)
+                                        {
+                                            policy.pending_grant_clear = None;
+                                            policy.pending_grant_clear_failed = false;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if policy.pending_grant_clear.is_none() {
+                                        let mut skipped = SaveReceipt::skipped(
                                             req.host_generation,
                                             saved.commit_revision,
-                                        ),
-                                        coverage,
-                                        None,
-                                    ));
+                                        );
+                                        skipped.tailscale_admission_changed = cleared;
+                                        return Ok((skipped, coverage, None));
+                                    }
                                 }
                             }
                             TailscaleSaveOp::LearnNode {
@@ -2151,11 +2209,14 @@ impl TrustWrites {
                     policy.durable_nodes.clear();
                     policy.durable_tailscale_grant = None;
                     policy.pending_grant_clear = None;
+                    policy.pending_grant_clear_failed = false;
                     policy.tailscale_history_unreadable = false;
                     policy.tailscale_reconciliation_pending = false;
                 } else if let Some(host_pub) = req.host_public_key.as_deref() {
                     let prev_grant = policy.durable_tailscale_grant.clone();
                     let prev_unreadable = policy.tailscale_history_unreadable;
+                    let prev_pending_clear = policy.pending_grant_clear.is_some();
+                    let prev_clear_failed = policy.pending_grant_clear_failed;
                     let prev_durable_bindings: BTreeMap<String, String> = policy
                         .durable_bindings
                         .iter()
@@ -2312,6 +2373,7 @@ impl TrustWrites {
                                     && ts.owner_grant.is_none()
                                 {
                                     policy.pending_grant_clear = None;
+                                    policy.pending_grant_clear_failed = false;
                                 }
                             }
                             policy.durable_tailscale_grant = if policy.pending_grant_clear.is_some()
@@ -2346,8 +2408,14 @@ impl TrustWrites {
                             }
                         }
                         FieldState::Absent => {
-                            if cleared_grant_rev.is_some() {
-                                policy.pending_grant_clear = None;
+                            if let Some(clear_rev) = cleared_grant_rev {
+                                if policy
+                                    .pending_grant_clear
+                                    .is_some_and(|pending| pending <= clear_rev)
+                                {
+                                    policy.pending_grant_clear = None;
+                                    policy.pending_grant_clear_failed = false;
+                                }
                             }
                             policy.durable_tailscale_grant = None;
                         }
@@ -2357,7 +2425,9 @@ impl TrustWrites {
                     }
                     policy.tailscale_reconciliation_pending = still_needs_reconcile;
                     tailscale_admission_changed = prev_grant != policy.durable_tailscale_grant
-                        || prev_unreadable != policy.tailscale_history_unreadable;
+                        || prev_unreadable != policy.tailscale_history_unreadable
+                        || prev_pending_clear != policy.pending_grant_clear.is_some()
+                        || prev_clear_failed != policy.pending_grant_clear_failed;
                     let next_durable_bindings: BTreeMap<String, String> = policy
                         .durable_bindings
                         .iter()
@@ -2682,7 +2752,7 @@ impl TrustWrites {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn set_tailscale_owner_grant(
+    async fn enqueue_tailscale_owner_grant(
         self: &Arc<Self>,
         host_generation: u64,
         host_public_key: String,
@@ -2691,11 +2761,6 @@ impl TrustWrites {
         trust: Trust,
         root: PathBuf,
     ) -> Result<SaveReceipt, &'static str> {
-        if grant.is_none() {
-            // Apply disable immediately in memory before awaiting disk so no racing admission can
-            // slip through while the write is in flight or if the write fails.
-            self.begin_tailscale_grant_clear(expected_policy_generation);
-        }
         // Private Tailscale grant writes rebase onto `saved.last_durable_trust` and do not carry
         // newer public PIN/link/device snapshots, so pass `restrictive = false` and never advance
         // `latest_restrictive_revision`.
@@ -2724,6 +2789,53 @@ impl TrustWrites {
             .map_err(|_| "Trust writer failed")?
             .map_err(|err| err.message())?;
         Ok(receipt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_tailscale_owner_grant(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        grant: Option<TailscaleOwnerGrant>,
+        expected_policy_generation: u64,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<SaveReceipt, &'static str> {
+        if grant.is_none() {
+            // Apply disable immediately in memory before awaiting disk so no racing admission can
+            // slip through while the write is in flight or if the write fails.
+            self.begin_tailscale_grant_clear(expected_policy_generation);
+        }
+        self.enqueue_tailscale_owner_grant(
+            host_generation,
+            host_public_key,
+            grant,
+            expected_policy_generation,
+            trust,
+            root,
+        )
+        .await
+    }
+
+    /// Persists an already-registered `begin_tailscale_grant_clear` without registering a second
+    /// pending clear revision.
+    pub async fn persist_tailscale_grant_clear(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        expected_policy_generation: u64,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<SaveReceipt, &'static str> {
+        self.enqueue_tailscale_owner_grant(
+            host_generation,
+            host_public_key,
+            None,
+            expected_policy_generation,
+            trust,
+            root,
+        )
+        .await
     }
 
     pub async fn reconcile_tailscale_rollback(
@@ -4540,6 +4652,8 @@ impl Channels {
         self.writes.begin_tailscale_grant_clear(next_gen);
         self.cancel_pending_tailscale();
         let Some(host_pub) = machine.host_public_key() else {
+            self.writes
+                .mark_grant_clear_failed(machine.identity_generation);
             return;
         };
         let writes = self.writes.clone();
@@ -4547,16 +4661,21 @@ impl Channels {
         let trust = machine.trust.clone();
         let save_root = root.to_path_buf();
         tokio::spawn(async move {
-            let _ = writes
-                .set_tailscale_owner_grant(
+            if let Err(err) = writes
+                .persist_tailscale_grant_clear(
                     host_generation,
                     host_pub,
-                    None,
                     next_gen,
                     trust,
                     save_root,
                 )
-                .await;
+                .await
+            {
+                log::warn!(
+                    "remote: could not persist Tailscale owner-change grant clear ({err}); keeping name pairing stopped until cleared"
+                );
+                writes.mark_grant_clear_failed(host_generation);
+            }
         });
     }
 }

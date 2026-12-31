@@ -548,7 +548,8 @@ pub(super) struct ClientTestHooks {
     pub magicdns_after_proof_sent_gate: StdMutex<Option<Arc<TestGate>>>,
     pub magicdns_before_welcome_gate: StdMutex<Option<Arc<TestGate>>>,
     pub magicdns_drop_after_proof_sent: AtomicBool,
-    pub magicdns_confirm_budget_override: StdMutex<Option<(Duration, Duration)>>,
+    pub magicdns_expire_pre_proof_deadline: AtomicBool,
+    pub magicdns_post_proof_deadline_notify: StdMutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -1002,6 +1003,11 @@ impl Client {
         {
             let _ = tx.send(res);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pairing_locked_for_test(&self) -> bool {
+        self.0.pairing.try_lock().is_err()
     }
 
     async fn ensure_not_reset_pending(&self) -> Result<()> {
@@ -5640,25 +5646,25 @@ impl Client {
         attempt_id: u64,
     ) -> Result<remote::MagicDnsConfirmResult> {
         #[cfg(test)]
-        let (pre_proof_budget, total_budget) = self
+        let post_proof_deadline_notify = self
             .0
             .hooks
-            .magicdns_confirm_budget_override
+            .magicdns_post_proof_deadline_notify
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or((
-                MAGICDNS_CONFIRM_PRE_PROOF_BUDGET,
-                MAGICDNS_CONFIRM_TOTAL_BUDGET,
-            ));
+            .take();
         #[cfg(not(test))]
-        let (pre_proof_budget, total_budget) = (
-            MAGICDNS_CONFIRM_PRE_PROOF_BUDGET,
-            MAGICDNS_CONFIRM_TOTAL_BUDGET,
-        );
+        let post_proof_deadline_notify: Option<Arc<tokio::sync::Notify>> = None;
+        async fn wait_optional_notify(notify: &Option<Arc<tokio::sync::Notify>>) {
+            match notify {
+                Some(notify) => notify.notified().await,
+                None => std::future::pending().await,
+            }
+        }
         let started_at = Instant::now();
-        let op_deadline = started_at + total_budget;
-        let proof_start_deadline = (started_at + pre_proof_budget).min(op_deadline);
+        let op_deadline = started_at + MAGICDNS_CONFIRM_TOTAL_BUDGET;
+        let proof_start_deadline =
+            (started_at + MAGICDNS_CONFIRM_PRE_PROOF_BUDGET).min(op_deadline);
 
         if self.ensure_not_reset_pending().await.is_err() {
             return Ok(remote::MagicDnsConfirmResult::Failed {
@@ -5770,7 +5776,7 @@ impl Client {
             internal_id,
         };
 
-        let _pairing = tokio::select! {
+        let pairing_guard = tokio::select! {
             biased;
             _ = attempt_cancel.cancelled() => {
                 return Ok(remote::MagicDnsConfirmResult::Failed {
@@ -5786,7 +5792,7 @@ impl Client {
                     safe_to_retry: true,
                 });
             }
-            guard = self.0.pairing.lock() => guard,
+            guard = self.0.pairing.clone().lock_owned() => guard,
         };
 
         if self.ensure_not_reset_pending().await.is_err() {
@@ -6366,7 +6372,7 @@ impl Client {
             };
 
         #[cfg(test)]
-        {
+        let proof_start_deadline = {
             let gate = self
                 .0
                 .hooks
@@ -6377,7 +6383,17 @@ impl Client {
             if let Some(gate) = gate {
                 gate.wait().await;
             }
-        }
+            if self
+                .0
+                .hooks
+                .magicdns_expire_pre_proof_deadline
+                .swap(false, Ordering::AcqRel)
+            {
+                Instant::now()
+            } else {
+                proof_start_deadline
+            }
+        };
 
         // Last safe abort checks BEFORE transmitting proof bytes. Once `route::flush` begins,
         // the host may receive proof and commit, so never start proof after cancellation,
@@ -6493,6 +6509,9 @@ impl Client {
             let raw_frame = tokio::select! {
                 biased;
                 _ = attempt_cancel.cancelled() => break PreHelloOutcome::Interrupted,
+                _ = wait_optional_notify(&post_proof_deadline_notify) => {
+                    break PreHelloOutcome::Interrupted;
+                }
                 res = tokio::time::timeout_at(
                     proof_reply_deadline,
                     route::read_raw(&mut socket, RouteKind::Tailscale),
@@ -6595,6 +6614,18 @@ impl Client {
                 return Ok(make_interrupted(
                     false,
                     "Confirmation was cancelled after the remote computer accepted pairing. Check the remote computer before trying again.".into(),
+                ));
+            }
+            _ = wait_optional_notify(&post_proof_deadline_notify) => {
+                let _ = transport::close_raw_socket(
+                    socket,
+                    CloseCode::Normal,
+                    Instant::now() + Duration::from_millis(200),
+                )
+                .await;
+                return Ok(make_interrupted(
+                    false,
+                    "The remote computer accepted pairing, but the connection dropped before finishing setup. Check the remote computer before trying again.".into(),
                 ));
             }
             res = tokio::time::timeout_at(
@@ -6713,33 +6744,52 @@ impl Client {
             );
         }
 
-        // Save ONLY the verified canonical Tailscale endpoint and host key pin.
-        if let Err(err) = self
-            .save_paired(
-                &computer,
-                "",
-                ClientKey {
-                    private: Secret(remote::encode_key(&client_key.private)),
-                    public: review.host_public_key.to_vec(),
-                    name,
-                    paired_at,
-                },
-            )
-            .await
-        {
-            let _ = writer
-                .close(
-                    CloseCode::Normal,
-                    Instant::now() + Duration::from_millis(200),
-                )
-                .await;
-            return Ok(make_interrupted(
-                true,
-                format!(
-                    "The remote computer accepted pairing, but this computer could not save it ({err}). Check the remote computer before trying again."
-                ),
-            ));
-        }
+        // Save ONLY the verified canonical Tailscale endpoint and host key pin inside an owned
+        // task that holds `pairing_guard` through cache reconciliation even if the caller times
+        // out, cancels, or disconnects while the key store / disk write is still running.
+        let (save_tx, mut save_rx) =
+            tokio::sync::oneshot::channel::<(Result<()>, tokio::sync::OwnedMutexGuard<()>)>();
+        let save_client = self.clone();
+        let save_computer = computer.clone();
+        let save_key = ClientKey {
+            private: Secret(remote::encode_key(&client_key.private)),
+            public: review.host_public_key.to_vec(),
+            name,
+            paired_at,
+        };
+        tokio::spawn(async move {
+            let res = save_client.save_paired(&save_computer, "", save_key).await;
+            let _ = save_tx.send((res, pairing_guard));
+        });
+        let save_outcome = tokio::select! {
+            biased;
+            _ = attempt_cancel.cancelled() => Err(None),
+            _ = wait_optional_notify(&post_proof_deadline_notify) => Err(None),
+            _ = tokio::time::sleep_until(op_deadline) => Err(None),
+            res = &mut save_rx => match res {
+                Ok((Ok(()), guard)) => Ok(guard),
+                Ok((Err(err), _guard)) => Err(Some(err)),
+                Err(_) => Err(None),
+            }
+        };
+        let _pairing_guard = match save_outcome {
+            Ok(guard) => guard,
+            Err(detail) => {
+                let _ = writer
+                    .close(
+                        CloseCode::Normal,
+                        Instant::now() + Duration::from_millis(200),
+                    )
+                    .await;
+                let message = match detail {
+                    Some(err) => format!(
+                        "The remote computer accepted pairing, but this computer could not save it ({err}). Check the remote computer before trying again."
+                    ),
+                    None => "The remote computer accepted pairing, but saving it locally did not finish in time. Check both computers before trying again.".into(),
+                };
+                return Ok(make_interrupted(true, message));
+            }
+        };
 
         let dispose_deadline = {
             let mut routes = self.0.routes.lock().unwrap_or_else(|e| e.into_inner());

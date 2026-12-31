@@ -1701,6 +1701,11 @@ fn spawn_with_signal_and_fresh_profile(
             } else {
                 Arc::new(|| Ok(Vec::new()))
             };
+            let ts_ip = if loopback_lan {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            };
             direct_listener::spawn_with_providers_and_binder(
                 direct_listener::ListenerTarget {
                     lan_enabled: false,
@@ -1712,10 +1717,10 @@ fn spawn_with_signal_and_fresh_profile(
                 direct_sleep_gate.clone(),
                 cancel.clone(),
                 lan_provider,
-                Arc::new(|| {
+                Arc::new(move || {
                     Ok(vec![direct_listener::TailscaleCandidate {
                         interface: "utun9".into(),
-                        ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        ip: ts_ip,
                         if_index: Some(9),
                     }])
                 }),
@@ -1724,7 +1729,7 @@ fn spawn_with_signal_and_fresh_profile(
                     Box::pin(async move {
                         direct_listener::TailscaleCliProbe::Running {
                             magic_dns: Some(dns),
-                            ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                            ips: vec![ts_ip],
                         }
                     })
                 }),
@@ -2312,6 +2317,8 @@ enum HostTailscaleOwnerState {
 enum HostTailscaleProbeDone {
     Background {
         probe_epoch: u64,
+        probe_seq: u64,
+        expected_policy_gen: u64,
         result: Result<
             (tailscale::VerifiedLocalTailscale, bool),
             tailscale::TailscaleIdentityUnavailable,
@@ -2319,6 +2326,8 @@ enum HostTailscaleProbeDone {
     },
     ProbeCommand {
         probe_epoch: u64,
+        probe_seq: u64,
+        expected_policy_gen: u64,
         result: Result<
             (tailscale::VerifiedLocalTailscale, bool),
             tailscale::TailscaleIdentityUnavailable,
@@ -2327,6 +2336,8 @@ enum HostTailscaleProbeDone {
     },
     SetAdmissionVerify {
         probe_epoch: u64,
+        probe_seq: u64,
+        expected_policy_gen: u64,
         enable_listener: bool,
         port: Option<u16>,
         expected_scope: tailscale::TailscaleOwnerScope,
@@ -2336,6 +2347,55 @@ enum HostTailscaleProbeDone {
         >,
         reply: Option<oneshot::Sender<Result<Reply, String>>>,
     },
+}
+
+fn host_owner_scope_changed(
+    prev_state: &HostTailscaleOwnerState,
+    next_scope: &tailscale::TailscaleOwnerScope,
+) -> bool {
+    matches!(
+        prev_state,
+        HostTailscaleOwnerState::Verified { scope, .. }
+            if next_scope.compare_to_grant(scope) != tailscale::ScopeComparison::Matches
+    )
+}
+
+fn is_out_of_order_stale_probe(
+    probe_seq: u64,
+    latest_ts_state_seq: u64,
+    host_owner_state: &HostTailscaleOwnerState,
+    result: &Result<
+        (tailscale::VerifiedLocalTailscale, bool),
+        tailscale::TailscaleIdentityUnavailable,
+    >,
+) -> bool {
+    if probe_seq >= latest_ts_state_seq {
+        return false;
+    }
+    !matches!(
+        (host_owner_state, result),
+        (
+            HostTailscaleOwnerState::Verified { scope, .. },
+            Ok((verified, true))
+        ) if verified.scope.compare_to_grant(scope) == tailscale::ScopeComparison::Matches
+    )
+}
+
+fn invalidate_tailscale_probe_and_policy(
+    machine: &mut Machine,
+    trust_writes: &Arc<channels::TrustWrites>,
+    direct_channels: &mut Option<channels::Channels>,
+    ts_owner_probe_epoch: &mut u64,
+    probe_cache: &mut std::collections::HashMap<String, CachedHostProbe>,
+) -> u64 {
+    *ts_owner_probe_epoch = ts_owner_probe_epoch.saturating_add(1);
+    probe_cache.clear();
+    let next_gen = machine.advance_tailscale_policy_generation();
+    trust_writes.sync_tailscale_policy_generation(next_gen);
+    if let Some(routes) = direct_channels.as_mut() {
+        routes.cancel_pending_tailscale();
+    }
+    next_gen
 }
 
 fn spawn_host_tailscale_probe<F>(
@@ -2461,6 +2521,18 @@ fn compute_tailscale_admission_status(
             can_disable: false,
         };
     }
+    if trust_writes.has_failed_grant_clear() {
+        return remote::TailscaleAdmissionStatus {
+            first_use_suggestion,
+            saved_allowed: true,
+            state: remote::TailscaleAdmissionState::Unavailable,
+            reason: Some(
+                "Could not save disabling Tailscale pairing by name. Pairing by name is stopped while Runner stays running; retry turning it off."
+                    .into(),
+            ),
+            can_disable: true,
+        };
+    }
     let Some(grant) = saved_grant else {
         return remote::TailscaleAdmissionStatus {
             first_use_suggestion,
@@ -2538,14 +2610,19 @@ fn spawn_async_tailscale_grant_clear(
     machine: &mut Machine,
     trust_writes: &Arc<channels::TrustWrites>,
     direct_channels: &mut Option<channels::Channels>,
+    ts_owner_probe_epoch: &mut u64,
+    probe_cache: &mut std::collections::HashMap<String, CachedHostProbe>,
     root: &std::path::Path,
 ) {
+    *ts_owner_probe_epoch = ts_owner_probe_epoch.saturating_add(1);
+    probe_cache.clear();
     let next_gen = machine.advance_tailscale_policy_generation();
     trust_writes.begin_tailscale_grant_clear(next_gen);
     if let Some(routes) = direct_channels.as_mut() {
         routes.cancel_pending_tailscale();
     }
     let Some(host_pub) = machine.host_public_key() else {
+        trust_writes.mark_grant_clear_failed(machine.identity_generation);
         return;
     };
     let writes = trust_writes.clone();
@@ -2553,9 +2630,15 @@ fn spawn_async_tailscale_grant_clear(
     let trust = machine.trust.clone();
     let save_root = root.to_path_buf();
     tokio::spawn(async move {
-        let _ = writes
-            .set_tailscale_owner_grant(host_generation, host_pub, None, next_gen, trust, save_root)
-            .await;
+        if let Err(err) = writes
+            .persist_tailscale_grant_clear(host_generation, host_pub, next_gen, trust, save_root)
+            .await
+        {
+            log::warn!(
+                "remote: could not persist Tailscale owner-change grant clear ({err}); keeping name pairing stopped until cleared"
+            );
+            writes.mark_grant_clear_failed(host_generation);
+        }
     });
 }
 
@@ -2571,6 +2654,8 @@ async fn apply_tailscale_admission_commit(
     last_ts_binding_gen: &mut u64,
     last_ts_probe_gen: &mut u64,
     host_owner_state: &mut HostTailscaleOwnerState,
+    ts_owner_probe_epoch: &mut u64,
+    probe_cache: &mut std::collections::HashMap<String, CachedHostProbe>,
     inbox: &Arc<Inbox>,
     store: &Arc<dyn SecretStore>,
     root: &std::path::Path,
@@ -2657,6 +2742,7 @@ async fn apply_tailscale_admission_commit(
             .tailscale_binding_generation
             .max(trust_writes.current_tailscale_binding_generation());
         *last_ts_probe_gen = latest_direct.tailscale_probe_generation;
+        apply_verified_tailscale_dns(machine, last_raw_direct_tailscale, host_owner_state);
         if let Err(error) = reconcile_pairing_window(
             machine,
             direct_config,
@@ -2675,14 +2761,17 @@ async fn apply_tailscale_admission_commit(
         }
     }
 
-    // Step 2: Save consent SECOND. If this second write fails, report actual state and
-    // leave admission off (never activate an unsaved grant).
+    // Step 2: Save consent SECOND. Always invalidate earlier probes, cached probe tokens, and
+    // policy generations on every consent choice (including listener-only). If this second write
+    // fails, report actual state and leave admission off (never activate an unsaved grant).
     let mut consent_error: Option<String> = None;
-    let next_policy_gen = machine.advance_tailscale_policy_generation();
-    trust_writes.sync_tailscale_policy_generation(next_policy_gen);
-    if let Some(routes) = direct_channels.as_mut() {
-        routes.cancel_pending_tailscale();
-    }
+    let next_policy_gen = invalidate_tailscale_probe_and_policy(
+        machine,
+        trust_writes,
+        direct_channels,
+        ts_owner_probe_epoch,
+        probe_cache,
+    );
     let mut verified_copy_dns: Option<String> = None;
     if let Some(live) = verified_for_grant {
         let verified_dns = (!live.magic_dns_name.is_empty()).then(|| live.magic_dns_name.clone());
@@ -2734,22 +2823,35 @@ async fn apply_tailscale_admission_commit(
             consent_error = Some("Host identity is unavailable.".into());
         }
     } else if let Some(host_pub) = machine.host_public_key() {
-        if trust_writes.tailscale_grant().is_some() {
-            match trust_writes
-                .set_tailscale_owner_grant(
-                    machine.identity_generation,
-                    host_pub,
-                    None,
-                    next_policy_gen,
-                    machine.trust.clone(),
-                    root.to_path_buf(),
-                )
-                .await
-            {
+        if trust_writes.tailscale_grant().is_some() || trust_writes.has_pending_grant_clear() {
+            let clear_res = if trust_writes.has_pending_grant_clear() {
+                trust_writes
+                    .persist_tailscale_grant_clear(
+                        machine.identity_generation,
+                        host_pub,
+                        next_policy_gen,
+                        machine.trust.clone(),
+                        root.to_path_buf(),
+                    )
+                    .await
+            } else {
+                trust_writes
+                    .set_tailscale_owner_grant(
+                        machine.identity_generation,
+                        host_pub,
+                        None,
+                        next_policy_gen,
+                        machine.trust.clone(),
+                        root.to_path_buf(),
+                    )
+                    .await
+            };
+            match clear_res {
                 Ok(receipt) => {
                     trust_writes.reconcile_receipt(&receipt, machine);
                 }
                 Err(err) => {
+                    trust_writes.mark_grant_clear_failed(machine.identity_generation);
                     consent_error = Some(format!(
                         "Could not save Tailscale pairing change ({err}). Pairing by name is stopped while Runner stays running."
                     ));
@@ -3563,7 +3665,7 @@ async fn run(
                         match trust_writes
                             .reconcile_tailscale_rollback(
                                 machine.identity_generation,
-                                host_pub,
+                                host_pub.clone(),
                                 machine.trust.clone(),
                                 root.clone(),
                             )
@@ -3577,6 +3679,31 @@ async fn run(
                                 log::warn!(
                                     "remote: Tailscale rollback reconciliation pending ({err}); keeping name pairing unavailable"
                                 );
+                            }
+                        }
+                    }
+                    // Retry any unsaved Tailscale grant clear across actor restarts so a failed
+                    // clear stays restricted, visible, and retryable until it reaches disk.
+                    if trust_writes.has_pending_grant_clear() {
+                        let policy_gen = machine.tailscale_policy_generation;
+                        match trust_writes
+                            .persist_tailscale_grant_clear(
+                                machine.identity_generation,
+                                host_pub,
+                                policy_gen,
+                                machine.trust.clone(),
+                                root.clone(),
+                            )
+                            .await
+                        {
+                            Ok(receipt) => {
+                                trust_writes.reconcile_receipt(&receipt, &mut machine);
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "remote: retry of pending Tailscale grant clear failed on startup ({err}); keeping name pairing stopped until cleared"
+                                );
+                                trust_writes.mark_grant_clear_failed(machine.identity_generation);
                             }
                         }
                     }
@@ -3801,6 +3928,8 @@ async fn run(
     let mut last_ts_probe_gen = initial_direct_status.tailscale_probe_generation;
     let mut host_owner_state = HostTailscaleOwnerState::Pending;
     let mut ts_owner_probe_epoch: u64 = 1;
+    let mut next_ts_probe_seq: u64 = 0;
+    let mut latest_ts_state_seq: u64 = 0;
     let (ts_probe_tx, mut ts_probe_rx) = mpsc::unbounded_channel::<HostTailscaleProbeDone>();
     // Startup owner verification: a saved grant stays Suspended until an off-actor LocalAPI
     // owner check succeeds (including catching 403 / profile switches at unchanged IP).
@@ -3808,12 +3937,17 @@ async fn run(
         && (direct_config.tailscale_enabled || trust_writes.tailscale_grant().is_some())
     {
         let epoch = ts_owner_probe_epoch;
+        next_ts_probe_seq = next_ts_probe_seq.saturating_add(1);
+        let seq = next_ts_probe_seq;
+        let policy_gen = machine.tailscale_policy_generation;
         spawn_host_tailscale_probe(
             inbox.tailscale_provider.clone(),
             cancel.clone(),
             ts_probe_tx.clone(),
             move |result| HostTailscaleProbeDone::Background {
                 probe_epoch: epoch,
+                probe_seq: seq,
+                expected_policy_gen: policy_gen,
                 result,
             },
         );
@@ -4222,12 +4356,17 @@ async fn run(
                 last_ts_probe_gen = next_direct.tailscale_probe_generation;
                 if should_reprobe {
                     let epoch = ts_owner_probe_epoch;
+                    next_ts_probe_seq = next_ts_probe_seq.saturating_add(1);
+                    let seq = next_ts_probe_seq;
+                    let policy_gen = machine.tailscale_policy_generation;
                     spawn_host_tailscale_probe(
                         inbox.tailscale_provider.clone(),
                         cancel.clone(),
                         ts_probe_tx.clone(),
                         move |result| HostTailscaleProbeDone::Background {
                             probe_epoch: epoch,
+                            probe_seq: seq,
+                            expected_policy_gen: policy_gen,
                             result,
                         },
                     );
@@ -4270,35 +4409,59 @@ async fn run(
                 match done {
                     HostTailscaleProbeDone::Background {
                         probe_epoch,
+                        probe_seq,
+                        expected_policy_gen,
                         result,
                     } => {
                         if probe_epoch != ts_owner_probe_epoch
+                            || expected_policy_gen != machine.tailscale_policy_generation
+                            || is_out_of_order_stale_probe(
+                                probe_seq,
+                                latest_ts_state_seq,
+                                &host_owner_state,
+                                &result,
+                            )
                             || !matches!(identity_state, IdentityState::Ready)
                         {
                             continue;
                         }
+                        latest_ts_state_seq = latest_ts_state_seq.max(probe_seq);
                         match result {
                             Ok((verified, has_verified_tunnel)) => {
-                                if let Some(grant) = trust_writes.tailscale_grant() {
-                                    if verified.scope.compare_to_grant(&grant.scope())
-                                        == tailscale::ScopeComparison::ConfirmedChange
-                                    {
-                                        probe_cache.clear();
-                                        spawn_async_tailscale_grant_clear(
-                                            &mut machine,
-                                            trust_writes,
-                                            &mut direct_channels,
-                                            &root,
-                                        );
-                                    }
+                                let grant_changed =
+                                    trust_writes.tailscale_grant().is_some_and(|grant| {
+                                        verified.scope.compare_to_grant(&grant.scope())
+                                            == tailscale::ScopeComparison::ConfirmedChange
+                                    });
+                                if grant_changed {
+                                    spawn_async_tailscale_grant_clear(
+                                        &mut machine,
+                                        trust_writes,
+                                        &mut direct_channels,
+                                        &mut ts_owner_probe_epoch,
+                                        &mut probe_cache,
+                                        &root,
+                                    );
+                                } else if host_owner_scope_changed(
+                                    &host_owner_state,
+                                    &verified.scope,
+                                ) {
+                                    invalidate_tailscale_probe_and_policy(
+                                        &mut machine,
+                                        trust_writes,
+                                        &mut direct_channels,
+                                        &mut ts_owner_probe_epoch,
+                                        &mut probe_cache,
+                                    );
                                 }
                                 if !has_verified_tunnel {
-                                    probe_cache.clear();
-                                    let next_gen = machine.advance_tailscale_policy_generation();
-                                    trust_writes.sync_tailscale_policy_generation(next_gen);
-                                    if let Some(routes) = &mut direct_channels {
-                                        routes.cancel_pending_tailscale();
-                                    }
+                                    invalidate_tailscale_probe_and_policy(
+                                        &mut machine,
+                                        trust_writes,
+                                        &mut direct_channels,
+                                        &mut ts_owner_probe_epoch,
+                                        &mut probe_cache,
+                                    );
                                     let (reason, message) = map_tailscale_unavailable(
                                         tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
                                     );
@@ -4313,15 +4476,16 @@ async fn run(
                                 }
                             }
                             Err(err) => {
-                                // Invalidate old probe tokens, pending reviews, and policy
-                                // revisions on owner-check loss so stale reviews cannot pass
-                                // after recovery.
-                                probe_cache.clear();
-                                let next_gen = machine.advance_tailscale_policy_generation();
-                                trust_writes.sync_tailscale_policy_generation(next_gen);
-                                if let Some(routes) = &mut direct_channels {
-                                    routes.cancel_pending_tailscale();
-                                }
+                                // Invalidate old probe tokens, pending probes/reviews, and policy
+                                // revisions on owner-check loss so stale successes cannot
+                                // reactivate status, issue a probe_ref, or save permission.
+                                invalidate_tailscale_probe_and_policy(
+                                    &mut machine,
+                                    trust_writes,
+                                    &mut direct_channels,
+                                    &mut ts_owner_probe_epoch,
+                                    &mut probe_cache,
+                                );
                                 let (reason, message) = map_tailscale_unavailable(err);
                                 host_owner_state =
                                     HostTailscaleOwnerState::Unavailable { reason, message };
@@ -4348,6 +4512,8 @@ async fn run(
                     }
                     HostTailscaleProbeDone::ProbeCommand {
                         probe_epoch,
+                        probe_seq,
+                        expected_policy_gen,
                         result,
                         reply,
                     } => {
@@ -4419,7 +4585,14 @@ async fn run(
                             }
                             continue;
                         }
-                        let stale_epoch = probe_epoch != ts_owner_probe_epoch;
+                        let stale_epoch = probe_epoch != ts_owner_probe_epoch
+                            || expected_policy_gen != machine.tailscale_policy_generation
+                            || is_out_of_order_stale_probe(
+                                probe_seq,
+                                latest_ts_state_seq,
+                                &host_owner_state,
+                                &result,
+                            );
                         let (verified_owner, unavailable_reason, unavailable_message) =
                             if stale_epoch {
                                 (
@@ -4431,29 +4604,43 @@ async fn run(
                                     ),
                                 )
                             } else {
+                                latest_ts_state_seq = latest_ts_state_seq.max(probe_seq);
                                 match result {
                                     Ok((verified, has_verified_tunnel)) => {
-                                        if let Some(grant) = trust_writes.tailscale_grant() {
-                                            if verified.scope.compare_to_grant(&grant.scope())
-                                                == tailscale::ScopeComparison::ConfirmedChange
-                                            {
-                                                probe_cache.clear();
-                                                spawn_async_tailscale_grant_clear(
-                                                    &mut machine,
-                                                    trust_writes,
-                                                    &mut direct_channels,
-                                                    &root,
-                                                );
-                                            }
+                                        let grant_changed =
+                                            trust_writes.tailscale_grant().is_some_and(|grant| {
+                                                verified.scope.compare_to_grant(&grant.scope())
+                                                    == tailscale::ScopeComparison::ConfirmedChange
+                                            });
+                                        if grant_changed {
+                                            spawn_async_tailscale_grant_clear(
+                                                &mut machine,
+                                                trust_writes,
+                                                &mut direct_channels,
+                                                &mut ts_owner_probe_epoch,
+                                                &mut probe_cache,
+                                                &root,
+                                            );
+                                        } else if host_owner_scope_changed(
+                                            &host_owner_state,
+                                            &verified.scope,
+                                        ) {
+                                            invalidate_tailscale_probe_and_policy(
+                                                &mut machine,
+                                                trust_writes,
+                                                &mut direct_channels,
+                                                &mut ts_owner_probe_epoch,
+                                                &mut probe_cache,
+                                            );
                                         }
                                         if !has_verified_tunnel {
-                                            probe_cache.clear();
-                                            let next_gen =
-                                                machine.advance_tailscale_policy_generation();
-                                            trust_writes.sync_tailscale_policy_generation(next_gen);
-                                            if let Some(routes) = &mut direct_channels {
-                                                routes.cancel_pending_tailscale();
-                                            }
+                                            invalidate_tailscale_probe_and_policy(
+                                                &mut machine,
+                                                trust_writes,
+                                                &mut direct_channels,
+                                                &mut ts_owner_probe_epoch,
+                                                &mut probe_cache,
+                                            );
                                             let (reason, msg) = map_tailscale_unavailable(
                                                 tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
                                             );
@@ -4513,13 +4700,13 @@ async fn run(
                                         }
                                     }
                                     Err(err) => {
-                                        probe_cache.clear();
-                                        let next_gen =
-                                            machine.advance_tailscale_policy_generation();
-                                        trust_writes.sync_tailscale_policy_generation(next_gen);
-                                        if let Some(routes) = &mut direct_channels {
-                                            routes.cancel_pending_tailscale();
-                                        }
+                                        invalidate_tailscale_probe_and_policy(
+                                            &mut machine,
+                                            trust_writes,
+                                            &mut direct_channels,
+                                            &mut ts_owner_probe_epoch,
+                                            &mut probe_cache,
+                                        );
                                         let (reason, msg) = map_tailscale_unavailable(err);
                                         host_owner_state = HostTailscaleOwnerState::Unavailable {
                                             reason,
@@ -4562,6 +4749,8 @@ async fn run(
                     }
                     HostTailscaleProbeDone::SetAdmissionVerify {
                         probe_epoch,
+                        probe_seq,
+                        expected_policy_gen,
                         enable_listener,
                         port,
                         expected_scope,
@@ -4585,7 +4774,24 @@ async fn run(
                             }
                             continue;
                         }
-                        if probe_epoch != ts_owner_probe_epoch {
+                        if trust_writes.has_failed_grant_clear() {
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(
+                                    "An earlier Tailscale disable has not been saved yet. Retry turning off pairing by name first."
+                                        .into(),
+                                ));
+                            }
+                            continue;
+                        }
+                        if probe_epoch != ts_owner_probe_epoch
+                            || expected_policy_gen != machine.tailscale_policy_generation
+                            || is_out_of_order_stale_probe(
+                                probe_seq,
+                                latest_ts_state_seq,
+                                &host_owner_state,
+                                &result,
+                            )
+                        {
                             if let Some(reply) = reply {
                                 let _ = reply.send(Err(
                                     "Tailscale settings changed while verifying. Review the verified owner and try again."
@@ -4594,15 +4800,17 @@ async fn run(
                             }
                             continue;
                         }
+                        latest_ts_state_seq = latest_ts_state_seq.max(probe_seq);
                         let (live, has_verified_tunnel) = match result {
                             Ok(pair) => pair,
                             Err(err) => {
-                                probe_cache.clear();
-                                let next_gen = machine.advance_tailscale_policy_generation();
-                                trust_writes.sync_tailscale_policy_generation(next_gen);
-                                if let Some(routes) = &mut direct_channels {
-                                    routes.cancel_pending_tailscale();
-                                }
+                                invalidate_tailscale_probe_and_policy(
+                                    &mut machine,
+                                    trust_writes,
+                                    &mut direct_channels,
+                                    &mut ts_owner_probe_epoch,
+                                    &mut probe_cache,
+                                );
                                 let (reason, msg) = map_tailscale_unavailable(err);
                                 host_owner_state = HostTailscaleOwnerState::Unavailable {
                                     reason,
@@ -4629,26 +4837,49 @@ async fn run(
                                 continue;
                             }
                         };
-                        if let Some(grant) = trust_writes.tailscale_grant() {
-                            if live.scope.compare_to_grant(&grant.scope())
+                        let grant_changed = trust_writes.tailscale_grant().is_some_and(|grant| {
+                            live.scope.compare_to_grant(&grant.scope())
                                 == tailscale::ScopeComparison::ConfirmedChange
-                            {
-                                probe_cache.clear();
-                                spawn_async_tailscale_grant_clear(
-                                    &mut machine,
-                                    trust_writes,
-                                    &mut direct_channels,
-                                    &root,
-                                );
-                            }
+                        });
+                        if grant_changed {
+                            spawn_async_tailscale_grant_clear(
+                                &mut machine,
+                                trust_writes,
+                                &mut direct_channels,
+                                &mut ts_owner_probe_epoch,
+                                &mut probe_cache,
+                                &root,
+                            );
+                        } else if host_owner_scope_changed(&host_owner_state, &live.scope) {
+                            invalidate_tailscale_probe_and_policy(
+                                &mut machine,
+                                trust_writes,
+                                &mut direct_channels,
+                                &mut ts_owner_probe_epoch,
+                                &mut probe_cache,
+                            );
                         }
                         if live.scope.compare_to_grant(&expected_scope)
                             != tailscale::ScopeComparison::Matches
                         {
-                            host_owner_state = HostTailscaleOwnerState::Verified {
-                                scope: live.scope,
-                                magic_dns_name: (!live.magic_dns_name.is_empty())
-                                    .then_some(live.magic_dns_name),
+                            invalidate_tailscale_probe_and_policy(
+                                &mut machine,
+                                trust_writes,
+                                &mut direct_channels,
+                                &mut ts_owner_probe_epoch,
+                                &mut probe_cache,
+                            );
+                            host_owner_state = if has_verified_tunnel {
+                                HostTailscaleOwnerState::Verified {
+                                    scope: live.scope,
+                                    magic_dns_name: (!live.magic_dns_name.is_empty())
+                                        .then_some(live.magic_dns_name),
+                                }
+                            } else {
+                                let (reason, message) = map_tailscale_unavailable(
+                                    tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
+                                );
+                                HostTailscaleOwnerState::Unavailable { reason, message }
                             };
                             apply_verified_tailscale_dns(
                                 &mut machine,
@@ -4673,12 +4904,13 @@ async fn run(
                             continue;
                         }
                         if !has_verified_tunnel {
-                            probe_cache.clear();
-                            let next_gen = machine.advance_tailscale_policy_generation();
-                            trust_writes.sync_tailscale_policy_generation(next_gen);
-                            if let Some(routes) = &mut direct_channels {
-                                routes.cancel_pending_tailscale();
-                            }
+                            invalidate_tailscale_probe_and_policy(
+                                &mut machine,
+                                trust_writes,
+                                &mut direct_channels,
+                                &mut ts_owner_probe_epoch,
+                                &mut probe_cache,
+                            );
                             let (reason, msg) = map_tailscale_unavailable(
                                 tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
                             );
@@ -4716,6 +4948,8 @@ async fn run(
                             &mut last_ts_binding_gen,
                             &mut last_ts_probe_gen,
                             &mut host_owner_state,
+                            &mut ts_owner_probe_epoch,
+                            &mut probe_cache,
                             &inbox,
                             &store,
                             &root,
@@ -4867,6 +5101,15 @@ async fn run(
                         host_owner_state = HostTailscaleOwnerState::Unavailable { reason, message };
                         feedback_changed = true;
                     } else if let Some(local) = fb.observed_local {
+                        if host_owner_scope_changed(&host_owner_state, &local.scope) {
+                            invalidate_tailscale_probe_and_policy(
+                                &mut machine,
+                                trust_writes,
+                                &mut direct_channels,
+                                &mut ts_owner_probe_epoch,
+                                &mut probe_cache,
+                            );
+                        }
                         if inbox.direct_listener.tailscale_tunnel_verified() {
                             host_owner_state = HostTailscaleOwnerState::Verified {
                                 scope: local.scope,
@@ -4917,12 +5160,17 @@ async fn run(
                     && (direct_config.tailscale_enabled || trust_writes.tailscale_grant().is_some())
                 {
                     let epoch = ts_owner_probe_epoch;
+                    next_ts_probe_seq = next_ts_probe_seq.saturating_add(1);
+                    let seq = next_ts_probe_seq;
+                    let policy_gen = machine.tailscale_policy_generation;
                     spawn_host_tailscale_probe(
                         inbox.tailscale_provider.clone(),
                         cancel.clone(),
                         ts_probe_tx.clone(),
                         move |result| HostTailscaleProbeDone::Background {
                             probe_epoch: epoch,
+                            probe_seq: seq,
+                            expected_policy_gen: policy_gen,
                             result,
                         },
                     );
@@ -4962,6 +5210,7 @@ async fn run(
                 );
                 if outcome.changed
                     || outcome.tailscale_admission_changed
+                    || receipt.tailscale_admission_changed
                     || machine.status.tailscale_admission != prev_admission
                 {
                     channels::sync_devices(
@@ -5654,12 +5903,17 @@ async fn run(
             // Run LocalAPI owner verification off the actor so ordinary handshakes and revocation
             // never stall behind a slow Tailscale probe.
             let epoch = ts_owner_probe_epoch;
+            next_ts_probe_seq = next_ts_probe_seq.saturating_add(1);
+            let seq = next_ts_probe_seq;
+            let policy_gen = machine.tailscale_policy_generation;
             spawn_host_tailscale_probe(
                 inbox.tailscale_provider.clone(),
                 cancel.clone(),
                 ts_probe_tx.clone(),
                 move |result| HostTailscaleProbeDone::ProbeCommand {
                     probe_epoch: epoch,
+                    probe_seq: seq,
+                    expected_policy_gen: policy_gen,
                     result,
                     reply,
                 },
@@ -5677,13 +5931,13 @@ async fn run(
                 }
                 continue;
             }
-            ts_owner_probe_epoch = ts_owner_probe_epoch.saturating_add(1);
-            probe_cache.clear();
-            let next_gen = machine.advance_tailscale_policy_generation();
-            trust_writes.begin_tailscale_grant_clear(next_gen);
-            if let Some(routes) = &mut direct_channels {
-                routes.cancel_pending_tailscale();
-            }
+            let next_gen = invalidate_tailscale_probe_and_policy(
+                &mut machine,
+                trust_writes,
+                &mut direct_channels,
+                &mut ts_owner_probe_epoch,
+                &mut probe_cache,
+            );
             let _ = trust_writes
                 .invalidate_pending(
                     &machine,
@@ -5694,28 +5948,45 @@ async fn run(
                 .await;
             let mut save_err: Option<String> = None;
             if let Some(host_pub) = machine.host_public_key() {
-                if trust_writes.tailscale_grant().is_some()
+                let extra_has_grant_or_unreadable =
+                    match machine.trust.parse_tailscale_admission(&host_pub) {
+                        trust::FieldState::Valid(ts) => ts.owner_grant.is_some(),
+                        trust::FieldState::Unreadable(_) => true,
+                        trust::FieldState::Absent => false,
+                    };
+                let needs_persist_clear = trust_writes.tailscale_grant().is_some()
+                    || trust_writes.has_pending_grant_clear()
                     || trust_writes.tailscale_history_unreadable()
-                    || machine
-                        .trust
-                        .extra
-                        .contains_key(trust::TAILSCALE_ADMISSION_FIELD)
-                {
-                    match trust_writes
-                        .set_tailscale_owner_grant(
-                            machine.identity_generation,
-                            host_pub,
-                            None,
-                            next_gen,
-                            machine.trust.clone(),
-                            root.clone(),
-                        )
-                        .await
-                    {
+                    || extra_has_grant_or_unreadable;
+                if needs_persist_clear {
+                    let clear_res = if trust_writes.has_pending_grant_clear() {
+                        trust_writes
+                            .persist_tailscale_grant_clear(
+                                machine.identity_generation,
+                                host_pub,
+                                next_gen,
+                                machine.trust.clone(),
+                                root.clone(),
+                            )
+                            .await
+                    } else {
+                        trust_writes
+                            .set_tailscale_owner_grant(
+                                machine.identity_generation,
+                                host_pub,
+                                None,
+                                next_gen,
+                                machine.trust.clone(),
+                                root.clone(),
+                            )
+                            .await
+                    };
+                    match clear_res {
                         Ok(receipt) => {
                             trust_writes.reconcile_receipt(&receipt, &mut machine);
                         }
                         Err(err) => {
+                            trust_writes.mark_grant_clear_failed(machine.identity_generation);
                             save_err = Some(format!(
                                 "Could not save Tailscale pairing change ({err}). Pairing by name is stopped while Runner stays running, but a full daemon restart can lose this unsaved change. Retry turning it off."
                             ));
@@ -5806,6 +6077,15 @@ async fn run(
                     }
                     continue;
                 }
+                if trust_writes.has_failed_grant_clear() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(
+                            "An earlier Tailscale disable has not been saved yet. Retry turning off pairing by name first."
+                                .into(),
+                        ));
+                    }
+                    continue;
+                }
                 let Some(token) = probe_ref.as_ref().map(|s| s.0.as_str()) else {
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(
@@ -5826,6 +6106,9 @@ async fn run(
                 };
                 // Re-verify the live Tailscale owner scope off the actor before saving anything.
                 let epoch = ts_owner_probe_epoch;
+                next_ts_probe_seq = next_ts_probe_seq.saturating_add(1);
+                let seq = next_ts_probe_seq;
+                let policy_gen = machine.tailscale_policy_generation;
                 let expected_scope = cached.verified.scope;
                 spawn_host_tailscale_probe(
                     inbox.tailscale_provider.clone(),
@@ -5833,6 +6116,8 @@ async fn run(
                     ts_probe_tx.clone(),
                     move |result| HostTailscaleProbeDone::SetAdmissionVerify {
                         probe_epoch: epoch,
+                        probe_seq: seq,
+                        expected_policy_gen: policy_gen,
                         enable_listener,
                         port,
                         expected_scope,
@@ -5854,6 +6139,8 @@ async fn run(
                 &mut last_ts_binding_gen,
                 &mut last_ts_probe_gen,
                 &mut host_owner_state,
+                &mut ts_owner_probe_epoch,
+                &mut probe_cache,
                 &inbox,
                 &store,
                 &root,
@@ -5980,6 +6267,28 @@ async fn run(
             machine.status.direct_port = direct_config.direct_port;
             machine.status.lan = latest_direct.lan;
             last_raw_direct_tailscale = latest_direct.tailscale;
+            let tailscale_or_port_changed =
+                matches!(scope, direct_listener::ReconcileScope::Tailscale) || port.is_some();
+            if tailscale_or_port_changed {
+                last_ts_binding_gen = latest_direct
+                    .tailscale_binding_generation
+                    .max(trust_writes.current_tailscale_binding_generation());
+                last_ts_probe_gen = latest_direct.tailscale_probe_generation;
+                invalidate_tailscale_probe_and_policy(
+                    &mut machine,
+                    trust_writes,
+                    &mut direct_channels,
+                    &mut ts_owner_probe_epoch,
+                    &mut probe_cache,
+                );
+                // Never activate a saved grant on legacy `SetTailscale` without a live owner check.
+                host_owner_state = HostTailscaleOwnerState::Pending;
+            }
+            apply_verified_tailscale_dns(
+                &mut machine,
+                &last_raw_direct_tailscale,
+                &host_owner_state,
+            );
             if let Err(error) = reconcile_pairing_window(
                 &mut machine,
                 &direct_config,
@@ -5999,40 +6308,26 @@ async fn run(
             } else if machine.saved.is_none() {
                 machine.status.fingerprint = None;
             }
-            if matches!(scope, direct_listener::ReconcileScope::Tailscale) || port.is_some() {
-                last_ts_binding_gen = latest_direct
-                    .tailscale_binding_generation
-                    .max(trust_writes.current_tailscale_binding_generation());
-                last_ts_probe_gen = latest_direct.tailscale_probe_generation;
-                ts_owner_probe_epoch = ts_owner_probe_epoch.saturating_add(1);
-                probe_cache.clear();
-                let next_policy = machine.advance_tailscale_policy_generation();
-                trust_writes.sync_tailscale_policy_generation(next_policy);
-                if let Some(routes) = &mut direct_channels {
-                    routes.cancel_pending_tailscale();
-                }
-                // Never activate a saved grant on legacy `SetTailscale` without a live owner check.
-                host_owner_state = HostTailscaleOwnerState::Pending;
-                if matches!(identity_state, IdentityState::Ready)
-                    && (enabled || trust_writes.tailscale_grant().is_some())
-                {
-                    let epoch = ts_owner_probe_epoch;
-                    spawn_host_tailscale_probe(
-                        inbox.tailscale_provider.clone(),
-                        cancel.clone(),
-                        ts_probe_tx.clone(),
-                        move |result| HostTailscaleProbeDone::Background {
-                            probe_epoch: epoch,
-                            result,
-                        },
-                    );
-                }
+            if tailscale_or_port_changed
+                && matches!(identity_state, IdentityState::Ready)
+                && (direct_config.tailscale_enabled || trust_writes.tailscale_grant().is_some())
+            {
+                let epoch = ts_owner_probe_epoch;
+                next_ts_probe_seq = next_ts_probe_seq.saturating_add(1);
+                let seq = next_ts_probe_seq;
+                let policy_gen = machine.tailscale_policy_generation;
+                spawn_host_tailscale_probe(
+                    inbox.tailscale_provider.clone(),
+                    cancel.clone(),
+                    ts_probe_tx.clone(),
+                    move |result| HostTailscaleProbeDone::Background {
+                        probe_epoch: epoch,
+                        probe_seq: seq,
+                        expected_policy_gen: policy_gen,
+                        result,
+                    },
+                );
             }
-            apply_verified_tailscale_dns(
-                &mut machine,
-                &last_raw_direct_tailscale,
-                &host_owner_state,
-            );
             machine.status.tailscale_admission = compute_tailscale_admission_status(
                 &machine,
                 &direct_config,
@@ -6352,12 +6647,17 @@ async fn run(
             && (direct_config.tailscale_enabled || trust_writes.tailscale_grant().is_some())
         {
             let epoch = ts_owner_probe_epoch;
+            next_ts_probe_seq = next_ts_probe_seq.saturating_add(1);
+            let seq = next_ts_probe_seq;
+            let policy_gen = machine.tailscale_policy_generation;
             spawn_host_tailscale_probe(
                 inbox.tailscale_provider.clone(),
                 cancel.clone(),
                 ts_probe_tx.clone(),
                 move |result| HostTailscaleProbeDone::Background {
                     probe_epoch: epoch,
+                    probe_seq: seq,
+                    expected_policy_gen: policy_gen,
                     result,
                 },
             );
