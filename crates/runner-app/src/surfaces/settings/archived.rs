@@ -88,6 +88,14 @@ impl ArchivedItem {
             .as_ref()
             .map_or_else(|| ChatIcon::generic("rocket.svg"), ChatIdentity::icon)
     }
+
+    fn should_auto_resume_on_restore(&self) -> bool {
+        self.kind == ArchivedKind::Chat
+            && !self.identity.as_ref().is_some_and(|identity| {
+                runner_core::protocol::Runtime::parse(&identity.runtime)
+                    .is_some_and(runner_core::protocol::Runtime::is_shell)
+            })
+    }
 }
 
 pub(crate) struct ArchivedPane {
@@ -262,14 +270,15 @@ impl ArchivedPane {
         .detach();
     }
 
-    fn restore(&mut self, item: ArchivedItem, cx: &mut Context<Self>) {
-        self.restore_with_options(item, false, cx);
+    fn restore(&mut self, item: ArchivedItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_with_options(item, false, window, cx);
     }
 
     fn restore_with_options(
         &mut self,
         item: ArchivedItem,
         restore_in_main: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = (item.kind, item.id.clone());
@@ -282,6 +291,7 @@ impl ArchivedPane {
         self.error = None;
         self.restore_fallback = None;
         let core = self.app_store.read(cx).client.clone();
+        let shell = self.shell.clone();
         let task_item = item.clone();
         let task = cx.background_spawn(async move {
             let result = match task_item.kind {
@@ -308,42 +318,54 @@ impl ArchivedPane {
                 }
             }
         });
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                this.restoring.remove(&key);
-                match result {
-                    Ok(()) => {
-                        if let Some(items) = this.items.as_mut() {
+            let resume_session_id = weak
+                .update(cx, |this, cx| {
+                    this.restoring.remove(&key);
+                    match result {
+                        Ok(()) => {
+                            if let Some(items) = this.items.as_mut() {
+                                items.retain(|row| {
+                                    (row.kind, row.id.as_str()) != (item.kind, item.id.as_str())
+                                });
+                            }
+                            this.app_store.update(cx, |store, cx| {
+                                store.refresh(StoreRefreshKind::All, cx);
+                                store.sync_worktree_checkouts(cx);
+                            });
+                            cx.notify();
+                            item.should_auto_resume_on_restore()
+                                .then(|| item.id.clone())
+                        }
+                        Err((error, fallback)) => {
+                            if let Some(prompt) = fallback {
+                                this.restore_fallback = Some(ArchivedRestoreFallback {
+                                    item: item.clone(),
+                                    prompt,
+                                });
+                                this.error = None;
+                            } else {
+                                this.error = Some(error);
+                            }
+                            let items = this.items.get_or_insert_default();
                             items.retain(|row| {
                                 (row.kind, row.id.as_str()) != (item.kind, item.id.as_str())
                             });
+                            items.push(item);
+                            items.sort_by_key(|item| Reverse(item.archived_at));
+                            cx.notify();
+                            None
                         }
-                        this.app_store.update(cx, |store, cx| {
-                            store.refresh(StoreRefreshKind::All, cx);
-                            store.sync_worktree_checkouts(cx);
-                        });
                     }
-                    Err((error, fallback)) => {
-                        if let Some(prompt) = fallback {
-                            this.restore_fallback = Some(ArchivedRestoreFallback {
-                                item: item.clone(),
-                                prompt,
-                            });
-                            this.error = None;
-                        } else {
-                            this.error = Some(error);
-                        }
-                        let items = this.items.get_or_insert_default();
-                        items.retain(|row| {
-                            (row.kind, row.id.as_str()) != (item.kind, item.id.as_str())
-                        });
-                        items.push(item);
-                        items.sort_by_key(|item| Reverse(item.archived_at));
-                    }
-                }
-                cx.notify();
-            });
+                })
+                .ok()
+                .flatten();
+            if let Some(session_id) = resume_session_id {
+                let _ = shell.update_in(cx, |shell, window, cx| {
+                    shell.resume_restored_chat(&session_id, window, cx);
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -482,12 +504,13 @@ impl ArchivedPane {
                     SharedString::from(format!("restore-{}-{}", item.kind.key(), item.id)),
                     crate::i18n::text("ui.restore"),
                 )
+                .debug_selector(format!("ARCHIVED_RESTORE:{}", item.id))
                 .size(ButtonSize::Sm)
                 .variant(ButtonVariant::Secondary)
                 .disabled(restoring)
-                .on_press(move |_, cx| {
+                .on_press(move |window, cx| {
                     restore_pane.update(cx, |this, pane_cx| {
-                        this.restore(restore_item.clone(), pane_cx)
+                        this.restore(restore_item.clone(), window, pane_cx)
                     });
                 }),
             )
@@ -659,10 +682,10 @@ impl Render for ArchivedPane {
                             "archived",
                             &fallback.prompt,
                             busy,
-                            move |_, cx| {
+                            move |window, cx| {
                                 restore_pane.update(cx, |this, cx| {
                                     if let Some(fb) = this.restore_fallback.take() {
-                                        this.restore_with_options(fb.item, true, cx);
+                                        this.restore_with_options(fb.item, true, window, cx);
                                     }
                                 });
                             },
@@ -1176,7 +1199,11 @@ mod tests {
                 .unwrap()
                 .clone()
         });
-        pane.update(&mut visual, |p, cx| p.restore(gone_item, cx));
+        pane_win
+            .update(&mut visual, |host, window, cx| {
+                host.0.update(cx, |p, cx| p.restore(gone_item, window, cx));
+            })
+            .unwrap();
         wait_until(&visual, "gone fallback banner", || {
             pane.read_with(&visual, |p, _| p.restore_fallback.is_some())
         });
@@ -1197,15 +1224,26 @@ mod tests {
         assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some());
         assert!(visual.debug_bounds("RESTORE_IN_MAIN_BUTTON").is_some());
 
-        pane.update(&mut visual, |p, cx| {
-            let fb = p.restore_fallback.take().unwrap();
-            p.restore_with_options(fb.item, true, cx);
-        });
+        pane_win
+            .update(&mut visual, |host, window, cx| {
+                host.0.update(cx, |p, cx| {
+                    let fb = p.restore_fallback.take().unwrap();
+                    p.restore_with_options(fb.item, true, window, cx);
+                });
+            })
+            .unwrap();
         wait_until(&visual, "c-gone restored into main/apps/web", || {
             let row = runner_daemon::repo::session::get_row(&core.db.get().unwrap(), "c-gone")
                 .unwrap()
                 .unwrap();
             row.archived_at.is_none()
+        });
+        wait_until(&visual, "c-gone post-restore resume settled", || {
+            shell
+                .read_with(&visual, |root, _| {
+                    !root.chat_lifecycle.has_transition("c-gone") && root.toasts.active().is_some()
+                })
+                .unwrap()
         });
         let restored_chat =
             runner_daemon::repo::session::get_row(&core.db.get().unwrap(), "c-gone")
@@ -1228,7 +1266,11 @@ mod tests {
                 .unwrap()
                 .clone()
         });
-        pane.update(&mut visual, |p, cx| p.restore(ambig_item, cx));
+        pane_win
+            .update(&mut visual, |host, window, cx| {
+                host.0.update(cx, |p, cx| p.restore(ambig_item, window, cx));
+            })
+            .unwrap();
         wait_until(&visual, "ambiguous fallback banner", || {
             pane.read_with(&visual, |p, _| p.restore_fallback.is_some())
         });
@@ -1247,15 +1289,22 @@ mod tests {
             "{ambig_msg}"
         );
 
-        pane.update(&mut visual, |p, cx| {
-            let fb = p.restore_fallback.take().unwrap();
-            p.restore_with_options(fb.item, true, cx);
-        });
+        pane_win
+            .update(&mut visual, |host, window, cx| {
+                host.0.update(cx, |p, cx| {
+                    let fb = p.restore_fallback.take().unwrap();
+                    p.restore_with_options(fb.item, true, window, cx);
+                });
+            })
+            .unwrap();
         wait_until(&visual, "m-ambig restored into main root", || {
             let mission = runner_daemon::repo::mission::get(&core.db.get().unwrap(), "m-ambig")
                 .unwrap()
                 .unwrap();
             mission.archived_at.is_none()
+        });
+        wait_until(&visual, "store refresh idle after fallback restore", || {
+            store.read_with(&visual, |s, _| s.refresh_idle())
         });
         let restored_mission =
             runner_daemon::repo::mission::get(&core.db.get().unwrap(), "m-ambig")
@@ -1421,6 +1470,988 @@ mod tests {
         assert_eq!(
             pane.read_with(&visual, |p, _| p.filter),
             ArchivedFilter::Missions
+        );
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum RestoreRpc {
+        UnarchiveChat { id: String, restore_in_main: bool },
+        UnarchiveMission { id: String, restore_in_main: bool },
+        ResumeChat { id: String, restore_in_main: bool },
+    }
+
+    enum ResumeBehavior {
+        Succeed,
+        Fail(runner_core::protocol::ClientError),
+    }
+
+    struct ControlledRestoreTransport {
+        inner: runner_daemon::daemon::InProcessTransport,
+        core: runner_daemon::AppCore,
+        calls: std::sync::Mutex<Vec<RestoreRpc>>,
+        fail_unarchive: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        resume_behavior: std::sync::Mutex<ResumeBehavior>,
+    }
+
+    impl ControlledRestoreTransport {
+        fn new(core: runner_daemon::AppCore) -> Self {
+            Self {
+                inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+                core,
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail_unarchive: std::sync::Mutex::new(std::collections::HashMap::new()),
+                resume_behavior: std::sync::Mutex::new(ResumeBehavior::Succeed),
+            }
+        }
+
+        fn calls(&self) -> Vec<RestoreRpc> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn clear_calls(&self) {
+            self.calls.lock().unwrap().clear();
+        }
+
+        fn set_resume_behavior(&self, behavior: ResumeBehavior) {
+            *self.resume_behavior.lock().unwrap() = behavior;
+        }
+    }
+
+    impl runner_core::protocol::Transport for ControlledRestoreTransport {
+        fn call(
+            &self,
+            request: runner_core::protocol::Request,
+        ) -> runner_core::protocol::ClientResult<runner_core::protocol::Response> {
+            match &request {
+                runner_core::protocol::Request::session_unarchive {
+                    session_id,
+                    restore_in_main,
+                } => {
+                    self.calls.lock().unwrap().push(RestoreRpc::UnarchiveChat {
+                        id: session_id.clone(),
+                        restore_in_main: restore_in_main.unwrap_or(false),
+                    });
+                    if let Some(error) =
+                        self.fail_unarchive.lock().unwrap().get(session_id).cloned()
+                    {
+                        return Ok(runner_core::protocol::Response::session_unarchive(Err(
+                            runner_core::protocol::ClientError::msg(error),
+                        )));
+                    }
+                }
+                runner_core::protocol::Request::mission_unarchive {
+                    id,
+                    restore_in_main,
+                } => {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push(RestoreRpc::UnarchiveMission {
+                            id: id.clone(),
+                            restore_in_main: restore_in_main.unwrap_or(false),
+                        });
+                }
+                runner_core::protocol::Request::session_resume {
+                    session_id,
+                    restore_in_main,
+                    ..
+                } => {
+                    self.calls.lock().unwrap().push(RestoreRpc::ResumeChat {
+                        id: session_id.clone(),
+                        restore_in_main: restore_in_main.unwrap_or(false),
+                    });
+                    let behavior = self.resume_behavior.lock().unwrap();
+                    match &*behavior {
+                        ResumeBehavior::Fail(error) => {
+                            return Ok(runner_core::protocol::Response::session_resume(Err(
+                                error.clone()
+                            )));
+                        }
+                        ResumeBehavior::Succeed => {
+                            let conn = self.core.db.get().unwrap();
+                            let row =
+                                runner_daemon::repo::session::get_row_tolerant(&conn, session_id)
+                                    .unwrap()
+                                    .expect("resumed session row");
+                            assert!(
+                                row.archived_at.is_none(),
+                                "session_resume must only run after unarchive committed"
+                            );
+                            conn.execute(
+                                "UPDATE sessions SET status = 'running', stopped_at = NULL WHERE id = ?1",
+                                [session_id.as_str()],
+                            )
+                            .unwrap();
+                            drop(conn);
+                            self.core.events.emit(
+                                "session/updated",
+                                &serde_json::json!({ "session_id": session_id }),
+                            );
+                            return Ok(runner_core::protocol::Response::session_resume(Ok(
+                                runner_core::protocol::session::SpawnedSession {
+                                    id: session_id.clone(),
+                                    mission_id: None,
+                                    role_id: row.role_id,
+                                    handle: "codex".into(),
+                                    pid: Some(4242),
+                                },
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.inner.call(request)
+        }
+
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            self.inner.subscribe()
+        }
+    }
+
+    fn wait_for(
+        visual: &mut gpui::VisualTestContext,
+        label: &str,
+        mut pred: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            if pred(visual) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {label}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn restoring_archived_chat_unarchives_then_resumes_once_and_appears_in_active_view() {
+        use crate::app_settings::{PresetKind, SidebarSelection};
+        use crate::{AppRoute, SettingsPane};
+        use gpui::{px, size, TestAppContext, VisualTestContext};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::Builder::new()
+            .prefix("1933-auto-resume-")
+            .tempdir()
+            .unwrap();
+        let project_dir = temp.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let core = store.read_with(&cx, |store, _| store.test_core.clone());
+        let transport = std::sync::Arc::new(ControlledRestoreTransport::new(core.clone()));
+        store.update(&mut cx, |store, _| {
+            store.client = runner_core::protocol::DaemonClient::new(transport.clone());
+            store
+                .settings
+                .sidebar
+                .select(SidebarSelection::View(PresetKind::Active));
+            let active = store.settings.sidebar.view_mut(PresetKind::Active).unwrap();
+            active.statuses.running = true;
+            active.statuses.stopped = false;
+            active.statuses.attention = true;
+        });
+
+        let project = runner_daemon::repo::project::create(
+            &core.db.get().unwrap(),
+            "ResumeProject",
+            Some(&project_dir.to_string_lossy()),
+        )
+        .unwrap();
+        core.db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions(id,title,status,agent_runtime,agent_command,agent_session_key,project_id,cwd,archived_at)
+                 VALUES ('c-auto','Archived project chat','stopped','codex','codex','saved-conv-1933',?1,?2,'2026-12-30T01:00:00Z')",
+                [project.id.as_str(), project_dir.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+
+        let host = cx.add_window(|window, cx| {
+            let mut root = NativeRoot::new(
+                "auto-resume-host".into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            );
+            // Simulate restoring when no chat tab is currently open.
+            root.tabs.clear_active();
+            root.enter_settings_route(Some("archived"), window, cx);
+            root
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(1200.), px(800.)));
+
+        let pane = host
+            .read_with(&visual, |root, _| {
+                assert_eq!(root.route, AppRoute::Settings);
+                assert_eq!(root.settings_page.pane, SettingsPane::Archived);
+                root.settings_page.archived.clone().unwrap()
+            })
+            .unwrap();
+        wait_for(&mut visual, "archived item loaded", |visual| {
+            store.read_with(visual, |s, _| s.refresh_idle())
+                && pane.read_with(visual, |p, _| {
+                    p.items
+                        .as_ref()
+                        .is_some_and(|items| items.iter().any(|item| item.id == "c-auto"))
+                })
+        });
+        let item = pane.read_with(&visual, |p, _| {
+            p.items
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|item| item.id == "c-auto")
+                .unwrap()
+                .clone()
+        });
+
+        // Seed a stale Running cache entry (e.g. stopped and archived externally while
+        // AppStore had not refreshed yet) to prove daemon lookup decides eligibility.
+        store.update(&mut visual, |store, _| {
+            let mut stale = chat(
+                "c-auto",
+                Some("Archived project chat"),
+                &project_dir.to_string_lossy(),
+                "2026-12-30T01:00:00Z",
+            );
+            stale.project_id = Some(project.id.clone());
+            stale.status = SessionStatus::Running;
+            stale.archived_at = None;
+            store.sessions.push(stale);
+        });
+
+        // Trigger Restore twice before the first unarchive settles to verify single dispatch.
+        host.update(&mut visual, |root, window, cx| {
+            let pane = root.settings_page.archived.clone().unwrap();
+            pane.update(cx, |p, cx| {
+                p.restore(item.clone(), window, cx);
+                p.restore(item.clone(), window, cx);
+            });
+        })
+        .unwrap();
+        assert!(
+            !transport
+                .calls()
+                .iter()
+                .any(|call| matches!(call, RestoreRpc::ResumeChat { .. })),
+            "resume must not dispatch before unarchive succeeds"
+        );
+
+        wait_for(
+            &mut visual,
+            "restored chat running in store and tabs",
+            |visual| {
+                let db_running = runner_daemon::repo::session::get_row_tolerant(
+                    &core.db.get().unwrap(),
+                    "c-auto",
+                )
+                .unwrap()
+                .is_some_and(|row| {
+                    row.archived_at.is_none() && row.status == SessionStatus::Running
+                });
+                db_running
+                    && host
+                        .read_with(visual, |root, cx| {
+                            let s = root.app_store.read(cx);
+                            s.refresh_idle()
+                                && !root.chat_lifecycle.has_transition("c-auto")
+                                && s.sessions.iter().any(|entry| {
+                                    entry.session_id == "c-auto"
+                                        && entry.status == SessionStatus::Running
+                                        && entry.archived_at.is_none()
+                                })
+                                && root.tabs.tabs().iter().any(|tab| {
+                                    tab.all_session_ids().iter().any(|id| id == "c-auto")
+                                })
+                        })
+                        .unwrap()
+            },
+        );
+
+        assert_eq!(
+            transport.calls(),
+            vec![
+                RestoreRpc::UnarchiveChat {
+                    id: "c-auto".into(),
+                    restore_in_main: false,
+                },
+                RestoreRpc::ResumeChat {
+                    id: "c-auto".into(),
+                    restore_in_main: false,
+                },
+            ]
+        );
+
+        let db_row =
+            runner_daemon::repo::session::get_row_tolerant(&core.db.get().unwrap(), "c-auto")
+                .unwrap()
+                .unwrap();
+        assert_eq!(db_row.id, "c-auto");
+        assert!(db_row.archived_at.is_none());
+        assert_eq!(db_row.status, SessionStatus::Running);
+        assert_eq!(db_row.agent_session_key.as_deref(), Some("saved-conv-1933"));
+
+        pane.read_with(&visual, |p, _| {
+            assert!(p.error.is_none());
+            assert!(p.items.as_ref().is_some_and(|items| items.is_empty()));
+        });
+
+        // Return to Active without changing view or filters; the chat appears once.
+        host.update(&mut visual, |root, window, cx| {
+            root.leave_settings(window, cx);
+        })
+        .unwrap();
+        let tab_ids = host
+            .read_with(&visual, |root, cx| {
+                let settings = &root.app_store.read(cx).settings.sidebar;
+                assert_eq!(settings.current, SidebarSelection::View(PresetKind::Active));
+                let active_view = settings.view(PresetKind::Active);
+                assert!(active_view.statuses.running);
+                assert!(!active_view.statuses.stopped);
+                root.tabs
+                    .tabs()
+                    .iter()
+                    .filter(|tab| tab.all_session_ids().iter().any(|id| id == "c-auto"))
+                    .map(|tab| tab.id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(tab_ids.len(), 1);
+        let title_selector: &'static str =
+            Box::leak(format!("ACTIVE_TITLE {}", tab_ids[0]).into_boxed_str());
+        wait_for(
+            &mut visual,
+            "restored chat visible in Active sidebar",
+            |visual| visual.debug_bounds(title_selector).is_some(),
+        );
+    }
+
+    #[test]
+    fn failed_or_cancelled_restore_never_resumes_and_worktree_fallback_and_missions_behave_correctly(
+    ) {
+        use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::Builder::new()
+            .prefix("1933-restore-guards-")
+            .tempdir()
+            .unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        git_cmd(&repo, &["config", "user.name", "Runner Test"]);
+        git_cmd(&repo, &["config", "user.email", "test@runner.local"]);
+        std::fs::write(repo.join("apps/web/index.ts"), "export {};\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "initial"]);
+
+        let wt_cancel = repo.join(".worktrees/cancel-branch");
+        let wt_accept = repo.join(".worktrees/accept-branch");
+        git_cmd(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/cancel-branch",
+                wt_cancel.to_str().unwrap(),
+            ],
+        );
+        git_cmd(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/accept-branch",
+                wt_accept.to_str().unwrap(),
+            ],
+        );
+        std::fs::remove_dir_all(&wt_cancel).unwrap();
+        std::fs::remove_dir_all(&wt_accept).unwrap();
+        git_cmd(&repo, &["worktree", "prune"]);
+        git_cmd(&repo, &["branch", "-D", "feat/cancel-branch"]);
+        git_cmd(&repo, &["branch", "-D", "feat/accept-branch"]);
+
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let core = store.read_with(&cx, |store, _| store.test_core.clone());
+        let transport = std::sync::Arc::new(ControlledRestoreTransport::new(core.clone()));
+        transport
+            .fail_unarchive
+            .lock()
+            .unwrap()
+            .insert("c-fail".into(), "unarchive permission denied".into());
+        store.update(&mut cx, |store, _| {
+            store.client = runner_core::protocol::DaemonClient::new(transport.clone());
+        });
+
+        let project = runner_daemon::repo::project::create(
+            &core.db.get().unwrap(),
+            "GuardsRepo",
+            Some(&repo.to_string_lossy()),
+        )
+        .unwrap();
+        {
+            let conn = core.db.get().unwrap();
+            let cancel_sub = wt_cancel.join("apps/web");
+            let accept_sub = wt_accept.join("apps/web");
+            conn.execute_batch(
+                "INSERT INTO crews (id, name, created_at, updated_at)
+                 VALUES ('crew', 'Crew', '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id,title,status,agent_runtime,agent_command,agent_session_key,project_id,cwd,archived_at)
+                 VALUES ('c-fail','Fail chat','stopped','codex','codex','key-fail',?1,?2,'2026-12-30T01:00:00Z'),
+                        ('c-cancel','Cancel chat','stopped','codex','codex','key-cancel',?1,?3,'2026-12-30T01:01:00Z'),
+                        ('c-wt','Fallback chat','stopped','codex','codex','key-wt',?1,?4,'2026-12-30T01:02:00Z'),
+                        ('c-shell','Legacy shell','stopped','shell','/bin/sh',NULL,?1,?2,'2026-12-30T01:03:00Z'),
+                        ('c-running','Already running','running','codex','codex','key-run',?1,?2,'2026-12-30T01:04:00Z')",
+                [
+                    project.id.as_str(),
+                    repo.to_string_lossy().as_ref(),
+                    cancel_sub.to_string_lossy().as_ref(),
+                    accept_sub.to_string_lossy().as_ref(),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO missions(id,crew_id,project_id,title,status,cwd,started_at,archived_at)
+                 VALUES ('m-ok','crew',?1,'Archived mission','completed',?2,'2026-12-30T00:00:00Z','2026-12-30T01:05:00Z')",
+                [project.id.as_str(), repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+
+        let host = cx.add_window(|window, cx| {
+            let mut root = NativeRoot::new(
+                "restore-guards-host".into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            );
+            root.enter_settings_route(Some("archived"), window, cx);
+            root
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(1200.), px(900.)));
+
+        let pane = host
+            .read_with(&visual, |root, _| {
+                root.settings_page.archived.clone().unwrap()
+            })
+            .unwrap();
+        wait_for(&mut visual, "all 6 archived items loaded", |visual| {
+            pane.read_with(visual, |p, _| {
+                p.items.as_ref().is_some_and(|items| items.len() == 6)
+            })
+        });
+
+        let item_by_id = |visual: &VisualTestContext, id: &str| {
+            pane.read_with(visual, |p, _| {
+                p.items
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item.id == id)
+                    .unwrap()
+                    .clone()
+            })
+        };
+
+        // 1. Unsuccessful restore never calls session_resume.
+        let fail_item = item_by_id(&visual, "c-fail");
+        host.update(&mut visual, |root, window, cx| {
+            root.settings_page
+                .archived
+                .clone()
+                .unwrap()
+                .update(cx, |p, cx| p.restore(fail_item, window, cx));
+        })
+        .unwrap();
+        wait_for(&mut visual, "c-fail error displayed", |visual| {
+            pane.read_with(visual, |p, _| {
+                p.restoring.is_empty()
+                    && p.error
+                        .as_deref()
+                        .is_some_and(|err| err.contains("unarchive permission denied"))
+            })
+        });
+        assert_eq!(
+            transport.calls(),
+            vec![RestoreRpc::UnarchiveChat {
+                id: "c-fail".into(),
+                restore_in_main: false,
+            }]
+        );
+        assert!(
+            runner_daemon::repo::session::get_row_tolerant(&core.db.get().unwrap(), "c-fail")
+                .unwrap()
+                .unwrap()
+                .archived_at
+                .is_some()
+        );
+
+        // 2. Cancelled worktree fallback never calls session_resume.
+        transport.clear_calls();
+        let cancel_item = item_by_id(&visual, "c-cancel");
+        host.update(&mut visual, |root, window, cx| {
+            root.settings_page
+                .archived
+                .clone()
+                .unwrap()
+                .update(cx, |p, cx| p.restore(cancel_item, window, cx));
+        })
+        .unwrap();
+        wait_for(&mut visual, "c-cancel fallback banner shown", |visual| {
+            pane.read_with(visual, |p, _| {
+                p.restoring.is_empty()
+                    && p.restore_fallback
+                        .as_ref()
+                        .is_some_and(|fb| fb.item.id == "c-cancel")
+            })
+        });
+        pane.update(&mut visual, |p, cx| {
+            p.restore_fallback = None;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            transport.calls(),
+            vec![RestoreRpc::UnarchiveChat {
+                id: "c-cancel".into(),
+                restore_in_main: false,
+            }]
+        );
+        assert!(runner_daemon::repo::session::get_row_tolerant(
+            &core.db.get().unwrap(),
+            "c-cancel"
+        )
+        .unwrap()
+        .unwrap()
+        .archived_at
+        .is_some());
+
+        // 3. Accepted worktree fallback unarchives to main checkout, then resumes once.
+        transport.clear_calls();
+        let wt_item = item_by_id(&visual, "c-wt");
+        host.update(&mut visual, |root, window, cx| {
+            root.settings_page
+                .archived
+                .clone()
+                .unwrap()
+                .update(cx, |p, cx| p.restore(wt_item, window, cx));
+        })
+        .unwrap();
+        wait_for(&mut visual, "c-wt fallback button visible", |visual| {
+            visual.debug_bounds("RESTORE_IN_MAIN_BUTTON").is_some()
+        });
+        assert_eq!(
+            transport.calls(),
+            vec![RestoreRpc::UnarchiveChat {
+                id: "c-wt".into(),
+                restore_in_main: false,
+            }]
+        );
+        let fallback_btn = visual.debug_bounds("RESTORE_IN_MAIN_BUTTON").unwrap();
+        visual.simulate_click(fallback_btn.center(), Modifiers::default());
+        wait_for(
+            &mut visual,
+            "c-wt unarchived and resumed after fallback",
+            |visual| {
+                host.read_with(visual, |root, cx| {
+                    let s = root.app_store.read(cx);
+                    s.refresh_idle()
+                        && !root.chat_lifecycle.has_transition("c-wt")
+                        && s.sessions.iter().any(|entry| {
+                            entry.session_id == "c-wt" && entry.status == SessionStatus::Running
+                        })
+                })
+                .unwrap()
+            },
+        );
+        assert_eq!(
+            transport.calls(),
+            vec![
+                RestoreRpc::UnarchiveChat {
+                    id: "c-wt".into(),
+                    restore_in_main: false,
+                },
+                RestoreRpc::UnarchiveChat {
+                    id: "c-wt".into(),
+                    restore_in_main: true,
+                },
+                RestoreRpc::ResumeChat {
+                    id: "c-wt".into(),
+                    restore_in_main: false,
+                },
+            ]
+        );
+        let wt_row =
+            runner_daemon::repo::session::get_row_tolerant(&core.db.get().unwrap(), "c-wt")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            runner_core::app_paths::normalize_checkout_path(std::path::Path::new(
+                wt_row.cwd.as_deref().unwrap()
+            )),
+            runner_core::app_paths::normalize_checkout_path(&repo.join("apps/web"))
+        );
+        assert_eq!(wt_row.agent_session_key.as_deref(), Some("key-wt"));
+
+        // 4. Mission restore never triggers a chat resume.
+        transport.clear_calls();
+        let mission_item = item_by_id(&visual, "m-ok");
+        host.update(&mut visual, |root, window, cx| {
+            root.settings_page
+                .archived
+                .clone()
+                .unwrap()
+                .update(cx, |p, cx| p.restore(mission_item, window, cx));
+        })
+        .unwrap();
+        wait_for(&mut visual, "m-ok restored without resume", |visual| {
+            host.read_with(visual, |root, cx| {
+                root.app_store.read(cx).refresh_idle()
+                    && runner_daemon::repo::mission::get(&core.db.get().unwrap(), "m-ok")
+                        .unwrap()
+                        .unwrap()
+                        .archived_at
+                        .is_none()
+            })
+            .unwrap()
+        });
+        assert_eq!(
+            transport.calls(),
+            vec![RestoreRpc::UnarchiveMission {
+                id: "m-ok".into(),
+                restore_in_main: false,
+            }]
+        );
+
+        // 5. Normal resume eligibility: shell rows and already-running chats never dispatch session_resume.
+        transport.clear_calls();
+        let shell_item = item_by_id(&visual, "c-shell");
+        let running_item = item_by_id(&visual, "c-running");
+        host.update(&mut visual, |root, window, cx| {
+            let archived = root.settings_page.archived.clone().unwrap();
+            archived.update(cx, |p, cx| p.restore(shell_item, window, cx));
+            archived.update(cx, |p, cx| p.restore(running_item, window, cx));
+        })
+        .unwrap();
+        wait_for(
+            &mut visual,
+            "shell and already-running rows unarchived cleanly",
+            |visual| {
+                host.read_with(visual, |root, cx| {
+                    pane.read(cx).restoring.is_empty()
+                        && root.app_store.read(cx).refresh_idle()
+                        && !root.chat_lifecycle.has_transition("c-shell")
+                        && !root.chat_lifecycle.has_transition("c-running")
+                        && runner_daemon::repo::session::get_row_tolerant(
+                            &core.db.get().unwrap(),
+                            "c-shell",
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .archived_at
+                        .is_none()
+                        && runner_daemon::repo::session::get_row_tolerant(
+                            &core.db.get().unwrap(),
+                            "c-running",
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .archived_at
+                        .is_none()
+                })
+                .unwrap()
+            },
+        );
+        assert!(
+            !transport
+                .calls()
+                .iter()
+                .any(|call| matches!(call, RestoreRpc::ResumeChat { .. })),
+            "shell and already-running rows must not dispatch session_resume: {:?}",
+            transport.calls()
+        );
+        host.read_with(&visual, |root, _| {
+            assert!(
+                root.toasts.active().is_none(),
+                "skipping already-running/shell resume must not show an error toast"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_resume_after_restore_keeps_chat_unarchived_surfaces_error_and_allows_retry() {
+        use crate::surfaces::agent_recovery::RecoveryAction;
+        use crate::surfaces::front_page::FrontPageTarget;
+        use crate::toast::ToastTone;
+        use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+        use runner_core::protocol::{ClientError, Runtime, RuntimeVersionGate};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::Builder::new()
+            .prefix("1933-resume-failure-")
+            .tempdir()
+            .unwrap();
+        let project_dir = temp.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let core = store.read_with(&cx, |store, _| store.test_core.clone());
+        let transport = std::sync::Arc::new(ControlledRestoreTransport::new(core.clone()));
+        transport.set_resume_behavior(ResumeBehavior::Fail(ClientError::msg(
+            "binary codex not found",
+        )));
+        store.update(&mut cx, |store, _| {
+            store.client = runner_core::protocol::DaemonClient::new(transport.clone());
+        });
+
+        let project = runner_daemon::repo::project::create(
+            &core.db.get().unwrap(),
+            "RetryProject",
+            Some(&project_dir.to_string_lossy()),
+        )
+        .unwrap();
+        core.db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions(id,title,status,agent_runtime,agent_command,agent_session_key,project_id,cwd,archived_at)
+                 VALUES ('c-retry','Retry chat','stopped','codex','codex','saved-conv-retry',?1,?2,'2026-12-30T01:00:00Z'),
+                        ('c-gated','Gated chat','stopped','codex','codex','saved-conv-gated',?1,?2,'2026-12-30T01:01:00Z')",
+                [project.id.as_str(), project_dir.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+
+        let host = cx.add_window(|window, cx| {
+            let mut root = NativeRoot::new(
+                "resume-failure-host".into(),
+                temp.path().join("logs"),
+                None,
+                None,
+                store.clone(),
+                window,
+                cx,
+            );
+            root.enter_settings_route(Some("archived"), window, cx);
+            root
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(size(px(1200.), px(900.)));
+
+        let pane = host
+            .read_with(&visual, |root, _| {
+                root.settings_page.archived.clone().unwrap()
+            })
+            .unwrap();
+        wait_for(
+            &mut visual,
+            "c-retry and c-gated loaded in Archived",
+            |visual| {
+                visual.debug_bounds("ARCHIVED_RESTORE:c-retry").is_some()
+                    && visual.debug_bounds("ARCHIVED_RESTORE:c-gated").is_some()
+            },
+        );
+
+        // 1. Restore c-retry while resume fails: stays unarchived, error toast is visible, store refreshes for retry.
+        let restore_btn = visual.debug_bounds("ARCHIVED_RESTORE:c-retry").unwrap();
+        visual.simulate_click(restore_btn.center(), Modifiers::default());
+        wait_for(
+            &mut visual,
+            "c-retry unarchived with visible resume error",
+            |visual| {
+                host.read_with(visual, |root, cx| {
+                    let s = root.app_store.read(cx);
+                    s.refresh_idle()
+                        && !root.chat_lifecycle.has_transition("c-retry")
+                        && root.toasts.active().is_some_and(|toast| {
+                            toast.tone == ToastTone::Error
+                                && toast.message.contains("binary codex not found")
+                        })
+                        && s.sessions.iter().any(|entry| {
+                            entry.session_id == "c-retry"
+                                && entry.status == SessionStatus::Stopped
+                                && entry.archived_at.is_none()
+                        })
+                        && root
+                            .tabs
+                            .tabs()
+                            .iter()
+                            .any(|tab| tab.all_session_ids().iter().any(|id| id == "c-retry"))
+                })
+                .unwrap()
+            },
+        );
+        assert!(visual.debug_bounds("GLOBAL_TOAST").is_some());
+        pane.read_with(&visual, |p, _| {
+            assert!(
+                p.error.is_none(),
+                "restore succeeded; resume error must stay distinct from restore error"
+            );
+            assert!(p
+                .items
+                .as_ref()
+                .is_some_and(|items| !items.iter().any(|item| item.id == "c-retry")));
+        });
+        let row_after_fail =
+            runner_daemon::repo::session::get_row_tolerant(&core.db.get().unwrap(), "c-retry")
+                .unwrap()
+                .unwrap();
+        assert!(row_after_fail.archived_at.is_none());
+        assert_eq!(row_after_fail.status, SessionStatus::Stopped);
+        assert_eq!(
+            row_after_fail.agent_session_key.as_deref(),
+            Some("saved-conv-retry")
+        );
+
+        // 2. Resolve the resume failure, open the restored chat, and retry Resume from the stopped card.
+        transport.set_resume_behavior(ResumeBehavior::Succeed);
+        host.update(&mut visual, |root, window, cx| {
+            root.agent_tasks.minimums.clear();
+            root.leave_settings(window, cx);
+            let tab_id = root
+                .tabs
+                .tabs()
+                .iter()
+                .find(|tab| tab.all_session_ids().iter().any(|id| id == "c-retry"))
+                .unwrap()
+                .id
+                .clone();
+            root.set_route(crate::AppRoute::Chat, cx);
+            root.activate_tab(&tab_id, window, cx);
+        })
+        .unwrap();
+        wait_for(
+            &mut visual,
+            "stopped card Resume button visible",
+            |visual| visual.debug_bounds("BUTTON:ended-c-retry-resume").is_some(),
+        );
+        let retry_btn = visual.debug_bounds("BUTTON:ended-c-retry-resume").unwrap();
+        visual.simulate_click(retry_btn.center(), Modifiers::default());
+        wait_for(&mut visual, "c-retry resumed on retry", |visual| {
+            host.read_with(visual, |root, cx| {
+                let s = root.app_store.read(cx);
+                s.refresh_idle()
+                    && s.sessions.iter().any(|entry| {
+                        entry.session_id == "c-retry" && entry.status == SessionStatus::Running
+                    })
+            })
+            .unwrap()
+        });
+        let row_after_retry =
+            runner_daemon::repo::session::get_row_tolerant(&core.db.get().unwrap(), "c-retry")
+                .unwrap()
+                .unwrap();
+        assert_eq!(row_after_retry.status, SessionStatus::Running);
+        assert_eq!(
+            row_after_retry.agent_session_key.as_deref(),
+            Some("saved-conv-retry")
+        );
+        assert_eq!(
+            transport.calls(),
+            vec![
+                RestoreRpc::UnarchiveChat {
+                    id: "c-retry".into(),
+                    restore_in_main: false,
+                },
+                RestoreRpc::ResumeChat {
+                    id: "c-retry".into(),
+                    restore_in_main: false,
+                },
+                RestoreRpc::ResumeChat {
+                    id: "c-retry".into(),
+                    restore_in_main: false,
+                },
+            ]
+        );
+
+        // 3. Version-gate failure during auto-resume preserves normal agent recovery state.
+        transport.clear_calls();
+        let gate = RuntimeVersionGate {
+            runtime: Runtime::Codex,
+            installed_version: "0.147.0".into(),
+            min_version: "0.164.0".into(),
+        };
+        transport.set_resume_behavior(ResumeBehavior::Fail(ClientError {
+            message: "Codex 0.147.0 is older than 0.164.0".into(),
+            version_gate: Some(gate.clone()),
+            worktree_error: None,
+            upload_error: None,
+            remote_dispatch: None,
+            wsl_settings_hint: false,
+        }));
+        host.update(&mut visual, |root, window, cx| {
+            root.enter_settings_route(Some("archived"), window, cx);
+        })
+        .unwrap();
+        wait_for(&mut visual, "c-gated restore button visible", |visual| {
+            visual.debug_bounds("ARCHIVED_RESTORE:c-gated").is_some()
+        });
+        let gated_btn = visual.debug_bounds("ARCHIVED_RESTORE:c-gated").unwrap();
+        visual.simulate_click(gated_btn.center(), Modifiers::default());
+        wait_for(
+            &mut visual,
+            "c-gated unarchived and version gate recorded",
+            |visual| {
+                host.read_with(visual, |root, cx| {
+                    let s = root.app_store.read(cx);
+                    s.refresh_idle()
+                        && !root.chat_lifecycle.has_transition("c-gated")
+                        && root
+                            .agent_tasks
+                            .gates
+                            .get(&(FrontPageTarget::Local, "c-gated".into()))
+                            .is_some_and(|recorded| {
+                                recorded.gate == gate && recorded.action == RecoveryAction::Resume
+                            })
+                })
+                .unwrap()
+            },
+        );
+        host.update(&mut visual, |root, window, cx| {
+            root.leave_settings(window, cx);
+            let tab_id = root
+                .tabs
+                .tabs()
+                .iter()
+                .find(|tab| tab.all_session_ids().iter().any(|id| id == "c-gated"))
+                .unwrap()
+                .id
+                .clone();
+            root.set_route(crate::AppRoute::Chat, cx);
+            root.activate_tab(&tab_id, window, cx);
+        })
+        .unwrap();
+        wait_for(
+            &mut visual,
+            "agent recovery overlay visible for c-gated",
+            |visual| {
+                visual
+                    .debug_bounds("AGENT_RECOVERY_UPDATE:c-gated")
+                    .is_some()
+            },
         );
     }
 }

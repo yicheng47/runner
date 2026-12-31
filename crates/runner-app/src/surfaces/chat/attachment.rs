@@ -934,6 +934,142 @@ impl NativeRoot {
         self.resume_chat_with_restore(pane_id, session_id, false, window, cx);
     }
 
+    pub(crate) fn resume_restored_chat(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing {
+            return;
+        }
+        let local_secondary = runner_core::protocol::window::is_secondary_for(
+            &self.app_store.read(cx).window_entries,
+            &self.window_label,
+            &runner_core::protocol::window::Subject::DirectChat(session_id.to_owned()),
+        )
+        .secondary;
+        if local_secondary {
+            return;
+        }
+        if self.chat_lifecycle.is_stopping(session_id)
+            || self.sidebar.read(cx).session_archiving(session_id)
+            || self.chat_lifecycle.is_fork_materializing(session_id)
+            || self.chat_lifecycle.has_transition(session_id)
+        {
+            return;
+        }
+        if self.chat_restore_fallback.as_ref().is_some_and(|fallback| {
+            fallback.target == crate::surfaces::front_page::FrontPageTarget::Local
+                && fallback.session_id == session_id
+        }) {
+            self.chat_restore_fallback = None;
+        }
+        self.begin_chat_transition(
+            session_id,
+            chat_lifecycle::TransitionKind::Resuming,
+            None,
+            window,
+            cx,
+        );
+        self.app_store.update(cx, |store, store_cx| {
+            store.remove_session_activity(session_id, store_cx)
+        });
+        self.chat_lifecycle.clear_exit_code(session_id);
+
+        let core = self.app_store.read(cx).client.clone();
+        let target = session_id.to_owned();
+        let resume_target = target.clone();
+        let resume = cx.background_spawn(async move {
+            if let Ok(session) = core.session_get(&resume_target) {
+                let entry = session?;
+                if entry.archived_at.is_some()
+                    || entry.status == SessionStatus::Running
+                    || Runtime::parse(&entry.agent_runtime).is_some_and(Runtime::is_shell)
+                {
+                    return None;
+                }
+            }
+            let result = core.session_resume(&resume_target, None, None, false);
+            let gate = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.version_gate.clone());
+            Some((result.map(|_| ()).map_err(|error| error.to_string()), gate))
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome = resume.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let Some((result, gate)) = outcome else {
+                    this.chat_lifecycle.clear_transition(&target);
+                    this.refresh_sessions(cx);
+                    this.sync_active_chat_detail(cx);
+                    cx.notify();
+                    return;
+                };
+                let succeeded = result.is_ok();
+                this.record_session_gate(
+                    &crate::surfaces::front_page::FrontPageTarget::Local,
+                    &target,
+                    gate,
+                    crate::surfaces::agent_recovery::RecoveryAction::Resume,
+                    succeeded,
+                );
+                match result {
+                    Ok(()) => {
+                        if this.chat_restore_fallback.as_ref().is_some_and(|fallback| {
+                            fallback.target == crate::surfaces::front_page::FrontPageTarget::Local
+                                && fallback.session_id == target
+                        }) {
+                            this.chat_restore_fallback = None;
+                        }
+                        this.refresh_sessions(cx);
+                        this.refresh_store(StoreRefreshKind::All, cx);
+                        if this.remote_client.is_local()
+                            && !this.closing
+                            && this.route == AppRoute::Chat
+                        {
+                            if let Some(layout) = this
+                                .tabs
+                                .active()
+                                .cloned()
+                                .filter(|layout| layout.all_session_ids().contains(&target))
+                            {
+                                if let Err(error) =
+                                    this.ensure_attached(&layout, &target, window, cx)
+                                {
+                                    this.chat_lifecycle.clear_transition(&target);
+                                    this.show_chat_error(error.to_string(), cx);
+                                }
+                            } else {
+                                this.chat_lifecycle.clear_transition(&target);
+                            }
+                        } else {
+                            this.chat_lifecycle.clear_transition(&target);
+                        }
+                        this.sync_active_chat_detail(cx);
+                    }
+                    Err(error) => {
+                        this.chat_lifecycle.clear_transition(&target);
+                        this.show_chat_error(error, cx);
+                        this.refresh_sessions(cx);
+                        this.refresh_store(StoreRefreshKind::All, cx);
+                        this.sync_active_chat_detail(cx);
+                        if this.remote_client.is_local()
+                            && this.route == AppRoute::Chat
+                            && this.active_focused_session_id().as_deref() == Some(target.as_str())
+                        {
+                            this.chat_focus.focus(window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn next_restore_offer_id(&mut self) -> u64 {
         self.restore_fallback_seq = self.restore_fallback_seq.wrapping_add(1);
         self.restore_fallback_seq
