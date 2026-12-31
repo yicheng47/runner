@@ -1,3 +1,4 @@
+use super::tailscale::{canonicalize_control_authority, TailscaleOwnerScope};
 use chrono::{DateTime, Utc};
 use runner_core::remote::{decode_key, encode_key, fingerprint, DeviceKind, PairedDevice};
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,122 @@ use std::{
     io::Write,
     path::Path,
 };
+
+pub const TAILSCALE_ADMISSION_FIELD: &str = "tailscale_admission";
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TailscaleNodeId {
+    pub control_authority: String,
+    pub tailnet_stable_id: String,
+    pub node_id: String,
+}
+
+impl TailscaleNodeId {
+    pub fn is_valid(&self) -> bool {
+        canonicalize_control_authority(&self.control_authority)
+            .is_some_and(|canonical| canonical == self.control_authority)
+            && !self.tailnet_stable_id.trim().is_empty()
+            && self.tailnet_stable_id == self.tailnet_stable_id.trim()
+            && !self.node_id.trim().is_empty()
+            && self.node_id == self.node_id.trim()
+    }
+}
+
+impl fmt::Debug for TailscaleNodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TailscaleNodeId([redacted])")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleOwnerGrant {
+    pub profile_id: String,
+    pub control_authority: String,
+    pub tailnet_stable_id: String,
+    pub owner_user_id: u64,
+    pub self_node_id: String,
+    pub granted_at: DateTime<Utc>,
+}
+
+impl TailscaleOwnerGrant {
+    pub fn from_scope(scope: &TailscaleOwnerScope, granted_at: DateTime<Utc>) -> Self {
+        Self {
+            profile_id: scope.profile_id.clone(),
+            control_authority: scope.control_authority.clone(),
+            tailnet_stable_id: scope.tailnet_stable_id.clone(),
+            owner_user_id: scope.owner_user_id,
+            self_node_id: scope.self_node_id.clone(),
+            granted_at,
+        }
+    }
+
+    pub fn scope(&self) -> TailscaleOwnerScope {
+        TailscaleOwnerScope {
+            profile_id: self.profile_id.clone(),
+            control_authority: self.control_authority.clone(),
+            tailnet_stable_id: self.tailnet_stable_id.clone(),
+            owner_user_id: self.owner_user_id,
+            self_node_id: self.self_node_id.clone(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.profile_id.trim().is_empty()
+            && self.profile_id == self.profile_id.trim()
+            && canonicalize_control_authority(&self.control_authority)
+                .is_some_and(|canonical| canonical == self.control_authority)
+            && !self.tailnet_stable_id.trim().is_empty()
+            && self.tailnet_stable_id == self.tailnet_stable_id.trim()
+            && self.owner_user_id != 0
+            && !self.self_node_id.trim().is_empty()
+            && self.self_node_id == self.self_node_id.trim()
+    }
+}
+
+impl fmt::Debug for TailscaleOwnerGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TailscaleOwnerGrant")
+            .field("granted_at", &self.granted_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleAdmissionRecord {
+    pub version: u8,
+    pub host_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_grant: Option<TailscaleOwnerGrant>,
+    pub node_bindings: BTreeMap<String, Vec<TailscaleNodeId>>,
+    pub blocked_nodes: BTreeSet<TailscaleNodeId>,
+}
+
+impl fmt::Debug for TailscaleAdmissionRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TailscaleAdmissionRecord")
+            .field("version", &self.version)
+            .field("has_owner_grant", &self.owner_grant.is_some())
+            .field("node_bindings", &self.node_bindings.len())
+            .field("blocked_nodes", &self.blocked_nodes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagicDnsCommitError {
+    Disabled,
+    Revoked,
+    PolicyChanged,
+    BadHandshake,
+    Unreadable(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackReconcileOutcome {
+    NoChange,
+    Updated,
+    Unreadable(&'static str),
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallationBindingsRecord {
@@ -97,6 +214,8 @@ pub struct RevokeMutation {
     pub removed_device: bool,
     pub installation_blocked: bool,
     pub blocked_installation: Option<String>,
+    pub tailscale_node_blocked: bool,
+    pub blocked_nodes: Vec<TailscaleNodeId>,
 }
 
 impl fmt::Debug for RevokeMutation {
@@ -108,6 +227,8 @@ impl fmt::Debug for RevokeMutation {
                 "has_blocked_installation",
                 &self.blocked_installation.is_some(),
             )
+            .field("tailscale_node_blocked", &self.tailscale_node_blocked)
+            .field("blocked_nodes_count", &self.blocked_nodes.len())
             .finish()
     }
 }
@@ -340,6 +461,315 @@ impl Trust {
         FieldState::Valid(record)
     }
 
+    pub fn parse_tailscale_admission(
+        &self,
+        host_public_key: &str,
+    ) -> FieldState<TailscaleAdmissionRecord> {
+        let Some(raw) = self.extra.get(TAILSCALE_ADMISSION_FIELD) else {
+            return FieldState::Absent;
+        };
+        if decode_key(host_public_key).is_err() {
+            return FieldState::Unreadable("Invalid local host public key");
+        }
+        let Ok(record) = serde_json::from_value::<TailscaleAdmissionRecord>(raw.clone()) else {
+            return FieldState::Unreadable("Tailscale admission history is damaged");
+        };
+        if record.version != 1 {
+            return FieldState::Unreadable("Unsupported Tailscale admission history version");
+        }
+        if decode_key(&record.host_public_key).is_err() || record.host_public_key != host_public_key
+        {
+            return FieldState::Unreadable(
+                "Tailscale admission history belongs to a different host identity",
+            );
+        }
+        if let Some(ref grant) = record.owner_grant {
+            if !grant.is_valid() {
+                return FieldState::Unreadable("Tailscale owner grant is incomplete");
+            }
+        }
+        for (pairing_key, nodes) in &record.node_bindings {
+            if decode_key(pairing_key).is_err() || nodes.iter().any(|node| !node.is_valid()) {
+                return FieldState::Unreadable("Invalid Tailscale node binding");
+            }
+        }
+        if record.blocked_nodes.iter().any(|node| !node.is_valid()) {
+            return FieldState::Unreadable("Invalid Tailscale blocked node");
+        }
+        FieldState::Valid(record)
+    }
+
+    pub fn tailscale_nodes_for_key(
+        &self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+    ) -> FieldState<Vec<TailscaleNodeId>> {
+        match self.parse_tailscale_admission(host_public_key) {
+            FieldState::Absent => FieldState::Absent,
+            FieldState::Valid(record) => match record.node_bindings.get(pairing_public_key) {
+                Some(nodes) if !nodes.is_empty() => FieldState::Valid(nodes.clone()),
+                _ => FieldState::Absent,
+            },
+            FieldState::Unreadable(reason) => FieldState::Unreadable(reason),
+        }
+    }
+
+    pub fn check_tailscale_node_admission(
+        &self,
+        host_public_key: &str,
+        node: &TailscaleNodeId,
+    ) -> InstallationAdmissionCheck {
+        if decode_key(host_public_key).is_err() || !node.is_valid() {
+            return InstallationAdmissionCheck::Unavailable;
+        }
+        if matches!(
+            self.parse_installation_bindings(host_public_key),
+            FieldState::Unreadable(_)
+        ) {
+            return InstallationAdmissionCheck::Unavailable;
+        }
+        let revocations = match self.parse_revocations(host_public_key) {
+            FieldState::Unreadable(_) => return InstallationAdmissionCheck::Unavailable,
+            FieldState::Absent => None,
+            FieldState::Valid(record) => Some(record),
+        };
+        match self.parse_tailscale_admission(host_public_key) {
+            FieldState::Unreadable(_) => InstallationAdmissionCheck::Unavailable,
+            FieldState::Absent => InstallationAdmissionCheck::Allowed,
+            FieldState::Valid(record) => {
+                if record.blocked_nodes.contains(node) {
+                    return InstallationAdmissionCheck::Blocked;
+                }
+                if let Some(rev) = revocations {
+                    if record.node_bindings.iter().any(|(pairing_key, nodes)| {
+                        rev.revoked_keys.contains(pairing_key) && nodes.contains(node)
+                    }) {
+                        return InstallationAdmissionCheck::Blocked;
+                    }
+                }
+                InstallationAdmissionCheck::Allowed
+            }
+        }
+    }
+
+    pub fn set_tailscale_owner_grant(
+        &mut self,
+        host_public_key: &str,
+        grant: Option<TailscaleOwnerGrant>,
+    ) -> Result<bool, &'static str> {
+        decode_key(host_public_key)?;
+        if let Some(ref g) = grant {
+            if !g.is_valid() {
+                return Err("Tailscale owner grant is incomplete");
+            }
+            if let FieldState::Unreadable(reason) = self.parse_revocations(host_public_key) {
+                return Err(reason);
+            }
+            if let FieldState::Unreadable(reason) =
+                self.parse_installation_bindings(host_public_key)
+            {
+                return Err(reason);
+            }
+        }
+        let mut record = match self.parse_tailscale_admission(host_public_key) {
+            FieldState::Absent => {
+                if grant.is_none() {
+                    return Ok(false);
+                }
+                TailscaleAdmissionRecord {
+                    version: 1,
+                    host_public_key: host_public_key.to_owned(),
+                    owner_grant: None,
+                    node_bindings: BTreeMap::new(),
+                    blocked_nodes: BTreeSet::new(),
+                }
+            }
+            FieldState::Valid(record) => record,
+            FieldState::Unreadable(reason) => return Err(reason),
+        };
+        if record.owner_grant == grant {
+            return Ok(false);
+        }
+        record.owner_grant = grant;
+        self.write_tailscale_admission(record)?;
+        Ok(true)
+    }
+
+    fn write_tailscale_admission(
+        &mut self,
+        record: TailscaleAdmissionRecord,
+    ) -> Result<(), &'static str> {
+        if record.owner_grant.is_none()
+            && record.node_bindings.is_empty()
+            && record.blocked_nodes.is_empty()
+        {
+            self.extra.remove(TAILSCALE_ADMISSION_FIELD);
+        } else {
+            let value = serde_json::to_value(&record)
+                .map_err(|_| "Could not encode Tailscale admission history")?;
+            self.extra.insert(TAILSCALE_ADMISSION_FIELD.into(), value);
+        }
+        Ok(())
+    }
+
+    pub fn learn_tailscale_node_binding(
+        &mut self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+        node: TailscaleNodeId,
+    ) -> Result<LearnOutcome, LearnBindingError> {
+        if decode_key(host_public_key).is_err() || decode_key(pairing_public_key).is_err() {
+            return Err(LearnBindingError::InvalidKey("Invalid public key"));
+        }
+        if !node.is_valid() {
+            return Err(LearnBindingError::InvalidKey("Invalid Tailscale node ID"));
+        }
+        if !self
+            .devices
+            .iter()
+            .any(|device| device.public_key == pairing_public_key)
+        {
+            return Err(LearnBindingError::DeviceNotTrusted);
+        }
+        if self.is_key_revoked(host_public_key, pairing_public_key) {
+            return Err(LearnBindingError::KeyRevoked);
+        }
+        let mut record = match self.parse_tailscale_admission(host_public_key) {
+            FieldState::Absent => TailscaleAdmissionRecord {
+                version: 1,
+                host_public_key: host_public_key.to_owned(),
+                owner_grant: None,
+                node_bindings: BTreeMap::new(),
+                blocked_nodes: BTreeSet::new(),
+            },
+            FieldState::Valid(record) => record,
+            FieldState::Unreadable(reason) => return Err(LearnBindingError::Unreadable(reason)),
+        };
+        let nodes = record
+            .node_bindings
+            .entry(pairing_public_key.to_owned())
+            .or_default();
+        if nodes.contains(&node) {
+            return Ok(LearnOutcome::AlreadyBound);
+        }
+        nodes.push(node);
+        nodes.sort();
+        nodes.dedup();
+        self.write_tailscale_admission(record)
+            .map_err(LearnBindingError::Unreadable)?;
+        Ok(LearnOutcome::Inserted)
+    }
+
+    pub fn reconcile_tailscale_rollback(
+        &mut self,
+        host_public_key: &str,
+    ) -> RollbackReconcileOutcome {
+        let rev = match self.parse_revocations(host_public_key) {
+            FieldState::Unreadable(reason) => return RollbackReconcileOutcome::Unreadable(reason),
+            FieldState::Absent => return RollbackReconcileOutcome::NoChange,
+            FieldState::Valid(rev) => rev,
+        };
+        let mut ts = match self.parse_tailscale_admission(host_public_key) {
+            FieldState::Unreadable(reason) => return RollbackReconcileOutcome::Unreadable(reason),
+            FieldState::Absent => return RollbackReconcileOutcome::NoChange,
+            FieldState::Valid(ts) => ts,
+        };
+        let mut changed = false;
+        let revoked_bound_keys: Vec<String> = ts
+            .node_bindings
+            .keys()
+            .filter(|key| rev.revoked_keys.contains(*key))
+            .cloned()
+            .collect();
+        for key in revoked_bound_keys {
+            if let Some(nodes) = ts.node_bindings.remove(&key) {
+                changed = true;
+                for node in nodes {
+                    ts.blocked_nodes.insert(node);
+                }
+            }
+        }
+        if !changed {
+            return RollbackReconcileOutcome::NoChange;
+        }
+        match self.write_tailscale_admission(ts) {
+            Ok(()) => RollbackReconcileOutcome::Updated,
+            Err(reason) => RollbackReconcileOutcome::Unreadable(reason),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_magicdns_confirmed_pairing(
+        &mut self,
+        host_public_key: &str,
+        pairing_public_key: &[u8],
+        name: String,
+        now: DateTime<Utc>,
+        installation_public_key: &str,
+        peer_node: &TailscaleNodeId,
+        expected_grant_scope: &TailscaleOwnerScope,
+    ) -> Result<(), MagicDnsCommitError> {
+        if pairing_public_key.len() != 32
+            || decode_key(host_public_key).is_err()
+            || decode_key(installation_public_key).is_err()
+            || !peer_node.is_valid()
+        {
+            return Err(MagicDnsCommitError::BadHandshake);
+        }
+        let encoded_pairing = encode_key(pairing_public_key);
+        if installation_public_key == host_public_key || installation_public_key == encoded_pairing
+        {
+            return Err(MagicDnsCommitError::BadHandshake);
+        }
+        if let FieldState::Unreadable(reason) = self.parse_revocations(host_public_key) {
+            return Err(MagicDnsCommitError::Unreadable(reason));
+        }
+        if let FieldState::Unreadable(reason) = self.parse_installation_bindings(host_public_key) {
+            return Err(MagicDnsCommitError::Unreadable(reason));
+        }
+        let ts_record = match self.parse_tailscale_admission(host_public_key) {
+            FieldState::Valid(record) => record,
+            FieldState::Absent => return Err(MagicDnsCommitError::Disabled),
+            FieldState::Unreadable(reason) => return Err(MagicDnsCommitError::Unreadable(reason)),
+        };
+        let Some(ref grant) = ts_record.owner_grant else {
+            return Err(MagicDnsCommitError::Disabled);
+        };
+        if grant.scope() != *expected_grant_scope {
+            return Err(MagicDnsCommitError::PolicyChanged);
+        }
+        if self.is_key_revoked(host_public_key, &encoded_pairing) {
+            return Err(MagicDnsCommitError::Revoked);
+        }
+        match self.check_installation_admission(host_public_key, installation_public_key) {
+            InstallationAdmissionCheck::Allowed => {}
+            InstallationAdmissionCheck::Blocked => return Err(MagicDnsCommitError::Revoked),
+            InstallationAdmissionCheck::Unavailable => return Err(MagicDnsCommitError::Disabled),
+        }
+        match self.check_tailscale_node_admission(host_public_key, peer_node) {
+            InstallationAdmissionCheck::Allowed => {}
+            InstallationAdmissionCheck::Blocked => return Err(MagicDnsCommitError::Revoked),
+            InstallationAdmissionCheck::Unavailable => return Err(MagicDnsCommitError::Disabled),
+        }
+        let mut next = self.clone();
+        next.record_paired_for_host(Some(host_public_key), pairing_public_key, name, now)
+            .map_err(|_| MagicDnsCommitError::BadHandshake)?;
+        next.learn_installation_binding(host_public_key, &encoded_pairing, installation_public_key)
+            .map_err(|err| match err {
+                LearnBindingError::KeyRevoked => MagicDnsCommitError::Revoked,
+                LearnBindingError::Unreadable(reason) => MagicDnsCommitError::Unreadable(reason),
+                _ => MagicDnsCommitError::BadHandshake,
+            })?;
+        next.learn_tailscale_node_binding(host_public_key, &encoded_pairing, peer_node.clone())
+            .map_err(|err| match err {
+                LearnBindingError::KeyRevoked => MagicDnsCommitError::Revoked,
+                LearnBindingError::Unreadable(reason) => MagicDnsCommitError::Unreadable(reason),
+                _ => MagicDnsCommitError::BadHandshake,
+            })?;
+        *self = next;
+        Ok(())
+    }
+
     pub fn is_key_revoked(&self, host_public_key: &str, pairing_public_key: &str) -> bool {
         matches!(
             self.parse_revocations(host_public_key),
@@ -362,7 +792,6 @@ impl Trust {
         }
     }
 
-    #[allow(dead_code)]
     pub fn check_installation_admission(
         &self,
         host_public_key: &str,
@@ -490,6 +919,21 @@ impl Trust {
         pairing_public_key: &str,
         known_installation_key: Option<&str>,
     ) -> Result<RevokeMutation, &'static str> {
+        self.apply_revoke_key_with_nodes(
+            host_public_key,
+            pairing_public_key,
+            known_installation_key,
+            &[],
+        )
+    }
+
+    pub fn apply_revoke_key_with_nodes(
+        &mut self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+        known_installation_key: Option<&str>,
+        known_nodes: &[TailscaleNodeId],
+    ) -> Result<RevokeMutation, &'static str> {
         decode_key(host_public_key)?;
         decode_key(pairing_public_key)?;
         let mut revocations = match self.parse_revocations(host_public_key) {
@@ -522,6 +966,52 @@ impl Trust {
             // Preserve damaged, newer, or foreign bindings untouched.
             FieldState::Unreadable(_) => valid_known_inst,
         };
+        let valid_known_nodes: Vec<TailscaleNodeId> = known_nodes
+            .iter()
+            .filter(|node| node.is_valid())
+            .cloned()
+            .collect();
+        let mut blocked_nodes: BTreeSet<TailscaleNodeId> = BTreeSet::new();
+        let tailscale_node_blocked = match self.parse_tailscale_admission(host_public_key) {
+            FieldState::Valid(mut ts) => {
+                if let Some(bound_nodes) = ts.node_bindings.remove(pairing_public_key) {
+                    for node in bound_nodes {
+                        blocked_nodes.insert(node);
+                    }
+                }
+                for node in valid_known_nodes {
+                    blocked_nodes.insert(node);
+                }
+                let blocked_any = !blocked_nodes.is_empty();
+                for node in &blocked_nodes {
+                    ts.blocked_nodes.insert(node.clone());
+                }
+                self.write_tailscale_admission(ts)?;
+                blocked_any
+            }
+            FieldState::Absent => {
+                if valid_known_nodes.is_empty() {
+                    false
+                } else {
+                    let mut ts = TailscaleAdmissionRecord {
+                        version: 1,
+                        host_public_key: host_public_key.to_owned(),
+                        owner_grant: None,
+                        node_bindings: BTreeMap::new(),
+                        blocked_nodes: BTreeSet::new(),
+                    };
+                    for node in valid_known_nodes {
+                        blocked_nodes.insert(node.clone());
+                        ts.blocked_nodes.insert(node);
+                    }
+                    self.write_tailscale_admission(ts)?;
+                    true
+                }
+            }
+            // Preserve damaged, newer, or foreign Tailscale history untouched while still revoking
+            // the exact key and any known installation block.
+            FieldState::Unreadable(_) => false,
+        };
         let before = self.devices.len();
         self.devices
             .retain(|device| device.public_key != pairing_public_key);
@@ -543,6 +1033,8 @@ impl Trust {
             removed_device,
             installation_blocked,
             blocked_installation,
+            tailscale_node_blocked,
+            blocked_nodes: blocked_nodes.into_iter().collect(),
         })
     }
 
@@ -936,7 +1428,7 @@ mod tests {
         trust.save(root.path()).unwrap();
 
         // Reload (#1867 -> #1924 -> #1867 round trip): all three records survive intact!
-        let reloaded = Trust::load(root.path()).unwrap();
+        let mut reloaded = Trust::load(root.path()).unwrap();
         assert_eq!(reloaded.extra["tailscale_node_bindings"], ts_bindings);
         assert_eq!(reloaded.extra["tailscale_revocations"], ts_revocations);
         assert!(reloaded.is_key_revoked(&host_pub, &k1));
@@ -947,6 +1439,77 @@ mod tests {
         assert_eq!(
             reloaded.binding_for_key(&host_pub, &k2),
             InstallationBindingLookup::Known(inst_pub)
+        );
+
+        // Full #1867 -> #1924 -> #1867 rollback reconciliation:
+        // 1. On #1867, set owner grant and learn Tailscale node for k2 (and a fresh key4).
+        let scope = TailscaleOwnerScope {
+            profile_id: "prof-rollback".into(),
+            control_authority: "https://controlplane.tailscale.com".into(),
+            tailnet_stable_id: "T-rollback".into(),
+            owner_user_id: 42,
+            self_node_id: "node-host".into(),
+        };
+        let node_client = TailscaleNodeId {
+            control_authority: "https://controlplane.tailscale.com".into(),
+            tailnet_stable_id: "T-rollback".into(),
+            node_id: "node-client-1".into(),
+        };
+        assert!(reloaded
+            .set_tailscale_owner_grant(
+                &host_pub,
+                Some(TailscaleOwnerGrant::from_scope(&scope, now))
+            )
+            .unwrap());
+        assert_eq!(
+            reloaded
+                .learn_tailscale_node_binding(&host_pub, &k2, node_client.clone())
+                .unwrap(),
+            LearnOutcome::Inserted
+        );
+        reloaded.save(root.path()).unwrap();
+
+        // 2. Simulate downgrade to #1924: #1924 preserves unknown `extra["tailscale_admission"]`
+        //    untouched while revoking k2 via `revocations.revoked_keys` without updating node blocks.
+        let mut downgraded = Trust::load(root.path()).unwrap();
+        let raw_before_1924 = downgraded
+            .extra
+            .get(TAILSCALE_ADMISSION_FIELD)
+            .cloned()
+            .unwrap();
+        downgraded.devices.retain(|d| d.public_key != k2);
+        let mut rev_1924 = match downgraded.parse_revocations(&host_pub) {
+            FieldState::Valid(r) => r,
+            _ => panic!("expected valid revocations"),
+        };
+        rev_1924.revoked_keys.insert(k2.clone());
+        downgraded.revocations = Some(serde_json::to_value(rev_1924).unwrap());
+        downgraded.save(root.path()).unwrap();
+
+        // 3. Upgrade back to #1867: before any new connection, startup rollback reconciliation
+        //    detects k2 in `revocations.revoked_keys`, persists `node_client` into `blocked_nodes`,
+        //    and blocks automatic pairing even if the client rotates to a brand-new installation key!
+        let mut upgraded = Trust::load(root.path()).unwrap();
+        assert_eq!(
+            upgraded.extra.get(TAILSCALE_ADMISSION_FIELD),
+            Some(&raw_before_1924)
+        );
+        assert_eq!(
+            upgraded.reconcile_tailscale_rollback(&host_pub),
+            RollbackReconcileOutcome::Updated
+        );
+        upgraded.save(root.path()).unwrap();
+        let after_restart = Trust::load(root.path()).unwrap();
+        let rotated_inst = runner_core::remote::HostKey::generate().unwrap();
+        let rotated_inst_pub = encode_key(&rotated_inst.public);
+        assert_eq!(
+            after_restart.check_installation_admission(&host_pub, &rotated_inst_pub),
+            InstallationAdmissionCheck::Allowed
+        );
+        assert_eq!(
+            after_restart.check_tailscale_node_admission(&host_pub, &node_client),
+            InstallationAdmissionCheck::Blocked,
+            "retained Tailscale node from #1924 revoke must block automatic pairing even with a rotated installation key"
         );
     }
 
@@ -1215,6 +1778,12 @@ mod tests {
             removed_device: true,
             installation_blocked: true,
             blocked_installation: Some(inst_pub.clone()),
+            tailscale_node_blocked: true,
+            blocked_nodes: vec![TailscaleNodeId {
+                control_authority: "https://controlplane.tailscale.com".into(),
+                tailnet_stable_id: "T-secret-tailnet".into(),
+                node_id: "node-secret-peer".into(),
+            }],
         };
         for dbg in [
             format!("{recovered:?}"),
@@ -1226,6 +1795,221 @@ mod tests {
             assert!(!dbg.contains(&host_pub), "leaked host_pub in {dbg}");
             assert!(!dbg.contains(&k1), "leaked pairing key in {dbg}");
             assert!(!dbg.contains(&inst_pub), "leaked inst_pub in {dbg}");
+            assert!(
+                !dbg.contains("T-secret-tailnet") && !dbg.contains("node-secret-peer"),
+                "leaked tailscale id in {dbg}"
+            );
+        }
+    }
+
+    #[test]
+    fn tailscale_admission_grant_multi_node_revoke_rollback_and_damaged_preservation() {
+        let root = tempfile::tempdir().unwrap();
+        let host = runner_core::remote::HostKey::generate().unwrap();
+        let other_host = runner_core::remote::HostKey::generate().unwrap();
+        let host_pub = encode_key(&host.public);
+        let other_host_pub = encode_key(&other_host.public);
+        let inst1 = runner_core::remote::HostKey::generate().unwrap();
+        let inst2 = runner_core::remote::HostKey::generate().unwrap();
+        let inst1_pub = encode_key(&inst1.public);
+        let inst2_pub = encode_key(&inst2.public);
+        let k1 = runner_core::remote::HostKey::generate().unwrap();
+        let k2 = runner_core::remote::HostKey::generate().unwrap();
+        let k1_pub = encode_key(&k1.public);
+        let k2_pub = encode_key(&k2.public);
+        let now = Utc::now();
+
+        let scope = TailscaleOwnerScope {
+            profile_id: "prof-1".into(),
+            control_authority: "https://controlplane.tailscale.com".into(),
+            tailnet_stable_id: "T-self-1".into(),
+            owner_user_id: 42,
+            self_node_id: "node-host".into(),
+        };
+        let node_a = TailscaleNodeId {
+            control_authority: "https://controlplane.tailscale.com".into(),
+            tailnet_stable_id: "T-self-1".into(),
+            node_id: "node-client-a".into(),
+        };
+        let node_b = TailscaleNodeId {
+            control_authority: "https://controlplane.tailscale.com".into(),
+            tailnet_stable_id: "T-self-1".into(),
+            node_id: "node-client-b".into(),
+        };
+
+        // 1. #1867 host sets grant, pairs k1 on node_a, also learns earlier/second node_b.
+        let mut trust = Trust::default();
+        assert!(trust
+            .set_tailscale_owner_grant(
+                &host_pub,
+                Some(TailscaleOwnerGrant::from_scope(&scope, now))
+            )
+            .unwrap());
+        trust
+            .record_magicdns_confirmed_pairing(
+                &host_pub,
+                &k1.public,
+                "Laptop".into(),
+                now,
+                &inst1_pub,
+                &node_a,
+                &scope,
+            )
+            .unwrap();
+        assert_eq!(
+            trust.learn_tailscale_node_binding(&host_pub, &k1_pub, node_b.clone()),
+            Ok(LearnOutcome::Inserted)
+        );
+        // Repeat learn is idempotent.
+        assert_eq!(
+            trust.learn_tailscale_node_binding(&host_pub, &k1_pub, node_a.clone()),
+            Ok(LearnOutcome::AlreadyBound)
+        );
+        trust.save(root.path()).unwrap();
+
+        // 2. Simulate rollback to #1924: #1924 loads Trust, preserves extra["tailscale_admission"]
+        //    untouched, and revokes k1 (updating only revocations.revoked_keys + blocked_installations).
+        let mut rolled_back = Trust::load(root.path()).unwrap();
+        let saved_ts_extra = rolled_back
+            .extra
+            .get(TAILSCALE_ADMISSION_FIELD)
+            .cloned()
+            .unwrap();
+        let _ = rolled_back
+            .apply_revoke_key(&host_pub, &k1_pub, None)
+            .unwrap();
+        // Restore pre-1867 extra field as #1924 would have left it (node_bindings still has k1,
+        // blocked_nodes is still empty).
+        rolled_back
+            .extra
+            .insert(TAILSCALE_ADMISSION_FIELD.into(), saved_ts_extra);
+        rolled_back.save(root.path()).unwrap();
+
+        // 3. Upgrade back to #1867: even BEFORE reconciliation writes disk, check_tailscale_node_admission
+        //    already treats retained nodes of revoked k1 as Blocked, and reconcile_tailscale_rollback
+        //    moves BOTH node_a and node_b into permanent blocked_nodes!
+        let mut upgraded = Trust::load(root.path()).unwrap();
+        assert_eq!(
+            upgraded.check_tailscale_node_admission(&host_pub, &node_a),
+            InstallationAdmissionCheck::Blocked
+        );
+        assert_eq!(
+            upgraded.check_tailscale_node_admission(&host_pub, &node_b),
+            InstallationAdmissionCheck::Blocked
+        );
+        assert_eq!(
+            upgraded.reconcile_tailscale_rollback(&host_pub),
+            RollbackReconcileOutcome::Updated
+        );
+        assert_eq!(
+            upgraded.reconcile_tailscale_rollback(&host_pub),
+            RollbackReconcileOutcome::NoChange
+        );
+        upgraded.save(root.path()).unwrap();
+
+        // Even with a fresh installation key (inst2_pub) and fresh pairing key (k2), BOTH node_a
+        // and node_b remain blocked for MagicDNS automatic pairing!
+        for blocked_node in [&node_a, &node_b] {
+            assert_eq!(
+                upgraded.record_magicdns_confirmed_pairing(
+                    &host_pub,
+                    &k2.public,
+                    "Laptop".into(),
+                    now,
+                    &inst2_pub,
+                    blocked_node,
+                    &scope,
+                ),
+                Err(MagicDnsCommitError::Revoked)
+            );
+        }
+        // Conversely, the blocked installation (inst1_pub) on a brand-new Tailscale node is also blocked!
+        let node_c = TailscaleNodeId {
+            control_authority: "https://controlplane.tailscale.com".into(),
+            tailnet_stable_id: "T-self-1".into(),
+            node_id: "node-client-c".into(),
+        };
+        assert_eq!(
+            upgraded.record_magicdns_confirmed_pairing(
+                &host_pub,
+                &k2.public,
+                "Laptop".into(),
+                now,
+                &inst1_pub,
+                &node_c,
+                &scope,
+            ),
+            Err(MagicDnsCommitError::Revoked)
+        );
+        // Explicit link pairing for k2 still succeeds without erasing blocks or the owner grant.
+        upgraded
+            .record_paired_for_host(Some(&host_pub), &k2.public, "Laptop".into(), now)
+            .unwrap();
+        assert_eq!(
+            upgraded.check_tailscale_node_admission(&host_pub, &node_a),
+            InstallationAdmissionCheck::Blocked
+        );
+
+        // 4. Damaged, foreign-host, or unknown-version tailscale_admission disables name pairing
+        //    and new grants while being preserved untouched across unrelated saves and revokes.
+        for bad in [
+            serde_json::json!("corrupt"),
+            serde_json::json!({"version": 2, "host_public_key": &host_pub, "node_bindings": {}, "blocked_nodes": []}),
+            serde_json::json!({"version": 1, "host_public_key": &other_host_pub, "node_bindings": {}, "blocked_nodes": []}),
+            serde_json::json!({"version": 1, "host_public_key": &host_pub}),
+            serde_json::json!({"version": 1, "host_public_key": &host_pub, "owner_grant": {"control_authority": "", "tailnet_stable_id": "T", "owner_user_id": 0, "self_node_id": "n", "granted_at": now}, "node_bindings": {}, "blocked_nodes": []}),
+        ] {
+            let mut damaged = Trust::default();
+            damaged
+                .record_paired_for_host(Some(&host_pub), &k2.public, "Legacy".into(), now)
+                .unwrap();
+            damaged
+                .extra
+                .insert(TAILSCALE_ADMISSION_FIELD.into(), bad.clone());
+            assert!(matches!(
+                damaged.parse_tailscale_admission(&host_pub),
+                FieldState::Unreadable(_)
+            ));
+            assert_eq!(
+                damaged.check_tailscale_node_admission(&host_pub, &node_c),
+                InstallationAdmissionCheck::Unavailable
+            );
+            assert!(damaged
+                .set_tailscale_owner_grant(
+                    &host_pub,
+                    Some(TailscaleOwnerGrant::from_scope(&scope, now))
+                )
+                .is_err());
+            // Unrelated revoke still removes k2 and preserves raw damaged extra untouched.
+            let rev = damaged
+                .apply_revoke_key_with_nodes(
+                    &host_pub,
+                    &k2_pub,
+                    None,
+                    std::slice::from_ref(&node_c),
+                )
+                .unwrap();
+            assert!(rev.removed_device);
+            assert!(!rev.tailscale_node_blocked);
+            assert_eq!(damaged.extra.get(TAILSCALE_ADMISSION_FIELD), Some(&bad));
+        }
+
+        // 5. Debug redacts TailscaleNodeId, TailscaleOwnerGrant, TailscaleAdmissionRecord.
+        let grant = TailscaleOwnerGrant::from_scope(&scope, now);
+        let rec = match upgraded.parse_tailscale_admission(&host_pub) {
+            FieldState::Valid(r) => r,
+            other => panic!("expected valid tailscale record, got {other:?}"),
+        };
+        for dbg in [
+            format!("{node_a:?}"),
+            format!("{grant:?}"),
+            format!("{rec:?}"),
+        ] {
+            assert!(!dbg.contains("T-self-1"), "leaked tailnet in {dbg}");
+            assert!(!dbg.contains("node-client-a"), "leaked node in {dbg}");
+            assert!(!dbg.contains("prof-1"), "leaked profile in {dbg}");
+            assert!(!dbg.contains("node-host"), "leaked self node in {dbg}");
+            assert!(!dbg.contains(&host_pub), "leaked host_pub in {dbg}");
         }
     }
 }

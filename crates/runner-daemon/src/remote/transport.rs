@@ -720,7 +720,6 @@ pub async fn connect_direct(
     }
 }
 
-#[allow(dead_code)] // Wired into MagicDNS preview/confirm client dial in the next slice.
 pub(crate) struct BoundDirectConnection {
     pub stream: Socket,
     pub local_addr: std::net::SocketAddr,
@@ -730,7 +729,6 @@ pub(crate) struct BoundDirectConnection {
 
 /// Dials a pre-verified numeric `SocketAddr` directly over the verified Tailscale tunnel
 /// interface without performing DNS resolution, using proxies, or falling back to another route.
-#[allow(dead_code)] // Wired into MagicDNS preview/confirm client dial in the next slice.
 pub(crate) async fn connect_direct_bound(
     target: std::net::SocketAddr,
     tunnel_binding: &super::tailscale::TunnelBinding,

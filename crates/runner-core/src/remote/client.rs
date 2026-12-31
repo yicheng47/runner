@@ -734,6 +734,158 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MagicDnsErrorKind {
+    InvalidInput,
+    TailscaleUnavailable,
+    MagicDnsDisabled,
+    ResolutionFailed,
+    SelfConnection,
+    NoResponse,
+    HostDeclined,
+    OwnerMismatch,
+    AccessRevoked,
+    PolicyChanged,
+    HostKeyChanged,
+    HandleExpired,
+    AlreadyPaired,
+    Cancelled,
+    Sleeping,
+    ResetPending,
+    Transport,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MagicDnsPreviewResult {
+    Review {
+        review_handle: super::Secret,
+        host_name: String,
+        destination_host: String,
+        port: u16,
+        fingerprint: String,
+        platform: String,
+        runner_version: String,
+    },
+    AlreadyPaired {
+        computer_id: String,
+        computer_name: String,
+        fingerprint: String,
+        tailscale_address: String,
+        port: u16,
+    },
+    Failed {
+        error: MagicDnsErrorKind,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempted_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matching_computer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matching_computer_name: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for MagicDnsPreviewResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Review {
+                review_handle,
+                port,
+                fingerprint,
+                platform,
+                runner_version,
+                ..
+            } => f
+                .debug_struct("MagicDnsPreviewResult::Review")
+                .field("review_handle", review_handle)
+                .field("port", port)
+                .field("fingerprint", fingerprint)
+                .field("platform", platform)
+                .field("runner_version", runner_version)
+                .finish_non_exhaustive(),
+            Self::AlreadyPaired {
+                computer_id,
+                fingerprint,
+                port,
+                ..
+            } => f
+                .debug_struct("MagicDnsPreviewResult::AlreadyPaired")
+                .field("computer_id", computer_id)
+                .field("fingerprint", fingerprint)
+                .field("port", port)
+                .finish_non_exhaustive(),
+            Self::Failed {
+                error,
+                attempted_port,
+                matching_computer_id,
+                ..
+            } => f
+                .debug_struct("MagicDnsPreviewResult::Failed")
+                .field("error", error)
+                .field("attempted_port", attempted_port)
+                .field("has_matching_computer", &matching_computer_id.is_some())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MagicDnsConfirmResult {
+    Paired {
+        computer: Box<Computer>,
+    },
+    Failed {
+        error: MagicDnsErrorKind,
+        message: String,
+        #[serde(default)]
+        safe_to_retry: bool,
+    },
+    Interrupted {
+        message: String,
+        attempted_fingerprint: String,
+        host_name: String,
+        destination_host: String,
+        port: u16,
+        #[serde(default)]
+        local_save_failed: bool,
+    },
+}
+
+impl std::fmt::Debug for MagicDnsConfirmResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Paired { computer } => f
+                .debug_struct("MagicDnsConfirmResult::Paired")
+                .field("computer_id", &computer.id)
+                .field("fingerprint", &computer.fingerprint)
+                .finish_non_exhaustive(),
+            Self::Failed {
+                error,
+                safe_to_retry,
+                ..
+            } => f
+                .debug_struct("MagicDnsConfirmResult::Failed")
+                .field("error", error)
+                .field("safe_to_retry", safe_to_retry)
+                .finish_non_exhaustive(),
+            Self::Interrupted {
+                attempted_fingerprint,
+                port,
+                local_save_failed,
+                ..
+            } => f
+                .debug_struct("MagicDnsConfirmResult::Interrupted")
+                .field("attempted_fingerprint", attempted_fingerprint)
+                .field("port", port)
+                .field("local_save_failed", local_save_failed)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RemoteOverview(pub crate::companion::Overview);

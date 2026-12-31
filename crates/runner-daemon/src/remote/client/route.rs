@@ -39,8 +39,8 @@ const HIGHER_ROUTE_PROBE_BACKOFF: [Duration; 3] = [
 ];
 pub(super) const WRITER_CAPACITY: usize = 8;
 const ECHO_SAMPLES: usize = 5;
-const INSTALLATION_PROOF_IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
-const INSTALLATION_PROOF_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const INSTALLATION_PROOF_IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const INSTALLATION_PROOF_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Input {
     generation: u64,
@@ -392,6 +392,7 @@ pub(super) struct InitialRoute {
     pub admitted_sleep_gen: u64,
     pub relay_context: Option<Context>,
     pub pending_higher: Option<InFlightHigherProbe>,
+    pub installation_proof_completed: bool,
 }
 fn reconnect_delay(attempt: u32) -> Duration {
     let step = (1u64 << attempt.min(5)).min(30) * 1000;
@@ -1194,7 +1195,7 @@ fn rejection(bytes: &[u8]) -> Option<&'static str> {
 fn bad_handshake(_: Reject) -> String {
     "Remote channel: badHandshake.".into()
 }
-async fn send(
+pub(super) async fn send(
     socket: &mut transport::Socket,
     bytes: Vec<u8>,
 ) -> std::result::Result<(), RouteError> {
@@ -1333,7 +1334,34 @@ fn direct_pairing_timed_out(route: RouteKind) -> &'static str {
     }
 }
 
-async fn read(
+pub(super) async fn read_raw(
+    socket: &mut transport::Socket,
+    route: RouteKind,
+) -> std::result::Result<Vec<u8>, RouteError> {
+    let is_direct = route != RouteKind::Relay;
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Binary(bytes))) => return Ok(bytes.to_vec()),
+            Some(Ok(Message::Ping(_))) => {}
+            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Close(frame))) => {
+                if is_direct {
+                    return Err(RouteError::transport(direct_route_closed(route)));
+                }
+                return Err(close_error(frame.map(|f| f.code.into()).unwrap_or(1006)));
+            }
+            _ => {
+                return Err(RouteError::transport(if is_direct {
+                    direct_route_closed(route)
+                } else {
+                    "Remote route closed"
+                }))
+            }
+        }
+    }
+}
+
+pub(super) async fn read(
     socket: &mut transport::Socket,
     route: RouteKind,
 ) -> std::result::Result<Vec<u8>, RouteError> {
@@ -1376,7 +1404,7 @@ async fn read(
         }
     }
 }
-async fn flush(
+pub(super) async fn flush(
     socket: &mut transport::Socket,
     records: &mut Records,
 ) -> std::result::Result<(), RouteError> {
@@ -1385,7 +1413,7 @@ async fn flush(
     }
     Ok(())
 }
-async fn welcome(
+pub(super) async fn welcome(
     socket: &mut transport::Socket,
     records: &mut Records,
     route: RouteKind,
@@ -1860,6 +1888,7 @@ async fn connect_one_route(
                 admitted_sleep_gen,
                 relay_context,
                 pending_higher: None,
+                installation_proof_completed: false,
             }))
         }
         Ok(Err(error)) => {
@@ -5099,6 +5128,7 @@ async fn run(
             admitted_sleep_gen: conn_sleep_gen,
             relay_context,
             pending_higher,
+            installation_proof_completed,
         } = conn;
         // Never install or publish a cancelled route or one disallowed by a concurrent policy change.
         if handle.cancel.is_cancelled() {
@@ -5407,7 +5437,8 @@ async fn run(
             let proof_cancel = CancelOnDrop(session.session_closed.child_token());
             let mut proof_identity_fut: Option<
                 BoxFuture<'static, Option<(remote::HostKey, u64)>>,
-            > = if session.supports(c::INSTALLATION_PROOF_FEATURE)
+            > = if !installation_proof_completed
+                && session.supports(c::INSTALLATION_PROOF_FEATURE)
                 && client.has_identity_requester()
             {
                 let req_client = client.clone();

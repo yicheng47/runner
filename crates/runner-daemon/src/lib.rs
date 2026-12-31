@@ -56,6 +56,9 @@ pub struct AppCore {
     /// installs, a tempdir in tests. Mission commands resolve event-log paths
     /// relative to this via `runner_core::event_log::path`.
     pub app_data_dir: PathBuf,
+    /// True only when `daemon::boot` observed no `runner.db` and no `remote-*`
+    /// files (including `.bad` / recovery artifacts) before `db::open_pool`.
+    pub fresh_remote_profile_before_db: bool,
     /// Live per-mission session manager. Created at app
     /// start, shared across all frontends and the per-session
     /// forwarder threads it spawns.

@@ -44,6 +44,101 @@ pub enum TailscaleListenerStatus {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleAdmissionState {
+    #[default]
+    Off,
+    Active,
+    Suspended,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleAdmissionStatus {
+    #[serde(default)]
+    pub first_use_suggestion: bool,
+    #[serde(default)]
+    pub saved_allowed: bool,
+    #[serde(default)]
+    pub state: TailscaleAdmissionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub can_disable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleOwnerUnavailableReason {
+    NotInstalled,
+    NotRunning,
+    MagicDnsDisabled,
+    TaggedDevice,
+    UserspaceNetworking,
+    ProfileAccessDenied,
+    UnverifiedControlAuthority,
+    NoPersonalOwner,
+    TunnelVerificationUnavailable,
+    TrustHistoryUnavailable,
+    ResetPending,
+    Unavailable,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TailscaleVerifiedOwnerInfo {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_dns_name: Option<String>,
+    pub probe_ref: Secret,
+}
+
+impl std::fmt::Debug for TailscaleVerifiedOwnerInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailscaleVerifiedOwnerInfo")
+            .field("has_login_name", &self.login_name.is_some())
+            .field("has_magic_dns_name", &self.magic_dns_name.is_some())
+            .field("probe_ref", &self.probe_ref)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TailscaleAdmissionProbe {
+    pub listener_enabled: bool,
+    pub direct_port: u16,
+    pub first_use_suggestion: bool,
+    pub saved_allowed: bool,
+    pub effective: TailscaleAdmissionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_owner: Option<TailscaleVerifiedOwnerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<TailscaleOwnerUnavailableReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_message: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleAdmissionSetResult {
+    pub status: RemoteStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyable_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_error: Option<String>,
+}
+
+impl std::fmt::Debug for TailscaleAdmissionSetResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailscaleAdmissionSetResult")
+            .field("status", &self.status)
+            .field("has_copyable_name", &self.copyable_name.is_some())
+            .field("consent_error", &self.consent_error)
+            .finish()
+    }
+}
+
 fn default_direct_port() -> u16 {
     DEFAULT_DIRECT_PORT
 }
@@ -129,6 +224,8 @@ pub struct RemoteStatus {
     pub lan: LanListenerStatus,
     #[serde(default)]
     pub tailscale: TailscaleListenerStatus,
+    #[serde(default)]
+    pub tailscale_admission: TailscaleAdmissionStatus,
     #[serde(default = "default_direct_port")]
     pub direct_port: u16,
     #[serde(default = "default_route_priority")]
@@ -147,6 +244,7 @@ impl Default for RemoteStatus {
             pairing_window: PairingWindowStatus::Closed,
             lan: LanListenerStatus::Off,
             tailscale: TailscaleListenerStatus::Off,
+            tailscale_admission: TailscaleAdmissionStatus::default(),
             direct_port: DEFAULT_DIRECT_PORT,
             route_priority: RouteKind::default_priority(),
         }
@@ -274,6 +372,10 @@ mod tests {
         .unwrap();
         assert_eq!(status.lan, LanListenerStatus::Off);
         assert_eq!(status.tailscale, TailscaleListenerStatus::Off);
+        assert_eq!(
+            status.tailscale_admission,
+            TailscaleAdmissionStatus::default()
+        );
         assert_eq!(status.direct_port, DEFAULT_DIRECT_PORT);
         assert_eq!(status.route_priority, RouteKind::default_priority());
     }

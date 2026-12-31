@@ -83,6 +83,7 @@ pub(crate) fn test_core_in_with_runtime(
         remote: Default::default(),
         db: Arc::new(db::open_in_memory().unwrap()),
         app_data_dir,
+        fresh_remote_profile_before_db: false,
         sessions,
         files,
         uploads,

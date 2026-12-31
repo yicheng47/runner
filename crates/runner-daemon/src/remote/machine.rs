@@ -49,6 +49,14 @@ pub enum Command {
         enabled: bool,
         port: Option<u16>,
     },
+    TailscaleProbe,
+    SetTailscaleAdmission {
+        enable_listener: bool,
+        allow_my_devices: bool,
+        port: Option<u16>,
+        probe_ref: Option<Secret>,
+    },
+    DisableTailscaleAdmission,
     SetRoutePriority(Vec<RouteKind>),
     Retry,
     Logout,
@@ -122,6 +130,7 @@ pub struct Machine {
     pub(super) pairing_generation: u64,
     pub(super) pin_generation: u64,
     pub(super) link_generation: u64,
+    pub(super) tailscale_policy_generation: u64,
     pub(super) trust_reconciled_revision: u64,
     pub(super) in_recovery: bool,
     pub status: RemoteStatus,
@@ -166,8 +175,14 @@ impl Machine {
         self.pairing_generation = next_pairing_generation();
         self.pin_generation = next_pairing_generation();
         self.link_generation = next_pairing_generation();
+        self.tailscale_policy_generation = next_pairing_generation();
         self.trust_reconciled_revision = 0;
         self.identity_generation
+    }
+
+    pub(super) fn advance_tailscale_policy_generation(&mut self) -> u64 {
+        self.tailscale_policy_generation = next_pairing_generation();
+        self.tailscale_policy_generation
     }
 
     pub fn has_pending_enrollment(&self) -> bool {
@@ -182,6 +197,8 @@ impl Machine {
         self.status.account = None;
         self.status.host_id = None;
         self.status.fingerprint = None;
+        self.status.tailscale_admission = TailscaleAdmissionStatus::default();
+        self.tailscale_policy_generation = next_pairing_generation();
     }
 
     pub fn trust(&self) -> RemoteTrust {
@@ -241,6 +258,7 @@ impl Machine {
             pairing_generation: next_pairing_generation(),
             pin_generation: next_pairing_generation(),
             link_generation: next_pairing_generation(),
+            tailscale_policy_generation: next_pairing_generation(),
             trust_reconciled_revision: 0,
             in_recovery: true,
             sleeping,
@@ -273,6 +291,7 @@ impl Machine {
             pairing_generation: next_pairing_generation(),
             pin_generation: next_pairing_generation(),
             link_generation: next_pairing_generation(),
+            tailscale_policy_generation: next_pairing_generation(),
             sleeping,
             ..Self::default()
         };
@@ -423,6 +442,7 @@ impl Machine {
                     }
                     let lan = self.status.lan.clone();
                     let tailscale = self.status.tailscale.clone();
+                    let tailscale_admission = self.status.tailscale_admission.clone();
                     let direct_port = self.status.direct_port;
                     let route_priority = self.status.route_priority.clone();
                     let pairing_window = self.status.pairing_window.clone();
@@ -431,6 +451,7 @@ impl Machine {
                         fingerprint: Some(fingerprint(&key.public)),
                         lan,
                         tailscale,
+                        tailscale_admission,
                         direct_port,
                         route_priority,
                         pairing_window,
@@ -559,6 +580,9 @@ impl Machine {
                 }
                 Command::SetLan { .. }
                 | Command::SetTailscale { .. }
+                | Command::TailscaleProbe
+                | Command::SetTailscaleAdmission { .. }
+                | Command::DisableTailscaleAdmission
                 | Command::SetRoutePriority(_) => {}
                 Command::OpenPairingWindow => {
                     if self.sleeping {
@@ -981,6 +1005,7 @@ impl Machine {
             },
             Input::Sleep => {
                 self.sleeping = true;
+                self.tailscale_policy_generation = next_pairing_generation();
                 match self.status.state {
                     RemoteState::Connected { .. }
                     | RemoteState::Connecting { .. }
@@ -1147,6 +1172,7 @@ impl Machine {
         let origin = self.status.origin.clone();
         let lan = self.status.lan.clone();
         let tailscale = self.status.tailscale.clone();
+        let tailscale_admission = self.status.tailscale_admission.clone();
         let direct_port = self.status.direct_port;
         let route_priority = self.status.route_priority.clone();
         let keep_fingerprint = !matches!(lan, LanListenerStatus::Off)
@@ -1165,6 +1191,7 @@ impl Machine {
             fingerprint,
             lan,
             tailscale,
+            tailscale_admission,
             direct_port,
             route_priority,
             ..RemoteStatus::default()

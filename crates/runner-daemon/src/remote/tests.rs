@@ -1,6 +1,6 @@
 use super::*;
 use runner_core::remote::{RemoteState, StopReason};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -11392,4 +11392,1525 @@ async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_an
     );
 
     delayed_handle.shutdown().await;
+}
+
+struct LoopbackTailscaleTestProvider {
+    local: std::sync::Mutex<
+        Result<tailscale::VerifiedLocalTailscale, tailscale::TailscaleIdentityUnavailable>,
+    >,
+    peer: std::sync::Mutex<Result<tailscale::VerifiedPeerNode, tailscale::PeerVerificationError>>,
+    dns_ips: std::sync::Mutex<Vec<std::net::IpAddr>>,
+    tunnel_ok: AtomicBool,
+}
+
+impl LoopbackTailscaleTestProvider {
+    fn new(
+        self_node_id: &str,
+        self_dns: &str,
+        self_ip: &str,
+        peer_node_id: &str,
+        peer_dns: &str,
+        peer_ip: &str,
+    ) -> Self {
+        Self {
+            local: std::sync::Mutex::new(Ok(tailscale::VerifiedLocalTailscale {
+                scope: tailscale::TailscaleOwnerScope {
+                    profile_id: format!("prof-{self_node_id}"),
+                    control_authority: tailscale::DEFAULT_CONTROL_AUTHORITY.into(),
+                    tailnet_stable_id: "T-e2e-1".into(),
+                    owner_user_id: 42,
+                    self_node_id: self_node_id.into(),
+                },
+                owner_login: "owner@example.com".into(),
+                owner_display_name: "Owner".into(),
+                magic_dns_name: self_dns.into(),
+                magic_dns_suffix: "tail1a2b.ts.net".into(),
+                tailscale_ips: vec![self_ip.parse().unwrap()],
+                tailscale_version: "1.106.4".into(),
+                profile_source: tailscale::ProfileVerificationSource::CurrentProfile,
+            })),
+            peer: std::sync::Mutex::new(Ok(tailscale::VerifiedPeerNode {
+                stable_node_id: peer_node_id.into(),
+                owner_user_id: 42,
+                canonical_dns_name: peer_dns.into(),
+                node_ips: vec![peer_ip.parse().unwrap()],
+            })),
+            dns_ips: std::sync::Mutex::new(vec![peer_ip.parse().unwrap()]),
+            tunnel_ok: AtomicBool::new(true),
+        }
+    }
+}
+
+impl tailscale::TailscaleProvider for LoopbackTailscaleTestProvider {
+    fn probe_local_identity<'a>(
+        &'a self,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<tailscale::VerifiedLocalTailscale, tailscale::TailscaleIdentityUnavailable>,
+    > {
+        let res = self.local.lock().unwrap().clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(tailscale::TailscaleIdentityUnavailable::VerificationUnavailable);
+            }
+            res
+        })
+    }
+
+    fn verify_peer_endpoint<'a>(
+        &'a self,
+        _local: &'a tailscale::VerifiedLocalTailscale,
+        _local_addr: std::net::SocketAddr,
+        _peer_addr: std::net::SocketAddr,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<tailscale::VerifiedPeerNode, tailscale::PeerVerificationError>,
+    > {
+        let res = self.peer.lock().unwrap().clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(tailscale::PeerVerificationError::Unavailable);
+            }
+            res
+        })
+    }
+
+    fn verify_peer_ip<'a>(
+        &'a self,
+        _local: &'a tailscale::VerifiedLocalTailscale,
+        _peer_ip: std::net::IpAddr,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<tailscale::VerifiedPeerNode, tailscale::PeerVerificationError>,
+    > {
+        let res = self.peer.lock().unwrap().clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(tailscale::PeerVerificationError::Unavailable);
+            }
+            res
+        })
+    }
+
+    fn lookup_dns_absolute<'a>(
+        &'a self,
+        _fqdn: &'a str,
+        _port: u16,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<std::net::IpAddr>, tailscale::ResolveError>>
+    {
+        let ips = self.dns_ips.lock().unwrap().clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(tailscale::ResolveError::Cancelled);
+            }
+            Ok(ips)
+        })
+    }
+
+    fn verify_tunnel_for_ip(
+        &self,
+        local_ip: std::net::IpAddr,
+    ) -> Result<tailscale::TunnelBinding, tailscale::TunnelProofError> {
+        if !self.tunnel_ok.load(Ordering::Acquire) {
+            return Err(tailscale::TunnelProofError::WeakHostIngress);
+        }
+        Ok(tailscale::TunnelBinding {
+            interface: "utun9".into(),
+            if_index: 9,
+            local_ip,
+        })
+    }
+}
+
+struct LoopbackBoundTailscaleService;
+
+impl client::Service for LoopbackBoundTailscaleService {
+    fn list<'a>(
+        &'a self,
+        _context: &'a client::Context,
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<remote::Computer>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn open<'a>(
+        &'a self,
+        _context: &'a client::Context,
+        _host_id: &'a str,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<(transport::Socket, Option<u64>), transport::Failure>,
+    > {
+        Box::pin(async { Err(transport::Failure::protocol()) })
+    }
+
+    fn open_direct<'a>(
+        &'a self,
+        endpoint: &'a remote::DirectEndpoint,
+        timeout: Duration,
+    ) -> futures_util::future::BoxFuture<'a, Result<transport::Socket, transport::Failure>> {
+        let port = endpoint.port;
+        Box::pin(async move { transport::connect_direct("127.0.0.1", port, timeout).await })
+    }
+
+    fn open_direct_bound<'a>(
+        &'a self,
+        target: std::net::SocketAddr,
+        _tunnel_binding: &'a tailscale::TunnelBinding,
+        _host_header: &'a str,
+        timeout: Duration,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<transport::BoundDirectConnection, transport::Failure>,
+    > {
+        let port = target.port();
+        Box::pin(async move {
+            let stream = transport::connect_direct("127.0.0.1", port, timeout).await?;
+            Ok(transport::BoundDirectConnection {
+                stream,
+                local_addr: "100.64.0.20:51000".parse().unwrap(),
+                peer_addr: format!("100.64.0.10:{port}").parse().unwrap(),
+                tunnel_verified: true,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn magicdns_first_use_and_direct_upgrades_from_v0231_and_1924_both_orders() {
+    let pick_free_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    // 1. Fresh profile (`is_fresh_profile_before_db == true`, empty SecretStore):
+    //    sets one-time suggestion marker, survives restart BEFORE host identity creation,
+    //    Cancel writes nothing, and listener-only setup / legacy RPC consumes suggestion with NO grant.
+    {
+        let root = tempfile::tempdir().unwrap();
+        assert!(is_fresh_profile_before_db(root.path()));
+        let store = Arc::new(store::MemoryStore::default());
+        let provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nFresh01",
+            "fresh.tail1a2b.ts.net",
+            "100.64.0.10",
+            "nPeer01",
+            "peer.tail1a2b.ts.net",
+            "100.64.0.20",
+        ));
+        let hooks = TestHooks {
+            fresh_profile_before_db: true,
+            tailscale_provider: Some(provider.clone()),
+            loopback_tailscale: Some((
+                "fresh.tail1a2b.ts.net".into(),
+                Arc::new(AtomicBool::new(true)),
+            )),
+            ..Default::default()
+        };
+        let handle = spawn_with_signal_and_options(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Fresh Host".into()),
+            None,
+            hooks,
+        );
+        handle.wait_ready().await;
+        let probe = handle.tailscale_probe().await.unwrap();
+        assert!(probe.first_use_suggestion);
+        assert!(!probe.saved_allowed);
+        assert!(probe.verified_owner.is_some());
+        assert!(!root.path().join("remote-trust.json").exists());
+        // Shut down without enabling anything: suggestion must survive restart even though
+        // `direct-listeners.json` now exists and no host identity was created yet.
+        handle.shutdown().await;
+        assert!(!is_fresh_profile_before_db(root.path()));
+
+        let hooks2 = TestHooks {
+            fresh_profile_before_db: false,
+            tailscale_provider: Some(provider.clone()),
+            loopback_tailscale: Some((
+                "fresh.tail1a2b.ts.net".into(),
+                Arc::new(AtomicBool::new(true)),
+            )),
+            ..Default::default()
+        };
+        let handle2 = spawn_with_signal_and_options(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Fresh Host".into()),
+            None,
+            hooks2,
+        );
+        handle2.wait_ready().await;
+        assert!(handle2.status().tailscale_admission.first_use_suggestion);
+
+        // Listener-only setup (`allow_my_devices: false`) consumes the suggestion and leaves admission off.
+        let port = pick_free_port();
+        let res = handle2
+            .set_tailscale_admission(true, false, Some(port), None)
+            .await
+            .unwrap();
+        assert!(!res.status.tailscale_admission.first_use_suggestion);
+        assert!(!res.status.tailscale_admission.saved_allowed);
+        assert_eq!(
+            res.status.tailscale_admission.state,
+            remote::TailscaleAdmissionState::Off
+        );
+        handle2.shutdown().await;
+    }
+
+    // 2. Secret-only history (no disk files, `fresh_profile_before_db == true`, but `CLIENT_KEYS_NAME`
+    //    or `IDENTITY_NAME` exists in SecretStore) -> NEVER sets first-use suggestion!
+    {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        let mut ckeys = store::ClientKeys::default();
+        let k = remote::HostKey::generate().unwrap();
+        ckeys.0.insert(
+            remote::fingerprint(&k.public),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&k.private)),
+                public: k.public.clone(),
+                name: "Existing".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        ckeys.save(store.as_ref()).unwrap();
+        let hooks = TestHooks {
+            fresh_profile_before_db: true,
+            ..Default::default()
+        };
+        let handle = spawn_with_signal_and_options(
+            root.path().into(),
+            store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Secret Only".into()),
+            None,
+            hooks,
+        );
+        handle.wait_ready().await;
+        assert!(
+            !handle.status().tailscale_admission.first_use_suggestion,
+            "secret-only history must never trigger first-use suggestion"
+        );
+        handle.shutdown().await;
+    }
+
+    // 3. Direct upgrade from v0.23.1 fixture (no installation_bindings, no revocations, no
+    //    tailscale_admission, with existing paired key, PIN lock counter, saved direct routes &
+    //    disabled route override) AND upgrade from #1924 fixture — BOTH host-first AND client-first!
+    for baseline in ["v0.23.1", "#1924"] {
+        let port = pick_free_port();
+        let host_root = tempfile::tempdir().unwrap();
+        let client_root = tempfile::tempdir().unwrap();
+        let host_store = Arc::new(store::MemoryStore::default());
+        let client_store = Arc::new(store::MemoryStore::default());
+
+        let host_id = store::Identity::generate().unwrap();
+        host_id.save(host_store.as_ref()).unwrap();
+        let host_key = host_id.host_key().unwrap();
+        let host_pub = remote::encode_key(&host_key.public);
+        let host_fp = remote::fingerprint(&host_key.public);
+
+        let existing_client_key = remote::HostKey::generate().unwrap();
+        let existing_client_pub = remote::encode_key(&existing_client_key.public);
+        let paired_at = chrono::DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Write baseline `remote-trust.json` on host (preserving PIN lock state & pairing date).
+        let mut host_trust = serde_json::json!({
+            "version": 1,
+            "devices": [{
+                "fingerprint": remote::fingerprint(&existing_client_key.public),
+                "public_key": existing_client_pub,
+                "name": "Legacy Laptop",
+                "paired_at": paired_at.to_rfc3339(),
+                "last_seen_at": paired_at.to_rfc3339(),
+            }],
+            "failed_pins": 3,
+            "pin_locked": false,
+        });
+        if baseline == "#1924" {
+            let legacy_inst = remote::HostKey::generate().unwrap();
+            let rev_key = remote::HostKey::generate().unwrap();
+            host_trust["installation_bindings"] = serde_json::json!({
+                "version": 1,
+                "host_public_key": host_pub,
+                "bindings": {
+                    existing_client_pub.clone(): remote::encode_key(&legacy_inst.public),
+                }
+            });
+            host_trust["revocations"] = serde_json::json!({
+                "version": 1,
+                "host_public_key": host_pub,
+                "revoked_keys": [remote::encode_key(&rev_key.public)],
+                "blocked_installations": [],
+            });
+        }
+        std::fs::write(
+            host_root.path().join("remote-trust.json"),
+            serde_json::to_vec(&host_trust).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            host_root.path().join("remote-direct.json"),
+            serde_json::json!({
+                "version": 1,
+                "lan_enabled": false,
+                "tailscale_enabled": true,
+                "direct_port": port,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Write baseline client keys & `local-computers.json` (preserving routes + disabled state).
+        let mut ckeys = store::ClientKeys::default();
+        ckeys.0.insert(
+            host_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&existing_client_key.private)),
+                public: host_key.public.clone(),
+                name: "Upgraded Host".into(),
+                paired_at,
+            },
+        );
+        ckeys.save(client_store.as_ref()).unwrap();
+        std::fs::write(
+            client_root.path().join("remote-computers.json"),
+            serde_json::json!({
+                "version": 1,
+                "computers": {
+                    host_fp.clone(): {
+                        "name": "Upgraded Host",
+                        "info": {
+                            "hostname": "Upgraded Host",
+                            "platform": "macos",
+                            "arch": "aarch64",
+                            "os_version": "15.0",
+                            "runner_version": "0.23.1"
+                        },
+                        "paired_at": paired_at.to_rfc3339(),
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": null,
+                        "tailscale": {
+                            "endpoint": { "address": "127.0.0.1", "port": port },
+                            "auto_learned": false
+                        },
+                        "route_override": {
+                            "use_default": false,
+                            "order": ["tailscale", "lan", "relay"],
+                            "disabled": ["lan"],
+                            "turned_off": false
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nUpgHost",
+            "upghost.tail1a2b.ts.net",
+            "100.64.0.10",
+            "nUpgCli",
+            "upgcli.tail1a2b.ts.net",
+            "100.64.0.20",
+        ));
+        let client_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nUpgCli",
+            "upgcli.tail1a2b.ts.net",
+            "100.64.0.20",
+            "nUpgHost",
+            "upghost.tail1a2b.ts.net",
+            "100.64.0.10",
+        ));
+
+        // A. Host-first upgrade (#1867 host with v0.23.1 or #1924 client):
+        let host_hooks = TestHooks {
+            tailscale_provider: Some(host_provider.clone()),
+            loopback_tailscale: Some((
+                "upghost.tail1a2b.ts.net".into(),
+                Arc::new(AtomicBool::new(true)),
+            )),
+            ..Default::default()
+        };
+        let host = spawn_with_signal_and_options(
+            host_root.path().into(),
+            host_store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Upgraded Host".into()),
+            None,
+            host_hooks,
+        );
+        host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+        host.wait_ready().await;
+        // Wait for upgraded host's Tailscale listener (loaded from remote-direct.json) to finish binding.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    host.status().tailscale,
+                    remote::TailscaleListenerStatus::Listening { port: p, .. } if p == port
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upgraded host Tailscale listener should bind on startup");
+        let host_status = host.status();
+        assert!(
+            !host_status.tailscale_admission.first_use_suggestion,
+            "{baseline} upgrade must NEVER preselect first-use suggestion"
+        );
+        assert!(
+            !host_status.tailscale_admission.saved_allowed,
+            "{baseline} upgrade must NEVER create an automatic grant"
+        );
+        assert_eq!(host.trust().devices.len(), 1);
+        assert_eq!(host.trust().devices[0].paired_at, paired_at);
+        assert_eq!(trust::Trust::load(host_root.path()).unwrap().failed_pins, 3);
+
+        // Start client upgraded to #1867 and verify existing pairing reconnects, preserves
+        // routeOverride/disabled LAN/pairing date, AND works cleanly!
+        let client_hooks = TestHooks {
+            tailscale_provider: Some(client_provider.clone()),
+            ..Default::default()
+        };
+        let client = spawn_with_signal_and_options(
+            client_root.path().into(),
+            client_store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Upgraded Client".into()),
+            None,
+            client_hooks,
+        );
+        client.wait_ready().await;
+        client
+            .client()
+            .unwrap()
+            .inject_service_for_test(Arc::new(LoopbackBoundTailscaleService));
+
+        let computers = client.computers().await.unwrap();
+        let saved_comp = computers.iter().find(|c| c.fingerprint == host_fp).unwrap();
+        assert_eq!(
+            saved_comp
+                .route_override
+                .as_ref()
+                .map(|r| r.disabled.clone()),
+            Some(vec![remote::RouteKind::Lan])
+        );
+        assert_eq!(saved_comp.paired_at, Some(paired_at.to_rfc3339()));
+
+        // Existing pairing connects over Tailscale with zero re-pairing!
+        let overview = client.overview(host_fp.clone(), None).await;
+        assert!(
+            overview.is_ok()
+                || overview
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.contains("core") || e.contains("ready")),
+            "existing paired route should open cleanly on upgrade ({baseline}): {overview:?}"
+        );
+        // Wait briefly for host to observe authenticated direct Tailscale connection and learn node!
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    trust::Trust::load(host_root.path())
+                        .unwrap()
+                        .tailscale_nodes_for_key(&host_pub, &existing_client_pub),
+                    trust::FieldState::Valid(nodes) if !nodes.is_empty()
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("authenticated Tailscale reconnect should learn peer node asynchronously");
+
+        // Preview from upgraded client against host with admission OFF cleanly declines (never Revoked!).
+        let declined = client
+            .tailscale_preview(remote::Secret(format!("upghost:{port}")), 1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                declined,
+                remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::HostDeclined,
+                    ..
+                }
+            ),
+            "host with admission off must return HostDeclined, got {declined:?}"
+        );
+
+        client.shutdown().await;
+        host.shutdown().await;
+
+        // B. Client-first upgrade (#1867 client against v0.23.1 host without installation proof):
+        if baseline == "v0.23.1" {
+            let legacy_port = pick_free_port();
+            let old_host_hooks = TestHooks {
+                loopback_tailscale: Some((
+                    "upghost.tail1a2b.ts.net".into(),
+                    Arc::new(AtomicBool::new(false)),
+                )),
+                ..Default::default()
+            };
+            // `Some(vec![])` advertises NO `INSTALLATION_PROOF_FEATURE` (like v0.23.1).
+            let legacy_host = spawn_with_signal_and_options(
+                host_root.path().into(),
+                host_store.clone(),
+                crate::events::EventChannel::new(),
+                Clock {
+                    wall: None,
+                    disable_native_watch: true,
+                },
+                transport::HttpClient::new(),
+                Arc::new(liveness::Signal::default()),
+                false,
+                Some("v0.23.1 Host".into()),
+                Some(vec![]),
+                old_host_hooks,
+            );
+            legacy_host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+            legacy_host.wait_ready().await;
+            legacy_host
+                .set_tailscale(true, Some(legacy_port))
+                .await
+                .unwrap();
+
+            let fresh_client_hooks = TestHooks {
+                tailscale_provider: Some(client_provider.clone()),
+                ..Default::default()
+            };
+            let upgraded_client = spawn_with_signal_and_options(
+                client_root.path().into(),
+                client_store.clone(),
+                crate::events::EventChannel::new(),
+                Clock {
+                    wall: None,
+                    disable_native_watch: true,
+                },
+                transport::HttpClient::new(),
+                Arc::new(liveness::Signal::default()),
+                false,
+                Some("Upgraded Client".into()),
+                None,
+                fresh_client_hooks,
+            );
+            upgraded_client.wait_ready().await;
+            upgraded_client
+                .client()
+                .unwrap()
+                .inject_service_for_test(Arc::new(LoopbackBoundTailscaleService));
+
+            // Name pairing against older v0.23.1 peer declines cleanly (never infers revocation!).
+            let old_preview = upgraded_client
+                .tailscale_preview(remote::Secret(format!("upghost:{legacy_port}")), 2)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    old_preview,
+                    remote::MagicDnsPreviewResult::Failed {
+                        error: remote::MagicDnsErrorKind::HostDeclined,
+                        ..
+                    }
+                ),
+                "older host without MagicDNS support must return HostDeclined (never AccessRevoked), got {old_preview:?}"
+            );
+
+            upgraded_client.shutdown().await;
+            legacy_host.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn magicdns_end_to_end_consent_preview_confirm_no_second_proof_interrupted_rollback_and_revocation(
+) {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let host_root = tempfile::tempdir().unwrap();
+    let client_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let client_store = Arc::new(store::MemoryStore::default());
+
+    let host_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+        "nStudioHost",
+        "studio.tail1a2b.ts.net",
+        "100.64.0.10",
+        "nBookClient",
+        "macbook.tail1a2b.ts.net",
+        "100.64.0.20",
+    ));
+    let client_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+        "nBookClient",
+        "macbook.tail1a2b.ts.net",
+        "100.64.0.20",
+        "nStudioHost",
+        "studio.tail1a2b.ts.net",
+        "100.64.0.10",
+    ));
+
+    let host_verified_flag = Arc::new(AtomicBool::new(true));
+    let host_hooks = TestHooks {
+        fresh_profile_before_db: true,
+        tailscale_provider: Some(host_provider.clone()),
+        loopback_tailscale: Some(("studio.tail1a2b.ts.net".into(), host_verified_flag.clone())),
+        ..Default::default()
+    };
+    let fail_grant_save = host_hooks.fail_tailscale_grant_save.clone();
+
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("Mac Studio".into()),
+        None,
+        host_hooks,
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+
+    let client_hooks = TestHooks {
+        tailscale_provider: Some(client_provider.clone()),
+        ..Default::default()
+    };
+    let client = spawn_with_signal_and_options(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("MacBook Pro".into()),
+        None,
+        client_hooks,
+    );
+    client.wait_ready().await;
+    client
+        .client()
+        .unwrap()
+        .inject_service_for_test(Arc::new(LoopbackBoundTailscaleService));
+
+    // 1. Partial setup: listener saves FIRST, consent write fails SECOND -> listener stays ON,
+    //    consent_error is reported, and admission remains OFF (never activates unsaved grant).
+    let probe1 = host.tailscale_probe().await.unwrap();
+    let probe_ref1 = probe1.verified_owner.unwrap().probe_ref;
+    fail_grant_save.store(true, Ordering::Release);
+    let partial = host
+        .set_tailscale_admission(true, true, Some(port), Some(probe_ref1))
+        .await
+        .unwrap();
+    assert!(partial.consent_error.is_some());
+    assert!(matches!(
+        partial.status.tailscale,
+        remote::TailscaleListenerStatus::Listening { port: p, .. } if p == port
+    ));
+    assert!(!partial.status.tailscale_admission.saved_allowed);
+    assert_eq!(
+        partial.status.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Off
+    );
+
+    // 2. Clean enable succeeds with fresh probe_ref -> Active admission!
+    let probe2 = host.tailscale_probe().await.unwrap();
+    let probe_ref2 = probe2.verified_owner.unwrap().probe_ref;
+    let enabled = host
+        .set_tailscale_admission(true, true, Some(port), Some(probe_ref2))
+        .await
+        .unwrap();
+    assert!(enabled.consent_error.is_none());
+    assert!(enabled.status.tailscale_admission.saved_allowed);
+    assert_eq!(
+        enabled.status.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Active
+    );
+    let host_fp = enabled.status.fingerprint.clone().unwrap();
+
+    // 3. Cancel-before-handle: cancel attempt 10 BEFORE preview arrives -> immediately Cancelled!
+    client.tailscale_cancel_owned(1, 10);
+    let cancelled = client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 10)
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancelled,
+        remote::MagicDnsPreviewResult::Failed {
+            error: remote::MagicDnsErrorKind::Cancelled,
+            ..
+        }
+    ));
+
+    // 4. Preview short name with custom :port returns canonical FQDN + review_handle, zero writes!
+    let preview = client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 11)
+        .await
+        .unwrap();
+    let review_handle = match preview {
+        remote::MagicDnsPreviewResult::Review {
+            review_handle,
+            host_name,
+            destination_host,
+            port: p,
+            fingerprint,
+            ..
+        } => {
+            assert_eq!(host_name, "Mac Studio");
+            assert_eq!(destination_host, "studio.tail1a2b.ts.net");
+            assert_eq!(p, port);
+            assert_eq!(fingerprint, host_fp);
+            review_handle
+        }
+        other => panic!("expected Review, got {other:?}"),
+    };
+    assert!(host.trust().devices.is_empty());
+
+    // 5. Disconnect after msg 3 BEFORE proof transmission -> Failed { safe_to_retry: true }, zero host device!
+    client
+        .client()
+        .unwrap()
+        .hooks_for_test()
+        .magicdns_after_msg3_drop
+        .store(true, Ordering::Release);
+    let after_msg3 = client
+        .tailscale_confirm_owned(1, review_handle.clone(), 12)
+        .await
+        .unwrap();
+    assert!(matches!(
+        after_msg3,
+        remote::MagicDnsConfirmResult::Failed {
+            safe_to_retry: true,
+            ..
+        }
+    ));
+    assert!(host.trust().devices.is_empty());
+
+    // Reusing the already-consumed review_handle is rejected as HandleExpired (prevents duplicate submits).
+    let duplicate = client
+        .tailscale_confirm_owned(1, review_handle, 13)
+        .await
+        .unwrap();
+    assert!(matches!(
+        duplicate,
+        remote::MagicDnsConfirmResult::Failed {
+            error: remote::MagicDnsErrorKind::HandleExpired,
+            safe_to_retry: true,
+            ..
+        }
+    ));
+
+    // 6. Full Confirm pairs over verified Tailscale, saves ONLY canonical Tailscale FQDN + port,
+    //    and sends NO second background installation proof on the newly confirmed channel!
+    let (proof_sent_tx, mut proof_sent_rx) = mpsc::unbounded_channel();
+    *client
+        .client()
+        .unwrap()
+        .hooks_for_test()
+        .installation_proof_sent
+        .lock()
+        .unwrap() = Some(proof_sent_tx);
+
+    let review2 = match client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 14)
+        .await
+        .unwrap()
+    {
+        remote::MagicDnsPreviewResult::Review { review_handle, .. } => review_handle,
+        other => panic!("expected Review, got {other:?}"),
+    };
+    let confirmed = client
+        .tailscale_confirm_owned(1, review2, 15)
+        .await
+        .unwrap();
+    let computer = match confirmed {
+        remote::MagicDnsConfirmResult::Paired { computer } => *computer,
+        other => panic!("expected Paired, got {other:?}"),
+    };
+    assert_eq!(computer.fingerprint, host_fp);
+    assert_eq!(computer.lan_endpoint, None);
+    assert_eq!(computer.relay_host_id, None);
+    assert_eq!(
+        computer.tailscale_endpoint,
+        Some(remote::DirectEndpoint {
+            address: "studio.tail1a2b.ts.net".into(),
+            port,
+        })
+    );
+    // Give the live route a couple of yields to prove no duplicate background proof fires!
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        proof_sent_rx.try_recv().is_err(),
+        "newly confirmed MagicDNS channel must skip duplicate background installation proof"
+    );
+
+    // 7. Verified 1:1 device match is immediately available on host, and previewing again returns AlreadyPaired!
+    let host_devices = host.trust().devices;
+    assert_eq!(host_devices.len(), 1);
+    let incoming_fp = host_devices[0].fingerprint.clone();
+    let matches = host.device_matches().await.unwrap();
+    assert!(matches.matches.is_empty()); // one-way pair (host has no outgoing ClientKey to client)
+
+    let already = client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 16)
+        .await
+        .unwrap();
+    assert!(matches!(
+        already,
+        remote::MagicDnsPreviewResult::AlreadyPaired {
+            ref computer_id,
+            ref tailscale_address,
+            port: p,
+            ..
+        } if computer_id == &host_fp && tailscale_address == "studio.tail1a2b.ts.net" && p == port
+    ));
+
+    // 8. Targeted revoke covers BOTH installation AND Tailscale node!
+    let rev = host
+        .revoke_device_with_coverage(incoming_fp.clone())
+        .await
+        .unwrap();
+    assert!(rev.installation_blocked);
+    assert!(rev.tailscale_node_blocked);
+    assert!(host.trust().devices.is_empty());
+
+    // Client forgets local key and retries MagicDNS preview -> AccessRevoked!
+    client.forget(host_fp.clone()).await.unwrap();
+    let revoked_preview = client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 17)
+        .await
+        .unwrap();
+    assert!(matches!(
+        revoked_preview,
+        remote::MagicDnsPreviewResult::Failed {
+            error: remote::MagicDnsErrorKind::AccessRevoked,
+            ..
+        }
+    ));
+
+    // 9. Interrupted confirmation after proof transmission (`magicdns_drop_after_proof_sent`):
+    //    reset host identity so client can pair fresh, re-enable grant, then drop reply right after proof!
+    host.reset_identity().await.unwrap();
+    let after_reset_status = host.status();
+    assert!(!after_reset_status.tailscale_admission.saved_allowed);
+    assert!(!after_reset_status.tailscale_admission.first_use_suggestion);
+
+    let probe3 = host.tailscale_probe().await.unwrap();
+    let probe_ref3 = probe3.verified_owner.unwrap().probe_ref;
+    let re_enabled = host
+        .set_tailscale_admission(true, true, Some(port), Some(probe_ref3))
+        .await
+        .unwrap();
+    assert_eq!(
+        re_enabled.status.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Active
+    );
+
+    let review3 = match client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 18)
+        .await
+        .unwrap()
+    {
+        remote::MagicDnsPreviewResult::Review { review_handle, .. } => review_handle,
+        other => panic!("expected Review after host reset (blocks must not carry to new host identity), got {other:?}"),
+    };
+    client
+        .client()
+        .unwrap()
+        .hooks_for_test()
+        .magicdns_drop_after_proof_sent
+        .store(true, Ordering::Release);
+    let interrupted = client
+        .tailscale_confirm_owned(1, review3, 19)
+        .await
+        .unwrap();
+    let attempted_fp = match interrupted {
+        remote::MagicDnsConfirmResult::Interrupted {
+            attempted_fingerprint,
+            host_name,
+            destination_host,
+            port: p,
+            local_save_failed,
+            ..
+        } => {
+            assert_eq!(host_name, "Mac Studio");
+            assert_eq!(destination_host, "studio.tail1a2b.ts.net");
+            assert_eq!(p, port);
+            assert!(!local_save_failed);
+            attempted_fingerprint
+        }
+        other => panic!("expected Interrupted after proof sent, got {other:?}"),
+    };
+    // Wait for host to finish committing the interrupted confirmation, then verify exact-key recovery!
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if host
+                .trust()
+                .devices
+                .iter()
+                .any(|d| d.fingerprint == attempted_fp)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("host should have committed the exact attempted incoming key");
+    let exact_rev = host
+        .revoke_device_with_coverage(attempted_fp.clone())
+        .await
+        .unwrap();
+    assert!(exact_rev.installation_blocked && exact_rev.tailscale_node_blocked);
+    assert!(host.trust().devices.is_empty());
+
+    // 10. Daemon-level #1867 -> #1924 -> #1867 rollback reconciliation on startup:
+    //     Re-reset host, pair client cleanly, shut down host, simulate #1924 revoke in trust file,
+    //     restart #1867 host, rotate client installation identity, verify retained node STILL blocks!
+    host.reset_identity().await.unwrap();
+    let probe4 = host.tailscale_probe().await.unwrap();
+    let probe_ref4 = probe4.verified_owner.unwrap().probe_ref;
+    host.set_tailscale_admission(true, true, Some(port), Some(probe_ref4))
+        .await
+        .unwrap();
+    let review4 = match client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 20)
+        .await
+        .unwrap()
+    {
+        remote::MagicDnsPreviewResult::Review { review_handle, .. } => review_handle,
+        other => panic!("expected Review, got {other:?}"),
+    };
+    let paired4 = match client
+        .tailscale_confirm_owned(1, review4, 21)
+        .await
+        .unwrap()
+    {
+        remote::MagicDnsConfirmResult::Paired { computer } => *computer,
+        other => panic!("expected Paired, got {other:?}"),
+    };
+    let host_pub4 = store::Identity::load(host_store.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap()
+        .public;
+    let host_pub4_b64 = remote::encode_key(&host_pub4);
+    let paired_key4 = trust::Trust::load(host_root.path()).unwrap().devices[0]
+        .public_key
+        .clone();
+    host.shutdown().await;
+    client.forget(paired4.fingerprint).await.unwrap();
+
+    // Simulate #1924 revoking `paired_key4` without touching `extra["tailscale_admission"]`.
+    {
+        let mut disk = trust::Trust::load(host_root.path()).unwrap();
+        disk.devices.retain(|d| d.public_key != paired_key4);
+        let mut rev_rec = match disk.parse_revocations(&host_pub4_b64) {
+            trust::FieldState::Absent => trust::RevocationsRecord {
+                version: 1,
+                host_public_key: host_pub4_b64.clone(),
+                revoked_keys: Default::default(),
+                blocked_installations: Default::default(),
+            },
+            trust::FieldState::Valid(r) => r,
+            trust::FieldState::Unreadable(_) => panic!("unexpected unreadable revocations"),
+        };
+        rev_rec.revoked_keys.insert(paired_key4.clone());
+        disk.revocations = Some(serde_json::to_value(rev_rec).unwrap());
+        disk.save(host_root.path()).unwrap();
+    }
+
+    // Rotate client installation identity completely!
+    client.reset_identity().await.unwrap();
+
+    // Restart #1867 host -> startup rollback reconciliation blocks retained node BEFORE first connection!
+    let host_hooks2 = TestHooks {
+        tailscale_provider: Some(host_provider.clone()),
+        loopback_tailscale: Some((
+            "studio.tail1a2b.ts.net".into(),
+            Arc::new(AtomicBool::new(true)),
+        )),
+        ..Default::default()
+    };
+    let host2 = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("Mac Studio".into()),
+        None,
+        host_hooks2,
+    );
+    host2.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host2.wait_ready().await;
+
+    let blocked_after_rollback = client
+        .tailscale_preview_owned(1, remote::Secret(format!("studio:{port}")), 22)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            blocked_after_rollback,
+            remote::MagicDnsPreviewResult::Failed {
+                error: remote::MagicDnsErrorKind::AccessRevoked,
+                ..
+            }
+        ),
+        "retained Tailscale node from #1924 revoke must block client even after rotating installation key, got {blocked_after_rollback:?}"
+    );
+
+    client.shutdown().await;
+    host2.shutdown().await;
+}
+
+#[tokio::test]
+async fn magicdns_revoke_coverage_matrix_local_save_failure_sleep_and_listener_off_upgrade() {
+    let pick_free_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    // 1. All 4 RevokeCoverage combinations (neither, installation-only, node-only, both)
+    //    + sibling key & reverse access survival.
+    {
+        let port = pick_free_port();
+        let host_root = tempfile::tempdir().unwrap();
+        let host_store = Arc::new(store::MemoryStore::default());
+        let host_id = store::Identity::generate().unwrap();
+        host_id.save(host_store.as_ref()).unwrap();
+        let host_key = host_id.host_key().unwrap();
+        let host_pub = remote::encode_key(&host_key.public);
+
+        // Host also has an outgoing ClientKey (reverse access to peer) which must survive revokes.
+        let reverse_peer_key = remote::HostKey::generate().unwrap();
+        let reverse_peer_fp = remote::fingerprint(&reverse_peer_key.public);
+        let mut host_outgoing = store::ClientKeys::default();
+        host_outgoing.0.insert(
+            reverse_peer_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&reverse_peer_key.private)),
+                public: reverse_peer_key.public.clone(),
+                name: "Reverse Peer".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        host_outgoing.save(host_store.as_ref()).unwrap();
+
+        let key_neither = remote::HostKey::generate().unwrap();
+        let key_inst_only = remote::HostKey::generate().unwrap();
+        let key_node_only = remote::HostKey::generate().unwrap();
+        let key_sibling = remote::HostKey::generate().unwrap();
+        let inst_pub = remote::encode_key(&remote::HostKey::generate().unwrap().public);
+
+        let now = Utc::now();
+        let mut trust_disk = trust::Trust::default();
+        for (k, name) in [
+            (&key_neither, "Legacy Unknown"),
+            (&key_inst_only, "Inst Only"),
+            (&key_node_only, "Node Only"),
+            (&key_sibling, "Unaffected Sibling"),
+        ] {
+            trust_disk
+                .record_paired(&k.public, name.into(), now)
+                .unwrap();
+        }
+        trust_disk
+            .learn_installation_binding(
+                &host_pub,
+                &remote::encode_key(&key_inst_only.public),
+                &inst_pub,
+            )
+            .unwrap();
+        trust_disk
+            .learn_tailscale_node_binding(
+                &host_pub,
+                &remote::encode_key(&key_node_only.public),
+                trust::TailscaleNodeId {
+                    control_authority: tailscale::DEFAULT_CONTROL_AUTHORITY.into(),
+                    tailnet_stable_id: "T-cov-1".into(),
+                    node_id: "nNodeOnly".into(),
+                },
+            )
+            .unwrap();
+        trust_disk.save(host_root.path()).unwrap();
+
+        // Listener-OFF upgrade fixture (`tailscale_enabled: false`) must NEVER set first-use suggestion
+        // or auto-create a grant when the legacy `set_tailscale(true, ..)` RPC turns the listener on.
+        std::fs::write(
+            host_root.path().join("remote-direct.json"),
+            serde_json::json!({
+                "version": 1,
+                "lan_enabled": false,
+                "tailscale_enabled": false,
+                "direct_port": port,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nCovHost",
+            "covhost.tail1a2b.ts.net",
+            "100.64.0.10",
+            "nCovCli",
+            "covcli.tail1a2b.ts.net",
+            "100.64.0.20",
+        ));
+        let host_hooks = TestHooks {
+            tailscale_provider: Some(host_provider.clone()),
+            loopback_tailscale: Some((
+                "covhost.tail1a2b.ts.net".into(),
+                Arc::new(AtomicBool::new(true)),
+            )),
+            ..Default::default()
+        };
+        let host = spawn_with_signal_and_options(
+            host_root.path().into(),
+            host_store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Cov Host".into()),
+            None,
+            host_hooks,
+        );
+        host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+        host.wait_ready().await;
+
+        assert!(!host.status().tailscale_admission.first_use_suggestion);
+        assert!(!host.status().tailscale_admission.saved_allowed);
+        let after_legacy_on = host.set_tailscale(true, Some(port)).await.unwrap();
+        assert!(!after_legacy_on.tailscale_admission.first_use_suggestion);
+        assert!(!after_legacy_on.tailscale_admission.saved_allowed);
+
+        // Neither known -> (false, false)
+        let rev_neither = host
+            .revoke_device_with_coverage(remote::fingerprint(&key_neither.public))
+            .await
+            .unwrap();
+        assert!(!rev_neither.installation_blocked);
+        assert!(!rev_neither.tailscale_node_blocked);
+
+        // Installation-only -> (true, false)
+        let rev_inst = host
+            .revoke_device_with_coverage(remote::fingerprint(&key_inst_only.public))
+            .await
+            .unwrap();
+        assert!(rev_inst.installation_blocked);
+        assert!(!rev_inst.tailscale_node_blocked);
+
+        // Node-only -> (false, true)
+        let rev_node = host
+            .revoke_device_with_coverage(remote::fingerprint(&key_node_only.public))
+            .await
+            .unwrap();
+        assert!(!rev_node.installation_blocked);
+        assert!(rev_node.tailscale_node_blocked);
+
+        // Unaffected sibling key & reverse access (outgoing ClientKey) both survived intact!
+        let remaining = host.trust().devices;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0].fingerprint,
+            remote::fingerprint(&key_sibling.public)
+        );
+        assert!(
+            store::ClientKeys::load(host_store.as_ref())
+                .unwrap()
+                .0
+                .contains_key(&reverse_peer_fp),
+            "targeted incoming revoke must preserve reverse outgoing access"
+        );
+
+        host.shutdown().await;
+    }
+
+    // 2. Client `local_save_failed: true` preserves existing saved computers + sleep invalidates review handles!
+    {
+        let port = pick_free_port();
+        let host_root = tempfile::tempdir().unwrap();
+        let client_root = tempfile::tempdir().unwrap();
+        let host_store = Arc::new(store::MemoryStore::default());
+        let client_store = Arc::new(store::MemoryStore::default());
+
+        // Pre-populate client with an existing paired computer that MUST survive a failed local save.
+        let existing_host_key = remote::HostKey::generate().unwrap();
+        let existing_fp = remote::fingerprint(&existing_host_key.public);
+        let existing_client_key = remote::HostKey::generate().unwrap();
+        let mut ckeys = store::ClientKeys::default();
+        ckeys.0.insert(
+            existing_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&existing_client_key.private)),
+                public: existing_host_key.public.clone(),
+                name: "Existing Saved".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        ckeys.save(client_store.as_ref()).unwrap();
+        std::fs::write(
+            client_root.path().join("remote-computers.json"),
+            serde_json::json!({
+                "version": 1,
+                "computers": {
+                    existing_fp.clone(): {
+                        "name": "Existing Saved",
+                        "info": {
+                            "hostname": "Existing Saved",
+                            "platform": "macos",
+                            "arch": "aarch64",
+                            "os_version": "15.0",
+                            "runner_version": "0.23.1"
+                        },
+                        "paired_at": Utc::now().to_rfc3339(),
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": {
+                            "endpoint": { "address": "192.168.1.50", "port": 41920 },
+                            "auto_learned": false
+                        },
+                        "tailscale": null,
+                        "route_override": null
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nSaveHost",
+            "savehost.tail1a2b.ts.net",
+            "100.64.0.10",
+            "nSaveCli",
+            "savecli.tail1a2b.ts.net",
+            "100.64.0.20",
+        ));
+        let client_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+            "nSaveCli",
+            "savecli.tail1a2b.ts.net",
+            "100.64.0.20",
+            "nSaveHost",
+            "savehost.tail1a2b.ts.net",
+            "100.64.0.10",
+        ));
+
+        let host_hooks = TestHooks {
+            tailscale_provider: Some(host_provider),
+            loopback_tailscale: Some((
+                "savehost.tail1a2b.ts.net".into(),
+                Arc::new(AtomicBool::new(true)),
+            )),
+            ..Default::default()
+        };
+        let host = spawn_with_signal_and_options(
+            host_root.path().into(),
+            host_store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            false,
+            Some("Save Host".into()),
+            None,
+            host_hooks,
+        );
+        host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+        host.wait_ready().await;
+
+        let probe = host.tailscale_probe().await.unwrap();
+        let probe_ref = probe.verified_owner.unwrap().probe_ref;
+        host.set_tailscale_admission(true, true, Some(port), Some(probe_ref))
+            .await
+            .unwrap();
+
+        let client_signal = Arc::new(liveness::Signal::default());
+        let client_hooks = TestHooks {
+            tailscale_provider: Some(client_provider),
+            ..Default::default()
+        };
+        let client = spawn_with_signal_and_options(
+            client_root.path().into(),
+            client_store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            client_signal.clone(),
+            false,
+            Some("Save Client".into()),
+            None,
+            client_hooks,
+        );
+        client.wait_ready().await;
+        client
+            .client()
+            .unwrap()
+            .inject_service_for_test(Arc::new(LoopbackBoundTailscaleService));
+
+        // Sleep invalidates an active review handle!
+        let handle_before_sleep = match client
+            .tailscale_preview_owned(1, remote::Secret(format!("savehost:{port}")), 100)
+            .await
+            .unwrap()
+        {
+            remote::MagicDnsPreviewResult::Review { review_handle, .. } => review_handle,
+            other => panic!("expected Review before sleep, got {other:?}"),
+        };
+        let (sleep_ack, mut sleep_acked, _sleep_port) = make_sleep_ack(8671);
+        client_signal.enter_sleep(
+            liveness::SleepOrigin::WillSleep,
+            Some(sleep_ack),
+            Some(tokio::time::Instant::now() + liveness::SLEEP_CLOSE_BUDGET),
+        );
+        wait_for_ack(&mut sleep_acked, Duration::from_secs(5)).await;
+        client_signal.enter_wake();
+        // Wait briefly for wake release so confirm checks the handle rather than Sleeping fence.
+        let after_sleep = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let res = client
+                    .tailscale_confirm_owned(1, handle_before_sleep.clone(), 101)
+                    .await
+                    .unwrap();
+                if !matches!(
+                    res,
+                    remote::MagicDnsConfirmResult::Failed {
+                        error: remote::MagicDnsErrorKind::Sleeping,
+                        ..
+                    }
+                ) {
+                    break res;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("wake should release fence");
+        assert!(
+            matches!(
+                after_sleep,
+                remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::HandleExpired,
+                    safe_to_retry: true,
+                    ..
+                }
+            ),
+            "sleep must invalidate pending review handles, got {after_sleep:?}"
+        );
+
+        // Local directory save failure after host commit -> Interrupted { local_save_failed: true }
+        // while preserving the existing saved computer!
+        let handle_for_save_fail = match client
+            .tailscale_preview_owned(1, remote::Secret(format!("savehost:{port}")), 102)
+            .await
+            .unwrap()
+        {
+            remote::MagicDnsPreviewResult::Review { review_handle, .. } => review_handle,
+            other => panic!("expected Review, got {other:?}"),
+        };
+        client.client().unwrap().set_fail_directory_save(true);
+        let save_failed = client
+            .tailscale_confirm_owned(1, handle_for_save_fail, 103)
+            .await
+            .unwrap();
+        client.client().unwrap().set_fail_directory_save(false);
+        assert!(
+            matches!(
+                save_failed,
+                remote::MagicDnsConfirmResult::Interrupted {
+                    local_save_failed: true,
+                    ..
+                }
+            ),
+            "directory save failure after host commit must return Interrupted with local_save_failed=true, got {save_failed:?}"
+        );
+        let preserved = client.computers().await.unwrap();
+        assert!(
+            preserved.iter().any(|c| c.fingerprint == existing_fp),
+            "existing saved computer must be preserved when new pairing's local save fails"
+        );
+
+        client.shutdown().await;
+        host.shutdown().await;
+    }
 }

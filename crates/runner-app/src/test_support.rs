@@ -23,6 +23,7 @@ pub(crate) fn core(
         )),
         uploads,
         remote: Default::default(),
+        fresh_remote_profile_before_db: false,
         db,
         app_data_dir,
         sessions,

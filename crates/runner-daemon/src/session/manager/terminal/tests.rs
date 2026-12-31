@@ -584,6 +584,7 @@ fn test_core_with_runtime(root: &std::path::Path, runtime: Arc<dyn SessionRuntim
         remote: Default::default(),
         db: pool,
         app_data_dir,
+        fresh_remote_profile_before_db: false,
         uploads,
         sessions: crate::session::SessionManager::new(
             Arc::clone(&runtime_shell_env),

@@ -36,6 +36,7 @@ fn core_at(app_data_dir: PathBuf, db: Arc<runner_daemon::db::DbPool>) -> AppCore
     ));
     AppCore {
         remote: Default::default(),
+        fresh_remote_profile_before_db: false,
         sessions: SessionManager::new(
             runtime_shell_env.clone(),
             runtime_discovery.clone(),

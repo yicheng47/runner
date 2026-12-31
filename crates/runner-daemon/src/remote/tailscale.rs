@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Wired into consent, admission, and client pairing flows in the next slice.
-
 use super::direct_listener::{is_tailscale_interface, is_tailscale_ip, normalize_magic_dns};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::future::BoxFuture;
@@ -68,13 +66,6 @@ impl TailscaleOwnerScope {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct TailscaleNodeKey {
-    pub control_authority: String,
-    pub tailnet_stable_id: String,
-    pub stable_node_id: String,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedLocalTailscale {
     pub scope: TailscaleOwnerScope,
@@ -93,14 +84,6 @@ impl VerifiedLocalTailscale {
             self.owner_login.clone()
         } else {
             self.owner_display_name.clone()
-        }
-    }
-
-    pub(crate) fn node_key_for_peer(&self, peer: &VerifiedPeerNode) -> TailscaleNodeKey {
-        TailscaleNodeKey {
-            control_authority: self.scope.control_authority.clone(),
-            tailnet_stable_id: self.scope.tailnet_stable_id.clone(),
-            stable_node_id: peer.stable_node_id.clone(),
         }
     }
 }
@@ -142,22 +125,6 @@ pub(crate) enum TailscaleIdentityUnavailable {
     VerificationUnavailable,
 }
 
-impl TailscaleIdentityUnavailable {
-    pub(crate) fn reason_code(self) -> &'static str {
-        match self {
-            Self::NotInstalled => "not_installed",
-            Self::Disconnected => "disconnected",
-            Self::UserspaceTunnel => "userspace_tunnel",
-            Self::MagicDnsDisabled => "magic_dns_disabled",
-            Self::TaggedDevice => "tagged_device",
-            Self::ProfileAccessDenied => "profile_access_denied",
-            Self::UnverifiedControlAuthority => "unverified_control_authority",
-            Self::TunnelProofUnavailable => "tunnel_proof_unavailable",
-            Self::VerificationUnavailable => "verification_unavailable",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeerVerificationError {
     SelfConnection,
@@ -169,7 +136,6 @@ pub(crate) enum PeerVerificationError {
     ConflictingTailnet,
     InconsistentIdentity,
     NotFound,
-    TunnelProofUnavailable,
     Unavailable,
 }
 
@@ -359,6 +325,7 @@ pub(crate) enum TunnelProofError {
     NotTunnelInterface,
     WeakHostIngress,
     SocketBindFailed,
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     UnsupportedPlatform,
 }
 
@@ -2142,7 +2109,6 @@ macro_rules! redacted_tailscale {
 
 redacted_tailscale!(
     TailscaleOwnerScope,
-    TailscaleNodeKey,
     VerifiedLocalTailscale,
     VerifiedPeerNode,
     ResolvedTailscaleTarget,

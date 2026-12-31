@@ -10,6 +10,10 @@ fn default_route_priority() -> Vec<RouteKind> {
     RouteKind::default_priority()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectConfig {
     pub version: u8,
@@ -21,6 +25,12 @@ pub struct DirectConfig {
     pub direct_port: u16,
     #[serde(default = "default_route_priority")]
     pub route_priority: Vec<RouteKind>,
+    /// One-time first-use suggestion for Tailscale name pairing. Persisted here rather
+    /// than in `Trust::extra` so a fresh profile with no host key never looks like prior
+    /// host history. Grants no access on its own and is consumed on first completed
+    /// Tailscale enable (including listener-only setup or legacy `SetTailscale`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tailscale_first_use_suggestion: bool,
 }
 
 impl Default for DirectConfig {
@@ -31,6 +41,7 @@ impl Default for DirectConfig {
             tailscale_enabled: false,
             direct_port: DEFAULT_DIRECT_PORT,
             route_priority: RouteKind::default_priority(),
+            tailscale_first_use_suggestion: false,
         }
     }
 }
@@ -148,6 +159,9 @@ impl DirectConfig {
             self.direct_port = port;
         }
         self.tailscale_enabled = enabled;
+        if enabled {
+            self.tailscale_first_use_suggestion = false;
+        }
         Ok(())
     }
 
@@ -224,5 +238,43 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn first_use_suggestion_defaults_false_on_legacy_json_and_consumes_on_tailscale_enable() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("remote-direct.json"),
+            r#"{"version":1,"lan_enabled":false,"tailscale_enabled":false,"direct_port":41920}"#,
+        )
+        .unwrap();
+        let legacy = DirectConfig::load(root.path()).unwrap();
+        assert!(!legacy.tailscale_first_use_suggestion);
+
+        let fresh = DirectConfig {
+            tailscale_first_use_suggestion: true,
+            ..DirectConfig::default()
+        };
+        fresh.save(root.path()).unwrap();
+        let loaded = DirectConfig::load(root.path()).unwrap();
+        assert!(loaded.tailscale_first_use_suggestion);
+
+        // Enabling LAN or saving Tailscale disabled does not consume the first-use marker.
+        let mut with_lan = loaded.clone();
+        with_lan.set_lan(true, None).unwrap();
+        with_lan.set_tailscale(false, None).unwrap();
+        assert!(with_lan.tailscale_first_use_suggestion);
+
+        // First Tailscale enable consumes the marker in the same write.
+        with_lan.set_tailscale(true, None).unwrap();
+        assert!(!with_lan.tailscale_first_use_suggestion);
+        with_lan.save(root.path()).unwrap();
+        let raw = std::fs::read_to_string(root.path().join("remote-direct.json")).unwrap();
+        assert!(!raw.contains("tailscale_first_use_suggestion"));
+        assert!(
+            !DirectConfig::load(root.path())
+                .unwrap()
+                .tailscale_first_use_suggestion
+        );
     }
 }

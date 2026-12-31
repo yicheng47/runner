@@ -44,6 +44,8 @@ fn boot_inner(
 ) -> Result<AppCore> {
     std::fs::create_dir_all(&paths.app_data_dir)
         .with_context(|| format!("create {}", paths.app_data_dir.display()))?;
+    let fresh_remote_profile_before_db =
+        crate::remote::is_fresh_profile_before_db(&paths.app_data_dir);
     // Mission shims exec `$APPDATA/bin/runner`, so the CLI must be in place
     // before any session spawns. Best-effort: a copy failure is reported and
     // the app keeps running (#480).
@@ -110,6 +112,7 @@ fn boot_inner(
         remote: Default::default(),
         db: Arc::clone(&pool),
         app_data_dir: paths.app_data_dir.clone(),
+        fresh_remote_profile_before_db,
         sessions,
         runtime_shell_env: Arc::clone(&runtime_shell_env),
         runtime_discovery: Arc::clone(&runtime_discovery),

@@ -2,7 +2,14 @@ use super::{
     direct_listener::{AcceptedDirect, DirectSocketMeta, HandshakeGuard},
     machine::Machine,
     pairing_window::{FinishGate, PairingWindow},
-    trust::{FieldState, InstallationAdmissionCheck, LearnBindingError, LearnOutcome, Trust},
+    tailscale::{
+        ScopeComparison, TailscaleOwnerScope, TailscaleProvider, VerifiedLocalTailscale,
+        VerifiedPeerNode,
+    },
+    trust::{
+        FieldState, InstallationAdmissionCheck, LearnBindingError, LearnOutcome,
+        MagicDnsCommitError, RollbackReconcileOutcome, TailscaleNodeId, TailscaleOwnerGrant, Trust,
+    },
     Clock,
 };
 use futures_util::FutureExt;
@@ -107,6 +114,57 @@ impl ChannelSink {
 pub(super) type InstallationProofReply =
     Result<[u8; channel::INSTALLATION_PROOF_REPLY_LEN], (companion::ErrorCode, &'static str)>;
 
+pub(super) struct VerifiedTailscaleHandshake {
+    pub local: VerifiedLocalTailscale,
+    pub peer: VerifiedPeerNode,
+    pub binding_generation: u64,
+}
+
+impl VerifiedTailscaleHandshake {
+    pub fn peer_node_id(&self) -> TailscaleNodeId {
+        TailscaleNodeId {
+            control_authority: self.local.scope.control_authority.clone(),
+            tailnet_stable_id: self.local.scope.tailnet_stable_id.clone(),
+            node_id: self.peer.stable_node_id.clone(),
+        }
+    }
+
+    pub fn prologue(&self, operation: channel::TailscalePairOp) -> channel::TailscalePairPrologue {
+        channel::TailscalePairPrologue {
+            operation,
+            tailnet_stable_id: self.local.scope.tailnet_stable_id.clone(),
+            host_node_id: self.local.scope.self_node_id.clone(),
+            client_node_id: self.peer.stable_node_id.clone(),
+            owner_user_id: self.local.scope.owner_user_id,
+        }
+    }
+}
+
+pub(super) enum TailscaleHostDecision {
+    PreviewReply(Vec<u8>),
+    Reply(Vec<u8>),
+    AwaitPreHelloProof {
+        transport: Box<Transport>,
+        context: HandshakeContext,
+        device: channel::Identity,
+        verified: Box<VerifiedTailscaleHandshake>,
+        expected_revision: channel::TailscalePolicyRevision,
+        binding_generation: u64,
+    },
+    RejectPlain(Reject),
+    RejectTailscale(channel::TailscaleRejectReason),
+}
+
+pub(super) type PreHelloProofResult = Result<
+    (
+        [u8; channel::INSTALLATION_PROOF_REPLY_LEN],
+        String,
+        String,
+        crate::companion::LingerToken,
+    ),
+    channel::TailscaleRejectReason,
+>;
+
 pub(super) enum Event {
     Authenticated {
         channel: u32,
@@ -118,6 +176,49 @@ pub(super) enum Event {
         instance: u64,
         frame: Vec<u8>,
         reply: oneshot::Sender<Decision>,
+    },
+    TailscaleHandshake {
+        channel: u32,
+        instance: u64,
+        frame: Vec<u8>,
+        verified: Box<VerifiedTailscaleHandshake>,
+        reply: oneshot::Sender<TailscaleHostDecision>,
+    },
+    TailscaleConfirmFinish {
+        channel: u32,
+        instance: u64,
+        frame: Vec<u8>,
+        reply: oneshot::Sender<TailscaleHostDecision>,
+    },
+    TailscalePreHelloProof {
+        channel: u32,
+        instance: u64,
+        context: HandshakeContext,
+        device: channel::Identity,
+        proof: [u8; channel::INSTALLATION_PROOF_REQUEST_LEN],
+        refreshed: Box<VerifiedTailscaleHandshake>,
+        expected_revision: channel::TailscalePolicyRevision,
+        binding_generation: u64,
+        cancel: CancellationToken,
+        deadline: std::time::Instant,
+        reply: oneshot::Sender<PreHelloProofResult>,
+    },
+    TailscalePreHelloProofDone {
+        channel: u32,
+        instance: u64,
+        result: Result<
+            (
+                SaveReceipt,
+                [u8; channel::INSTALLATION_PROOF_REPLY_LEN],
+                remote::PairedDevice,
+            ),
+            channel::TailscaleRejectReason,
+        >,
+        reply: oneshot::Sender<PreHelloProofResult>,
+    },
+    TailscaleConfirmedOwnerChange {
+        channel: u32,
+        instance: u64,
     },
     InstallationProof {
         channel: u32,
@@ -144,6 +245,14 @@ pub(super) enum PendingScope {
     All,
     Pin,
     Link,
+    Tailscale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairingMethod {
+    Pin,
+    Link,
+    MagicDns,
 }
 
 enum ActivePair {
@@ -157,6 +266,12 @@ enum ActivePair {
         pairing_generation: u64,
         link_generation: u64,
         window_generation: u64,
+    },
+    TailscaleConfirm {
+        host: channel::TailscaleConfirmHost,
+        verified: Box<VerifiedTailscaleHandshake>,
+        expected_revision: channel::TailscalePolicyRevision,
+        binding_generation: u64,
     },
 }
 
@@ -194,15 +309,15 @@ struct QueuedFrame {
 struct Entry {
     instance: u64,
     route: RouteKind,
-    #[allow(dead_code)]
-    // Consumed by MagicDNS preview/confirm and node tracking in the next slice.
     socket_meta: Option<DirectSocketMeta>,
+    binding_cancel: Option<CancellationToken>,
     input: Option<mpsc::UnboundedSender<QueuedFrame>>,
     closing: Option<oneshot::Sender<companion::ClosingReason>>,
     alive: CancelOnDrop,
     budget: Arc<Semaphore>,
     abort: AbortHandle,
     pair: Option<ActivePair>,
+    is_magicdns_pending: bool,
     fingerprint: Option<String>,
     public_key: Option<String>,
     ready: bool,
@@ -219,6 +334,7 @@ pub(super) struct Channels {
     initialize_timeout: Duration,
     endpoint_provider: DirectEndpointProvider,
     route_usage_recorder: Option<RouteUsageRecorder>,
+    tailscale_provider: Option<Arc<dyn TailscaleProvider>>,
     next_direct_id: u32,
     pub(super) features: Vec<&'static str>,
 }
@@ -229,6 +345,7 @@ pub(super) struct PendingRevoke {
     pub pairing_public_key: String,
     pub fingerprint: String,
     pub installation_public_key: Option<String>,
+    pub tailscale_nodes: Vec<TailscaleNodeId>,
     pub restrictive_revision: u64,
 }
 
@@ -240,6 +357,7 @@ impl fmt::Debug for PendingRevoke {
                 "has_installation_binding",
                 &self.installation_public_key.is_some(),
             )
+            .field("tailscale_nodes_count", &self.tailscale_nodes.len())
             .field("restrictive_revision", &self.restrictive_revision)
             .finish_non_exhaustive()
     }
@@ -257,6 +375,8 @@ pub(super) struct SaveReceipt {
     pub revision: u64,
     pub wrote_disk: bool,
     pub private_match_changed: bool,
+    pub tailscale_admission_changed: bool,
+    pub committed_device: Option<remote::PairedDevice>,
     pub durable_revoked_keys: BTreeSet<String>,
     pub updated_revocations: Option<Option<serde_json::Value>>,
     pub updated_bindings: Option<Option<serde_json::Value>>,
@@ -267,6 +387,7 @@ pub(super) struct SaveReceipt {
 pub(super) struct ReconcileOutcome {
     pub changed: bool,
     pub private_match_changed: bool,
+    pub tailscale_admission_changed: bool,
 }
 
 impl fmt::Debug for SaveReceipt {
@@ -281,6 +402,10 @@ impl fmt::Debug for SaveReceipt {
                 &self.updated_revocations.is_some(),
             )
             .field("has_bindings_update", &self.updated_bindings.is_some())
+            .field(
+                "tailscale_admission_changed",
+                &self.tailscale_admission_changed,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -292,6 +417,8 @@ impl SaveReceipt {
             revision,
             wrote_disk: false,
             private_match_changed: false,
+            tailscale_admission_changed: false,
+            committed_device: None,
             durable_revoked_keys: BTreeSet::new(),
             updated_revocations: None,
             updated_bindings: None,
@@ -313,23 +440,57 @@ pub(super) struct SavedTrustState {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Default)]
 struct TrustPolicyState {
     host_generation: u64,
     host_public_key: Option<String>,
     latest_restrictive_revision: u64,
+    tailscale_policy_generation: u64,
+    pending_grant_clear: Option<u64>,
+    durable_tailscale_grant: Option<TailscaleOwnerGrant>,
+    tailscale_history_unreadable: bool,
+    tailscale_reconciliation_pending: bool,
     pending_revokes: HashMap<(String, String), PendingRevoke>,
     durable_revoked_keys: HashSet<(String, String)>,
     durable_blocked_installations: HashSet<(String, String)>,
     durable_revoke_installations: HashMap<(String, String), String>,
+    durable_blocked_nodes: HashSet<(String, TailscaleNodeId)>,
+    durable_revoke_nodes: HashMap<(String, String), Vec<TailscaleNodeId>>,
     known_bindings: HashMap<(String, String), String>,
     durable_bindings: HashMap<(String, String), String>,
+    known_nodes: HashMap<(String, String), Vec<TailscaleNodeId>>,
+    durable_nodes: HashMap<(String, String), Vec<TailscaleNodeId>>,
+}
+
+impl Default for TrustPolicyState {
+    fn default() -> Self {
+        Self {
+            host_generation: 0,
+            host_public_key: None,
+            latest_restrictive_revision: 0,
+            tailscale_policy_generation: 1,
+            pending_grant_clear: None,
+            durable_tailscale_grant: None,
+            tailscale_history_unreadable: false,
+            tailscale_reconciliation_pending: false,
+            pending_revokes: HashMap::new(),
+            durable_revoked_keys: HashSet::new(),
+            durable_blocked_installations: HashSet::new(),
+            durable_revoke_installations: HashMap::new(),
+            durable_blocked_nodes: HashSet::new(),
+            durable_revoke_nodes: HashMap::new(),
+            known_bindings: HashMap::new(),
+            durable_bindings: HashMap::new(),
+            known_nodes: HashMap::new(),
+            durable_nodes: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
 enum PersistError {
     Io(&'static str),
     Binding(LearnBindingError),
+    MagicDns(channel::TailscaleRejectReason),
 }
 
 type SaveJobResult = Result<(SaveReceipt, RevokeCoverage, Option<LearnOutcome>), PersistError>;
@@ -356,8 +517,34 @@ impl PersistError {
             Self::Binding(LearnBindingError::Cancelled) => {
                 "Installation proof was cancelled before saving"
             }
+            Self::MagicDns(reason) => reason.as_str(),
         }
     }
+}
+
+enum TailscaleSaveOp {
+    SetGrant {
+        grant: Option<TailscaleOwnerGrant>,
+        expected_policy_generation: u64,
+    },
+    LearnNode {
+        pairing_public_key: String,
+        node: TailscaleNodeId,
+        liveness: Option<ProofLiveness>,
+        expected_binding_generation: u64,
+    },
+    ConfirmAdmission {
+        pairing_public_key: Vec<u8>,
+        device_name: String,
+        now: chrono::DateTime<chrono::Utc>,
+        installation_public_key: String,
+        peer_node: TailscaleNodeId,
+        expected_grant_scope: TailscaleOwnerScope,
+        expected_policy_generation: u64,
+        expected_binding_generation: u64,
+        liveness: ProofLiveness,
+    },
+    ReconcileRollback,
 }
 
 struct SaveRequest {
@@ -370,11 +557,14 @@ struct SaveRequest {
     target_revoke_key: Option<String>,
     binding_change: Option<(String, String)>,
     binding_liveness: Option<ProofLiveness>,
+    tailscale_op: Option<TailscaleSaveOp>,
     #[cfg(test)]
     allow_test_gate: bool,
 }
 
 pub(super) struct TrustWrites {
+    boot_epoch: String,
+    tailscale_binding_gen: Mutex<Arc<AtomicU64>>,
     issued: AtomicU64,
     saved: Mutex<SavedTrustState>,
     in_flight_writes: Arc<AtomicUsize>,
@@ -407,13 +597,24 @@ struct PendingDevice {
     instance: u64,
     count: usize,
     confirmed: bool,
-    by_pin: bool,
+    method: PairingMethod,
+}
+fn random_hex_token() -> String {
+    let bytes: [u8; 16] = rand::random();
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 impl Default for TrustWrites {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(16);
         let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
         Self {
+            boot_epoch: random_hex_token(),
+            tailscale_binding_gen: Mutex::new(Arc::new(AtomicU64::new(0))),
             issued: AtomicU64::new(0),
             saved: Mutex::new(SavedTrustState::default()),
             in_flight_writes: Arc::new(AtomicUsize::new(0)),
@@ -454,9 +655,58 @@ impl TrustWrites {
                 instance: 1,
                 count: 1,
                 confirmed: false,
-                by_pin,
+                method: if by_pin {
+                    PairingMethod::Pin
+                } else {
+                    PairingMethod::Link
+                },
             },
         );
+    }
+
+    pub(super) fn set_tailscale_binding_generation(&self, binding_gen: Arc<AtomicU64>) {
+        *self
+            .tailscale_binding_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = binding_gen;
+    }
+
+    pub(super) fn current_tailscale_binding_generation(&self) -> u64 {
+        self.tailscale_binding_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load(Ordering::Acquire)
+    }
+
+    pub(super) fn sync_tailscale_policy_generation(&self, generation: u64) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.tailscale_policy_generation = policy.tailscale_policy_generation.max(generation);
+    }
+
+    pub(super) fn tailscale_policy_revision(&self) -> channel::TailscalePolicyRevision {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        channel::TailscalePolicyRevision {
+            boot_epoch: self.boot_epoch.clone(),
+            generation: policy.tailscale_policy_generation,
+        }
+    }
+
+    pub(super) fn tailscale_grant(&self) -> Option<TailscaleOwnerGrant> {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if policy.pending_grant_clear.is_some() || policy.tailscale_history_unreadable {
+            return None;
+        }
+        policy.durable_tailscale_grant.clone()
+    }
+
+    pub(super) fn tailscale_history_unreadable(&self) -> bool {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.tailscale_history_unreadable
+    }
+
+    pub(super) fn tailscale_reconciliation_pending(&self) -> bool {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.tailscale_reconciliation_pending
     }
 
     #[cfg(test)]
@@ -504,6 +754,22 @@ impl TrustWrites {
             policy
                 .durable_bindings
                 .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_blocked_nodes
+                .retain(|(host, _)| host == host_public_key);
+            policy
+                .durable_revoke_nodes
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .known_nodes
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_nodes
+                .retain(|(host, _), _| host == host_public_key);
+            policy.durable_tailscale_grant = None;
+            policy.pending_grant_clear = None;
+            policy.tailscale_history_unreadable = false;
+            policy.tailscale_reconciliation_pending = false;
             policy.host_public_key = Some(host_public_key.to_owned());
         }
     }
@@ -523,12 +789,21 @@ impl TrustWrites {
         policy.host_generation = policy.host_generation.max(new_host_generation);
         policy.host_public_key = Some(new_host_public_key.to_owned());
         policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(revision);
+        policy.tailscale_policy_generation = policy.tailscale_policy_generation.saturating_add(1);
+        policy.pending_grant_clear = None;
+        policy.durable_tailscale_grant = None;
+        policy.tailscale_history_unreadable = false;
+        policy.tailscale_reconciliation_pending = false;
         policy.pending_revokes.clear();
         policy.durable_revoked_keys.clear();
         policy.durable_blocked_installations.clear();
         policy.durable_revoke_installations.clear();
+        policy.durable_blocked_nodes.clear();
+        policy.durable_revoke_nodes.clear();
         policy.known_bindings.clear();
         policy.durable_bindings.clear();
+        policy.known_nodes.clear();
+        policy.durable_nodes.clear();
         self.unconfirmed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -597,6 +872,22 @@ impl TrustWrites {
             policy
                 .durable_bindings
                 .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_blocked_nodes
+                .retain(|(host, _)| host == host_public_key);
+            policy
+                .durable_revoke_nodes
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .known_nodes
+                .retain(|(host, _), _| host == host_public_key);
+            policy
+                .durable_nodes
+                .retain(|(host, _), _| host == host_public_key);
+            policy.durable_tailscale_grant = None;
+            policy.pending_grant_clear = None;
+            policy.tailscale_history_unreadable = false;
+            policy.tailscale_reconciliation_pending = false;
             policy.host_public_key = Some(host_public_key.to_owned());
         }
         // Rebuild durable restrictions from the authoritative on-disk snapshot under `saved` lock.
@@ -606,7 +897,12 @@ impl TrustWrites {
         policy
             .durable_blocked_installations
             .retain(|(host, _)| host != host_public_key);
+        policy
+            .durable_blocked_nodes
+            .retain(|(host, _)| host != host_public_key);
         let parsed_revocations = trust.parse_revocations(host_public_key);
+        let parsed_bindings = trust.parse_installation_bindings(host_public_key);
+        let parsed_ts = trust.parse_tailscale_admission(host_public_key);
         if let FieldState::Valid(ref rev) = parsed_revocations {
             for key in &rev.revoked_keys {
                 policy
@@ -629,6 +925,71 @@ impl TrustWrites {
         saved.revocations = trust.revocations.clone();
         saved.installation_bindings = trust.installation_bindings.clone();
         saved.extra = trust.extra.clone();
+
+        policy.tailscale_history_unreadable = matches!(parsed_ts, FieldState::Unreadable(_))
+            || matches!(parsed_revocations, FieldState::Unreadable(_))
+            || matches!(parsed_bindings, FieldState::Unreadable(_));
+        policy.tailscale_reconciliation_pending = false;
+        policy
+            .durable_nodes
+            .retain(|(host, _), _| host != host_public_key);
+        match &parsed_ts {
+            FieldState::Valid(ts) => {
+                if policy.pending_grant_clear.is_some() {
+                    if ts.owner_grant.is_none() {
+                        policy.pending_grant_clear = None;
+                    }
+                    policy.durable_tailscale_grant = None;
+                } else {
+                    policy.durable_tailscale_grant = ts.owner_grant.clone();
+                }
+                for node in &ts.blocked_nodes {
+                    policy
+                        .durable_blocked_nodes
+                        .insert((host_public_key.to_owned(), node.clone()));
+                }
+                for (pairing_key, nodes) in &ts.node_bindings {
+                    let key = (host_public_key.to_owned(), pairing_key.clone());
+                    let revoked_on_disk = policy.durable_revoked_keys.contains(&key);
+                    if revoked_on_disk || policy.pending_revokes.contains_key(&key) {
+                        if revoked_on_disk {
+                            // #1867 -> #1924 -> #1867 rollback left a revoked key's nodes in
+                            // `node_bindings`; block them immediately in memory and flag durable
+                            // reconciliation before accepting any name pairing.
+                            policy.tailscale_reconciliation_pending = true;
+                            for node in nodes {
+                                policy
+                                    .durable_blocked_nodes
+                                    .insert((host_public_key.to_owned(), node.clone()));
+                            }
+                        }
+                        if let Some(pending) = policy.pending_revokes.get_mut(&key) {
+                            for node in nodes {
+                                if !pending.tailscale_nodes.contains(node) {
+                                    pending.tailscale_nodes.push(node.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        policy.durable_nodes.insert(key.clone(), nodes.clone());
+                        let known = policy.known_nodes.entry(key).or_default();
+                        for node in nodes {
+                            if !known.contains(node) {
+                                known.push(node.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            FieldState::Absent => {
+                policy.durable_tailscale_grant = None;
+                policy.pending_grant_clear = None;
+            }
+            FieldState::Unreadable(_) => {
+                policy.durable_tailscale_grant = None;
+            }
+        }
+
         // Remove any pending revokes already durably satisfied on disk; keep unsaved ones restricted.
         policy
             .pending_revokes
@@ -638,7 +999,7 @@ impl TrustWrites {
                 }
                 let absent_from_devices =
                     !trust.devices.iter().any(|d| d.public_key == *pairing_key);
-                let durable_on_disk = matches!(
+                let inst_durable_on_disk = matches!(
                     &parsed_revocations,
                     FieldState::Valid(rev)
                         if rev.revoked_keys.contains(pairing_key)
@@ -647,7 +1008,16 @@ impl TrustWrites {
                                 .as_ref()
                                 .is_none_or(|inst| rev.blocked_installations.contains(inst))
                 );
-                !(absent_from_devices && durable_on_disk)
+                let nodes_durable_on_disk = pending.tailscale_nodes.is_empty()
+                    || match &parsed_ts {
+                        FieldState::Valid(ts) => pending
+                            .tailscale_nodes
+                            .iter()
+                            .all(|node| ts.blocked_nodes.contains(node)),
+                        FieldState::Unreadable(_) => true,
+                        FieldState::Absent => false,
+                    };
+                !(absent_from_devices && inst_durable_on_disk && nodes_durable_on_disk)
             });
 
         // Rebuild durable bindings from disk while preserving in-memory known_bindings across
@@ -656,7 +1026,7 @@ impl TrustWrites {
         policy
             .durable_bindings
             .retain(|(host, _), _| host != host_public_key);
-        if let FieldState::Valid(bindings) = trust.parse_installation_bindings(host_public_key) {
+        if let FieldState::Valid(bindings) = parsed_bindings {
             for (pairing_key, installation_key) in bindings.bindings {
                 let key = (host_public_key.to_owned(), pairing_key.clone());
                 let revoked_on_disk = policy.durable_revoked_keys.contains(&key);
@@ -746,10 +1116,65 @@ impl TrustWrites {
         Ok(())
     }
 
+    pub(super) fn known_nodes(
+        &self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+    ) -> Vec<TailscaleNodeId> {
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (host_public_key.to_owned(), pairing_public_key.to_owned());
+        let mut nodes = BTreeSet::new();
+        if let Some(pending) = policy.pending_revokes.get(&key) {
+            for node in &pending.tailscale_nodes {
+                nodes.insert(node.clone());
+            }
+        }
+        if let Some(known) = policy.known_nodes.get(&key) {
+            for node in known {
+                nodes.insert(node.clone());
+            }
+        }
+        if let Some(durable) = policy.durable_nodes.get(&key) {
+            for node in durable {
+                nodes.insert(node.clone());
+            }
+        }
+        nodes.into_iter().collect()
+    }
+
+    pub(super) fn record_in_memory_node(
+        &self,
+        host_public_key: &str,
+        pairing_public_key: &str,
+        node: TailscaleNodeId,
+    ) -> Result<(), LearnBindingError> {
+        if !node.is_valid() {
+            return Err(LearnBindingError::InvalidKey("Invalid Tailscale node ID"));
+        }
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (host_public_key.to_owned(), pairing_public_key.to_owned());
+        let known = policy.known_nodes.entry(key.clone()).or_default();
+        if !known.contains(&node) {
+            known.push(node.clone());
+            known.sort();
+            known.dedup();
+        }
+        if let Some(pending) = policy.pending_revokes.get_mut(&key) {
+            if !pending.tailscale_nodes.contains(&node) {
+                pending.tailscale_nodes.push(node);
+                pending.tailscale_nodes.sort();
+                pending.tailscale_nodes.dedup();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_durable_host_bindings(&self) {
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
         policy.host_public_key = None;
         policy.durable_bindings.clear();
+        policy.durable_nodes.clear();
+        policy.durable_tailscale_grant = None;
     }
 
     pub(super) fn verified_durable_bindings_snapshot(
@@ -794,7 +1219,6 @@ impl TrustWrites {
             .collect()
     }
 
-    #[allow(dead_code)]
     pub(super) fn check_installation_admission(
         &self,
         host_public_key: &str,
@@ -821,6 +1245,35 @@ impl TrustWrites {
         InstallationAdmissionCheck::Allowed
     }
 
+    pub(super) fn check_tailscale_node_admission(
+        &self,
+        host_public_key: &str,
+        node: &TailscaleNodeId,
+        trust: &Trust,
+    ) -> InstallationAdmissionCheck {
+        let base = trust.check_tailscale_node_admission(host_public_key, node);
+        if base != InstallationAdmissionCheck::Allowed {
+            return base;
+        }
+        let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if policy.tailscale_history_unreadable {
+            return InstallationAdmissionCheck::Unavailable;
+        }
+        if policy
+            .durable_blocked_nodes
+            .contains(&(host_public_key.to_owned(), node.clone()))
+        {
+            return InstallationAdmissionCheck::Blocked;
+        }
+        if policy.pending_revokes.values().any(|pending| {
+            pending.host_public_key == host_public_key && pending.tailscale_nodes.contains(node)
+        }) {
+            return InstallationAdmissionCheck::Blocked;
+        }
+        InstallationAdmissionCheck::Allowed
+    }
+
+    #[cfg(test)]
     pub(super) fn register_pending_revoke(
         &self,
         host_generation: u64,
@@ -828,6 +1281,25 @@ impl TrustWrites {
         pairing_public_key: String,
         fingerprint: String,
         installation_public_key: Option<String>,
+    ) -> u64 {
+        self.register_pending_revoke_with_nodes(
+            host_generation,
+            host_public_key,
+            pairing_public_key,
+            fingerprint,
+            installation_public_key,
+            &[],
+        )
+    }
+
+    pub(super) fn register_pending_revoke_with_nodes(
+        &self,
+        host_generation: u64,
+        host_public_key: String,
+        pairing_public_key: String,
+        fingerprint: String,
+        installation_public_key: Option<String>,
+        extra_nodes: &[TailscaleNodeId],
     ) -> u64 {
         let revision = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
         let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
@@ -843,6 +1315,27 @@ impl TrustWrites {
             })
             .or_else(|| policy.known_bindings.get(&key).cloned())
             .or_else(|| policy.durable_bindings.get(&key).cloned());
+        let mut resolved_nodes = BTreeSet::new();
+        for node in extra_nodes {
+            if node.is_valid() {
+                resolved_nodes.insert(node.clone());
+            }
+        }
+        if let Some(prev) = policy.pending_revokes.get(&key) {
+            for node in &prev.tailscale_nodes {
+                resolved_nodes.insert(node.clone());
+            }
+        }
+        if let Some(known) = policy.known_nodes.get(&key) {
+            for node in known {
+                resolved_nodes.insert(node.clone());
+            }
+        }
+        if let Some(durable) = policy.durable_nodes.get(&key) {
+            for node in durable {
+                resolved_nodes.insert(node.clone());
+            }
+        }
         policy.pending_revokes.insert(
             key.clone(),
             PendingRevoke {
@@ -850,10 +1343,12 @@ impl TrustWrites {
                 pairing_public_key,
                 fingerprint,
                 installation_public_key: resolved_inst,
+                tailscale_nodes: resolved_nodes.into_iter().collect(),
                 restrictive_revision: revision,
             },
         );
         policy.durable_bindings.remove(&key);
+        policy.durable_nodes.remove(&key);
         revision
     }
 
@@ -905,15 +1400,36 @@ impl TrustWrites {
             .lock()
             .map_err(|_| PersistError::Io("Trust writer failed"))?;
         let mut snapshot = req.trust;
-        let mut included_revokes: Vec<(String, Option<String>, bool, u64)> = Vec::new();
+        type IncludedRevoke = (
+            String,
+            Option<String>,
+            bool,
+            Vec<TailscaleNodeId>,
+            bool,
+            u64,
+        );
+        let mut included_revokes: Vec<IncludedRevoke> = Vec::new();
         let mut stripped_revoked_keys: Vec<String> = Vec::new();
         let mut coverage = RevokeCoverage::default();
         let mut revocations_unreadable = false;
         let mut binding_outcome = None;
+        let mut committed_device: Option<remote::PairedDevice> = None;
+        let mut learned_node: Option<(String, TailscaleNodeId)> = None;
+        let mut cleared_grant_rev: Option<u64> = None;
         let is_binding_only = !req.is_reset && req.binding_change.is_some();
+        let is_tailscale_op = !req.is_reset && req.tailscale_op.is_some();
+        let is_private_rebase = is_binding_only || is_tailscale_op;
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation < policy.host_generation {
+                if matches!(
+                    req.tailscale_op,
+                    Some(TailscaleSaveOp::ConfirmAdmission { .. })
+                ) {
+                    return Err(PersistError::MagicDns(
+                        channel::TailscaleRejectReason::PolicyChanged,
+                    ));
+                }
                 return Ok((
                     SaveReceipt::skipped(req.host_generation, saved.commit_revision),
                     coverage,
@@ -948,6 +1464,19 @@ impl TrustWrites {
                                         policy.durable_revoke_installations.get(&key).is_some_and(
                                             |inst| rev.blocked_installations.contains(inst),
                                         );
+                                    coverage.tailscale_node_blocked =
+                                        match latest.parse_tailscale_admission(host_pub) {
+                                            FieldState::Valid(ref ts) => policy
+                                                .durable_revoke_nodes
+                                                .get(&key)
+                                                .is_some_and(|nodes| {
+                                                    !nodes.is_empty()
+                                                        && nodes.iter().all(|node| {
+                                                            ts.blocked_nodes.contains(node)
+                                                        })
+                                                }),
+                                            _ => false,
+                                        };
                                     let mut durable_revoked_keys = BTreeSet::new();
                                     durable_revoked_keys.insert(target_key.to_owned());
                                     return Ok((
@@ -956,6 +1485,8 @@ impl TrustWrites {
                                             revision: saved.commit_revision,
                                             wrote_disk: true,
                                             private_match_changed: false,
+                                            tailscale_admission_changed: false,
+                                            committed_device: None,
                                             durable_revoked_keys,
                                             updated_revocations: Some(saved.revocations.clone()),
                                             updated_bindings: Some(
@@ -973,7 +1504,7 @@ impl TrustWrites {
                 }
             }
             if !req.is_reset
-                && !is_binding_only
+                && !is_private_rebase
                 && (revision <= saved.public_issue_revision
                     || revision < policy.latest_restrictive_revision)
             {
@@ -984,10 +1515,10 @@ impl TrustWrites {
                 ));
             }
             if !req.is_reset {
-                if is_binding_only {
-                    // Pure private binding writes never overwrite newer public devices/PIN state
-                    // and never advance `public_issue_revision` to supersede a queued public save:
-                    // always rebase onto the current durable Trust snapshot and revalidate.
+                if is_private_rebase {
+                    // Private/Tailscale writes rebase onto the current durable Trust snapshot so
+                    // they never clobber newer public devices/PIN state and always observe the
+                    // latest committed `extra`, `revocations`, and `installation_bindings`.
                     if same_host_durable {
                         if let Some(ref latest) = saved.last_durable_trust {
                             snapshot = latest.clone();
@@ -1011,6 +1542,15 @@ impl TrustWrites {
                         }
                         !revoked
                     });
+                    if let Some(pending_clear_rev) = policy.pending_grant_clear {
+                        if !matches!(
+                            req.tailscale_op,
+                            Some(TailscaleSaveOp::SetGrant { grant: None, .. })
+                        ) {
+                            let _ = snapshot.set_tailscale_owner_grant(host_pub, None);
+                            cleared_grant_rev = Some(pending_clear_rev);
+                        }
+                    }
                     if let Some((ref pairing_key, ref inst_key)) = req.binding_change {
                         let key = (host_pub.to_owned(), pairing_key.clone());
                         if policy.pending_revokes.contains_key(&key)
@@ -1021,10 +1561,11 @@ impl TrustWrites {
                         match snapshot.learn_installation_binding(host_pub, pairing_key, inst_key) {
                             Ok(LearnOutcome::AlreadyBound) => {
                                 binding_outcome = Some(LearnOutcome::AlreadyBound);
-                                let has_pending = policy
-                                    .pending_revokes
-                                    .values()
-                                    .any(|pending| pending.host_public_key == host_pub);
+                                let has_pending = policy.pending_grant_clear.is_some()
+                                    || policy
+                                        .pending_revokes
+                                        .values()
+                                        .any(|pending| pending.host_public_key == host_pub);
                                 if !has_pending {
                                     policy.durable_bindings.insert(key, inst_key.clone());
                                     return Ok((
@@ -1042,6 +1583,244 @@ impl TrustWrites {
                             }
                             Err(err) => {
                                 return Err(PersistError::Binding(err));
+                            }
+                        }
+                    }
+                    if let Some(ts_op) = req.tailscale_op {
+                        match ts_op {
+                            TailscaleSaveOp::SetGrant {
+                                grant,
+                                expected_policy_generation,
+                            } => {
+                                if grant.is_some() {
+                                    if policy.tailscale_policy_generation
+                                        != expected_policy_generation
+                                        || policy.pending_grant_clear.is_some()
+                                    {
+                                        return Err(PersistError::Io(
+                                            "Tailscale settings changed before saving; try again",
+                                        ));
+                                    }
+                                    if policy.tailscale_history_unreadable
+                                        || policy.tailscale_reconciliation_pending
+                                    {
+                                        return Err(PersistError::Io(
+                                            "Tailscale admission history must be recovered before enabling name pairing",
+                                        ));
+                                    }
+                                } else {
+                                    cleared_grant_rev = Some(revision);
+                                }
+                                let changed = snapshot
+                                    .set_tailscale_owner_grant(host_pub, grant)
+                                    .map_err(PersistError::Io)?;
+                                if !changed
+                                    && policy.pending_grant_clear.is_none()
+                                    && !policy
+                                        .pending_revokes
+                                        .values()
+                                        .any(|pending| pending.host_public_key == host_pub)
+                                {
+                                    return Ok((
+                                        SaveReceipt::skipped(
+                                            req.host_generation,
+                                            saved.commit_revision,
+                                        ),
+                                        coverage,
+                                        None,
+                                    ));
+                                }
+                            }
+                            TailscaleSaveOp::LearnNode {
+                                pairing_public_key,
+                                node,
+                                liveness,
+                                expected_binding_generation,
+                            } => {
+                                if liveness.as_ref().is_some_and(|live| !live.is_live()) {
+                                    return Err(PersistError::Binding(
+                                        LearnBindingError::Cancelled,
+                                    ));
+                                }
+                                if expected_binding_generation
+                                    != self.current_tailscale_binding_generation()
+                                {
+                                    return Err(PersistError::Binding(
+                                        LearnBindingError::Cancelled,
+                                    ));
+                                }
+                                let key = (host_pub.to_owned(), pairing_public_key.clone());
+                                if policy.pending_revokes.contains_key(&key)
+                                    || policy.durable_revoked_keys.contains(&key)
+                                {
+                                    return Err(PersistError::Binding(
+                                        LearnBindingError::KeyRevoked,
+                                    ));
+                                }
+                                match snapshot.learn_tailscale_node_binding(
+                                    host_pub,
+                                    &pairing_public_key,
+                                    node.clone(),
+                                ) {
+                                    Ok(LearnOutcome::AlreadyBound) => {
+                                        binding_outcome = Some(LearnOutcome::AlreadyBound);
+                                        let has_pending = policy.pending_grant_clear.is_some()
+                                            || policy
+                                                .pending_revokes
+                                                .values()
+                                                .any(|pending| pending.host_public_key == host_pub);
+                                        if !has_pending {
+                                            let durable =
+                                                policy.durable_nodes.entry(key).or_default();
+                                            if !durable.contains(&node) {
+                                                durable.push(node);
+                                                durable.sort();
+                                                durable.dedup();
+                                            }
+                                            return Ok((
+                                                SaveReceipt::skipped(
+                                                    req.host_generation,
+                                                    saved.commit_revision,
+                                                ),
+                                                coverage,
+                                                binding_outcome,
+                                            ));
+                                        }
+                                        learned_node = Some((pairing_public_key, node));
+                                    }
+                                    Ok(LearnOutcome::Inserted) => {
+                                        binding_outcome = Some(LearnOutcome::Inserted);
+                                        learned_node = Some((pairing_public_key, node));
+                                    }
+                                    Err(err) => {
+                                        return Err(PersistError::Binding(err));
+                                    }
+                                }
+                            }
+                            TailscaleSaveOp::ConfirmAdmission {
+                                pairing_public_key,
+                                device_name,
+                                now,
+                                installation_public_key,
+                                peer_node,
+                                expected_grant_scope,
+                                expected_policy_generation,
+                                expected_binding_generation,
+                                liveness,
+                            } => {
+                                if !liveness.is_live() {
+                                    return Err(PersistError::MagicDns(
+                                        channel::TailscaleRejectReason::PolicyChanged,
+                                    ));
+                                }
+                                if expected_binding_generation
+                                    != self.current_tailscale_binding_generation()
+                                {
+                                    return Err(PersistError::MagicDns(
+                                        channel::TailscaleRejectReason::PolicyChanged,
+                                    ));
+                                }
+                                if policy.pending_grant_clear.is_some()
+                                    || policy.durable_tailscale_grant.is_none()
+                                    || policy.tailscale_history_unreadable
+                                    || policy.tailscale_reconciliation_pending
+                                {
+                                    return Err(PersistError::MagicDns(
+                                        channel::TailscaleRejectReason::Disabled,
+                                    ));
+                                }
+                                let encoded_pairing = remote::encode_key(&pairing_public_key);
+                                let pair_key = (host_pub.to_owned(), encoded_pairing.clone());
+                                if policy.pending_revokes.contains_key(&pair_key)
+                                    || policy.durable_revoked_keys.contains(&pair_key)
+                                {
+                                    return Err(PersistError::MagicDns(
+                                        channel::TailscaleRejectReason::Revoked,
+                                    ));
+                                }
+                                if policy.durable_blocked_installations.contains(&(
+                                    host_pub.to_owned(),
+                                    installation_public_key.clone(),
+                                )) || policy.pending_revokes.values().any(|pending| {
+                                    pending.host_public_key == host_pub
+                                        && pending.installation_public_key.as_deref()
+                                            == Some(installation_public_key.as_str())
+                                }) {
+                                    return Err(PersistError::MagicDns(
+                                        channel::TailscaleRejectReason::Revoked,
+                                    ));
+                                }
+                                if policy
+                                    .durable_blocked_nodes
+                                    .contains(&(host_pub.to_owned(), peer_node.clone()))
+                                    || policy.pending_revokes.values().any(|pending| {
+                                        pending.host_public_key == host_pub
+                                            && pending.tailscale_nodes.contains(&peer_node)
+                                    })
+                                {
+                                    return Err(PersistError::MagicDns(
+                                        channel::TailscaleRejectReason::Revoked,
+                                    ));
+                                }
+                                if policy.tailscale_policy_generation != expected_policy_generation
+                                {
+                                    return Err(PersistError::MagicDns(
+                                        channel::TailscaleRejectReason::PolicyChanged,
+                                    ));
+                                }
+                                snapshot
+                                    .record_magicdns_confirmed_pairing(
+                                        host_pub,
+                                        &pairing_public_key,
+                                        device_name,
+                                        now,
+                                        &installation_public_key,
+                                        &peer_node,
+                                        &expected_grant_scope,
+                                    )
+                                    .map_err(|err| {
+                                        PersistError::MagicDns(match err {
+                                            MagicDnsCommitError::Disabled
+                                            | MagicDnsCommitError::Unreadable(_) => {
+                                                channel::TailscaleRejectReason::Disabled
+                                            }
+                                            MagicDnsCommitError::Revoked => {
+                                                channel::TailscaleRejectReason::Revoked
+                                            }
+                                            MagicDnsCommitError::PolicyChanged => {
+                                                channel::TailscaleRejectReason::PolicyChanged
+                                            }
+                                            MagicDnsCommitError::BadHandshake => {
+                                                channel::TailscaleRejectReason::BadHandshake
+                                            }
+                                        })
+                                    })?;
+                                committed_device = snapshot
+                                    .devices
+                                    .iter()
+                                    .find(|d| d.public_key == encoded_pairing)
+                                    .cloned();
+                                learned_node = Some((encoded_pairing, peer_node));
+                            }
+                            TailscaleSaveOp::ReconcileRollback => {
+                                match snapshot.reconcile_tailscale_rollback(host_pub) {
+                                    RollbackReconcileOutcome::Updated => {}
+                                    RollbackReconcileOutcome::NoChange => {
+                                        policy.tailscale_reconciliation_pending = false;
+                                        return Ok((
+                                            SaveReceipt::skipped(
+                                                req.host_generation,
+                                                saved.commit_revision,
+                                            ),
+                                            coverage,
+                                            None,
+                                        ));
+                                    }
+                                    RollbackReconcileOutcome::Unreadable(reason) => {
+                                        policy.tailscale_history_unreadable = true;
+                                        return Err(PersistError::Io(reason));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1090,10 +1869,11 @@ impl TrustWrites {
                             FieldState::Absent | FieldState::Valid(_) => {
                                 for pending in pending_for_host {
                                     let mutation = snapshot
-                                        .apply_revoke_key(
+                                        .apply_revoke_key_with_nodes(
                                             host_pub,
                                             &pending.pairing_public_key,
                                             pending.installation_public_key.as_deref(),
+                                            &pending.tailscale_nodes,
                                         )
                                         .map_err(PersistError::Io)?;
                                     if req.target_revoke_key.as_deref()
@@ -1101,6 +1881,8 @@ impl TrustWrites {
                                     {
                                         coverage.installation_blocked =
                                             mutation.installation_blocked;
+                                        coverage.tailscale_node_blocked =
+                                            mutation.tailscale_node_blocked;
                                     }
                                     included_revokes.push((
                                         pending.pairing_public_key,
@@ -1108,6 +1890,12 @@ impl TrustWrites {
                                             .blocked_installation
                                             .or(pending.installation_public_key),
                                         mutation.installation_blocked,
+                                        if mutation.blocked_nodes.is_empty() {
+                                            pending.tailscale_nodes
+                                        } else {
+                                            mutation.blocked_nodes
+                                        },
+                                        mutation.tailscale_node_blocked,
                                         pending.restrictive_revision,
                                     ));
                                 }
@@ -1122,7 +1910,7 @@ impl TrustWrites {
             return Err(PersistError::Io("Simulated trust save failure"));
         }
         snapshot.save(&req.root).map_err(PersistError::Io)?;
-        if !is_binding_only {
+        if !is_private_rebase {
             saved.public_issue_revision = saved.public_issue_revision.max(revision);
         }
         saved.commit_revision = saved.commit_revision.saturating_add(1);
@@ -1137,7 +1925,8 @@ impl TrustWrites {
 
         let mut durable_revoked_keys: BTreeSet<String> =
             stripped_revoked_keys.into_iter().collect();
-        let mut private_match_changed = req.is_reset;
+        let mut private_match_changed = req.is_reset || committed_device.is_some();
+        let mut tailscale_admission_changed = req.is_reset;
         {
             let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
             if req.host_generation >= policy.host_generation {
@@ -1147,9 +1936,19 @@ impl TrustWrites {
                     policy.durable_revoked_keys.clear();
                     policy.durable_blocked_installations.clear();
                     policy.durable_revoke_installations.clear();
+                    policy.durable_blocked_nodes.clear();
+                    policy.durable_revoke_nodes.clear();
                     policy.known_bindings.clear();
                     policy.durable_bindings.clear();
+                    policy.known_nodes.clear();
+                    policy.durable_nodes.clear();
+                    policy.durable_tailscale_grant = None;
+                    policy.pending_grant_clear = None;
+                    policy.tailscale_history_unreadable = false;
+                    policy.tailscale_reconciliation_pending = false;
                 } else if let Some(host_pub) = req.host_public_key.as_deref() {
+                    let prev_grant = policy.durable_tailscale_grant.clone();
+                    let prev_unreadable = policy.tailscale_history_unreadable;
                     let prev_durable_bindings: BTreeMap<String, String> = policy
                         .durable_bindings
                         .iter()
@@ -1162,7 +1961,15 @@ impl TrustWrites {
                         .filter(|(host, _)| host == host_pub)
                         .map(|(_, pairing)| pairing.clone())
                         .collect();
-                    for (pairing_key, included_inst, blocked_durably, rev) in included_revokes {
+                    for (
+                        pairing_key,
+                        included_inst,
+                        blocked_durably,
+                        included_nodes,
+                        nodes_blocked_durably,
+                        rev,
+                    ) in included_revokes
+                    {
                         let key = (host_pub.to_owned(), pairing_key.clone());
                         policy.durable_revoked_keys.insert(key.clone());
                         if let Some(ref inst) = included_inst {
@@ -1175,19 +1982,43 @@ impl TrustWrites {
                                     .insert(key.clone(), inst.clone());
                             }
                         }
+                        if nodes_blocked_durably && !included_nodes.is_empty() {
+                            for node in &included_nodes {
+                                policy
+                                    .durable_blocked_nodes
+                                    .insert((host_pub.to_owned(), node.clone()));
+                            }
+                            policy
+                                .durable_revoke_nodes
+                                .insert(key.clone(), included_nodes.clone());
+                        }
+                        let ts_unreadable = matches!(
+                            snapshot.parse_tailscale_admission(host_pub),
+                            FieldState::Unreadable(_)
+                        );
                         let satisfied = policy.pending_revokes.get(&key).is_some_and(|current| {
                             current.restrictive_revision <= rev
                                 && (current.installation_public_key.is_none()
                                     || current.installation_public_key == included_inst)
+                                && (ts_unreadable
+                                    || current
+                                        .tailscale_nodes
+                                        .iter()
+                                        .all(|node| included_nodes.contains(node)))
                         });
                         if satisfied {
                             policy.pending_revokes.remove(&key);
                         }
                         policy.durable_bindings.remove(&key);
                         policy.known_bindings.remove(&key);
+                        policy.durable_nodes.remove(&key);
+                        policy.known_nodes.remove(&key);
                         durable_revoked_keys.insert(pairing_key);
                     }
-                    if let FieldState::Valid(ref rev) = snapshot.parse_revocations(host_pub) {
+                    let parsed_rev = snapshot.parse_revocations(host_pub);
+                    let parsed_bindings = snapshot.parse_installation_bindings(host_pub);
+                    let parsed_ts = snapshot.parse_tailscale_admission(host_pub);
+                    if let FieldState::Valid(ref rev) = parsed_rev {
                         for k in &rev.revoked_keys {
                             policy
                                 .durable_revoked_keys
@@ -1212,26 +2043,114 @@ impl TrustWrites {
                             policy.durable_bindings.insert(key, inst_key.clone());
                         }
                     }
-                    if let FieldState::Valid(bindings) =
-                        snapshot.parse_installation_bindings(host_pub)
-                    {
+                    if let Some((ref pairing_key, ref node)) = learned_node {
+                        let key = (host_pub.to_owned(), pairing_key.clone());
+                        if !revocations_unreadable
+                            && !policy.pending_revokes.contains_key(&key)
+                            && !policy.durable_revoked_keys.contains(&key)
+                            && snapshot
+                                .devices
+                                .iter()
+                                .any(|d| d.public_key == *pairing_key)
+                        {
+                            let entry = policy.durable_nodes.entry(key.clone()).or_default();
+                            if !entry.contains(node) {
+                                entry.push(node.clone());
+                                entry.sort();
+                                entry.dedup();
+                            }
+                            let known = policy.known_nodes.entry(key).or_default();
+                            if !known.contains(node) {
+                                known.push(node.clone());
+                                known.sort();
+                                known.dedup();
+                            }
+                        }
+                    }
+                    if let FieldState::Valid(bindings) = &parsed_bindings {
                         policy
                             .durable_bindings
                             .retain(|(host, _), _| host != host_pub);
-                        for (pairing_key, installation_key) in bindings.bindings {
+                        for (pairing_key, installation_key) in &bindings.bindings {
                             let key = (host_pub.to_owned(), pairing_key.clone());
                             if policy.durable_revoked_keys.contains(&key) {
                                 policy
                                     .durable_blocked_installations
-                                    .insert((host_pub.to_owned(), installation_key));
+                                    .insert((host_pub.to_owned(), installation_key.clone()));
                             } else if !policy.pending_revokes.contains_key(&key)
-                                && !snapshot.is_key_revoked(host_pub, &pairing_key)
-                                && snapshot.devices.iter().any(|d| d.public_key == pairing_key)
+                                && !snapshot.is_key_revoked(host_pub, pairing_key)
+                                && snapshot
+                                    .devices
+                                    .iter()
+                                    .any(|d| d.public_key == *pairing_key)
                             {
-                                policy.durable_bindings.insert(key, installation_key);
+                                policy
+                                    .durable_bindings
+                                    .insert(key, installation_key.clone());
                             }
                         }
                     }
+                    policy.tailscale_history_unreadable =
+                        matches!(parsed_ts, FieldState::Unreadable(_))
+                            || matches!(parsed_rev, FieldState::Unreadable(_))
+                            || matches!(parsed_bindings, FieldState::Unreadable(_));
+                    policy.durable_nodes.retain(|(host, _), _| host != host_pub);
+                    let mut still_needs_reconcile = false;
+                    match &parsed_ts {
+                        FieldState::Valid(ts) => {
+                            if let Some(clear_rev) = cleared_grant_rev {
+                                if policy
+                                    .pending_grant_clear
+                                    .is_some_and(|pending| pending <= clear_rev)
+                                    && ts.owner_grant.is_none()
+                                {
+                                    policy.pending_grant_clear = None;
+                                }
+                            }
+                            policy.durable_tailscale_grant = if policy.pending_grant_clear.is_some()
+                            {
+                                None
+                            } else {
+                                ts.owner_grant.clone()
+                            };
+                            for node in &ts.blocked_nodes {
+                                policy
+                                    .durable_blocked_nodes
+                                    .insert((host_pub.to_owned(), node.clone()));
+                            }
+                            for (pairing_key, nodes) in &ts.node_bindings {
+                                let key = (host_pub.to_owned(), pairing_key.clone());
+                                if policy.durable_revoked_keys.contains(&key) {
+                                    still_needs_reconcile = true;
+                                    for node in nodes {
+                                        policy
+                                            .durable_blocked_nodes
+                                            .insert((host_pub.to_owned(), node.clone()));
+                                    }
+                                } else if !policy.pending_revokes.contains_key(&key)
+                                    && !snapshot.is_key_revoked(host_pub, pairing_key)
+                                    && snapshot
+                                        .devices
+                                        .iter()
+                                        .any(|d| d.public_key == *pairing_key)
+                                {
+                                    policy.durable_nodes.insert(key, nodes.clone());
+                                }
+                            }
+                        }
+                        FieldState::Absent => {
+                            if cleared_grant_rev.is_some() {
+                                policy.pending_grant_clear = None;
+                            }
+                            policy.durable_tailscale_grant = None;
+                        }
+                        FieldState::Unreadable(_) => {
+                            policy.durable_tailscale_grant = None;
+                        }
+                    }
+                    policy.tailscale_reconciliation_pending = still_needs_reconcile;
+                    tailscale_admission_changed = prev_grant != policy.durable_tailscale_grant
+                        || prev_unreadable != policy.tailscale_history_unreadable;
                     let next_durable_bindings: BTreeMap<String, String> = policy
                         .durable_bindings
                         .iter()
@@ -1244,7 +2163,7 @@ impl TrustWrites {
                         .filter(|(host, _)| host == host_pub)
                         .map(|(_, pairing)| pairing.clone())
                         .collect();
-                    private_match_changed = prev_durable_bindings != next_durable_bindings
+                    private_match_changed |= prev_durable_bindings != next_durable_bindings
                         || prev_durable_revoked != next_durable_revoked;
                 }
             }
@@ -1254,6 +2173,8 @@ impl TrustWrites {
             revision: commit_revision,
             wrote_disk: true,
             private_match_changed,
+            tailscale_admission_changed,
+            committed_device,
             durable_revoked_keys,
             updated_revocations: Some(snapshot.revocations),
             updated_bindings: Some(snapshot.installation_bindings),
@@ -1281,6 +2202,7 @@ impl TrustWrites {
                 target_revoke_key: None,
                 binding_change: None,
                 binding_liveness: None,
+                tailscale_op: None,
                 #[cfg(test)]
                 allow_test_gate: true,
             },
@@ -1314,6 +2236,7 @@ impl TrustWrites {
                     target_revoke_key: None,
                     binding_change: None,
                     binding_liveness: None,
+                    tailscale_op: None,
                     allow_test_gate: false,
                 },
             )
@@ -1339,6 +2262,7 @@ impl TrustWrites {
                     target_revoke_key: None,
                     binding_change: None,
                     binding_liveness: None,
+                    tailscale_op: None,
                     allow_test_gate: true,
                 },
                 false,
@@ -1381,6 +2305,7 @@ impl TrustWrites {
                     target_revoke_key: None,
                     binding_change: None,
                     binding_liveness: None,
+                    tailscale_op: None,
                     #[cfg(test)]
                     allow_test_gate: false,
                 },
@@ -1412,6 +2337,7 @@ impl TrustWrites {
                     target_revoke_key: Some(pairing_public_key),
                     binding_change: None,
                     binding_liveness: None,
+                    tailscale_op: None,
                     #[cfg(test)]
                     allow_test_gate: false,
                 },
@@ -1504,6 +2430,7 @@ impl TrustWrites {
                         installation_public_key.clone(),
                     )),
                     binding_liveness: liveness,
+                    tailscale_op: None,
                     #[cfg(test)]
                     allow_test_gate: true,
                 },
@@ -1514,6 +2441,7 @@ impl TrustWrites {
             .map_err(|err| match err {
                 PersistError::Binding(err) => err,
                 PersistError::Io(reason) => LearnBindingError::Unreadable(reason),
+                PersistError::MagicDns(_) => LearnBindingError::KeyRevoked,
             })?;
         if receipt.durable_revoked_keys.contains(&pairing_public_key)
             || self.is_key_restricted(&host_public_key, &pairing_public_key)
@@ -1532,6 +2460,234 @@ impl TrustWrites {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_tailscale_owner_grant(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        grant: Option<TailscaleOwnerGrant>,
+        expected_policy_generation: u64,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<SaveReceipt, &'static str> {
+        let restrictive = grant.is_none();
+        if restrictive {
+            // Apply disable immediately in memory before awaiting disk so no racing admission can
+            // slip through while the write is in flight or if the write fails.
+            let rev = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+            policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(rev);
+            policy.pending_grant_clear = Some(rev);
+            policy.durable_tailscale_grant = None;
+            policy.tailscale_policy_generation = policy
+                .tailscale_policy_generation
+                .max(expected_policy_generation);
+        }
+        let (receipt, _, _) = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key: Some(host_public_key),
+                    trust,
+                    root,
+                    is_reset: false,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: None,
+                    binding_liveness: None,
+                    tailscale_op: Some(TailscaleSaveOp::SetGrant {
+                        grant,
+                        expected_policy_generation,
+                    }),
+                    #[cfg(test)]
+                    allow_test_gate: true,
+                },
+                restrictive,
+            )
+            .await
+            .map_err(|_| "Trust writer failed")?
+            .map_err(|err| err.message())?;
+        Ok(receipt)
+    }
+
+    pub async fn reconcile_tailscale_rollback(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<Option<SaveReceipt>, &'static str> {
+        let (receipt, _, _) = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key: Some(host_public_key),
+                    trust,
+                    root,
+                    is_reset: false,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: None,
+                    binding_liveness: None,
+                    tailscale_op: Some(TailscaleSaveOp::ReconcileRollback),
+                    #[cfg(test)]
+                    allow_test_gate: false,
+                },
+                true,
+            )
+            .await
+            .map_err(|_| "Trust writer failed")?
+            .map_err(|err| err.message())?;
+        Ok(receipt.wrote_disk.then_some(receipt))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn learn_tailscale_node_with_liveness(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        pairing_public_key: String,
+        node: TailscaleNodeId,
+        trust: Trust,
+        root: PathBuf,
+        liveness: Option<ProofLiveness>,
+        expected_binding_generation: u64,
+    ) -> Result<(LearnOutcome, Option<SaveReceipt>), LearnBindingError> {
+        if self.is_key_restricted(&host_public_key, &pairing_public_key) {
+            return Err(LearnBindingError::KeyRevoked);
+        }
+        if remote::decode_key(&host_public_key).is_err()
+            || remote::decode_key(&pairing_public_key).is_err()
+            || !node.is_valid()
+        {
+            return Err(LearnBindingError::InvalidKey(
+                "Invalid key or Tailscale node",
+            ));
+        }
+        if !trust
+            .devices
+            .iter()
+            .any(|device| device.public_key == pairing_public_key)
+        {
+            return Err(LearnBindingError::DeviceNotTrusted);
+        }
+        // Record verified node evidence in memory BEFORE awaiting disk so a concurrent Revoke
+        // still blocks this verified Tailscale node even if persistence is delayed or fails.
+        self.record_in_memory_node(&host_public_key, &pairing_public_key, node.clone())?;
+        if liveness.as_ref().is_some_and(|live| !live.is_live())
+            || expected_binding_generation != self.current_tailscale_binding_generation()
+        {
+            return Err(LearnBindingError::Cancelled);
+        }
+        let (receipt, _, outcome) = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key: Some(host_public_key.clone()),
+                    trust,
+                    root,
+                    is_reset: false,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: None,
+                    binding_liveness: None,
+                    tailscale_op: Some(TailscaleSaveOp::LearnNode {
+                        pairing_public_key: pairing_public_key.clone(),
+                        node,
+                        liveness,
+                        expected_binding_generation,
+                    }),
+                    #[cfg(test)]
+                    allow_test_gate: true,
+                },
+                false,
+            )
+            .await
+            .map_err(|_| LearnBindingError::Unreadable("Trust writer failed"))?
+            .map_err(|err| match err {
+                PersistError::Binding(err) => err,
+                PersistError::Io(reason) => LearnBindingError::Unreadable(reason),
+                PersistError::MagicDns(_) => LearnBindingError::KeyRevoked,
+            })?;
+        if receipt.durable_revoked_keys.contains(&pairing_public_key)
+            || self.is_key_restricted(&host_public_key, &pairing_public_key)
+        {
+            return Err(LearnBindingError::KeyRevoked);
+        }
+        match outcome {
+            Some(LearnOutcome::AlreadyBound) => Ok((
+                LearnOutcome::AlreadyBound,
+                receipt.wrote_disk.then_some(receipt),
+            )),
+            Some(LearnOutcome::Inserted) if receipt.wrote_disk => {
+                Ok((LearnOutcome::Inserted, Some(receipt)))
+            }
+            _ => Err(LearnBindingError::KeyRevoked),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_magicdns_admission(
+        self: &Arc<Self>,
+        host_generation: u64,
+        host_public_key: String,
+        pairing_public_key: Vec<u8>,
+        device_name: String,
+        now: chrono::DateTime<chrono::Utc>,
+        installation_public_key: String,
+        peer_node: TailscaleNodeId,
+        expected_grant_scope: TailscaleOwnerScope,
+        expected_policy_generation: u64,
+        expected_binding_generation: u64,
+        liveness: ProofLiveness,
+        trust: Trust,
+        root: PathBuf,
+    ) -> Result<(SaveReceipt, remote::PairedDevice), channel::TailscaleRejectReason> {
+        let (receipt, _, _) = self
+            .enqueue_save(
+                SaveRequest {
+                    host_generation,
+                    host_public_key: Some(host_public_key),
+                    trust,
+                    root,
+                    is_reset: false,
+                    require_revocations_writable: false,
+                    target_revoke_key: None,
+                    binding_change: None,
+                    binding_liveness: None,
+                    tailscale_op: Some(TailscaleSaveOp::ConfirmAdmission {
+                        pairing_public_key,
+                        device_name,
+                        now,
+                        installation_public_key,
+                        peer_node,
+                        expected_grant_scope,
+                        expected_policy_generation,
+                        expected_binding_generation,
+                        liveness,
+                    }),
+                    #[cfg(test)]
+                    allow_test_gate: true,
+                },
+                false,
+            )
+            .await
+            .map_err(|_| channel::TailscaleRejectReason::BadHandshake)?
+            .map_err(|err| match err {
+                PersistError::MagicDns(reason) => reason,
+                PersistError::Io(_) | PersistError::Binding(_) => {
+                    channel::TailscaleRejectReason::BadHandshake
+                }
+            })?;
+        if !receipt.wrote_disk {
+            return Err(channel::TailscaleRejectReason::PolicyChanged);
+        }
+        let Some(device) = receipt.committed_device.clone() else {
+            return Err(channel::TailscaleRejectReason::BadHandshake);
+        };
+        Ok((receipt, device))
+    }
+
     pub(super) fn reconcile_receipt(
         &self,
         receipt: &SaveReceipt,
@@ -1542,6 +2698,29 @@ impl TrustWrites {
         }
         let mut changed = false;
         let mut private_match_changed = receipt.private_match_changed;
+        let tailscale_admission_changed = receipt.tailscale_admission_changed;
+        if let Some(ref device) = receipt.committed_device {
+            let not_revoked = !receipt.durable_revoked_keys.contains(&device.public_key)
+                && machine.host_public_key().as_deref().is_none_or(|hp| {
+                    !self.is_key_restricted(hp, &device.public_key)
+                        && !machine.trust.is_key_revoked(hp, &device.public_key)
+                });
+            if not_revoked {
+                if let Some(existing) = machine
+                    .trust
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.public_key == device.public_key)
+                {
+                    existing.name = device.name.clone();
+                    existing.last_seen_at = device.last_seen_at;
+                } else {
+                    machine.trust.devices.push(device.clone());
+                }
+                changed = true;
+                private_match_changed = true;
+            }
+        }
         if !receipt.durable_revoked_keys.is_empty() {
             let before = machine.trust.devices.len();
             machine
@@ -1592,6 +2771,7 @@ impl TrustWrites {
         ReconcileOutcome {
             changed,
             private_match_changed,
+            tailscale_admission_changed,
         }
     }
 
@@ -1611,8 +2791,9 @@ impl TrustWrites {
                 !pending.confirmed
                     && match scope {
                         PendingScope::All => true,
-                        PendingScope::Pin => pending.by_pin,
-                        PendingScope::Link => !pending.by_pin,
+                        PendingScope::Pin => pending.method == PairingMethod::Pin,
+                        PendingScope::Link => pending.method == PairingMethod::Link,
+                        PendingScope::Tailscale => pending.method == PairingMethod::MagicDns,
                     }
             })
             .map(|(public_key, _)| public_key.clone())
@@ -1875,6 +3056,7 @@ impl Channels {
             initialize_timeout: crate::companion::INITIALIZE_TIMEOUT,
             endpoint_provider: Arc::new(|| (None, None)),
             route_usage_recorder: None,
+            tailscale_provider: None,
             next_direct_id: 1,
             features: crate::companion::FEATURES.to_vec(),
         }
@@ -1884,6 +3066,23 @@ impl Channels {
     }
     pub fn set_route_usage_recorder(&mut self, recorder: Option<RouteUsageRecorder>) {
         self.route_usage_recorder = recorder;
+    }
+    pub fn set_tailscale_provider(&mut self, provider: Arc<dyn TailscaleProvider>) {
+        self.tailscale_provider = Some(provider);
+    }
+    pub fn cancel_pending_tailscale(&mut self) {
+        let ids: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.is_magicdns_pending
+                    || matches!(entry.pair, Some(ActivePair::TailscaleConfirm { .. }))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.closed(id);
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -1957,6 +3156,10 @@ impl Channels {
             let result = AssertUnwindSafe(serve(
                 id,
                 instance,
+                RouteKind::Relay,
+                None,
+                None,
+                None,
                 rx,
                 closing_rx,
                 &tx,
@@ -1968,7 +3171,6 @@ impl Channels {
                 companion,
                 linger,
                 initialize_slots,
-                None,
                 None,
             ))
             .catch_unwind()
@@ -1992,12 +3194,14 @@ impl Channels {
                 instance,
                 route: RouteKind::Relay,
                 socket_meta: None,
+                binding_cancel: None,
                 input: Some(input),
                 closing: Some(closing),
                 alive: CancelOnDrop(CancellationToken::new()),
                 budget,
                 abort: task.abort_handle(),
                 pair: None,
+                is_magicdns_pending: false,
                 fingerprint: None,
                 public_key: None,
                 ready: false,
@@ -2042,6 +3246,9 @@ impl Channels {
         let linger = self.linger.clone();
         let initialize_slots = self.initialize_slots.clone();
         let initialize_timeout = self.initialize_timeout;
+        let serve_socket_meta = socket_meta.clone();
+        let serve_binding_cancel = binding_cancel.clone();
+        let serve_tailscale_provider = self.tailscale_provider.clone();
         // Move the sole `input` sender into the direct reader task so peer Close/EOF/error
         // closes `rx` and ends `serve` immediately instead of stranding an idle connection.
         let feed_input = input;
@@ -2077,6 +3284,10 @@ impl Channels {
             let result = AssertUnwindSafe(serve(
                 id,
                 instance,
+                route,
+                Some(serve_socket_meta),
+                Some(serve_binding_cancel),
+                serve_tailscale_provider,
                 rx,
                 closing_rx,
                 &tx,
@@ -2089,7 +3300,6 @@ impl Channels {
                 linger,
                 initialize_slots,
                 Some(handshake_guard),
-                Some(binding_cancel),
             ))
             .catch_unwind()
             .await;
@@ -2116,12 +3326,14 @@ impl Channels {
                 instance,
                 route,
                 socket_meta: Some(socket_meta),
+                binding_cancel: Some(binding_cancel),
                 input: None,
                 closing: Some(closing),
                 alive: CancelOnDrop(CancellationToken::new()),
                 budget,
                 abort: task.abort_handle(),
                 pair: None,
+                is_magicdns_pending: false,
                 fingerprint: None,
                 public_key: None,
                 ready: false,
@@ -2281,11 +3493,28 @@ impl Channels {
                     .get_mut(&channel)
                     .filter(|entry| entry.instance == instance && !entry.ready)?;
                 let route = entry.route;
-                let fingerprint = entry.fingerprint.as_ref()?;
-                let public_key = entry.public_key.as_ref()?;
+                let fingerprint = entry.fingerprint.clone()?;
+                let public_key = entry.public_key.clone()?;
+                let bg_node_learn = (route == RouteKind::Tailscale)
+                    .then(|| {
+                        let meta = entry.socket_meta.clone()?;
+                        if !meta.tunnel_verified {
+                            return None;
+                        }
+                        let provider = self.tailscale_provider.clone()?;
+                        let host_pub = machine.host_public_key()?;
+                        Some((
+                            meta,
+                            provider,
+                            host_pub,
+                            entry.alive.0.clone(),
+                            entry.binding_cancel.clone(),
+                        ))
+                    })
+                    .flatten();
                 if let Some(host_pub) = machine.host_public_key() {
-                    if self.writes.is_key_restricted(&host_pub, public_key)
-                        || machine.trust.is_key_revoked(&host_pub, public_key)
+                    if self.writes.is_key_restricted(&host_pub, &public_key)
+                        || machine.trust.is_key_revoked(&host_pub, &public_key)
                     {
                         self.closed(channel);
                         return (route == RouteKind::Relay).then(|| close_message(channel));
@@ -2295,7 +3524,7 @@ impl Channels {
                     .trust
                     .devices
                     .iter_mut()
-                    .find(|device| &device.public_key == public_key)?;
+                    .find(|device| device.public_key == public_key)?;
                 entry.ready = true;
                 device.last_seen_at = clock.now();
                 device.kind = kind;
@@ -2314,6 +3543,83 @@ impl Channels {
                         if !matches!(job.await, Ok(Ok(_))) {
                             log::warn!("remote channel: could not save last seen");
                         }
+                    });
+                }
+                // Learn verified Tailscale node asynchronously on authenticated direct Tailscale
+                // connections without ever delaying Hello/Welcome or reconnects.
+                if let Some((meta, provider, host_pub, alive_cancel, binding_cancel)) =
+                    bg_node_learn
+                {
+                    let writes = self.writes.clone();
+                    let host_generation = machine.identity_generation;
+                    let trust_snapshot = machine.trust.clone();
+                    let save_root = root.to_path_buf();
+                    let learn_key = public_key.clone();
+                    tokio::spawn(async move {
+                        let req_cancel = CancellationToken::new();
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        let local_ip = meta.local_addr.ip();
+                        let peer_ip = meta.peer_addr.ip();
+                        let verified = tokio::select! {
+                            biased;
+                            _ = alive_cancel.cancelled() => return,
+                            _ = async {
+                                match &binding_cancel {
+                                    Some(tok) => tok.cancelled().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => return,
+                            res = tokio::time::timeout(Duration::from_secs(5), async {
+                                let local = provider.probe_local_identity(&req_cancel).await.ok()?;
+                                if !local.tailscale_ips.contains(&local_ip) || local.tailscale_ips.contains(&peer_ip) {
+                                    return None;
+                                }
+                                let peer = provider
+                                    .verify_peer_endpoint(&local, meta.local_addr, meta.peer_addr, &req_cancel)
+                                    .await
+                                    .ok()?;
+                                Some(TailscaleNodeId {
+                                    control_authority: local.scope.control_authority,
+                                    tailnet_stable_id: local.scope.tailnet_stable_id,
+                                    node_id: peer.stable_node_id,
+                                })
+                            }) => match res {
+                                Ok(Some(node)) => node,
+                                _ => return,
+                            },
+                        };
+                        if alive_cancel.is_cancelled()
+                            || binding_cancel
+                                .as_ref()
+                                .is_some_and(CancellationToken::is_cancelled)
+                            || meta.binding_generation
+                                != writes.current_tailscale_binding_generation()
+                        {
+                            return;
+                        }
+                        let liveness = ProofLiveness {
+                            channel: alive_cancel,
+                            request: binding_cancel.unwrap_or(req_cancel),
+                            deadline,
+                        };
+                        let Ok(_permit) = writes.slots.clone().try_acquire_owned() else {
+                            // Still record in-memory evidence synchronously so a concurrent revoke
+                            // blocks this verified node even if writer slots are saturated.
+                            let _ = writes.record_in_memory_node(&host_pub, &learn_key, verified);
+                            return;
+                        };
+                        let _ = writes
+                            .learn_tailscale_node_with_liveness(
+                                host_generation,
+                                host_pub,
+                                learn_key,
+                                verified,
+                                trust_snapshot,
+                                save_root,
+                                Some(liveness),
+                                meta.binding_generation,
+                            )
+                            .await;
                     });
                 }
                 log::info!(
@@ -2534,7 +3840,7 @@ impl Channels {
                                     instance,
                                     count: 1,
                                     confirmed: false,
-                                    by_pin: meta.by_pin,
+                                    method: meta.method,
                                 },
                             );
                             Some(instance)
@@ -2569,10 +3875,10 @@ impl Channels {
                     host_generation: machine.identity_generation,
                     pairing_generation: paired.map(|_| machine.pairing_generation),
                     pin_generation: paired
-                        .filter(|meta| meta.by_pin)
+                        .filter(|meta| meta.method == PairingMethod::Pin)
                         .map(|_| machine.pin_generation),
                     link_generation: paired
-                        .filter(|meta| !meta.by_pin)
+                        .filter(|meta| meta.method == PairingMethod::Link)
                         .map(|_| machine.link_generation),
                     window_generation: paired.and_then(|meta| meta.window_generation),
                     _permit: None,
@@ -2612,13 +3918,322 @@ impl Channels {
                 );
                 None
             }
+            Event::TailscaleHandshake {
+                channel,
+                instance,
+                frame,
+                verified,
+                reply,
+            } => {
+                let Some(entry) = self
+                    .entries
+                    .get_mut(&channel)
+                    .filter(|entry| entry.instance == instance)
+                else {
+                    let _ = reply.send(TailscaleHostDecision::RejectPlain(Reject::BadHandshake));
+                    return None;
+                };
+                let (decision, confirmed_owner_change) =
+                    authorize_tailscale_open(entry, &frame, verified, machine, &self.writes);
+                if confirmed_owner_change {
+                    self.clear_grant_on_confirmed_owner_change(machine, root);
+                }
+                let _ = reply.send(decision);
+                None
+            }
+            Event::TailscaleConfirmFinish {
+                channel,
+                instance,
+                frame,
+                reply,
+            } => {
+                let Some(entry) = self
+                    .entries
+                    .get_mut(&channel)
+                    .filter(|entry| entry.instance == instance)
+                else {
+                    let _ = reply.send(TailscaleHostDecision::RejectPlain(Reject::BadHandshake));
+                    return None;
+                };
+                let decision = authorize_tailscale_finish(entry, &frame, machine, &self.writes);
+                let _ = reply.send(decision);
+                None
+            }
+            Event::TailscalePreHelloProof {
+                channel,
+                instance,
+                context,
+                device,
+                proof,
+                refreshed,
+                expected_revision,
+                binding_generation,
+                cancel,
+                deadline,
+                reply,
+            } => {
+                let Some(entry) = self
+                    .entries
+                    .get(&channel)
+                    .filter(|entry| entry.instance == instance && !entry.ready)
+                else {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    return None;
+                };
+                if Instant::now() >= entry.deadline || machine.sleeping || machine.shutting_down {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    return None;
+                }
+                let liveness = ProofLiveness {
+                    channel: entry.alive.0.clone(),
+                    request: cancel,
+                    deadline,
+                };
+                if !liveness.is_live() {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    return None;
+                }
+                if binding_generation != self.writes.current_tailscale_binding_generation() {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    return None;
+                }
+                let Some(host_key) = machine
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity.host_key().ok())
+                else {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                    return None;
+                };
+                let host_pub = remote::encode_key(&host_key.public);
+                let pairing_pub = remote::encode_key(&device.public_key);
+                if host_key.public.as_slice() != context.host_public_key
+                    || device.public_key != context.client_pairing_public_key
+                    || context.operation != channel::HandshakeOperation::MagicDnsConfirm
+                {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::BadHandshake));
+                    return None;
+                }
+                if self.writes.tailscale_history_unreadable()
+                    || self.writes.tailscale_reconciliation_pending()
+                {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                    return None;
+                }
+                let Some(grant) = self.writes.tailscale_grant() else {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                    return None;
+                };
+                match refreshed.local.scope.compare_to_grant(&grant.scope()) {
+                    ScopeComparison::Matches => {}
+                    ScopeComparison::ConfirmedChange => {
+                        self.clear_grant_on_confirmed_owner_change(machine, root);
+                        let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                        return None;
+                    }
+                }
+                let peer_node = refreshed.peer_node_id();
+                if self.writes.is_key_restricted(&host_pub, &pairing_pub)
+                    || machine.trust.is_key_revoked(&host_pub, &pairing_pub)
+                {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                    return None;
+                }
+                match self.writes.check_tailscale_node_admission(
+                    &host_pub,
+                    &peer_node,
+                    &machine.trust,
+                ) {
+                    InstallationAdmissionCheck::Allowed => {}
+                    InstallationAdmissionCheck::Blocked => {
+                        let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                        return None;
+                    }
+                    InstallationAdmissionCheck::Unavailable => {
+                        let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                        return None;
+                    }
+                }
+                if expected_revision != self.writes.tailscale_policy_revision() {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    return None;
+                }
+                let verified_proof = match channel::verify_installation_proof(
+                    NoiseKeys {
+                        private: &host_key.private,
+                        fixed_ephemeral: None,
+                    },
+                    &context,
+                    &proof,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = reply.send(Err(channel::TailscaleRejectReason::BadHandshake));
+                        return None;
+                    }
+                };
+                let installation_pub = remote::encode_key(verified_proof.installation_public_key());
+                let proof_reply_bytes = *verified_proof.reply();
+                match self.writes.check_installation_admission(
+                    &host_pub,
+                    &installation_pub,
+                    &machine.trust,
+                ) {
+                    InstallationAdmissionCheck::Allowed => {}
+                    InstallationAdmissionCheck::Blocked => {
+                        let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                        return None;
+                    }
+                    InstallationAdmissionCheck::Unavailable => {
+                        let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                        return None;
+                    }
+                }
+                let Ok(permit) = self.writes.slots.clone().try_acquire_owned() else {
+                    let _ = reply.send(Err(channel::TailscaleRejectReason::BadHandshake));
+                    return None;
+                };
+                let writes = self.writes.clone();
+                let tx = self.tx.clone();
+                let host_generation = machine.identity_generation;
+                let expected_policy_generation = expected_revision.generation;
+                let expected_grant_scope = grant.scope();
+                let trust_snapshot = machine.trust.clone();
+                let save_root = root.to_path_buf();
+                let now = clock.now();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let result = writes
+                        .commit_magicdns_admission(
+                            host_generation,
+                            host_pub,
+                            device.public_key,
+                            device.name,
+                            now,
+                            installation_pub,
+                            peer_node,
+                            expected_grant_scope,
+                            expected_policy_generation,
+                            binding_generation,
+                            liveness,
+                            trust_snapshot,
+                            save_root,
+                        )
+                        .await
+                        .map(|(receipt, committed_device)| {
+                            (receipt, proof_reply_bytes, committed_device)
+                        });
+                    let _ = tx
+                        .send(Event::TailscalePreHelloProofDone {
+                            channel,
+                            instance,
+                            result,
+                            reply,
+                        })
+                        .await;
+                });
+                None
+            }
+            Event::TailscalePreHelloProofDone {
+                channel,
+                instance,
+                result,
+                reply,
+            } => {
+                match result {
+                    Ok((receipt, proof_reply_bytes, device)) => {
+                        let _ = self.writes.reconcile_receipt(&receipt, machine);
+                        let host_pub = machine.host_public_key();
+                        let still_valid = host_pub.as_deref().is_none_or(|hp| {
+                            !self.writes.is_key_restricted(hp, &device.public_key)
+                                && !machine.trust.is_key_revoked(hp, &device.public_key)
+                        }) && machine
+                            .trust
+                            .devices
+                            .iter()
+                            .any(|d| d.public_key == device.public_key);
+                        let entry = self
+                            .entries
+                            .get_mut(&channel)
+                            .filter(|entry| entry.instance == instance && !entry.ready)?;
+                        entry.is_magicdns_pending = false;
+                        if !still_valid {
+                            let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                            return None;
+                        }
+                        entry.fingerprint = Some(device.fingerprint.clone());
+                        entry.public_key = Some(device.public_key.clone());
+                        events.emit(
+                            "remote/paired",
+                            &serde_json::json!({
+                                "name": device.name,
+                                "fingerprint": device.fingerprint,
+                                "consumed_window": false,
+                            }),
+                        );
+                        let linger_token = self.linger.token(&device.fingerprint);
+                        let _ = reply.send(Ok((
+                            proof_reply_bytes,
+                            device.name,
+                            device.fingerprint,
+                            linger_token,
+                        )));
+                    }
+                    Err(reason) => {
+                        if let Some(entry) = self
+                            .entries
+                            .get_mut(&channel)
+                            .filter(|entry| entry.instance == instance)
+                        {
+                            entry.is_magicdns_pending = false;
+                        }
+                        let _ = reply.send(Err(reason));
+                    }
+                }
+                None
+            }
+            Event::TailscaleConfirmedOwnerChange { channel, instance } => {
+                if self
+                    .entries
+                    .get(&channel)
+                    .is_some_and(|entry| entry.instance == instance)
+                {
+                    self.clear_grant_on_confirmed_owner_change(machine, root);
+                }
+                None
+            }
         }
+    }
+
+    fn clear_grant_on_confirmed_owner_change(&mut self, machine: &mut Machine, root: &Path) {
+        let next_gen = machine.advance_tailscale_policy_generation();
+        self.writes.sync_tailscale_policy_generation(next_gen);
+        self.cancel_pending_tailscale();
+        let Some(host_pub) = machine.host_public_key() else {
+            return;
+        };
+        let writes = self.writes.clone();
+        let host_generation = machine.identity_generation;
+        let trust = machine.trust.clone();
+        let save_root = root.to_path_buf();
+        tokio::spawn(async move {
+            let _ = writes
+                .set_tailscale_owner_grant(
+                    host_generation,
+                    host_pub,
+                    None,
+                    next_gen,
+                    trust,
+                    save_root,
+                )
+                .await;
+        });
     }
 }
 
 #[derive(Clone, Copy)]
 struct PairedMeta {
-    by_pin: bool,
+    method: PairingMethod,
     window_generation: Option<u64>,
 }
 
@@ -2698,7 +4313,7 @@ fn authorize(
                         )
                         .map_err(|_| Reject::BadHandshake)?;
                     *paired = Some(PairedMeta {
-                        by_pin: true,
+                        method: PairingMethod::Pin,
                         window_generation: None,
                     });
                     Ok(AuthorizedStep::Open {
@@ -2758,7 +4373,7 @@ fn authorize(
                         return Err(Reject::BadHandshake);
                     }
                     *paired = Some(PairedMeta {
-                        by_pin: false,
+                        method: PairingMethod::Link,
                         window_generation: Some(win_gen),
                     });
                     Ok(AuthorizedStep::Open {
@@ -2776,6 +4391,7 @@ fn authorize(
                 Err(reason) => Err(reason),
             }
         }
+        Some(ActivePair::TailscaleConfirm { .. }) => Err(Reject::BadHandshake),
         None => match frame.first() {
             // 0.21-compatible PIN opener (0x03): relay only; direct listeners refuse
             // before touching host identity, trust, Noise, or CPace.
@@ -2948,10 +4564,307 @@ fn proof_error_message(
     })
 }
 
+fn host_display_name(machine: &Machine) -> String {
+    machine
+        .status
+        .host_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            if machine.host.hostname.trim().is_empty() {
+                "Runner".into()
+            } else {
+                machine.host.hostname.clone()
+            }
+        })
+}
+
+fn authorize_tailscale_open(
+    entry: &mut Entry,
+    frame: &[u8],
+    verified: Box<VerifiedTailscaleHandshake>,
+    machine: &Machine,
+    writes: &TrustWrites,
+) -> (TailscaleHostDecision, bool) {
+    if Instant::now() >= entry.deadline
+        || entry.route != RouteKind::Tailscale
+        || !entry
+            .socket_meta
+            .as_ref()
+            .is_some_and(|meta| meta.tunnel_verified)
+        || machine.sleeping
+        || machine.shutting_down
+        || machine.in_recovery
+    {
+        return (
+            TailscaleHostDecision::RejectPlain(Reject::BadHandshake),
+            false,
+        );
+    }
+    if verified.binding_generation != writes.current_tailscale_binding_generation() {
+        return (
+            TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::PolicyChanged),
+            false,
+        );
+    }
+    let Some(host_key) = machine
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.host_key().ok())
+    else {
+        return (
+            TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled),
+            false,
+        );
+    };
+    let host_pub = remote::encode_key(&host_key.public);
+    if writes.tailscale_history_unreadable() || writes.tailscale_reconciliation_pending() {
+        return (
+            TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled),
+            false,
+        );
+    }
+    let Some(grant) = writes.tailscale_grant() else {
+        return (
+            TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled),
+            false,
+        );
+    };
+    match verified.local.scope.compare_to_grant(&grant.scope()) {
+        ScopeComparison::Matches => {}
+        ScopeComparison::ConfirmedChange => {
+            return (
+                TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled),
+                true,
+            );
+        }
+    }
+    let peer_node = verified.peer_node_id();
+    match writes.check_tailscale_node_admission(&host_pub, &peer_node, &machine.trust) {
+        InstallationAdmissionCheck::Allowed => {}
+        InstallationAdmissionCheck::Blocked => {
+            return (
+                TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Revoked),
+                false,
+            );
+        }
+        InstallationAdmissionCheck::Unavailable => {
+            return (
+                TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled),
+                false,
+            );
+        }
+    }
+    let Ok(open) = channel::parse_tailscale_pair_open(frame) else {
+        return (
+            TailscaleHostDecision::RejectPlain(Reject::BadHandshake),
+            false,
+        );
+    };
+    let op = match open {
+        channel::TailscalePairOpen::Preview { .. } => channel::TailscalePairOp::Preview,
+        channel::TailscalePairOpen::Confirm { .. } => channel::TailscalePairOp::Confirm,
+    };
+    let prologue = verified.prologue(op);
+    let current_revision = writes.tailscale_policy_revision();
+    let keys = NoiseKeys {
+        private: &host_key.private,
+        fixed_ephemeral: None,
+    };
+    let host_name = host_display_name(machine);
+    match op {
+        channel::TailscalePairOp::Preview => {
+            let payload = channel::TailscalePreviewPayload {
+                host_name,
+                platform: machine.host.platform.clone(),
+                runner_version: machine.host.runner_version.clone(),
+                policy_revision: current_revision,
+            };
+            match channel::host_tailscale_preview(keys, &prologue, frame, &payload) {
+                Ok(reply) => (TailscaleHostDecision::PreviewReply(reply), false),
+                Err(_) => (
+                    TailscaleHostDecision::RejectPlain(Reject::BadHandshake),
+                    false,
+                ),
+            }
+        }
+        channel::TailscalePairOp::Confirm => {
+            match channel::TailscaleConfirmHost::start(
+                keys,
+                &prologue,
+                frame,
+                &host_name,
+                &current_revision,
+            ) {
+                Ok((confirm_host, reply)) => {
+                    let binding_generation = verified.binding_generation;
+                    entry.is_magicdns_pending = true;
+                    entry.pair = Some(ActivePair::TailscaleConfirm {
+                        host: confirm_host,
+                        verified,
+                        expected_revision: current_revision,
+                        binding_generation,
+                    });
+                    (TailscaleHostDecision::Reply(reply), false)
+                }
+                Err(channel::TailscaleConfirmError::PolicyChanged) => (
+                    TailscaleHostDecision::RejectTailscale(
+                        channel::TailscaleRejectReason::PolicyChanged,
+                    ),
+                    false,
+                ),
+                Err(
+                    channel::TailscaleConfirmError::BadHandshake
+                    | channel::TailscaleConfirmError::HostKeyMismatch,
+                ) => (
+                    TailscaleHostDecision::RejectPlain(Reject::BadHandshake),
+                    false,
+                ),
+            }
+        }
+    }
+}
+
+fn authorize_tailscale_finish(
+    entry: &mut Entry,
+    frame: &[u8],
+    machine: &Machine,
+    writes: &TrustWrites,
+) -> TailscaleHostDecision {
+    if Instant::now() >= entry.deadline || machine.sleeping || machine.shutting_down {
+        entry.is_magicdns_pending = false;
+        return TailscaleHostDecision::RejectTailscale(
+            channel::TailscaleRejectReason::PolicyChanged,
+        );
+    }
+    let Some(ActivePair::TailscaleConfirm {
+        host,
+        verified,
+        expected_revision,
+        binding_generation,
+    }) = entry.pair.take()
+    else {
+        entry.is_magicdns_pending = false;
+        return TailscaleHostDecision::RejectPlain(Reject::BadHandshake);
+    };
+    if binding_generation != writes.current_tailscale_binding_generation()
+        || expected_revision != writes.tailscale_policy_revision()
+    {
+        entry.is_magicdns_pending = false;
+        return TailscaleHostDecision::RejectTailscale(
+            channel::TailscaleRejectReason::PolicyChanged,
+        );
+    }
+    let Some(host_pub) = machine.host_public_key() else {
+        entry.is_magicdns_pending = false;
+        return TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled);
+    };
+    if writes.tailscale_grant().is_none()
+        || writes.tailscale_history_unreadable()
+        || writes.tailscale_reconciliation_pending()
+    {
+        entry.is_magicdns_pending = false;
+        return TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled);
+    }
+    let peer_node = verified.peer_node_id();
+    if writes.check_tailscale_node_admission(&host_pub, &peer_node, &machine.trust)
+        != InstallationAdmissionCheck::Allowed
+    {
+        entry.is_magicdns_pending = false;
+        return TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Revoked);
+    }
+    match host.finish(frame) {
+        Ok((transport, device, context)) => {
+            let encoded = remote::encode_key(&device.public_key);
+            if writes.is_key_restricted(&host_pub, &encoded)
+                || machine.trust.is_key_revoked(&host_pub, &encoded)
+            {
+                entry.is_magicdns_pending = false;
+                return TailscaleHostDecision::RejectTailscale(
+                    channel::TailscaleRejectReason::Revoked,
+                );
+            }
+            // Hold the connection pending before `Hello` until the mandatory pre-Hello
+            // installation proof is verified and durably committed!
+            TailscaleHostDecision::AwaitPreHelloProof {
+                transport: Box::new(transport),
+                context,
+                device,
+                verified,
+                expected_revision,
+                binding_generation,
+            }
+        }
+        Err(_) => {
+            entry.is_magicdns_pending = false;
+            TailscaleHostDecision::RejectPlain(Reject::BadHandshake)
+        }
+    }
+}
+
+async fn verify_tailscale_connection(
+    provider: &Arc<dyn TailscaleProvider>,
+    meta: &DirectSocketMeta,
+    deadline: Instant,
+    binding_cancel: &Option<CancellationToken>,
+) -> Option<VerifiedTailscaleHandshake> {
+    if !meta.tunnel_verified {
+        return None;
+    }
+    let cancel = CancellationToken::new();
+    let _cancel_guard = CancelOnDrop(cancel.clone());
+    let local_ip = meta.local_addr.ip();
+    let peer_ip = meta.peer_addr.ip();
+    let probe = async {
+        let local = provider.probe_local_identity(&cancel).await.ok()?;
+        if !local.tailscale_ips.contains(&local_ip) || local.tailscale_ips.contains(&peer_ip) {
+            return None;
+        }
+        let peer = provider
+            .verify_peer_endpoint(&local, meta.local_addr, meta.peer_addr, &cancel)
+            .await
+            .ok()?;
+        Some(VerifiedTailscaleHandshake {
+            local,
+            peer,
+            binding_generation: meta.binding_generation,
+        })
+    };
+    tokio::select! {
+        biased;
+        _ = async {
+            match binding_cancel {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => None,
+        res = tokio::time::timeout_at(deadline, probe) => res.ok().flatten(),
+    }
+}
+
+async fn flush_encrypted_record(
+    records: &mut Records,
+    sink: &ChannelSink,
+    payload: Vec<u8>,
+) -> Result<(), &'static str> {
+    records.queue(payload).map_err(|_| "message too large")?;
+    while let Some(frame) = records
+        .next_frame_at(Instant::now().into_std())
+        .map_err(|_| "invalid record")?
+    {
+        sink.send(frame).await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     id: u32,
     instance: u64,
+    route: RouteKind,
+    socket_meta: Option<DirectSocketMeta>,
+    binding_cancel: Option<CancellationToken>,
+    tailscale_provider: Option<Arc<dyn TailscaleProvider>>,
     mut input: mpsc::UnboundedReceiver<QueuedFrame>,
     mut closing_rx: oneshot::Receiver<companion::ClosingReason>,
     tx: &mpsc::Sender<Event>,
@@ -2964,17 +4877,317 @@ async fn serve(
     linger: Arc<crate::companion::LingerStore>,
     initialize_slots: Arc<Semaphore>,
     mut handshake_guard: Option<HandshakeGuard>,
-    binding_cancel: Option<CancellationToken>,
 ) -> Result<(), &'static str> {
+    enum HandshakeReady {
+        Closed,
+        Open {
+            records: Box<Records>,
+            context: HandshakeContext,
+            name: String,
+            fingerprint: String,
+            linger_token: crate::companion::LingerToken,
+            proof_already_completed: bool,
+        },
+    }
+
+    let in_encrypted_pre_hello = std::sync::atomic::AtomicBool::new(false);
     let binding_retired = async {
         match binding_cancel.as_ref() {
-            Some(tok) => tok.cancelled().await,
+            Some(tok) => {
+                tok.cancelled().await;
+                if in_encrypted_pre_hello.load(Ordering::Acquire) {
+                    // Inner pre-Hello handler observes `binding_cancel` and sends the encrypted
+                    // `PolicyChanged` rejection before closing; wait rather than racing it.
+                    std::future::pending::<()>().await;
+                }
+            }
             None => std::future::pending().await,
         }
     };
     let handshake = async {
+        let first_frame = input.recv().await.ok_or("route closed")?.frame;
+        if first_frame.first() == Some(&(channel::Kind::TailscalePair as u8)) {
+            let Some(meta) = socket_meta
+                .as_ref()
+                .filter(|m| route == RouteKind::Tailscale && m.tunnel_verified)
+            else {
+                sink.send(Reject::BadHandshake.frame()).await?;
+                return Ok::<_, &'static str>(HandshakeReady::Closed);
+            };
+            if channel::parse_tailscale_pair_open(&first_frame).is_err() {
+                sink.send(Reject::BadHandshake.frame()).await?;
+                return Ok(HandshakeReady::Closed);
+            }
+            let Some(provider) = tailscale_provider.as_ref() else {
+                sink.send(Reject::BadHandshake.frame()).await?;
+                return Ok(HandshakeReady::Closed);
+            };
+            let Some(verified) =
+                verify_tailscale_connection(provider, meta, deadline, &binding_cancel).await
+            else {
+                // Return generic failure to unverified peers without leaking private details.
+                sink.send(Reject::BadHandshake.frame()).await?;
+                return Ok(HandshakeReady::Closed);
+            };
+            let (reply, rx) = oneshot::channel();
+            tx.send(Event::TailscaleHandshake {
+                channel: id,
+                instance,
+                frame: first_frame,
+                verified: Box::new(verified),
+                reply,
+            })
+            .await
+            .map_err(|_| "route closed")?;
+            match rx.await.map_err(|_| "route closed")? {
+                TailscaleHostDecision::PreviewReply(bytes) => {
+                    sink.send(bytes).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                TailscaleHostDecision::RejectPlain(reason) => {
+                    sink.send(reason.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                TailscaleHostDecision::RejectTailscale(reason) => {
+                    sink.send(reason.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                TailscaleHostDecision::Reply(msg2) => {
+                    sink.send(msg2).await?;
+                }
+                TailscaleHostDecision::AwaitPreHelloProof { .. } => {
+                    sink.send(Reject::BadHandshake.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+            }
+            // Wait for Confirm message 3 (`TailscalePairFinish`).
+            let msg3 = tokio::select! {
+                biased;
+                _ = async {
+                    match &binding_cancel {
+                        Some(tok) => tok.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => return Ok(HandshakeReady::Closed),
+                frame = input.recv() => frame.ok_or("route closed")?.frame,
+            };
+            let (reply, rx) = oneshot::channel();
+            tx.send(Event::TailscaleConfirmFinish {
+                channel: id,
+                instance,
+                frame: msg3,
+                reply,
+            })
+            .await
+            .map_err(|_| "route closed")?;
+            let (
+                transport,
+                context,
+                device,
+                initial_verified,
+                expected_revision,
+                binding_generation,
+            ) = match rx.await.map_err(|_| "route closed")? {
+                TailscaleHostDecision::AwaitPreHelloProof {
+                    transport,
+                    context,
+                    device,
+                    verified,
+                    expected_revision,
+                    binding_generation,
+                } => (
+                    *transport,
+                    context,
+                    device,
+                    verified,
+                    expected_revision,
+                    binding_generation,
+                ),
+                TailscaleHostDecision::RejectPlain(reason) => {
+                    sink.send(reason.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                TailscaleHostDecision::RejectTailscale(reason) => {
+                    sink.send(reason.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                _ => {
+                    sink.send(Reject::BadHandshake.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+            };
+            // Connection is held pending before `Hello` on the encrypted `Records` transport.
+            // Any refusal from this point forward is sent as an encrypted pre-Hello reject.
+            in_encrypted_pre_hello.store(true, Ordering::Release);
+            let mut records = Records::new(transport);
+            let proof_deadline = deadline
+                .checked_sub(Duration::from_millis(50))
+                .unwrap_or(deadline)
+                .min(Instant::now() + HOST_INSTALLATION_PROOF_DEADLINE);
+            let proof_bytes = loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = async {
+                        match &binding_cancel {
+                            Some(tok) => tok.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let _ = flush_encrypted_record(
+                            &mut records,
+                            &sink,
+                            channel::encode_pre_hello_reject(
+                                channel::TailscaleRejectReason::PolicyChanged,
+                            ),
+                        )
+                        .await;
+                        return Ok(HandshakeReady::Closed);
+                    }
+                    _ = tokio::time::sleep_until(proof_deadline) => {
+                        let _ = flush_encrypted_record(
+                            &mut records,
+                            &sink,
+                            channel::encode_pre_hello_reject(
+                                channel::TailscaleRejectReason::BadHandshake,
+                            ),
+                        )
+                        .await;
+                        return Err("pre-hello proof deadline");
+                    }
+                    frame = input.recv() => frame.ok_or("route closed")?.frame,
+                };
+                if let Some(plain) = records.receive(&frame).map_err(|_| "invalid record")? {
+                    match channel::decode_pre_hello_proof_request(&plain) {
+                        Ok(proof) => break *proof,
+                        Err(_) => {
+                            // Reject early `Hello`, companion commands, or malformed proof frames.
+                            let _ = flush_encrypted_record(
+                                &mut records,
+                                &sink,
+                                channel::encode_pre_hello_reject(
+                                    channel::TailscaleRejectReason::BadHandshake,
+                                ),
+                            )
+                            .await;
+                            return Err("pre-hello proof required");
+                        }
+                    }
+                }
+            };
+            // Refresh live self & peer Tailscale endpoints before the host's final admission decision.
+            let Some(refreshed) =
+                verify_tailscale_connection(provider, meta, proof_deadline, &binding_cancel).await
+            else {
+                let _ = flush_encrypted_record(
+                    &mut records,
+                    &sink,
+                    channel::encode_pre_hello_reject(channel::TailscaleRejectReason::PolicyChanged),
+                )
+                .await;
+                return Ok(HandshakeReady::Closed);
+            };
+            match refreshed
+                .local
+                .scope
+                .compare_to_grant(&initial_verified.local.scope)
+            {
+                ScopeComparison::Matches => {}
+                ScopeComparison::ConfirmedChange => {
+                    let _ = tx
+                        .send(Event::TailscaleConfirmedOwnerChange {
+                            channel: id,
+                            instance,
+                        })
+                        .await;
+                    let _ = flush_encrypted_record(
+                        &mut records,
+                        &sink,
+                        channel::encode_pre_hello_reject(channel::TailscaleRejectReason::Disabled),
+                    )
+                    .await;
+                    return Ok(HandshakeReady::Closed);
+                }
+            }
+            if refreshed.peer.stable_node_id != initial_verified.peer.stable_node_id {
+                let _ = flush_encrypted_record(
+                    &mut records,
+                    &sink,
+                    channel::encode_pre_hello_reject(channel::TailscaleRejectReason::PolicyChanged),
+                )
+                .await;
+                return Ok(HandshakeReady::Closed);
+            }
+            let proof_cancel = match binding_cancel.as_ref() {
+                Some(tok) => tok.child_token(),
+                None => CancellationToken::new(),
+            };
+            let _proof_cancel_guard = CancelOnDrop(proof_cancel.clone());
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(Event::TailscalePreHelloProof {
+                channel: id,
+                instance,
+                context: context.clone(),
+                device,
+                proof: proof_bytes,
+                refreshed: Box::new(refreshed),
+                expected_revision,
+                binding_generation,
+                cancel: proof_cancel,
+                deadline: proof_deadline.into_std(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "route closed")?;
+            let commit_outcome = tokio::select! {
+                biased;
+                _ = async {
+                    match &binding_cancel {
+                        Some(tok) => tok.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => Err(channel::TailscaleRejectReason::PolicyChanged),
+                _ = tokio::time::sleep_until(proof_deadline) => {
+                    Err(channel::TailscaleRejectReason::BadHandshake)
+                }
+                res = reply_rx => res.unwrap_or(Err(channel::TailscaleRejectReason::BadHandshake)),
+            };
+            match commit_outcome {
+                Ok((proof_reply_bytes, name, fingerprint, linger_token)) => {
+                    flush_encrypted_record(
+                        &mut records,
+                        &sink,
+                        channel::encode_pre_hello_proof_reply(&proof_reply_bytes).to_vec(),
+                    )
+                    .await?;
+                    records.handled();
+                    return Ok(HandshakeReady::Open {
+                        records: Box::new(records),
+                        context,
+                        name,
+                        fingerprint,
+                        linger_token,
+                        proof_already_completed: true,
+                    });
+                }
+                Err(reason) => {
+                    let _ = flush_encrypted_record(
+                        &mut records,
+                        &sink,
+                        channel::encode_pre_hello_reject(reason),
+                    )
+                    .await;
+                    return Ok(HandshakeReady::Closed);
+                }
+            }
+        }
+
+        // Existing Connect (0x01), PIN (0x03), and Link (0x08) handshake loop.
+        let mut next_frame = Some(first_frame);
         loop {
-            let frame = input.recv().await.ok_or("route closed")?.frame;
+            let frame = match next_frame.take() {
+                Some(frame) => frame,
+                None => input.recv().await.ok_or("route closed")?.frame,
+            };
             let (reply, rx) = oneshot::channel();
             tx.send(Event::Handshake {
                 channel: id,
@@ -2997,44 +5210,55 @@ async fn serve(
                     if let Some(frame) = reply {
                         sink.send(frame).await?;
                     }
-                    return Ok::<_, &'static str>(Some((
-                        *transport,
+                    return Ok::<_, &'static str>(HandshakeReady::Open {
+                        records: Box::new(Records::new(*transport)),
                         context,
                         name,
                         fingerprint,
                         linger_token,
-                    )));
+                        proof_already_completed: false,
+                    });
                 }
                 Decision::Reject(reason) => {
                     sink.send(reason.frame()).await?;
-                    return Ok(None);
+                    return Ok(HandshakeReady::Closed);
                 }
             }
         }
     };
-    let transport = tokio::select! {
+    let ready = tokio::select! {
         biased;
         _ = &mut closing_rx => return Ok(()),
         _ = binding_retired => return Err("listener binding retired"),
         result = tokio::time::timeout_at(deadline, handshake) => match result {
             Ok(result) => result?,
             Err(_) => {
-                sink.send(Reject::BadHandshake.frame()).await?;
+                if !in_encrypted_pre_hello.load(Ordering::Acquire) {
+                    sink.send(Reject::BadHandshake.frame()).await?;
+                }
                 return Err("handshake deadline");
             }
         },
     };
-    let Some((transport, handshake_context, name, fingerprint, linger_token)) = transport else {
+    let HandshakeReady::Open {
+        records,
+        context: handshake_context,
+        name,
+        fingerprint,
+        linger_token,
+        proof_already_completed,
+    } = ready
+    else {
         return Ok(());
     };
-    let mut records = Records::new(transport);
+    let mut records = *records;
     let mut hello = false;
     let mut adapter = None;
     let mut pending = VecDeque::new();
     let mut queued = 0;
     let mut ending = false;
     let mut closing_closed = false;
-    let mut proof_attempted = false;
+    let mut proof_attempted = proof_already_completed;
     let mut pending_proof: Option<(
         u64,
         oneshot::Receiver<InstallationProofReply>,
@@ -3254,7 +5478,10 @@ async fn serve(
                         } else {
                             proof_attempted = true;
                             let (reply_tx, reply_rx) = oneshot::channel();
-                            let proof_cancel = CancellationToken::new();
+                            let proof_cancel = match binding_cancel.as_ref() {
+                                Some(tok) => tok.child_token(),
+                                None => CancellationToken::new(),
+                            };
                             let proof_deadline_std =
                                 std::time::Instant::now() + HOST_INSTALLATION_PROOF_DEADLINE;
                             let proof_deadline = Instant::now() + HOST_INSTALLATION_PROOF_DEADLINE;

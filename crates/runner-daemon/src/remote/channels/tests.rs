@@ -5468,6 +5468,7 @@ async fn recovered_bindings_restore_admission_block_and_writer_debug_is_redacted
         pairing_public_key: pairing_pub.clone(),
         fingerprint: pairing_fp,
         installation_public_key: Some(inst_pub.clone()),
+        tailscale_nodes: Vec::new(),
         restrictive_revision: 7,
     };
     let mut revoked_set = BTreeSet::new();
@@ -5477,6 +5478,8 @@ async fn recovered_bindings_restore_admission_block_and_writer_debug_is_redacted
         revision: 7,
         wrote_disk: true,
         private_match_changed: false,
+        tailscale_admission_changed: false,
+        committed_device: None,
         durable_revoked_keys: revoked_set,
         updated_revocations: Some(loaded.revocations.clone()),
         updated_bindings: Some(loaded.installation_bindings.clone()),
@@ -6805,4 +6808,1058 @@ async fn installation_proof_sync_evidence_on_immediate_revoke_saturated_slots_si
             .binding_for_key(&host_pub, &pair_cancel_pub),
         super::super::trust::InstallationBindingLookup::Known(inst_cancel_pub)
     );
+}
+
+struct MockSocketTailscaleProvider {
+    local: std::sync::Mutex<
+        Result<
+            super::super::tailscale::VerifiedLocalTailscale,
+            super::super::tailscale::TailscaleIdentityUnavailable,
+        >,
+    >,
+    peer: std::sync::Mutex<
+        Result<
+            super::super::tailscale::VerifiedPeerNode,
+            super::super::tailscale::PeerVerificationError,
+        >,
+    >,
+}
+
+impl MockSocketTailscaleProvider {
+    fn same_owner(host_node_id: &str, client_node_id: &str) -> Self {
+        Self {
+            local: std::sync::Mutex::new(Ok(super::super::tailscale::VerifiedLocalTailscale {
+                scope: super::super::tailscale::TailscaleOwnerScope {
+                    profile_id: "prof-host".into(),
+                    control_authority: super::super::tailscale::DEFAULT_CONTROL_AUTHORITY.into(),
+                    tailnet_stable_id: "T-socket-1".into(),
+                    owner_user_id: 42,
+                    self_node_id: host_node_id.into(),
+                },
+                owner_login: "owner@example.com".into(),
+                owner_display_name: "Owner".into(),
+                magic_dns_name: "host.tail1a2b.ts.net".into(),
+                magic_dns_suffix: "tail1a2b.ts.net".into(),
+                tailscale_ips: vec!["100.64.0.10".parse().unwrap()],
+                tailscale_version: "1.106.4".into(),
+                profile_source: super::super::tailscale::ProfileVerificationSource::CurrentProfile,
+            })),
+            peer: std::sync::Mutex::new(Ok(super::super::tailscale::VerifiedPeerNode {
+                stable_node_id: client_node_id.into(),
+                owner_user_id: 42,
+                canonical_dns_name: "client.tail1a2b.ts.net".into(),
+                node_ips: vec!["100.64.0.20".parse().unwrap()],
+            })),
+        }
+    }
+}
+
+impl super::super::tailscale::TailscaleProvider for MockSocketTailscaleProvider {
+    fn probe_local_identity<'a>(
+        &'a self,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            super::super::tailscale::VerifiedLocalTailscale,
+            super::super::tailscale::TailscaleIdentityUnavailable,
+        >,
+    > {
+        let res = self.local.lock().unwrap().clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(
+                    super::super::tailscale::TailscaleIdentityUnavailable::VerificationUnavailable,
+                );
+            }
+            res
+        })
+    }
+
+    fn verify_peer_endpoint<'a>(
+        &'a self,
+        _local: &'a super::super::tailscale::VerifiedLocalTailscale,
+        _local_addr: std::net::SocketAddr,
+        _peer_addr: std::net::SocketAddr,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            super::super::tailscale::VerifiedPeerNode,
+            super::super::tailscale::PeerVerificationError,
+        >,
+    > {
+        let res = self.peer.lock().unwrap().clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(super::super::tailscale::PeerVerificationError::Unavailable);
+            }
+            res
+        })
+    }
+
+    fn verify_peer_ip<'a>(
+        &'a self,
+        _local: &'a super::super::tailscale::VerifiedLocalTailscale,
+        _peer_ip: std::net::IpAddr,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            super::super::tailscale::VerifiedPeerNode,
+            super::super::tailscale::PeerVerificationError,
+        >,
+    > {
+        let res = self.peer.lock().unwrap().clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(super::super::tailscale::PeerVerificationError::Unavailable);
+            }
+            res
+        })
+    }
+
+    fn lookup_dns_absolute<'a>(
+        &'a self,
+        _fqdn: &'a str,
+        _port: u16,
+        _cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Vec<std::net::IpAddr>, super::super::tailscale::ResolveError>,
+    > {
+        Box::pin(async { Ok(vec!["100.64.0.20".parse().unwrap()]) })
+    }
+}
+
+async fn make_loopback_direct_pair(
+    route: remote::RouteKind,
+    tunnel_verified: bool,
+    binding_generation: u64,
+) -> (
+    super::super::direct_listener::AcceptedDirect,
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    tokio_util::sync::CancellationToken,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client_task = tokio::spawn(async move {
+        let req = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://{addr}/runner/v1/channel"))
+            .header("Host", addr.to_string())
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header(
+                "Sec-WebSocket-Key",
+                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+            )
+            .body(())
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio_tungstenite::client_async(req, tcp).await.unwrap().0
+    });
+    let (tcp, peer_addr) = listener.accept().await.unwrap();
+    let local_addr = tcp.local_addr().unwrap();
+    let boxed: Box<dyn super::super::transport::Connection> = Box::new(tcp);
+    let server_ws = tokio_tungstenite::accept_async(boxed).await.unwrap();
+    let client_ws = client_task.await.unwrap();
+
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_addr.ip()).unwrap();
+    let binding_cancel = tokio_util::sync::CancellationToken::new();
+    let accepted = super::super::direct_listener::AcceptedDirect {
+        stream: server_ws,
+        route,
+        socket_meta: super::super::direct_listener::DirectSocketMeta {
+            local_addr: std::net::SocketAddr::new(
+                if route == remote::RouteKind::Tailscale {
+                    "100.64.0.10".parse().unwrap()
+                } else {
+                    local_addr.ip()
+                },
+                local_addr.port(),
+            ),
+            peer_addr: std::net::SocketAddr::new(
+                if route == remote::RouteKind::Tailscale {
+                    "100.64.0.20".parse().unwrap()
+                } else {
+                    peer_addr.ip()
+                },
+                peer_addr.port(),
+            ),
+            tunnel_interface: (route == remote::RouteKind::Tailscale).then(|| "utun4".into()),
+            tunnel_verified,
+            binding_generation,
+        },
+        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        binding_cancel: binding_cancel.clone(),
+        open_guard,
+        handshake_guard,
+    };
+    (accepted, client_ws, binding_cancel)
+}
+
+async fn pump_relay_until<F, T>(relay: &mut Relay, client_fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(client_fut);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let writes = relay.writes.clone();
+        let routes = relay.routes.as_mut().unwrap();
+        tokio::select! {
+            biased;
+            res = &mut client_fut => return res,
+            event = routes.next() => {
+                let _ = routes.handle(
+                    event,
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &Clock::default(),
+                    &relay.events,
+                );
+                routes.sync(&mut relay.machine);
+            }
+            completion = writes.next() => {
+                writes.complete(
+                    completion,
+                    Some(routes),
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &relay.events,
+                );
+                routes.sync(&mut relay.machine);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!("timed out pumping relay while awaiting socket operation");
+            }
+        }
+    }
+}
+
+async fn ws_send_bin(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    bytes: Vec<u8>,
+) {
+    use futures_util::SinkExt;
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+        bytes.into(),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn ws_recv_bin(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> Option<Vec<u8>> {
+    use futures_util::StreamExt;
+    loop {
+        match ws.next().await? {
+            Ok(tokio_tungstenite::tungstenite::Message::Binary(b)) => return Some(b.to_vec()),
+            Ok(tokio_tungstenite::tungstenite::Message::Ping(_))
+            | Ok(tokio_tungstenite::tungstenite::Message::Pong(_)) => continue,
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn magicdns_socket_protocol_isolation_preview_confirm_proof_and_denials() {
+    let mut relay = Relay::new();
+    let provider = Arc::new(MockSocketTailscaleProvider::same_owner("nHost01", "nCli01"));
+    let ts_gen = Arc::new(AtomicU64::new(1));
+    relay
+        .writes
+        .set_tailscale_binding_generation(ts_gen.clone());
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .set_tailscale_provider(provider.clone());
+
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let scope = provider
+        .local
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .scope
+        .clone();
+    relay
+        .writes
+        .set_host_identity(relay.machine.identity_generation, &host_pub);
+    let policy_gen = relay.machine.advance_tailscale_policy_generation();
+    relay.writes.sync_tailscale_policy_generation(policy_gen);
+
+    let preview_prologue = |client_node: &str| channel::TailscalePairPrologue {
+        operation: channel::TailscalePairOp::Preview,
+        tailnet_stable_id: "T-socket-1".into(),
+        host_node_id: "nHost01".into(),
+        client_node_id: client_node.into(),
+        owner_user_id: 42,
+    };
+    let confirm_prologue = |client_node: &str| channel::TailscalePairPrologue {
+        operation: channel::TailscalePairOp::Confirm,
+        tailnet_stable_id: "T-socket-1".into(),
+        host_node_id: "nHost01".into(),
+        client_node_id: client_node.into(),
+        owner_user_id: 42,
+    };
+
+    // 1. Wrong listener (LAN) and unverified Tailscale listener both return generic BadHandshake.
+    for (route, verified) in [
+        (remote::RouteKind::Lan, false),
+        (remote::RouteKind::Tailscale, false),
+    ] {
+        let (accepted, mut ws, _bc) = make_loopback_direct_pair(route, verified, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let (_, msg1) =
+            channel::TailscalePreviewClient::start(None, &preview_prologue("nCli01")).unwrap();
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        assert_eq!(reply, Reject::BadHandshake.frame());
+        assert!(relay.machine.trust.devices.is_empty());
+    }
+
+    // 2. Unverified peer (DifferentOwner) returns generic BadHandshake even with grant off.
+    *provider.peer.lock().unwrap() =
+        Err(super::super::tailscale::PeerVerificationError::DifferentOwner);
+    {
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let (_, msg1) =
+            channel::TailscalePreviewClient::start(None, &preview_prologue("nCli01")).unwrap();
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        assert_eq!(reply, Reject::BadHandshake.frame());
+    }
+
+    // Restore valid same-owner peer.
+    *provider.peer.lock().unwrap() = Ok(super::super::tailscale::VerifiedPeerNode {
+        stable_node_id: "nCli01".into(),
+        owner_user_id: 42,
+        canonical_dns_name: "client.tail1a2b.ts.net".into(),
+        node_ips: vec!["100.64.0.20".parse().unwrap()],
+    });
+
+    // 3. Verified same-owner preview with grant OFF returns typed Disabled and writes nothing.
+    {
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let (_, msg1) =
+            channel::TailscalePreviewClient::start(None, &preview_prologue("nCli01")).unwrap();
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        assert_eq!(
+            channel::TailscaleRejectReason::parse_frame(&reply),
+            Some(channel::TailscaleRejectReason::Disabled)
+        );
+        assert!(!relay.root.path().join("remote-trust.json").exists());
+    }
+
+    // Enable owner grant durably.
+    let grant = super::super::trust::TailscaleOwnerGrant::from_scope(&scope, chrono::Utc::now());
+    let receipt = relay
+        .writes
+        .set_tailscale_owner_grant(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            Some(grant),
+            policy_gen,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay.writes.reconcile_receipt(&receipt, &mut relay.machine);
+
+    // Open an ordinary PairingWindow simultaneously to prove MagicDNS does not touch or consume it.
+    let link_secret = relay.open_window();
+    assert!(matches!(
+        relay.pairing_window.status(),
+        remote::PairingWindowStatus::Open { .. }
+    ));
+
+    // 4. Verified preview succeeds, returns policy_revision, adds zero devices, keeps window open.
+    let preview_res = {
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let (preview_client, msg1) =
+            channel::TailscalePreviewClient::start(None, &preview_prologue("nCli01")).unwrap();
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        preview_client.finish(&reply).unwrap()
+    };
+    assert_eq!(
+        preview_res.host_public_key.as_slice(),
+        host_key.public.as_slice()
+    );
+    assert!(relay.machine.trust.devices.is_empty());
+    assert!(matches!(
+        relay.pairing_window.status(),
+        remote::PairingWindowStatus::Open { .. }
+    ));
+
+    // 5. Confirm with stale policy_revision returns typed PolicyChanged.
+    {
+        let stale_rev = channel::TailscalePolicyRevision {
+            boot_epoch: preview_res.payload.policy_revision.boot_epoch.clone(),
+            generation: preview_res.payload.policy_revision.generation + 99,
+        };
+        let ck = remote::HostKey::generate().unwrap();
+        let (_, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue("nCli01"),
+            preview_res.host_public_key,
+            stale_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        assert_eq!(
+            channel::TailscaleRejectReason::parse_frame(&reply),
+            Some(channel::TailscaleRejectReason::PolicyChanged)
+        );
+    }
+
+    // 6. Confirm disconnect AFTER message 3 (before proof) commits NOTHING!
+    {
+        let ck = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue("nCli01"),
+            preview_res.host_public_key,
+            preview_res.payload.policy_revision.clone(),
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (_t, msg3, _hname, _ctx) = confirm_client.finish(&msg2, "MacBook").unwrap();
+        pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            drop(ws);
+        })
+        .await;
+        relay.writes.wait_idle().await;
+        assert!(
+            relay.machine.trust.devices.is_empty(),
+            "disconnect after msg3 before proof must not pair"
+        );
+        assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+    }
+
+    // 7. Premature `Hello` instead of pre-Hello proof receives encrypted BadHandshake and commits NOTHING!
+    {
+        let ck = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue("nCli01"),
+            preview_res.host_public_key,
+            preview_res.payload.policy_revision.clone(),
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, _ctx) = confirm_client.finish(&msg2, "MacBook").unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(
+            serde_json::to_vec(&companion::ClientMessage::Hello(companion::Hello {
+                versions: vec![1],
+                client: "runner".into(),
+                build: "0.23.1".into(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let hello_frame = recs.next_frame().unwrap().unwrap();
+        let enc_reject = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, hello_frame).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::BadHandshake)
+        );
+        assert!(relay.machine.trust.devices.is_empty());
+    }
+
+    // 8. Full Confirm + pre-Hello proof commits device + installation + node atomically, sends
+    //    encrypted proof reply, and continues directly into Hello/Welcome on the SAME Records!
+    let client_pair_key = remote::HostKey::generate().unwrap();
+    let client_pair_pub = remote::encode_key(&client_pair_key.public);
+    let client_inst_key = remote::HostKey::generate().unwrap();
+    let client_inst_pub = remote::encode_key(&client_inst_key.public);
+    {
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &client_pair_key.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue("nCli01"),
+            preview_res.host_public_key,
+            preview_res.payload.policy_revision.clone(),
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "MacBook").unwrap();
+        let (proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &client_inst_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+        let enc_reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let plain = recs.receive(&enc_reply).unwrap().unwrap();
+        let reply_bytes = channel::decode_pre_hello_proof_reply(&plain).unwrap();
+        proof_init.finish(reply_bytes).unwrap();
+        recs.handled();
+
+        // Continue directly to Hello/Welcome on the SAME Records transport (continuous nonces)!
+        recs.queue(
+            serde_json::to_vec(&companion::ClientMessage::Hello(companion::Hello {
+                versions: vec![1],
+                client: "runner".into(),
+                build: "0.23.1".into(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let hello_frame = recs.next_frame().unwrap().unwrap();
+        let enc_welcome = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, hello_frame).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let welcome_plain = recs.receive(&enc_welcome).unwrap().unwrap();
+        let welcome_msg: companion::HostMessage = serde_json::from_slice(&welcome_plain).unwrap();
+        assert!(matches!(welcome_msg, companion::HostMessage::Welcome(_)));
+    }
+
+    // Verify durable atomic write + intact simultaneous PairingWindow!
+    let disk = Trust::load(relay.root.path()).unwrap();
+    assert_eq!(disk.devices.len(), 1);
+    assert_eq!(disk.devices[0].public_key, client_pair_pub);
+    assert_eq!(
+        disk.binding_for_key(&host_pub, &client_pair_pub),
+        super::super::trust::InstallationBindingLookup::Known(client_inst_pub.clone())
+    );
+    let node_cli1 = super::super::trust::TailscaleNodeId {
+        control_authority: super::super::tailscale::DEFAULT_CONTROL_AUTHORITY.into(),
+        tailnet_stable_id: "T-socket-1".into(),
+        node_id: "nCli01".into(),
+    };
+    assert_eq!(
+        disk.tailscale_nodes_for_key(&host_pub, &client_pair_pub),
+        super::super::trust::FieldState::Valid(vec![node_cli1.clone()])
+    );
+    assert!(
+        matches!(
+            relay.pairing_window.status(),
+            remote::PairingWindowStatus::Open { .. }
+        ),
+        "MagicDNS confirm must not consume an open explicit PairingWindow"
+    );
+
+    // 9. Revoke the paired key: blocks BOTH installation AND Tailscale node!
+    let revoke_fp = remote::fingerprint(&client_pair_key.public);
+    relay.writes.register_pending_revoke_with_nodes(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        client_pair_pub.clone(),
+        revoke_fp,
+        Some(client_inst_pub.clone()),
+        std::slice::from_ref(&node_cli1),
+    );
+    let (rev_receipt, cov) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            client_pair_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay
+        .writes
+        .reconcile_receipt(&rev_receipt, &mut relay.machine);
+    assert!(cov.installation_blocked && cov.tailscale_node_blocked);
+
+    // 9a. Denial path 1 (blocked node with fresh installation key) -> typed Revoked on preview!
+    {
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let (_, msg1) =
+            channel::TailscalePreviewClient::start(None, &preview_prologue("nCli01")).unwrap();
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        assert_eq!(
+            channel::TailscaleRejectReason::parse_frame(&reply),
+            Some(channel::TailscaleRejectReason::Revoked)
+        );
+    }
+
+    // 9b. Denial path 2 (new Tailscale node nCli02, SAME revoked installation key) -> preview
+    //     passes, confirm reaches pre-Hello proof, and host sends ENCRYPTED Revoked!
+    *provider.peer.lock().unwrap() = Ok(super::super::tailscale::VerifiedPeerNode {
+        stable_node_id: "nCli02".into(),
+        owner_user_id: 42,
+        canonical_dns_name: "client2.tail1a2b.ts.net".into(),
+        node_ips: vec!["100.64.0.25".parse().unwrap()],
+    });
+    {
+        let fresh_pair_key = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &fresh_pair_key.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue("nCli02"),
+            preview_res.host_public_key,
+            preview_res.payload.policy_revision.clone(),
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "MacBook").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &client_inst_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+        let enc_reject = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::Revoked)
+        );
+        assert!(relay.machine.trust.devices.is_empty());
+    }
+
+    // 10. Explicit PairLink recovery with fresh key STILL works using the open PairingWindow
+    //     while retaining both automatic installation + node blocks!
+    let (mut b, _host) = relay.pair_finish_with(99, &link_secret).await;
+    assert_eq!(relay.hello(99, &mut b).await["type"], "welcome");
+    relay.writes.wait_idle().await;
+    let recovered_disk = Trust::load(relay.root.path()).unwrap();
+    assert_eq!(recovered_disk.devices.len(), 1);
+    assert_eq!(
+        recovered_disk.check_installation_admission(&host_pub, &client_inst_pub),
+        InstallationAdmissionCheck::Blocked
+    );
+    assert_eq!(
+        recovered_disk.check_tailscale_node_admission(&host_pub, &node_cli1),
+        InstallationAdmissionCheck::Blocked
+    );
+}
+
+#[tokio::test]
+async fn magicdns_pre_commit_races_binding_retire_policy_change_revoke_and_expiry() {
+    let mut relay = Relay::new();
+    let provider = Arc::new(MockSocketTailscaleProvider::same_owner("nHost01", "nCli01"));
+    let ts_gen = Arc::new(AtomicU64::new(1));
+    relay
+        .writes
+        .set_tailscale_binding_generation(ts_gen.clone());
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .set_tailscale_provider(provider.clone());
+
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let scope = provider
+        .local
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .scope
+        .clone();
+    relay
+        .writes
+        .set_host_identity(relay.machine.identity_generation, &host_pub);
+    let mut policy_gen = relay.machine.advance_tailscale_policy_generation();
+    relay.writes.sync_tailscale_policy_generation(policy_gen);
+
+    let grant = super::super::trust::TailscaleOwnerGrant::from_scope(&scope, chrono::Utc::now());
+    let receipt = relay
+        .writes
+        .set_tailscale_owner_grant(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            Some(grant.clone()),
+            policy_gen,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay.writes.reconcile_receipt(&receipt, &mut relay.machine);
+
+    let host_pub_arr: [u8; 32] = host_key.public.clone().try_into().unwrap();
+    let confirm_prologue = channel::TailscalePairPrologue {
+        operation: channel::TailscalePairOp::Confirm,
+        tailnet_stable_id: "T-socket-1".into(),
+        host_node_id: "nHost01".into(),
+        client_node_id: "nCli01".into(),
+        owner_user_id: 42,
+    };
+
+    // Race 1: Listener binding retires (ts_gen bumps) WHILE TrustWrites commit is queued on save_gate!
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let ck = remote::HostKey::generate().unwrap();
+        let inst = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "RaceMac").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &inst.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        let save_gate = super::super::TestGate::new();
+        relay.writes.set_test_save_gate(Some(save_gate.clone()));
+        let gate_entered = save_gate.clone();
+        pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            gate_entered.entered().await;
+        })
+        .await;
+
+        // Retire binding generation BEFORE releasing the queued commit write!
+        ts_gen.store(2, Ordering::Release);
+        save_gate.release();
+
+        let enc_reject = pump_relay_until(&mut relay, ws_recv_bin(&mut ws))
+            .await
+            .unwrap();
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::PolicyChanged)
+        );
+        relay.writes.wait_idle().await;
+        assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+    }
+
+    // Race 2: Local freshness loss (`Self.Online = false` / `Disconnected`) between msg 3 and
+    // pre-Hello refresh -> encrypted PolicyChanged, zero trust writes, grant NOT wiped.
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let ck = remote::HostKey::generate().unwrap();
+        let inst = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 2).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "RaceMac").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &inst.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        // Simulate peer expiry (`WhoIs Node.Expired=true`) right before pre-Hello refresh!
+        *provider.peer.lock().unwrap() =
+            Err(super::super::tailscale::PeerVerificationError::Expired);
+        let enc_reject = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::PolicyChanged)
+        );
+        assert!(relay.writes.tailscale_grant().is_some());
+        assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+    }
+
+    // Restore valid peer, then test Race 3: grant disabled while commit is queued on save_gate!
+    *provider.peer.lock().unwrap() = Ok(super::super::tailscale::VerifiedPeerNode {
+        stable_node_id: "nCli01".into(),
+        owner_user_id: 42,
+        canonical_dns_name: "client.tail1a2b.ts.net".into(),
+        node_ips: vec!["100.64.0.20".parse().unwrap()],
+    });
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let ck = remote::HostKey::generate().unwrap();
+        let inst = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 2).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "RaceMac").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &inst.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        let save_gate = super::super::TestGate::new();
+        relay.writes.set_test_save_gate(Some(save_gate.clone()));
+        let gate_entered = save_gate.clone();
+        pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            gate_entered.entered().await;
+        })
+        .await;
+
+        // Disable grant concurrently while commit is paused on save_gate!
+        policy_gen = relay.machine.advance_tailscale_policy_generation();
+        relay.writes.sync_tailscale_policy_generation(policy_gen);
+        let disable_writes = relay.writes.clone();
+        let disable_host = host_pub.clone();
+        let disable_trust = relay.machine.trust.clone();
+        let disable_root = relay.root.path().to_path_buf();
+        let disable_gen = relay.machine.identity_generation;
+        let disable_task = tokio::spawn(async move {
+            disable_writes
+                .set_tailscale_owner_grant(
+                    disable_gen,
+                    disable_host,
+                    None,
+                    policy_gen,
+                    disable_trust,
+                    disable_root,
+                )
+                .await
+        });
+        // Give the disable call time to set `pending_grant_clear` in memory before releasing gate.
+        tokio::task::yield_now().await;
+        while relay.writes.tailscale_grant().is_some() {
+            tokio::task::yield_now().await;
+        }
+        save_gate.release();
+
+        let enc_reject = pump_relay_until(&mut relay, ws_recv_bin(&mut ws))
+            .await
+            .unwrap();
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::Disabled)
+        );
+        let _ = disable_task.await.unwrap().unwrap();
+        relay.writes.wait_idle().await;
+        assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+    }
 }

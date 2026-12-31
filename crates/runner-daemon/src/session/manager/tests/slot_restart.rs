@@ -444,6 +444,7 @@ fn restart_notification_failure_warns_without_failing_the_completed_restart() {
         remote: Default::default(),
         db: pool.clone(),
         app_data_dir: app_data.path().to_owned(),
+        fresh_remote_profile_before_db: false,
         sessions: mgr.clone(),
         runtime_shell_env: mgr.shell_env.clone(),
         runtime_discovery: mgr.discovery_state.clone(),

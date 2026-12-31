@@ -84,6 +84,10 @@ struct TestHooks {
     fail_reset_flag_clear: Arc<std::sync::atomic::AtomicBool>,
     last_host_sleep_outcome: Arc<std::sync::Mutex<Option<Option<liveness::CloseOutcome>>>>,
     tailscale_disconnected_override: bool,
+    tailscale_provider: Option<Arc<dyn tailscale::TailscaleProvider>>,
+    loopback_tailscale: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
+    fresh_profile_before_db: bool,
+    fail_tailscale_grant_save: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -626,6 +630,8 @@ struct Inbox {
     route_usage_recorder: Arc<std::sync::OnceLock<channels::RouteUsageRecorder>>,
     direct_listener: direct_listener::DirectListenerHandle,
     direct_accepted: Mutex<mpsc::Receiver<direct_listener::AcceptedDirect>>,
+    tailscale_provider: Arc<dyn tailscale::TailscaleProvider>,
+    fresh_profile_before_db: std::sync::atomic::AtomicBool,
     priority_tx: watch::Sender<Vec<remote::RouteKind>>,
     signal: Arc<liveness::Signal>,
     host_gate: Arc<HostSleepGate>,
@@ -642,6 +648,8 @@ pub enum Reply {
     Trust(RemoteTrust),
     Revoke(remote::RemoteRevokeResult),
     PairingWindowOpen(remote::PairingWindowOpen),
+    TailscaleProbe(Box<remote::TailscaleAdmissionProbe>),
+    TailscaleAdmissionSet(Box<remote::TailscaleAdmissionSetResult>),
 }
 #[derive(Clone)]
 pub struct RemoteHandle {
@@ -919,6 +927,79 @@ impl RemoteHandle {
     ) -> Result<RemoteStatus, String> {
         self.status_command(Command::SetTailscale { enabled, port })
             .await
+    }
+    pub async fn tailscale_probe(&self) -> Result<remote::TailscaleAdmissionProbe, String> {
+        match self.request(Command::TailscaleProbe).await? {
+            Reply::TailscaleProbe(probe) => Ok(*probe),
+            _ => Err("Invalid remote reply".into()),
+        }
+    }
+    pub async fn set_tailscale_admission(
+        &self,
+        enable_listener: bool,
+        allow_my_devices: bool,
+        port: Option<u16>,
+        probe_ref: Option<remote::Secret>,
+    ) -> Result<remote::TailscaleAdmissionSetResult, String> {
+        match self
+            .request(Command::SetTailscaleAdmission {
+                enable_listener,
+                allow_my_devices,
+                port,
+                probe_ref,
+            })
+            .await?
+        {
+            Reply::TailscaleAdmissionSet(result) => Ok(*result),
+            _ => Err("Invalid remote reply".into()),
+        }
+    }
+    pub async fn disable_tailscale_admission(&self) -> Result<RemoteStatus, String> {
+        self.status_command(Command::DisableTailscaleAdmission)
+            .await
+    }
+    pub async fn tailscale_preview(
+        &self,
+        input: remote::Secret,
+        attempt_id: u64,
+    ) -> Result<remote::MagicDnsPreviewResult, String> {
+        self.tailscale_preview_owned(0, input, attempt_id).await
+    }
+    pub(crate) async fn tailscale_preview_owned(
+        &self,
+        caller_id: u64,
+        input: remote::Secret,
+        attempt_id: u64,
+    ) -> Result<remote::MagicDnsPreviewResult, String> {
+        self.client()?
+            .tailscale_preview(caller_id, input, attempt_id)
+            .await
+    }
+    pub async fn tailscale_confirm(
+        &self,
+        review_handle: remote::Secret,
+        attempt_id: u64,
+    ) -> Result<remote::MagicDnsConfirmResult, String> {
+        self.tailscale_confirm_owned(0, review_handle, attempt_id)
+            .await
+    }
+    pub(crate) async fn tailscale_confirm_owned(
+        &self,
+        caller_id: u64,
+        review_handle: remote::Secret,
+        attempt_id: u64,
+    ) -> Result<remote::MagicDnsConfirmResult, String> {
+        self.client()?
+            .tailscale_confirm(caller_id, review_handle, attempt_id)
+            .await
+    }
+    pub fn tailscale_cancel(&self, attempt_id: u64) {
+        self.tailscale_cancel_owned(0, attempt_id);
+    }
+    pub(crate) fn tailscale_cancel_owned(&self, caller_id: u64, attempt_id: u64) {
+        if let Some(client) = &self.client {
+            client.tailscale_cancel(caller_id, attempt_id);
+        }
     }
     pub async fn set_route_priority(
         &self,
@@ -1339,13 +1420,61 @@ impl RemoteHandle {
     }
 }
 
+/// Inspects `app_data_dir` BEFORE `db::open_pool` to check whether this profile is brand new:
+/// no `runner.db` (or SQLite sidecars) and no `remote-*` files (including `.bad` and recovery
+/// markers). Any read error conservatively returns `false`.
+pub(crate) fn is_fresh_profile_before_db(app_data_dir: &std::path::Path) -> bool {
+    for db_name in ["runner.db", "runner.db-wal", "runner.db-shm"] {
+        match app_data_dir.join(db_name).try_exists() {
+            Ok(false) => {}
+            _ => return false,
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(app_data_dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("remote-") {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn spawn(root: PathBuf, events: crate::events::EventChannel, isolated: bool) -> RemoteHandle {
+    spawn_with_fresh_profile(root, events, isolated, false)
+}
+
+pub fn spawn_with_fresh_profile(
+    root: PathBuf,
+    events: crate::events::EventChannel,
+    isolated: bool,
+    fresh_profile_before_db: bool,
+) -> RemoteHandle {
     let store: Arc<dyn SecretStore> = if isolated {
         Arc::new(store::MemoryStore::default())
     } else {
         Arc::new(OsStore::new(&root, cfg!(debug_assertions)))
     };
-    spawn_with_store(root, store, events)
+    spawn_with_signal_and_fresh_profile(
+        root,
+        store,
+        events,
+        Clock::default(),
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        None,
+        fresh_profile_before_db,
+        #[cfg(any(test, feature = "test-support"))]
+        None,
+        #[cfg(test)]
+        TestHooks::default(),
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1364,7 +1493,7 @@ pub fn spawn_loopback_for_test_with_features(
     host_name: Option<String>,
     features: Option<Vec<&'static str>>,
 ) -> RemoteHandle {
-    spawn_with_signal_and_options(
+    spawn_with_signal_and_fresh_profile(
         root,
         Arc::new(store::MemoryStore::default()),
         events,
@@ -1373,11 +1502,13 @@ pub fn spawn_loopback_for_test_with_features(
         Arc::new(liveness::Signal::default()),
         true,
         host_name,
+        false,
         features,
         #[cfg(test)]
         TestHooks::default(),
     )
 }
+#[cfg(test)]
 fn spawn_with_store(
     root: PathBuf,
     store: Arc<dyn SecretStore>,
@@ -1385,6 +1516,7 @@ fn spawn_with_store(
 ) -> RemoteHandle {
     spawn_with_clock(root, store, events, Clock::default())
 }
+#[cfg(test)]
 fn spawn_with_clock(
     root: PathBuf,
     store: Arc<dyn SecretStore>,
@@ -1393,6 +1525,7 @@ fn spawn_with_clock(
 ) -> RemoteHandle {
     spawn_with_http(root, store, events, clock, transport::HttpClient::new())
 }
+#[cfg(test)]
 fn spawn_with_http(
     root: PathBuf,
     store: Arc<dyn SecretStore>,
@@ -1407,11 +1540,11 @@ fn spawn_with_http(
         clock,
         http,
         Arc::new(liveness::Signal::default()),
-        #[cfg(test)]
         TestHooks::default(),
     )
 }
 
+#[cfg(test)]
 fn spawn_with_signal(
     root: PathBuf,
     store: Arc<dyn SecretStore>,
@@ -1419,24 +1552,15 @@ fn spawn_with_signal(
     clock: Clock,
     http: transport::HttpClient,
     signal: Arc<liveness::Signal>,
-    #[cfg(test)] hooks: TestHooks,
+    hooks: TestHooks,
 ) -> RemoteHandle {
-    spawn_with_signal_and_options(
-        root,
-        store,
-        events,
-        clock,
-        http,
-        signal,
-        false,
-        None,
-        #[cfg(any(test, feature = "test-support"))]
-        None,
-        #[cfg(test)]
-        hooks,
+    let fresh = hooks.fresh_profile_before_db;
+    spawn_with_signal_and_fresh_profile(
+        root, store, events, clock, http, signal, false, None, fresh, None, hooks,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn spawn_with_signal_and_options(
     root: PathBuf,
@@ -1447,6 +1571,36 @@ fn spawn_with_signal_and_options(
     signal: Arc<liveness::Signal>,
     loopback_lan: bool,
     test_host_name: Option<String>,
+    test_features: Option<Vec<&'static str>>,
+    hooks: TestHooks,
+) -> RemoteHandle {
+    let fresh = hooks.fresh_profile_before_db;
+    spawn_with_signal_and_fresh_profile(
+        root,
+        store,
+        events,
+        clock,
+        http,
+        signal,
+        loopback_lan,
+        test_host_name,
+        fresh,
+        test_features,
+        hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_signal_and_fresh_profile(
+    root: PathBuf,
+    store: Arc<dyn SecretStore>,
+    events: crate::events::EventChannel,
+    clock: Clock,
+    http: transport::HttpClient,
+    signal: Arc<liveness::Signal>,
+    loopback_lan: bool,
+    test_host_name: Option<String>,
+    fresh_profile_before_db: bool,
     #[cfg(any(test, feature = "test-support"))] test_features: Option<Vec<&'static str>>,
     #[cfg(test)] hooks: TestHooks,
 ) -> RemoteHandle {
@@ -1494,11 +1648,19 @@ fn spawn_with_signal_and_options(
             pairing_window: remote::PairingWindowStatus::Closed,
             lan: remote::LanListenerStatus::Off,
             tailscale: remote::TailscaleListenerStatus::Off,
+            tailscale_admission: remote::TailscaleAdmissionStatus {
+                first_use_suggestion: initial_direct.tailscale_first_use_suggestion,
+                ..Default::default()
+            },
             direct_port: initial_direct.direct_port,
             route_priority: initial_direct.route_priority.clone(),
         })
         .unwrap_or_else(|| RemoteStatus {
             host_name: test_host_name.clone(),
+            tailscale_admission: remote::TailscaleAdmissionStatus {
+                first_use_suggestion: initial_direct.tailscale_first_use_suggestion,
+                ..Default::default()
+            },
             direct_port: initial_direct.direct_port,
             route_priority: initial_direct.route_priority.clone(),
             ..RemoteStatus::default()
@@ -1518,29 +1680,88 @@ fn spawn_with_signal_and_options(
     let host_gate = HostSleepGate::new();
     let direct_sleep_gate = direct_listener::DirectSleepGate::new();
     let cancel = CancellationToken::new();
-    let (direct_listener_handle, direct_accepted_rx) = if loopback_lan {
-        direct_listener::spawn_with_providers(
-            direct_listener::ListenerTarget {
-                lan_enabled: false,
-                tailscale_enabled: false,
-                port: initial_direct.direct_port,
-            },
-            signal.clone(),
-            wake_released_rx.clone(),
-            direct_sleep_gate.clone(),
-            cancel.clone(),
-            Arc::new(|| {
-                Ok(vec![direct_listener::InterfaceCandidate {
-                    interface: "lo0".into(),
-                    ipv4: std::net::Ipv4Addr::LOCALHOST,
-                }])
-            }),
-            Arc::new(|| Ok(Vec::new())),
-            Arc::new(|| Box::pin(async { direct_listener::TailscaleCliProbe::NotInstalled })),
-        )
-    } else {
+    let (direct_listener_handle, direct_accepted_rx) = {
         #[cfg(test)]
-        let pair = if hooks.tailscale_disconnected_override {
+        let loopback_ts = hooks.loopback_tailscale.clone();
+        #[cfg(not(test))]
+        let loopback_ts: Option<(String, Arc<std::sync::atomic::AtomicBool>)> = None;
+
+        #[cfg(test)]
+        if let Some((magic_dns, verified_flag)) = loopback_ts {
+            let lan_provider: Arc<
+                dyn Fn() -> Result<Vec<direct_listener::InterfaceCandidate>, String> + Send + Sync,
+            > = if loopback_lan {
+                Arc::new(|| {
+                    Ok(vec![direct_listener::InterfaceCandidate {
+                        interface: "lo0".into(),
+                        ipv4: std::net::Ipv4Addr::LOCALHOST,
+                    }])
+                })
+            } else {
+                Arc::new(|| Ok(Vec::new()))
+            };
+            direct_listener::spawn_with_providers_and_binder(
+                direct_listener::ListenerTarget {
+                    lan_enabled: false,
+                    tailscale_enabled: false,
+                    port: initial_direct.direct_port,
+                },
+                signal.clone(),
+                wake_released_rx.clone(),
+                direct_sleep_gate.clone(),
+                cancel.clone(),
+                lan_provider,
+                Arc::new(|| {
+                    Ok(vec![direct_listener::TailscaleCandidate {
+                        interface: "utun9".into(),
+                        ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        if_index: Some(9),
+                    }])
+                }),
+                Arc::new(move || {
+                    let dns = magic_dns.clone();
+                    Box::pin(async move {
+                        direct_listener::TailscaleCliProbe::Running {
+                            magic_dns: Some(dns),
+                            ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                        }
+                    })
+                }),
+                Arc::new(move |addr, _iface| {
+                    let std_listener = std::net::TcpListener::bind(addr)?;
+                    std_listener.set_nonblocking(true)?;
+                    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+                    Ok((
+                        listener,
+                        verified_flag.load(std::sync::atomic::Ordering::Acquire),
+                    ))
+                }),
+                Some((
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 10)),
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 20)),
+                )),
+            )
+        } else if loopback_lan {
+            direct_listener::spawn_with_providers(
+                direct_listener::ListenerTarget {
+                    lan_enabled: false,
+                    tailscale_enabled: false,
+                    port: initial_direct.direct_port,
+                },
+                signal.clone(),
+                wake_released_rx.clone(),
+                direct_sleep_gate.clone(),
+                cancel.clone(),
+                Arc::new(|| {
+                    Ok(vec![direct_listener::InterfaceCandidate {
+                        interface: "lo0".into(),
+                        ipv4: std::net::Ipv4Addr::LOCALHOST,
+                    }])
+                }),
+                Arc::new(|| Ok(Vec::new())),
+                Arc::new(|| Box::pin(async { direct_listener::TailscaleCliProbe::NotInstalled })),
+            )
+        } else if hooks.tailscale_disconnected_override {
             direct_listener::spawn_with_providers(
                 direct_listener::ListenerTarget {
                     lan_enabled: false,
@@ -1567,25 +1788,61 @@ fn spawn_with_signal_and_options(
                 direct_sleep_gate.clone(),
                 cancel.clone(),
             )
-        };
+        }
         #[cfg(not(test))]
-        let pair = direct_listener::spawn(
-            direct_listener::ListenerTarget {
-                lan_enabled: false,
-                tailscale_enabled: false,
-                port: initial_direct.direct_port,
-            },
-            signal.clone(),
-            wake_released_rx.clone(),
-            direct_sleep_gate.clone(),
-            cancel.clone(),
-        );
-        pair
+        {
+            let _ = loopback_ts;
+            if loopback_lan {
+                direct_listener::spawn_with_providers(
+                    direct_listener::ListenerTarget {
+                        lan_enabled: false,
+                        tailscale_enabled: false,
+                        port: initial_direct.direct_port,
+                    },
+                    signal.clone(),
+                    wake_released_rx.clone(),
+                    direct_sleep_gate.clone(),
+                    cancel.clone(),
+                    Arc::new(|| {
+                        Ok(vec![direct_listener::InterfaceCandidate {
+                            interface: "lo0".into(),
+                            ipv4: std::net::Ipv4Addr::LOCALHOST,
+                        }])
+                    }),
+                    Arc::new(|| Ok(Vec::new())),
+                    Arc::new(|| {
+                        Box::pin(async { direct_listener::TailscaleCliProbe::NotInstalled })
+                    }),
+                )
+            } else {
+                direct_listener::spawn(
+                    direct_listener::ListenerTarget {
+                        lan_enabled: false,
+                        tailscale_enabled: false,
+                        port: initial_direct.direct_port,
+                    },
+                    signal.clone(),
+                    wake_released_rx.clone(),
+                    direct_sleep_gate.clone(),
+                    cancel.clone(),
+                )
+            }
+        }
     };
     #[cfg(test)]
     let handle_direct_listener = Some(direct_listener_handle.clone());
+    #[cfg(test)]
+    let tailscale_provider: Arc<dyn tailscale::TailscaleProvider> = hooks
+        .tailscale_provider
+        .clone()
+        .unwrap_or_else(tailscale::system_tailscale_provider);
+    #[cfg(not(test))]
+    let tailscale_provider: Arc<dyn tailscale::TailscaleProvider> =
+        tailscale::system_tailscale_provider();
     let identity_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let trust_writes = Arc::new(channels::TrustWrites::default());
+    trust_writes
+        .set_tailscale_binding_generation(direct_listener_handle.tailscale_binding_generation());
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
         route_usage_recorder: route_usage_recorder.clone(),
@@ -1602,6 +1859,8 @@ fn spawn_with_signal_and_options(
         pairing_window: pairing_window.clone(),
         direct_listener: direct_listener_handle,
         direct_accepted: Mutex::new(direct_accepted_rx),
+        tailscale_provider: tailscale_provider.clone(),
+        fresh_profile_before_db: std::sync::atomic::AtomicBool::new(fresh_profile_before_db),
         priority_tx,
         signal: signal.clone(),
         host_gate: host_gate.clone(),
@@ -1645,6 +1904,7 @@ fn spawn_with_signal_and_options(
         wake_released_rx.clone(),
         clock.clone(),
     );
+    client.set_tailscale_provider(tailscale_provider);
     let _ = rx.client.set(client.clone());
     let coord_signal = signal.clone();
     let coord_http = http.clone();
@@ -1930,15 +2190,21 @@ async fn apply_input(
     let generation = machine.pairing_generation;
     let pin_generation = machine.pin_generation;
     let link_generation = machine.link_generation;
+    let ts_generation = machine.tailscale_policy_generation;
     let (effects, _) = machine
         .step(input, clock.now(), &mut rand::random)
         .map_err(ApplyError::Command)?;
+    if machine.tailscale_policy_generation != ts_generation {
+        trust_writes.sync_tailscale_policy_generation(machine.tailscale_policy_generation);
+    }
     let scope = if machine.pairing_generation != generation {
         Some(channels::PendingScope::All)
     } else if machine.pin_generation != pin_generation {
         Some(channels::PendingScope::Pin)
     } else if machine.link_generation != link_generation {
         Some(channels::PendingScope::Link)
+    } else if machine.tailscale_policy_generation != ts_generation {
+        Some(channels::PendingScope::Tailscale)
     } else {
         None
     };
@@ -1954,6 +2220,169 @@ async fn apply_input(
             .retain(|device| !removed.contains(&device.public_key));
     }
     Ok(effects)
+}
+
+struct CachedHostProbe {
+    verified: tailscale::VerifiedLocalTailscale,
+    expires_at: tokio::time::Instant,
+}
+
+const HOST_PROBE_TTL: Duration = Duration::from_secs(300);
+const HOST_PROBE_CACHE_MAX: usize = 8;
+
+fn random_opaque_token() -> String {
+    let bytes: [u8; 16] = rand::random();
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn map_tailscale_unavailable(
+    err: tailscale::TailscaleIdentityUnavailable,
+) -> (remote::TailscaleOwnerUnavailableReason, String) {
+    use remote::TailscaleOwnerUnavailableReason as Reason;
+    use tailscale::TailscaleIdentityUnavailable as Err;
+    match err {
+        Err::NotInstalled => (
+            Reason::NotInstalled,
+            "Tailscale is not installed on this computer. Install Tailscale or use a pairing link."
+                .into(),
+        ),
+        Err::Disconnected => (
+            Reason::NotRunning,
+            "Tailscale is not running or signed in on this computer. Start Tailscale or use a pairing link."
+                .into(),
+        ),
+        Err::UserspaceTunnel => (
+            Reason::UserspaceNetworking,
+            "Tailscale is running in userspace networking mode, so Runner cannot verify the tunnel. Use a pairing link instead."
+                .into(),
+        ),
+        Err::MagicDnsDisabled => (
+            Reason::MagicDnsDisabled,
+            "MagicDNS is disabled for this tailnet. Enable MagicDNS or use a pairing link."
+                .into(),
+        ),
+        Err::TaggedDevice => (
+            Reason::TaggedDevice,
+            "This Tailscale device is tagged and has no personal owner. Tagged devices must use a pairing link."
+                .into(),
+        ),
+        Err::ProfileAccessDenied => (
+            Reason::ProfileAccessDenied,
+            "Tailscale denied access to the active profile for this user, so pairing by name is unavailable. Use a pairing link (runner remote pair) instead."
+                .into(),
+        ),
+        Err::UnverifiedControlAuthority => (
+            Reason::UnverifiedControlAuthority,
+            "Runner could not verify the active Tailscale owner and control authority for this user. Pairing by name is unavailable; use a pairing link (runner remote pair) instead."
+                .into(),
+        ),
+        Err::TunnelProofUnavailable => (
+            Reason::TunnelVerificationUnavailable,
+            "Runner could not verify exclusive Tailscale tunnel binding on this computer. Use a pairing link instead."
+                .into(),
+        ),
+        Err::VerificationUnavailable => (
+            Reason::Unavailable,
+            "Runner could not verify your personal Tailscale owner right now. Use a pairing link instead."
+                .into(),
+        ),
+    }
+}
+
+fn format_copyable_magicdns(magic_dns: &str, port: u16) -> String {
+    let trimmed = magic_dns.trim().trim_end_matches('.');
+    if port == remote::DEFAULT_DIRECT_PORT {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+fn compute_tailscale_admission_status(
+    machine: &Machine,
+    direct_config: &direct_config::DirectConfig,
+    identity_state: &IdentityState,
+    trust_writes: &channels::TrustWrites,
+    tunnel_verified: bool,
+    suspended_reason: Option<&str>,
+) -> remote::TailscaleAdmissionStatus {
+    let first_use_suggestion = direct_config.tailscale_first_use_suggestion
+        && !identity_state.is_recovery()
+        && !identity_state.is_reset_pending();
+    let saved_allowed =
+        matches!(identity_state, IdentityState::Ready) && trust_writes.tailscale_grant().is_some();
+    if let Some(err) = identity_state.unavailable_error() {
+        return remote::TailscaleAdmissionStatus {
+            first_use_suggestion: false,
+            saved_allowed: false,
+            state: remote::TailscaleAdmissionState::Unavailable,
+            reason: Some(err.to_owned()),
+            can_disable: false,
+        };
+    }
+    if trust_writes.tailscale_history_unreadable()
+        || trust_writes.tailscale_reconciliation_pending()
+    {
+        return remote::TailscaleAdmissionStatus {
+            first_use_suggestion,
+            saved_allowed: false,
+            state: remote::TailscaleAdmissionState::Unavailable,
+            reason: Some(
+                "Tailscale name-pairing history could not be verified. Use a pairing link or reset remote identity to recover."
+                    .into(),
+            ),
+            can_disable: false,
+        };
+    }
+    if !saved_allowed {
+        return remote::TailscaleAdmissionStatus {
+            first_use_suggestion,
+            saved_allowed: false,
+            state: remote::TailscaleAdmissionState::Off,
+            reason: None,
+            can_disable: false,
+        };
+    }
+    let (state, reason) = match &machine.status.tailscale {
+        remote::TailscaleListenerStatus::Listening { .. } if direct_config.tailscale_enabled => {
+            if !tunnel_verified {
+                (
+                    remote::TailscaleAdmissionState::Unavailable,
+                    Some(
+                        "Runner could not verify exclusive Tailscale tunnel binding on this host. Use a pairing link instead."
+                            .into(),
+                    ),
+                )
+            } else if let Some(msg) = suspended_reason {
+                (
+                    remote::TailscaleAdmissionState::Suspended,
+                    Some(msg.to_owned()),
+                )
+            } else {
+                (remote::TailscaleAdmissionState::Active, None)
+            }
+        }
+        remote::TailscaleListenerStatus::Off => (
+            remote::TailscaleAdmissionState::Suspended,
+            Some("Turn on Tailscale to let your devices pair by name.".into()),
+        ),
+        _ => (
+            remote::TailscaleAdmissionState::Suspended,
+            Some("Tailscale is not ready to accept name pairings right now.".into()),
+        ),
+    };
+    remote::TailscaleAdmissionStatus {
+        first_use_suggestion,
+        saved_allowed: true,
+        state,
+        reason,
+        can_disable: true,
+    }
 }
 
 fn active_pairing_routes(
@@ -2212,7 +2641,7 @@ async fn finish_reset_cleanup(
     replacement: Identity,
     machine: &mut Machine,
     identity_state: &mut IdentityState,
-    direct_config: &direct_config::DirectConfig,
+    direct_config: &mut direct_config::DirectConfig,
     inbox: &Inbox,
     store: &Arc<dyn SecretStore>,
     root: &std::path::Path,
@@ -2317,8 +2746,20 @@ async fn finish_reset_cleanup(
                             match flag_res {
                                 Err(err) => Some(err),
                                 Ok(()) => {
+                                    if direct_config.tailscale_first_use_suggestion {
+                                        direct_config.tailscale_first_use_suggestion = false;
+                                        let save_cfg = direct_config.clone();
+                                        let save_root = root.to_path_buf();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            save_cfg.save(&save_root)
+                                        })
+                                        .await;
+                                    }
                                     machine.clear_for_reset();
                                     machine.set_identity(Some(final_identity));
+                                    trust_writes.sync_tailscale_policy_generation(
+                                        machine.tailscale_policy_generation,
+                                    );
                                     machine.status.last_error = signout_warning;
                                     *identity_state = IdentityState::Ready;
                                     reset_guard.commit();
@@ -2334,6 +2775,15 @@ async fn finish_reset_cleanup(
                                         direct_status_rx.borrow_and_update().clone();
                                     machine.status.lan = latest_direct.lan;
                                     machine.status.tailscale = latest_direct.tailscale;
+                                    machine.status.tailscale_admission =
+                                        compute_tailscale_admission_status(
+                                            machine,
+                                            direct_config,
+                                            identity_state,
+                                            trust_writes,
+                                            inbox.direct_listener.tailscale_tunnel_verified(),
+                                            None,
+                                        );
                                     machine.status.fingerprint = if direct_config.lan_enabled
                                         || direct_config.tailscale_enabled
                                     {
@@ -2416,9 +2866,20 @@ async fn run(
     }
     let prepare_root = root.clone();
     let prepare_store = store.clone();
+    let fresh_before_db = inbox
+        .fresh_profile_before_db
+        .swap(false, std::sync::atomic::Ordering::AcqRel);
     let mut preparation = tokio::task::spawn_blocking(move || -> Result<Prepared, &'static str> {
+        // Check secret-only history BEFORE restoring or generating any keys.
+        let secrets_empty_for_first_use = if fresh_before_db {
+            matches!(prepare_store.get(store::IDENTITY_NAME), Ok(None))
+                && matches!(prepare_store.get(store::CLIENT_KEYS_NAME), Ok(None))
+        } else {
+            false
+        };
         let (saved, saved_bad) = Saved::load_checked(&prepare_root)?;
-        let (direct_config, direct_bad) = direct_config::DirectConfig::load_checked(&prepare_root)?;
+        let (mut direct_config, direct_bad) =
+            direct_config::DirectConfig::load_checked(&prepare_root)?;
         let (trust, trust_bad) = trust::Trust::load_checked(&prepare_root)?;
         let pending_file_res = store::ResetPendingFile::load_checked(&prepare_root);
         let reset_marker = store::Identity::check_reset_cleanup_marker(prepare_store.as_ref());
@@ -2431,6 +2892,7 @@ async fn run(
             Ok((Some(identity), _)) if identity.reset_cleanup_pending => {
                 // Confirmed pending replacement drives idempotent cleanup even if the local
                 // `remote-reset-pending.json` marker was damaged or absent; step 4 deletes it last.
+                direct_config.tailscale_first_use_suggestion = false;
                 Ok(Prepared::PendingReset {
                     identity: Some(identity),
                     direct_config,
@@ -2453,6 +2915,7 @@ async fn run(
                         "Remote access reset did not finish ({err}). Retry reset to finish clearing old credentials."
                     ),
                 };
+                direct_config.tailscale_first_use_suggestion = false;
                 Ok(Prepared::PendingReset {
                     identity: None,
                     direct_config,
@@ -2461,6 +2924,7 @@ async fn run(
             }
             _ if pending_file_res.is_err() => {
                 let marker_err = pending_file_res.unwrap_err();
+                direct_config.tailscale_first_use_suggestion = false;
                 Ok(Prepared::PendingReset {
                     identity: None,
                     direct_config,
@@ -2472,6 +2936,7 @@ async fn run(
             Ok((None, _)) if pending_file_res.as_ref().is_ok_and(|f| f.is_some()) => {
                 // Present reset marker with missing `host-identity` must stay blocked in retryable
                 // PendingReset so pre-reset credentials cannot reopen if the replacement vanished.
+                direct_config.tailscale_first_use_suggestion = false;
                 Ok(Prepared::PendingReset {
                     identity: None,
                     direct_config,
@@ -2485,6 +2950,7 @@ async fn run(
                 let readable_secrets = saved.as_ref().and_then(|s| {
                     store::load_enrollment_secret_readonly(prepare_store.as_ref(), &s.origin)
                 });
+                direct_config.tailscale_first_use_suggestion = false;
                 Ok(Prepared::Recovery {
                     saved,
                     direct_config,
@@ -2538,6 +3004,7 @@ async fn run(
                     let readable_secrets = saved.as_ref().and_then(|s| {
                         store::load_enrollment_secret_readonly(prepare_store.as_ref(), &s.origin)
                     });
+                    direct_config.tailscale_first_use_suggestion = false;
                     Ok(Prepared::Recovery {
                         saved,
                         direct_config,
@@ -2546,19 +3013,30 @@ async fn run(
                         error: error.into(),
                     })
                 } else {
+                    if secrets_empty_for_first_use && !direct_config.tailscale_first_use_suggestion
+                    {
+                        direct_config.tailscale_first_use_suggestion = true;
+                        if direct_config.save(&prepare_root).is_err() {
+                            // Errors default the one-time suggestion to false.
+                            direct_config.tailscale_first_use_suggestion = false;
+                        }
+                    }
                     Ok(Prepared::EligibleForFirstUse {
                         direct_config,
                         trust,
                     })
                 }
             }
-            Ok((None, Some(secrets))) => Ok(Prepared::Recovery {
-                saved,
-                direct_config,
-                readable_secrets: Some(secrets),
-                trust,
-                error: "Host identity is missing for existing enrollment".into(),
-            }),
+            Ok((None, Some(secrets))) => {
+                direct_config.tailscale_first_use_suggestion = false;
+                Ok(Prepared::Recovery {
+                    saved,
+                    direct_config,
+                    readable_secrets: Some(secrets),
+                    trust,
+                    error: "Host identity is missing for existing enrollment".into(),
+                })
+            }
         }
     });
     let prepared = loop {
@@ -2626,10 +3104,11 @@ async fn run(
                     let host_gen = machine.identity_generation;
                     let reconcile_root = root.clone();
                     let mut current_trust = machine.trust.clone();
+                    let host_pub_reconcile = host_pub.clone();
                     let reconciled = tokio::task::spawn_blocking(move || {
                         writes.reconcile_on_startup_from_disk(
                             host_gen,
-                            &host_pub,
+                            &host_pub_reconcile,
                             &reconcile_root,
                             &mut current_trust,
                         );
@@ -2638,6 +3117,29 @@ async fn run(
                     .await
                     .map_err(|error| format!("Remote trust reconciliation failed: {error}"))?;
                     machine.trust = reconciled;
+                    // #1867 -> #1924 -> #1867 rollback reconciliation: persist any newly derived
+                    // Tailscale node blocks before marking the host ready for name pairing.
+                    if trust_writes.tailscale_reconciliation_pending() {
+                        match trust_writes
+                            .reconcile_tailscale_rollback(
+                                machine.identity_generation,
+                                host_pub,
+                                machine.trust.clone(),
+                                root.clone(),
+                            )
+                            .await
+                        {
+                            Ok(Some(receipt)) => {
+                                trust_writes.reconcile_receipt(&receipt, &mut machine);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                log::warn!(
+                                    "remote: Tailscale rollback reconciliation pending ({err}); keeping name pairing unavailable"
+                                );
+                            }
+                        }
+                    }
                 }
                 (machine, direct_config, initial, IdentityState::Ready, None)
             }
@@ -2738,7 +3240,7 @@ async fn run(
                 replacement,
                 &mut machine,
                 &mut identity_state,
-                &direct_config,
+                &mut direct_config,
                 &inbox,
                 &store,
                 &root,
@@ -2849,6 +3351,19 @@ async fn run(
     let initial_direct_status = direct_status_rx.borrow_and_update().clone();
     machine.status.lan = initial_direct_status.lan;
     machine.status.tailscale = initial_direct_status.tailscale;
+    trust_writes.sync_tailscale_policy_generation(machine.tailscale_policy_generation);
+    let mut probe_cache: std::collections::HashMap<String, CachedHostProbe> =
+        std::collections::HashMap::new();
+    let mut last_ts_binding_gen = trust_writes.current_tailscale_binding_generation();
+    let mut last_ts_suspended_reason: Option<String> = None;
+    machine.status.tailscale_admission = compute_tailscale_admission_status(
+        &machine,
+        &direct_config,
+        &identity_state,
+        trust_writes,
+        inbox.direct_listener.tailscale_tunnel_verified(),
+        last_ts_suspended_reason.as_deref(),
+    );
     let mut last_clock: Option<(chrono::DateTime<Utc>, tokio::time::Instant)> = None;
     inbox.identity_generation.store(
         machine.identity_generation,
@@ -3182,6 +3697,9 @@ async fn run(
                 return Ok(());
             }
             Wake::Continue | Wake::PowerChanged => {
+                if power_rx.borrow().sleeping {
+                    probe_cache.clear();
+                }
                 inbox.pairing_window.recheck_expiry();
                 continue;
             }
@@ -3193,12 +3711,39 @@ async fn run(
             Wake::DirectStatusChanged => {
                 let next_direct = direct_status_rx.borrow().clone();
                 let prev_window = machine.status.pairing_window.clone();
-                let direct_changed = machine.status.lan != next_direct.lan
-                    || machine.status.tailscale != next_direct.tailscale;
+                let prev_admission = machine.status.tailscale_admission.clone();
+                let ts_changed = machine.status.tailscale != next_direct.tailscale;
+                let direct_changed = machine.status.lan != next_direct.lan || ts_changed;
+                let current_ts_gen = next_direct
+                    .tailscale_binding_generation
+                    .max(trust_writes.current_tailscale_binding_generation());
                 if direct_changed {
                     machine.status.lan = next_direct.lan;
                     machine.status.tailscale = next_direct.tailscale;
                 }
+                if ts_changed || current_ts_gen != last_ts_binding_gen {
+                    last_ts_binding_gen = current_ts_gen;
+                    probe_cache.clear();
+                    let next_policy = machine.advance_tailscale_policy_generation();
+                    trust_writes.sync_tailscale_policy_generation(next_policy);
+                    if let Some(routes) = &mut direct_channels {
+                        routes.cancel_pending_tailscale();
+                    }
+                    if matches!(
+                        machine.status.tailscale,
+                        remote::TailscaleListenerStatus::Listening { .. }
+                    ) {
+                        last_ts_suspended_reason = None;
+                    }
+                }
+                machine.status.tailscale_admission = compute_tailscale_admission_status(
+                    &machine,
+                    &direct_config,
+                    &identity_state,
+                    trust_writes,
+                    inbox.direct_listener.tailscale_tunnel_verified(),
+                    last_ts_suspended_reason.as_deref(),
+                );
                 reconcile_pairing_window(
                     &mut machine,
                     &direct_config,
@@ -3208,7 +3753,10 @@ async fn run(
                 )
                 .await
                 .map_err(String::from)?;
-                if direct_changed || machine.status.pairing_window != prev_window {
+                if direct_changed
+                    || machine.status.pairing_window != prev_window
+                    || machine.status.tailscale_admission != prev_admission
+                {
                     publish(&machine, &events, &status_tx);
                 }
                 continue;
@@ -3287,6 +3835,7 @@ async fn run(
                         }
                         pool.set_endpoint_provider(endpoint_provider.clone());
                         pool.set_route_usage_recorder(Some(route_usage_cb.clone()));
+                        pool.set_tailscale_provider(inbox.tailscale_provider.clone());
                         pool
                     });
                     routes.open_direct(conn, &machine);
@@ -3353,7 +3902,19 @@ async fn run(
             Wake::TrustReceipt(receipt) => {
                 let receipt = *receipt;
                 let outcome = trust_writes.reconcile_receipt(&receipt, &mut machine);
-                if outcome.changed {
+                let prev_admission = machine.status.tailscale_admission.clone();
+                machine.status.tailscale_admission = compute_tailscale_admission_status(
+                    &machine,
+                    &direct_config,
+                    &identity_state,
+                    trust_writes,
+                    inbox.direct_listener.tailscale_tunnel_verified(),
+                    last_ts_suspended_reason.as_deref(),
+                );
+                if outcome.changed
+                    || outcome.tailscale_admission_changed
+                    || machine.status.tailscale_admission != prev_admission
+                {
                     channels::sync_devices(
                         &mut machine,
                         channels.as_ref(),
@@ -3639,6 +4200,8 @@ async fn run(
             }
         }
         if let Input::Command(Command::ResetIdentity(proposed)) = input {
+            probe_cache.clear();
+            last_ts_suspended_reason = None;
             // Serialize with any in-flight client pairing/routes without deleting stored
             // client credentials yet.
             let reset_guard = match inbox.client.get() {
@@ -3917,7 +4480,7 @@ async fn run(
                     replacement,
                     &mut machine,
                     &mut identity_state,
-                    &direct_config,
+                    &mut direct_config,
                     &inbox,
                     &store,
                     &root,
@@ -3956,6 +4519,619 @@ async fn run(
             resolve_pending_start(&machine, &mut pending_start);
             if let Some(reply) = reply {
                 let _ = reply.send(res.map(Reply::Trust));
+            }
+            continue;
+        }
+        if let Input::Command(Command::TailscaleProbe) = input {
+            let now_inst = tokio::time::Instant::now();
+            probe_cache.retain(|_, entry| entry.expires_at > now_inst);
+            if let Some(err) = identity_state.unavailable_error() {
+                let reason = if identity_state.is_reset_pending() {
+                    remote::TailscaleOwnerUnavailableReason::ResetPending
+                } else {
+                    remote::TailscaleOwnerUnavailableReason::Unavailable
+                };
+                machine.status.tailscale_admission = compute_tailscale_admission_status(
+                    &machine,
+                    &direct_config,
+                    &identity_state,
+                    trust_writes,
+                    inbox.direct_listener.tailscale_tunnel_verified(),
+                    last_ts_suspended_reason.as_deref(),
+                );
+                let probe = remote::TailscaleAdmissionProbe {
+                    listener_enabled: direct_config.tailscale_enabled,
+                    direct_port: direct_config.direct_port,
+                    first_use_suggestion: machine.status.tailscale_admission.first_use_suggestion,
+                    saved_allowed: machine.status.tailscale_admission.saved_allowed,
+                    effective: machine.status.tailscale_admission.clone(),
+                    verified_owner: None,
+                    unavailable_reason: Some(reason),
+                    unavailable_message: Some(err.to_owned()),
+                };
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(Reply::TailscaleProbe(Box::new(probe))));
+                }
+                continue;
+            }
+            if trust_writes.tailscale_history_unreadable()
+                || trust_writes.tailscale_reconciliation_pending()
+            {
+                machine.status.tailscale_admission = compute_tailscale_admission_status(
+                    &machine,
+                    &direct_config,
+                    &identity_state,
+                    trust_writes,
+                    inbox.direct_listener.tailscale_tunnel_verified(),
+                    last_ts_suspended_reason.as_deref(),
+                );
+                let probe = remote::TailscaleAdmissionProbe {
+                    listener_enabled: direct_config.tailscale_enabled,
+                    direct_port: direct_config.direct_port,
+                    first_use_suggestion: machine.status.tailscale_admission.first_use_suggestion,
+                    saved_allowed: false,
+                    effective: machine.status.tailscale_admission.clone(),
+                    verified_owner: None,
+                    unavailable_reason: Some(
+                        remote::TailscaleOwnerUnavailableReason::TrustHistoryUnavailable,
+                    ),
+                    unavailable_message: Some(
+                        "Tailscale name-pairing history could not be verified. Use a pairing link or reset remote identity to recover."
+                            .into(),
+                    ),
+                };
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(Reply::TailscaleProbe(Box::new(probe))));
+                }
+                continue;
+            }
+            let probe_cancel = cancel.child_token();
+            let provider = inbox.tailscale_provider.clone();
+            let probed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    probe_cancel.cancel();
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err("Remote access is shutting down.".into()));
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    provider.probe_local_identity(&probe_cancel),
+                ) => match res {
+                    Ok(res) => res,
+                    Err(_) => {
+                        probe_cancel.cancel();
+                        Err(tailscale::TailscaleIdentityUnavailable::VerificationUnavailable)
+                    }
+                },
+            };
+            let (verified_owner, unavailable_reason, unavailable_message) = match probed {
+                Ok(verified) => {
+                    let has_verified_tunnel = verified
+                        .tailscale_ips
+                        .iter()
+                        .any(|ip| provider.verify_tunnel_for_ip(*ip).is_ok());
+                    if let Some(grant) = trust_writes.tailscale_grant() {
+                        match verified.scope.compare_to_grant(&grant.scope()) {
+                            tailscale::ScopeComparison::Matches => {
+                                last_ts_suspended_reason = None;
+                            }
+                            tailscale::ScopeComparison::ConfirmedChange => {
+                                // Confirmed account or scope change clears the existing grant and
+                                // requires fresh consent.
+                                probe_cache.clear();
+                                last_ts_suspended_reason = None;
+                                let next_gen = machine.advance_tailscale_policy_generation();
+                                trust_writes.sync_tailscale_policy_generation(next_gen);
+                                if let Some(routes) = &mut direct_channels {
+                                    routes.cancel_pending_tailscale();
+                                }
+                                if let Some(host_pub) = machine.host_public_key() {
+                                    if let Ok(receipt) = trust_writes
+                                        .set_tailscale_owner_grant(
+                                            machine.identity_generation,
+                                            host_pub,
+                                            None,
+                                            next_gen,
+                                            machine.trust.clone(),
+                                            root.clone(),
+                                        )
+                                        .await
+                                    {
+                                        trust_writes.reconcile_receipt(&receipt, &mut machine);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !has_verified_tunnel {
+                        let (reason, msg) = map_tailscale_unavailable(
+                            tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
+                        );
+                        (None, Some(reason), Some(msg))
+                    } else {
+                        if probe_cache.len() >= HOST_PROBE_CACHE_MAX {
+                            if let Some(oldest_key) = probe_cache
+                                .iter()
+                                .min_by_key(|(_, entry)| entry.expires_at)
+                                .map(|(key, _)| key.clone())
+                            {
+                                probe_cache.remove(&oldest_key);
+                            }
+                        }
+                        let token = random_opaque_token();
+                        let display_name = if !verified.owner_display_name.is_empty() {
+                            verified.owner_display_name.clone()
+                        } else {
+                            verified.display_owner()
+                        };
+                        let login_name = (!verified.owner_login.is_empty())
+                            .then(|| verified.owner_login.clone());
+                        let magic_dns_name = (!verified.magic_dns_name.is_empty())
+                            .then(|| verified.magic_dns_name.clone());
+                        probe_cache.insert(
+                            token.clone(),
+                            CachedHostProbe {
+                                verified,
+                                expires_at: tokio::time::Instant::now() + HOST_PROBE_TTL,
+                            },
+                        );
+                        (
+                            Some(remote::TailscaleVerifiedOwnerInfo {
+                                display_name,
+                                login_name,
+                                magic_dns_name,
+                                probe_ref: remote::Secret(token),
+                            }),
+                            None,
+                            None,
+                        )
+                    }
+                }
+                Err(err) => {
+                    let (reason, msg) = map_tailscale_unavailable(err);
+                    if trust_writes.tailscale_grant().is_some() {
+                        last_ts_suspended_reason = Some(msg.clone());
+                    }
+                    (None, Some(reason), Some(msg))
+                }
+            };
+            machine.status.tailscale_admission = compute_tailscale_admission_status(
+                &machine,
+                &direct_config,
+                &identity_state,
+                trust_writes,
+                inbox.direct_listener.tailscale_tunnel_verified(),
+                last_ts_suspended_reason.as_deref(),
+            );
+            publish(&machine, &events, &status_tx);
+            let probe = remote::TailscaleAdmissionProbe {
+                listener_enabled: direct_config.tailscale_enabled,
+                direct_port: direct_config.direct_port,
+                first_use_suggestion: machine.status.tailscale_admission.first_use_suggestion,
+                saved_allowed: machine.status.tailscale_admission.saved_allowed,
+                effective: machine.status.tailscale_admission.clone(),
+                verified_owner,
+                unavailable_reason,
+                unavailable_message,
+            };
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(Reply::TailscaleProbe(Box::new(probe))));
+            }
+            continue;
+        }
+        if let Input::Command(Command::DisableTailscaleAdmission) = input {
+            if let Some(err) = identity_state
+                .is_reset_pending()
+                .then(|| identity_state.unavailable_error())
+                .flatten()
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(err.to_owned()));
+                }
+                continue;
+            }
+            probe_cache.clear();
+            last_ts_suspended_reason = None;
+            let next_gen = machine.advance_tailscale_policy_generation();
+            trust_writes.sync_tailscale_policy_generation(next_gen);
+            if let Some(routes) = &mut direct_channels {
+                routes.cancel_pending_tailscale();
+            }
+            let _ = trust_writes
+                .invalidate_pending(
+                    &machine,
+                    machine.trust.clone(),
+                    root.clone(),
+                    channels::PendingScope::Tailscale,
+                )
+                .await;
+            let mut save_err: Option<String> = None;
+            if let Some(host_pub) = machine.host_public_key() {
+                if trust_writes.tailscale_grant().is_some()
+                    || machine
+                        .trust
+                        .extra
+                        .contains_key(trust::TAILSCALE_ADMISSION_FIELD)
+                {
+                    match trust_writes
+                        .set_tailscale_owner_grant(
+                            machine.identity_generation,
+                            host_pub,
+                            None,
+                            next_gen,
+                            machine.trust.clone(),
+                            root.clone(),
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            trust_writes.reconcile_receipt(&receipt, &mut machine);
+                        }
+                        Err(err) => {
+                            save_err = Some(format!(
+                                "Could not save Tailscale pairing change ({err}). Pairing by name is stopped while Runner stays running, but a full daemon restart can lose this unsaved change. Retry turning it off."
+                            ));
+                        }
+                    }
+                }
+            }
+            machine.status.tailscale_admission = compute_tailscale_admission_status(
+                &machine,
+                &direct_config,
+                &identity_state,
+                trust_writes,
+                inbox.direct_listener.tailscale_tunnel_verified(),
+                last_ts_suspended_reason.as_deref(),
+            );
+            publish(&machine, &events, &status_tx);
+            if let Some(reply) = reply {
+                match save_err {
+                    Some(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                    None => {
+                        let _ = reply.send(Ok(Reply::Status(Box::new(machine.status.clone()))));
+                    }
+                }
+            }
+            continue;
+        }
+        if let Input::Command(Command::SetTailscaleAdmission {
+            enable_listener,
+            allow_my_devices,
+            port,
+            probe_ref,
+        }) = input
+        {
+            if let Some(err) = identity_state.unavailable_error() {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(err.to_owned()));
+                }
+                continue;
+            }
+            if port == Some(0) {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err("Port must be between 1 and 65535.".into()));
+                }
+                continue;
+            }
+            let now_inst = tokio::time::Instant::now();
+            probe_cache.retain(|_, entry| entry.expires_at > now_inst);
+
+            // When enabling name pairing, require a fresh matching probe reference and re-verify
+            // the live Tailscale owner scope BEFORE touching any setting on disk.
+            let verified_for_grant = if allow_my_devices {
+                if trust_writes.tailscale_history_unreadable()
+                    || trust_writes.tailscale_reconciliation_pending()
+                {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(
+                            "Tailscale name-pairing history could not be verified. Use a pairing link or reset remote identity to recover."
+                                .into(),
+                        ));
+                    }
+                    continue;
+                }
+                let Some(token) = probe_ref.as_ref().map(|s| s.0.as_str()) else {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(
+                            "Verify the active Tailscale owner before allowing pairing by name."
+                                .into(),
+                        ));
+                    }
+                    continue;
+                };
+                let Some(cached) = probe_cache.remove(token) else {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(
+                            "The Tailscale owner check expired. Review the verified owner and try again."
+                                .into(),
+                        ));
+                    }
+                    continue;
+                };
+                let probe_cancel = cancel.child_token();
+                let provider = inbox.tailscale_provider.clone();
+                let live = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        probe_cancel.cancel();
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err("Remote access is shutting down.".into()));
+                        }
+                        continue;
+                    }
+                    res = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        provider.probe_local_identity(&probe_cancel),
+                    ) => match res {
+                        Ok(Ok(live)) => live,
+                        Ok(Err(err)) => {
+                            let (_, msg) = map_tailscale_unavailable(err);
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(msg));
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            probe_cancel.cancel();
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(
+                                    "Could not re-verify the active Tailscale owner before saving. Try again."
+                                        .into(),
+                                ));
+                            }
+                            continue;
+                        }
+                    },
+                };
+                if live.scope.compare_to_grant(&cached.verified.scope)
+                    != tailscale::ScopeComparison::Matches
+                {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(
+                            "The active Tailscale owner changed before confirmation. Review the current owner and try again."
+                                .into(),
+                        ));
+                    }
+                    continue;
+                }
+                if !live
+                    .tailscale_ips
+                    .iter()
+                    .any(|ip| provider.verify_tunnel_for_ip(*ip).is_ok())
+                {
+                    let (_, msg) = map_tailscale_unavailable(
+                        tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
+                    );
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(msg));
+                    }
+                    continue;
+                }
+                Some(live)
+            } else {
+                None
+            };
+
+            let target_listener_enabled = enable_listener || direct_config.tailscale_enabled;
+            if target_listener_enabled || allow_my_devices {
+                if let Err(error) = ensure_host_identity(
+                    &mut machine,
+                    &mut identity_state,
+                    &store,
+                    trust_writes,
+                    #[cfg(test)]
+                    &inbox.hooks,
+                )
+                .await
+                {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error));
+                    }
+                    continue;
+                }
+            }
+
+            // Step 1: Save listener state FIRST (consuming `tailscale_first_use_suggestion` on
+            // first completed enable, including listener-only setup).
+            let mut next_config = direct_config.clone();
+            let config_needs_write = enable_listener
+                || port.is_some_and(|p| p != direct_config.direct_port)
+                || (target_listener_enabled && direct_config.tailscale_first_use_suggestion);
+            if config_needs_write {
+                if let Err(error) = next_config.set_tailscale(target_listener_enabled, port) {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error.into()));
+                    }
+                    continue;
+                }
+                let save_cfg = next_config.clone();
+                let save_root = root.clone();
+                let saved = tokio::task::spawn_blocking(move || save_cfg.save(&save_root))
+                    .await
+                    .map_err(|_| "Direct config worker failed")?;
+                if let Err(error) = saved {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error.into()));
+                    }
+                    continue;
+                }
+                if let Err(error) = shutdown_direct_routes_for_config_change(
+                    &direct_config,
+                    &next_config,
+                    &mut machine,
+                    &inbox.pairing_window,
+                    &linger.0,
+                    &mut direct_channels,
+                    &root,
+                    &clock,
+                    &events,
+                    trust_writes,
+                    &cancel,
+                )
+                .await
+                {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error.into()));
+                    }
+                    return Err(error.into());
+                }
+                direct_config = next_config;
+                let allow_listeners = matches!(identity_state, IdentityState::Ready);
+                let _ = inbox
+                    .direct_listener
+                    .configure_scoped(
+                        direct_listener::ListenerTarget {
+                            lan_enabled: allow_listeners && direct_config.lan_enabled,
+                            tailscale_enabled: allow_listeners && direct_config.tailscale_enabled,
+                            port: direct_config.direct_port,
+                        },
+                        direct_listener::ReconcileScope::Tailscale,
+                    )
+                    .await;
+                let latest_direct = direct_status_rx.borrow_and_update().clone();
+                machine.status.direct_port = direct_config.direct_port;
+                machine.status.lan = latest_direct.lan;
+                machine.status.tailscale = latest_direct.tailscale;
+                last_ts_binding_gen = latest_direct
+                    .tailscale_binding_generation
+                    .max(trust_writes.current_tailscale_binding_generation());
+                if let Err(error) = reconcile_pairing_window(
+                    &mut machine,
+                    &direct_config,
+                    &inbox.pairing_window,
+                    &root,
+                    trust_writes,
+                )
+                .await
+                {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(error.into()));
+                    }
+                    return Err(error.into());
+                }
+                if allow_listeners && (direct_config.lan_enabled || direct_config.tailscale_enabled)
+                {
+                    machine.status.fingerprint = machine.trust().fingerprint;
+                } else if machine.saved.is_none() {
+                    machine.status.fingerprint = None;
+                }
+            }
+
+            // Step 2: Save consent SECOND. If this second write fails, report actual state and
+            // leave admission off (never activate an unsaved grant).
+            let mut consent_error: Option<String> = None;
+            let next_policy_gen = machine.advance_tailscale_policy_generation();
+            trust_writes.sync_tailscale_policy_generation(next_policy_gen);
+            if let Some(routes) = &mut direct_channels {
+                routes.cancel_pending_tailscale();
+            }
+            if let Some(live) = verified_for_grant {
+                let listener_unverified = matches!(
+                    machine.status.tailscale,
+                    remote::TailscaleListenerStatus::Listening { .. }
+                ) && !inbox.direct_listener.tailscale_tunnel_verified();
+                if listener_unverified {
+                    consent_error = Some(
+                        "Runner could not verify exclusive Tailscale tunnel binding on this host. Tailscale is listening for explicit links, and pairing by name remains off."
+                            .into(),
+                    );
+                } else if let Some(host_pub) = machine.host_public_key() {
+                    let grant = trust::TailscaleOwnerGrant::from_scope(&live.scope, clock.now());
+                    #[cfg(test)]
+                    if inbox
+                        .hooks
+                        .fail_tailscale_grant_save
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        trust_writes.set_fail_next_save(true);
+                    }
+                    match trust_writes
+                        .set_tailscale_owner_grant(
+                            machine.identity_generation,
+                            host_pub,
+                            Some(grant),
+                            next_policy_gen,
+                            machine.trust.clone(),
+                            root.clone(),
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            trust_writes.reconcile_receipt(&receipt, &mut machine);
+                            last_ts_suspended_reason = None;
+                        }
+                        Err(err) => {
+                            consent_error = Some(format!(
+                                "Could not save Tailscale pairing permission ({err}). Pairing by name remains off."
+                            ));
+                        }
+                    }
+                } else {
+                    consent_error = Some("Host identity is unavailable.".into());
+                }
+            } else if let Some(host_pub) = machine.host_public_key() {
+                if trust_writes.tailscale_grant().is_some() {
+                    match trust_writes
+                        .set_tailscale_owner_grant(
+                            machine.identity_generation,
+                            host_pub,
+                            None,
+                            next_policy_gen,
+                            machine.trust.clone(),
+                            root.clone(),
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            trust_writes.reconcile_receipt(&receipt, &mut machine);
+                            last_ts_suspended_reason = None;
+                        }
+                        Err(err) => {
+                            consent_error = Some(format!(
+                                "Could not save Tailscale pairing change ({err}). Pairing by name is stopped while Runner stays running."
+                            ));
+                        }
+                    }
+                }
+            }
+
+            machine.status.tailscale_admission = compute_tailscale_admission_status(
+                &machine,
+                &direct_config,
+                &identity_state,
+                trust_writes,
+                inbox.direct_listener.tailscale_tunnel_verified(),
+                last_ts_suspended_reason.as_deref(),
+            );
+            channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
+            publish(&machine, &events, &status_tx);
+            let copyable_name = if machine.status.tailscale_admission.state
+                == remote::TailscaleAdmissionState::Active
+            {
+                match &machine.status.tailscale {
+                    remote::TailscaleListenerStatus::Listening {
+                        magic_dns: Some(name),
+                        port,
+                        ..
+                    } => Some(format_copyable_magicdns(name, *port)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(Reply::TailscaleAdmissionSet(Box::new(
+                    remote::TailscaleAdmissionSetResult {
+                        status: machine.status.clone(),
+                        copyable_name,
+                        consent_error,
+                    },
+                ))));
             }
             continue;
         }
@@ -4075,6 +5251,27 @@ async fn run(
             } else if machine.saved.is_none() {
                 machine.status.fingerprint = None;
             }
+            if matches!(scope, direct_listener::ReconcileScope::Tailscale) || port.is_some() {
+                last_ts_binding_gen = latest_direct
+                    .tailscale_binding_generation
+                    .max(trust_writes.current_tailscale_binding_generation());
+                let next_policy = machine.advance_tailscale_policy_generation();
+                trust_writes.sync_tailscale_policy_generation(next_policy);
+                if let Some(routes) = &mut direct_channels {
+                    routes.cancel_pending_tailscale();
+                }
+                if enabled {
+                    last_ts_suspended_reason = None;
+                }
+            }
+            machine.status.tailscale_admission = compute_tailscale_admission_status(
+                &machine,
+                &direct_config,
+                &identity_state,
+                trust_writes,
+                inbox.direct_listener.tailscale_tunnel_verified(),
+                last_ts_suspended_reason.as_deref(),
+            );
             channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
             publish(&machine, &events, &status_tx);
             if let Some(reply) = reply {
@@ -4142,13 +5339,25 @@ async fn run(
                 trust::InstallationBindingLookup::Known(inst) => Some(inst),
                 _ => trust_writes.known_binding(&host_pub, &pairing_key),
             };
+            let mut known_nodes = trust_writes.known_nodes(&host_pub, &pairing_key);
+            if let trust::FieldState::Valid(disk_nodes) = machine
+                .trust
+                .tailscale_nodes_for_key(&host_pub, &pairing_key)
+            {
+                for node in disk_nodes {
+                    if !known_nodes.contains(&node) {
+                        known_nodes.push(node);
+                    }
+                }
+            }
             // 1. Restrict immediately across all routes before writing to disk.
-            trust_writes.register_pending_revoke(
+            trust_writes.register_pending_revoke_with_nodes(
                 machine.identity_generation,
                 host_pub.clone(),
                 pairing_key.clone(),
                 fingerprint.clone(),
                 known_inst,
+                &known_nodes,
             );
             emit_device_matches_changed(&events, &inbox.match_revision);
             if let Some(routes) = &mut direct_channels {
@@ -5824,7 +7033,7 @@ async fn drain_pause_notices(
             return;
         }
         enum PauseWake {
-            Event(channels::Event),
+            Event(Box<channels::Event>),
             Frame(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
             Break,
             Return,
@@ -5841,7 +7050,7 @@ async fn drain_pause_notices(
                 }
             }
             _ = tokio::time::sleep_until(deadline) => PauseWake::Break,
-            event = routes.next() => PauseWake::Event(event),
+            event = routes.next() => PauseWake::Event(Box::new(event)),
             frame = relay.stream.next() => PauseWake::Frame(frame),
         };
         match wake {
@@ -5869,36 +7078,38 @@ async fn drain_pause_notices(
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 _ => return,
             },
-            PauseWake::Event(channels::Event::Handshake { reply, .. }) => {
-                let _ = reply.send(channels::Decision::Reject(
-                    runner_core::companion::channel::Reject::BadHandshake,
-                ));
-            }
-            PauseWake::Event(channels::Event::InstallationProof { reply, .. }) => {
-                drop(reply);
-            }
-            PauseWake::Event(event) => {
-                if let channels::Event::Finished { channel, .. } = &event {
-                    pending.remove(channel);
+            PauseWake::Event(event) => match *event {
+                channels::Event::Handshake { reply, .. } => {
+                    let _ = reply.send(channels::Decision::Reject(
+                        runner_core::companion::channel::Reject::BadHandshake,
+                    ));
                 }
-                if let Some(frame) =
-                    routes.handle(event, machine, pairing_window, root, clock, events)
-                {
-                    if !send_pause_write(
-                        relay,
-                        Write::Frame(frame),
-                        deadline,
-                        cancel,
-                        power_rx,
-                        applied_sleep_gen,
-                    )
-                    .await
-                    {
-                        return;
+                channels::Event::InstallationProof { reply, .. } => {
+                    drop(reply);
+                }
+                event => {
+                    if let channels::Event::Finished { channel, .. } = &event {
+                        pending.remove(channel);
                     }
-                    sent_any = true;
+                    if let Some(frame) =
+                        routes.handle(event, machine, pairing_window, root, clock, events)
+                    {
+                        if !send_pause_write(
+                            relay,
+                            Write::Frame(frame),
+                            deadline,
+                            cancel,
+                            power_rx,
+                            applied_sleep_gen,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        sent_any = true;
+                    }
                 }
-            }
+            },
         }
     }
     if !sent_any || power_interrupted(&relay.close_handle, power_rx) {

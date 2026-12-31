@@ -264,10 +264,11 @@ async fn serve_with_listener_and_resume(
             None
         }
     };
-    core.remote = crate::remote::spawn(
+    core.remote = crate::remote::spawn_with_fresh_profile(
         core.app_data_dir.clone(),
         core.events.clone(),
         config.isolated,
+        core.fresh_remote_profile_before_db,
     );
     let companion_core = Arc::new(core.clone());
     core.remote
@@ -1324,6 +1325,42 @@ impl ConnectionWindows {
                     }
                 }).map_err(ClientError::msg),
             ));
+        }
+        if let Request::remote_tailscale_cancel { attempt_id } = request {
+            self.core.remote.tailscale_cancel_owned(self.id, attempt_id);
+            return Some(Response::remote_tailscale_cancel(Ok(())));
+        }
+        if let Request::remote_tailscale_preview { input, attempt_id } = request {
+            let result = super::block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => {
+                        self.core.remote.tailscale_cancel_owned(self.id, attempt_id);
+                        Err("Remote pairing client disconnected.".into())
+                    }
+                    result = self.core.remote.tailscale_preview_owned(self.id, input, attempt_id) => result,
+                }
+            })
+            .map_err(ClientError::msg);
+            return Some(Response::remote_tailscale_preview(result));
+        }
+        if let Request::remote_tailscale_confirm {
+            review_handle,
+            attempt_id,
+        } = request
+        {
+            let result = super::block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => {
+                        self.core.remote.tailscale_cancel_owned(self.id, attempt_id);
+                        Err("Remote pairing client disconnected.".into())
+                    }
+                    result = self.core.remote.tailscale_confirm_owned(self.id, review_handle, attempt_id) => result,
+                }
+            })
+            .map_err(ClientError::msg);
+            return Some(Response::remote_tailscale_confirm(result));
         }
         if let Request::remote_enroll_start {
             origin,

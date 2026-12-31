@@ -53,6 +53,54 @@ impl Sample for crate::remote::RemoteStatus {
         Self::default()
     }
 }
+impl Sample for crate::remote::TailscaleAdmissionStatus {
+    fn sample() -> Self {
+        Self::default()
+    }
+}
+impl Sample for crate::remote::TailscaleAdmissionProbe {
+    fn sample() -> Self {
+        Self {
+            listener_enabled: true,
+            direct_port: crate::remote::DEFAULT_DIRECT_PORT,
+            first_use_suggestion: false,
+            saved_allowed: false,
+            effective: crate::remote::TailscaleAdmissionStatus::default(),
+            verified_owner: None,
+            unavailable_reason: None,
+            unavailable_message: None,
+        }
+    }
+}
+impl Sample for crate::remote::TailscaleAdmissionSetResult {
+    fn sample() -> Self {
+        Self {
+            status: crate::remote::RemoteStatus::default(),
+            copyable_name: Some("mac-studio.tail1a2b.ts.net".into()),
+            consent_error: None,
+        }
+    }
+}
+impl Sample for crate::remote::MagicDnsPreviewResult {
+    fn sample() -> Self {
+        Self::Review {
+            review_handle: crate::remote::Secret("review-sample".into()),
+            host_name: "Mac Studio".into(),
+            destination_host: "mac-studio.tail1a2b.ts.net".into(),
+            port: crate::remote::DEFAULT_DIRECT_PORT,
+            fingerprint: "1111 2222 3333 4444 5555".into(),
+            platform: "macos".into(),
+            runner_version: "0.23.1".into(),
+        }
+    }
+}
+impl Sample for crate::remote::MagicDnsConfirmResult {
+    fn sample() -> Self {
+        Self::Paired {
+            computer: Box::new(crate::remote::Computer::default()),
+        }
+    }
+}
 impl Sample for crate::remote::RouteKind {
     fn sample() -> Self {
         Self::Lan
@@ -1375,6 +1423,68 @@ fn remote_pairing_requests_redact_debug_and_status_contains_no_secret() {
     let response = Response::remote_set_pin(Ok(trust));
     assert!(!serde_json::to_string(&response).unwrap().contains(pin));
     assert!(!Request::remote_unlock_pin {}.is_fast());
+
+    // MagicDNS pairing RPCs keep handles, hostnames, and owner details out of Debug output.
+    let probe_secret = "probe-ref-canary";
+    let review_secret = "review-handle-canary";
+    let host_canary = "secret-box.tail9999.ts.net";
+    let owner_canary = "alice@example.com";
+    let set_admission = Request::remote_set_tailscale_admission {
+        enable_listener: true,
+        allow_my_devices: true,
+        port: None,
+        probe_ref: Some(crate::remote::Secret(probe_secret.into())),
+    };
+    let preview_req = Request::remote_tailscale_preview {
+        input: crate::remote::Secret(host_canary.into()),
+        attempt_id: 7,
+    };
+    let confirm_req = Request::remote_tailscale_confirm {
+        review_handle: crate::remote::Secret(review_secret.into()),
+        attempt_id: 7,
+    };
+    assert!(!format!("{set_admission:?}").contains(probe_secret));
+    assert!(!format!("{preview_req:?}").contains(host_canary));
+    assert!(!format!("{confirm_req:?}").contains(review_secret));
+    assert!(!set_admission.is_fast());
+    assert!(!preview_req.is_fast());
+    assert!(!confirm_req.is_fast());
+    assert!(!Request::remote_tailscale_probe {}.is_fast());
+    assert!(!Request::remote_disable_tailscale_admission {}.is_fast());
+    assert!(Request::remote_tailscale_cancel { attempt_id: 7 }.is_fast());
+    let probe_resp = Response::remote_tailscale_probe(Ok(crate::remote::TailscaleAdmissionProbe {
+        listener_enabled: false,
+        direct_port: crate::remote::DEFAULT_DIRECT_PORT,
+        first_use_suggestion: true,
+        saved_allowed: false,
+        effective: crate::remote::TailscaleAdmissionStatus::default(),
+        verified_owner: Some(crate::remote::TailscaleVerifiedOwnerInfo {
+            display_name: "Alice".into(),
+            login_name: Some(owner_canary.into()),
+            magic_dns_name: Some(host_canary.into()),
+            probe_ref: crate::remote::Secret(probe_secret.into()),
+        }),
+        unavailable_reason: None,
+        unavailable_message: None,
+    }));
+    let probe_dbg = format!("{probe_resp:?}");
+    assert!(!probe_dbg.contains(probe_secret));
+    assert!(!probe_dbg.contains(owner_canary));
+    assert!(!probe_dbg.contains(host_canary));
+    let preview_resp =
+        Response::remote_tailscale_preview(Ok(crate::remote::MagicDnsPreviewResult::Review {
+            review_handle: crate::remote::Secret(review_secret.into()),
+            host_name: "Secret Mac".into(),
+            destination_host: host_canary.into(),
+            port: 41920,
+            fingerprint: "1111 2222 3333 4444 5555".into(),
+            platform: "macos".into(),
+            runner_version: "0.23.1".into(),
+        }));
+    let preview_dbg = format!("{preview_resp:?}");
+    assert!(!preview_dbg.contains(review_secret));
+    assert!(!preview_dbg.contains(host_canary));
+    assert!(!preview_dbg.contains("Secret Mac"));
 }
 
 #[test]

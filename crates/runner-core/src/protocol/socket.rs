@@ -58,6 +58,12 @@ pub fn request_timeout(request: &Request, timeout: Duration) -> Option<Duration>
         | Request::remote_set_paused { .. }
         | Request::remote_set_lan { .. }
         | Request::remote_set_tailscale { .. }
+        | Request::remote_tailscale_probe {}
+        | Request::remote_set_tailscale_admission { .. }
+        | Request::remote_disable_tailscale_admission {}
+        | Request::remote_tailscale_preview { .. }
+        | Request::remote_tailscale_confirm { .. }
+        | Request::remote_tailscale_cancel { .. }
         | Request::remote_set_route_priority { .. }
         | Request::remote_set_computer_routes { .. }
         | Request::remote_save_computer_endpoint { .. }
@@ -2812,6 +2818,23 @@ mod remote_deadline_tests {
                 enabled: true,
                 port: None,
             },
+            Request::remote_tailscale_probe {},
+            Request::remote_set_tailscale_admission {
+                enable_listener: true,
+                allow_my_devices: true,
+                port: None,
+                probe_ref: Some(crate::remote::Secret("probe-token".into())),
+            },
+            Request::remote_disable_tailscale_admission {},
+            Request::remote_tailscale_preview {
+                input: crate::remote::Secret("mac-studio".into()),
+                attempt_id: 1,
+            },
+            Request::remote_tailscale_confirm {
+                review_handle: crate::remote::Secret("review-token".into()),
+                attempt_id: 1,
+            },
+            Request::remote_tailscale_cancel { attempt_id: 1 },
             Request::remote_set_route_priority {
                 order: vec![
                     crate::remote::RouteKind::Lan,
