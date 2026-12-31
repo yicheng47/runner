@@ -4873,6 +4873,73 @@ async fn magicdns_confirm_verifier_and_host_admission_boundary() {
 }
 
 #[tokio::test]
+async fn direct_channel_binding_cancel_aborts_in_flight_admission() {
+    let mut relay = Relay::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client_task = tokio::spawn(async move {
+        let req = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://{addr}/runner/v1/channel"))
+            .header("Host", addr.to_string())
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header(
+                "Sec-WebSocket-Key",
+                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+            )
+            .body(())
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio_tungstenite::client_async(req, tcp).await.unwrap().0
+    });
+    let (tcp, peer_addr) = listener.accept().await.unwrap();
+    let local_addr = tcp.local_addr().unwrap();
+    let boxed_tcp: Box<dyn super::super::transport::Connection> = Box::new(tcp);
+    let server_ws = tokio_tungstenite::accept_async(boxed_tcp).await.unwrap();
+    let _client_ws = client_task.await.unwrap();
+
+    let limiter = Arc::new(super::super::direct_listener::IpLimiter::default());
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_addr.ip()).unwrap();
+    let binding_cancel = tokio_util::sync::CancellationToken::new();
+    let accepted = super::super::direct_listener::AcceptedDirect {
+        stream: server_ws,
+        route: remote::RouteKind::Tailscale,
+        socket_meta: super::super::direct_listener::DirectSocketMeta {
+            local_addr,
+            peer_addr,
+            tunnel_interface: Some("utun4".into()),
+            tunnel_verified: true,
+            binding_generation: 7,
+        },
+        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        binding_cancel: binding_cancel.clone(),
+        open_guard,
+        handshake_guard,
+    };
+
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .open_direct(accepted, &relay.machine);
+    assert_eq!(relay.routes.as_ref().unwrap().entries.len(), 1);
+
+    // Retire the listener binding before the handshake finishes: serve must abort admission.
+    binding_cancel.cancel();
+    let event = tokio::time::timeout(
+        Duration::from_secs(2),
+        relay.routes.as_mut().unwrap().next(),
+    )
+    .await
+    .expect("cancelling binding_cancel must abort in-flight direct admission");
+    match event {
+        Event::Finished { reason, .. } => assert_eq!(reason, "listener binding retired"),
+        _ => panic!("expected Event::Finished(listener binding retired)"),
+    }
+}
+
+#[tokio::test]
 async fn failed_revoke_stays_restricted_across_invalidation_metadata_and_restart() {
     let mut relay = Relay::new();
     let store = Arc::new(MemoryStore::default());

@@ -27,6 +27,7 @@ const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LOCALAPI_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_LOCALAPI_HEADERS: usize = 64;
 const MAX_CONCURRENT_LOCALAPI_REQUESTS: usize = 8;
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 8;
 const MAX_ID_LEN: usize = 512;
 const MAX_DNS_ANSWERS: usize = 16;
 
@@ -34,14 +35,11 @@ const MAX_DNS_ANSWERS: usize = 16;
 pub(crate) enum ProfileVerificationSource {
     /// Verified via `GET /localapi/v0/profiles/current` (`PermitWrite`).
     CurrentProfile,
-    /// `GET /localapi/v0/profiles/current` returned 403 (`PermitRead`-only headless user),
-    /// and the full equivalent scope was verified via `GET /localapi/v0/prefs`.
-    ReadOnlyPrefs,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TailscaleOwnerScope {
-    pub profile_id: Option<String>,
+    pub profile_id: String,
     pub control_authority: String,
     pub tailnet_stable_id: String,
     pub owner_user_id: u64,
@@ -51,28 +49,21 @@ pub(crate) struct TailscaleOwnerScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeComparison {
     Matches,
-    /// Confirmed switch to a different account, tailnet, control server, node, or profile.
+    /// Confirmed switch to a different profile, control server, tailnet, account, or node.
     ConfirmedChange,
-    /// Core scope matched via read-only `prefs`, but the saved grant pinned a `profile_id`
-    /// that could not be re-verified right now. Suspend without deleting the grant.
-    TemporarilyUnverified,
 }
 
 impl TailscaleOwnerScope {
     pub(crate) fn compare_to_grant(&self, grant: &Self) -> ScopeComparison {
-        if self.control_authority != grant.control_authority
-            || self.tailnet_stable_id != grant.tailnet_stable_id
-            || self.owner_user_id != grant.owner_user_id
-            || self.self_node_id != grant.self_node_id
+        if self.profile_id == grant.profile_id
+            && self.control_authority == grant.control_authority
+            && self.tailnet_stable_id == grant.tailnet_stable_id
+            && self.owner_user_id == grant.owner_user_id
+            && self.self_node_id == grant.self_node_id
         {
-            return ScopeComparison::ConfirmedChange;
-        }
-        match (&grant.profile_id, &self.profile_id) {
-            (Some(expected), Some(actual)) if expected != actual => {
-                ScopeComparison::ConfirmedChange
-            }
-            (Some(_), None) => ScopeComparison::TemporarilyUnverified,
-            _ => ScopeComparison::Matches,
+            ScopeComparison::Matches
+        } else {
+            ScopeComparison::ConfirmedChange
         }
     }
 }
@@ -174,6 +165,7 @@ pub(crate) enum PeerVerificationError {
     DifferentOwner,
     TaggedPeer,
     SharedPeer,
+    Expired,
     ConflictingTailnet,
     InconsistentIdentity,
     NotFound,
@@ -297,8 +289,11 @@ pub(crate) trait TailscaleProvider: Send + Sync {
                     IpAddr::V6(_) if !v6.contains(&ip) => v6.push(ip),
                     _ => {}
                 }
+                if v4.len() + v6.len() > MAX_DNS_ANSWERS {
+                    return Err(ResolveError::MixedOrInvalidAnswers);
+                }
             }
-            let ordered_ips: Vec<IpAddr> = v4.into_iter().chain(v6).take(MAX_DNS_ANSWERS).collect();
+            let ordered_ips: Vec<IpAddr> = v4.into_iter().chain(v6).collect();
             if ordered_ips.is_empty() {
                 return Err(ResolveError::NotFound);
             }
@@ -367,9 +362,19 @@ pub(crate) enum TunnelProofError {
     UnsupportedPlatform,
 }
 
+type BlockingDnsLookupFn = Arc<dyn Fn(String, u16) -> std::io::Result<Vec<IpAddr>> + Send + Sync>;
+
+fn system_blocking_dns_lookup(rooted_fqdn: String, port: u16) -> std::io::Result<Vec<IpAddr>> {
+    use std::net::ToSocketAddrs;
+    let iter = (rooted_fqdn.as_str(), port).to_socket_addrs()?;
+    Ok(iter.map(|sa| canonical_ip(sa.ip())).collect())
+}
+
 pub(crate) struct LocalApiTailscaleProvider<T: LocalApiTransport> {
     transport: T,
     limiter: Arc<Semaphore>,
+    dns_limiter: Arc<Semaphore>,
+    dns_lookup_fn: BlockingDnsLookupFn,
 }
 
 impl<T: LocalApiTransport> LocalApiTailscaleProvider<T> {
@@ -377,6 +382,22 @@ impl<T: LocalApiTransport> LocalApiTailscaleProvider<T> {
         Self {
             transport,
             limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_LOCALAPI_REQUESTS)),
+            dns_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
+            dns_lookup_fn: Arc::new(system_blocking_dns_lookup),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_dns_resolver(
+        transport: T,
+        dns_concurrency: usize,
+        dns_lookup_fn: BlockingDnsLookupFn,
+    ) -> Self {
+        Self {
+            transport,
+            limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_LOCALAPI_REQUESTS)),
+            dns_limiter: Arc::new(Semaphore::new(dns_concurrency)),
+            dns_lookup_fn,
         }
     }
 
@@ -477,29 +498,9 @@ impl<T: LocalApiTransport + 'static> TailscaleProvider for LocalApiTailscaleProv
                         .map_err(|_| TailscaleIdentityUnavailable::VerificationUnavailable)?;
                     validate_current_profile(parsed_status, profile)
                 }
-                403 => {
-                    // Ordinary headless service users on Unix sockets have PermitRead without PermitWrite.
-                    // Accept ONLY `GET /localapi/v0/prefs` (`PermitRead`) when it verifies the full scope.
-                    let prefs_resp = match self.get_bounded("/localapi/v0/prefs", cancel).await {
-                        Ok(resp) => resp,
-                        Err(LocalApiError::PermissionDenied) => {
-                            return Err(TailscaleIdentityUnavailable::ProfileAccessDenied);
-                        }
-                        Err(_) => {
-                            return Err(TailscaleIdentityUnavailable::VerificationUnavailable);
-                        }
-                    };
-                    if prefs_resp.status == 401 || prefs_resp.status == 403 {
-                        return Err(TailscaleIdentityUnavailable::ProfileAccessDenied);
-                    }
-                    if prefs_resp.status != 200 {
-                        return Err(TailscaleIdentityUnavailable::VerificationUnavailable);
-                    }
-                    let prefs: LocalPrefsResponse = serde_json::from_slice(&prefs_resp.body)
-                        .map_err(|_| TailscaleIdentityUnavailable::VerificationUnavailable)?;
-                    validate_readonly_prefs(parsed_status, prefs)
-                }
-                401 => Err(TailscaleIdentityUnavailable::ProfileAccessDenied),
+                // Full profile verification (`LoginProfile.ID`) is mandatory; `GET /localapi/v0/prefs`
+                // does not expose `LoginProfile.ID`, so a 401/403 denial fails closed and offers a link.
+                401 | 403 => Err(TailscaleIdentityUnavailable::ProfileAccessDenied),
                 _ => Err(TailscaleIdentityUnavailable::VerificationUnavailable),
             }
         })
@@ -562,14 +563,33 @@ impl<T: LocalApiTransport + 'static> TailscaleProvider for LocalApiTailscaleProv
             } else {
                 format!("{fqdn}.")
             };
-            let lookup = tokio::net::lookup_host((rooted.as_str(), port));
+            let deadline = tokio::time::Instant::now() + DNS_LOOKUP_TIMEOUT;
+            let permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ResolveError::Cancelled),
+                res = tokio::time::timeout_at(deadline, self.dns_limiter.clone().acquire_owned()) => {
+                    match res {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) | Err(_) => return Err(ResolveError::VerificationUnavailable),
+                    }
+                }
+            };
+            let lookup_fn = self.dns_lookup_fn.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // Hold the permit inside the blocking job until OS DNS resolution actually exits
+            // so cancelled or timed-out lookups cannot spawn unbounded blocking resolver threads.
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let res = (lookup_fn)(rooted, port);
+                let _ = tx.send(res);
+            });
             let addrs = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ResolveError::Cancelled),
-                res = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup) => match res {
-                    Ok(Ok(iter)) => iter.map(|sa| canonical_ip(sa.ip())).collect::<Vec<_>>(),
-                    Ok(Err(_)) => return Err(ResolveError::NotFound),
-                    Err(_) => return Err(ResolveError::VerificationUnavailable),
+                res = tokio::time::timeout_at(deadline, rx) => match res {
+                    Ok(Ok(Ok(addrs))) => addrs,
+                    Ok(Ok(Err(_))) => return Err(ResolveError::NotFound),
+                    Ok(Err(_)) | Err(_) => return Err(ResolveError::VerificationUnavailable),
                 }
             };
             if addrs.is_empty() {
@@ -622,6 +642,12 @@ struct LocalSelfStatus {
     tailscale_ips: Vec<String>,
     #[serde(rename = "Tags", default)]
     tags: Option<Vec<String>>,
+    #[serde(rename = "Online", default)]
+    online: bool,
+    #[serde(rename = "Expired", default)]
+    expired: bool,
+    #[serde(rename = "InNetworkMap", default)]
+    in_network_map: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -640,28 +666,6 @@ struct LocalLoginProfile {
     id: String,
     #[serde(rename = "ControlURL", default)]
     control_url: String,
-    #[serde(rename = "NodeID", default)]
-    node_id: String,
-    #[serde(rename = "UserProfile", default)]
-    user_profile: Option<LocalUserProfile>,
-}
-
-#[derive(Deserialize)]
-struct LocalPrefsResponse {
-    #[serde(rename = "ControlURL", default)]
-    control_url: String,
-    #[serde(rename = "CorpDNS", default)]
-    corp_dns: bool,
-    #[serde(rename = "WantRunning", default)]
-    want_running: bool,
-    #[serde(rename = "LoggedOut", default)]
-    logged_out: bool,
-    #[serde(rename = "Config", default)]
-    config: Option<LocalPrefsPersist>,
-}
-
-#[derive(Deserialize)]
-struct LocalPrefsPersist {
     #[serde(rename = "NodeID", default)]
     node_id: String,
     #[serde(rename = "UserProfile", default)]
@@ -692,6 +696,8 @@ struct LocalWhoIsNode {
     tags: Option<Vec<String>>,
     #[serde(rename = "StableTailnetID", default)]
     stable_tailnet_id: String,
+    #[serde(rename = "Expired", default)]
+    expired: bool,
     #[serde(rename = "Hostinfo", default)]
     hostinfo: Option<LocalWhoIsHostinfo>,
 }
@@ -780,6 +786,9 @@ fn validate_local_status(
     let self_node = status
         .self_node
         .ok_or(TailscaleIdentityUnavailable::VerificationUnavailable)?;
+    if self_node.expired || !self_node.online || self_node.in_network_map == Some(false) {
+        return Err(TailscaleIdentityUnavailable::Disconnected);
+    }
     if self_node.tags.as_ref().is_some_and(|tags| !tags.is_empty()) {
         return Err(TailscaleIdentityUnavailable::TaggedDevice);
     }
@@ -879,7 +888,7 @@ fn validate_current_profile(
 
     Ok(VerifiedLocalTailscale {
         scope: TailscaleOwnerScope {
-            profile_id: Some(profile_id),
+            profile_id,
             control_authority,
             tailnet_stable_id: status.tailnet_stable_id,
             owner_user_id: status.owner_user_id,
@@ -892,70 +901,6 @@ fn validate_current_profile(
         tailscale_ips: status.tailscale_ips,
         tailscale_version: status.version,
         profile_source: ProfileVerificationSource::CurrentProfile,
-    })
-}
-
-fn validate_readonly_prefs(
-    status: ParsedLocalStatus,
-    prefs: LocalPrefsResponse,
-) -> Result<VerifiedLocalTailscale, TailscaleIdentityUnavailable> {
-    if prefs.logged_out || !prefs.want_running {
-        return Err(TailscaleIdentityUnavailable::Disconnected);
-    }
-    if !prefs.corp_dns {
-        return Err(TailscaleIdentityUnavailable::MagicDnsDisabled);
-    }
-    let control_authority = canonicalize_control_authority(&prefs.control_url)
-        .ok_or(TailscaleIdentityUnavailable::UnverifiedControlAuthority)?;
-    let config = prefs
-        .config
-        .ok_or(TailscaleIdentityUnavailable::ProfileAccessDenied)?;
-    let node_id =
-        clean_id(&config.node_id).ok_or(TailscaleIdentityUnavailable::ProfileAccessDenied)?;
-    if node_id != status.self_node_id {
-        return Err(TailscaleIdentityUnavailable::VerificationUnavailable);
-    }
-    let user_profile = config
-        .user_profile
-        .ok_or(TailscaleIdentityUnavailable::ProfileAccessDenied)?;
-    if user_profile.id == 0 || user_profile.id != status.owner_user_id {
-        return Err(TailscaleIdentityUnavailable::VerificationUnavailable);
-    }
-    if is_tagged_login_name(&user_profile.login_name) {
-        return Err(TailscaleIdentityUnavailable::TaggedDevice);
-    }
-
-    let owner_login = if !user_profile.login_name.trim().is_empty() {
-        user_profile.login_name.trim().to_owned()
-    } else {
-        status.status_user_login
-    };
-    let owner_display_name = if !user_profile.display_name.trim().is_empty() {
-        user_profile.display_name.trim().to_owned()
-    } else if !status.status_user_display.is_empty() {
-        status.status_user_display
-    } else {
-        owner_login.clone()
-    };
-    if owner_login.is_empty() && owner_display_name.is_empty() {
-        return Err(TailscaleIdentityUnavailable::VerificationUnavailable);
-    }
-
-    Ok(VerifiedLocalTailscale {
-        scope: TailscaleOwnerScope {
-            profile_id: None,
-            control_authority,
-            tailnet_stable_id: status.tailnet_stable_id,
-            owner_user_id: status.owner_user_id,
-            self_node_id: status.self_node_id,
-        },
-        owner_login,
-        owner_display_name,
-        magic_dns_name: status.magic_dns_name,
-        magic_dns_suffix: status.magic_dns_suffix,
-        tailscale_ips: status.tailscale_ips,
-        tailscale_version: status.version,
-        profile_source: ProfileVerificationSource::ReadOnlyPrefs,
     })
 }
 
@@ -989,6 +934,9 @@ fn validate_whois_response(
 
     let stable_node_id =
         clean_id(&node.stable_id).ok_or(PeerVerificationError::InconsistentIdentity)?;
+    if node.expired {
+        return Err(PeerVerificationError::Expired);
+    }
     if stable_node_id == local.scope.self_node_id {
         return Err(PeerVerificationError::SelfConnection);
     }
@@ -1277,33 +1225,9 @@ fn check_root_or_self_owned_dir(path: &std::path::Path, allow_self: bool) -> boo
     owner_ok && not_world_writable && not_group_writable_if_root
 }
 
-#[cfg(unix)]
-fn verify_root_owned_executable(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
-        return false;
-    }
-    let mut current = path.parent();
-    while let Some(dir) = current {
-        let Ok(dm) = std::fs::symlink_metadata(dir) else {
-            return false;
-        };
-        if !dm.file_type().is_dir() || dm.uid() != 0 || (dm.mode() & 0o022) != 0 {
-            return false;
-        }
-        current = dir.parent();
-    }
-    true
-}
-
 #[cfg(target_os = "macos")]
-fn read_macsys_sameuserproof() -> Result<(u16, Zeroizing<String>), LocalApiError> {
-    use std::fs::OpenOptions;
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+fn read_macsys_ipnport() -> Result<u16, LocalApiError> {
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
     let library = Path::new("/Library");
@@ -1334,7 +1258,18 @@ fn read_macsys_sameuserproof() -> Result<(u16, Zeroizing<String>), LocalApiError
     if port == 0 {
         return Err(LocalApiError::Transport);
     }
+    Ok(port)
+}
 
+#[cfg(target_os = "macos")]
+fn read_macsys_sameuserproof() -> Result<(u16, Zeroizing<String>), LocalApiError> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    let port = read_macsys_ipnport()?;
+    let shared_dir = Path::new("/Library/Tailscale");
     let proof_path = shared_dir.join(format!("sameuserproof-{port}"));
     let mut file = OpenOptions::new()
         .read(true)
@@ -1364,49 +1299,121 @@ fn read_macsys_sameuserproof() -> Result<(u16, Zeroizing<String>), LocalApiError
 }
 
 #[cfg(target_os = "macos")]
-async fn read_macos_appstore_sameuserproof() -> Option<(u16, Zeroizing<String>)> {
-    use std::path::Path;
-    use std::process::Stdio;
-    let lsof_path = Path::new("/usr/sbin/lsof");
-    if !verify_root_owned_executable(lsof_path) {
-        return None;
+fn macos_find_loopback_tcp_uid(
+    local_port: u16,
+    foreign_port: Option<u16>,
+) -> Result<Option<u32>, LocalApiError> {
+    // Public macOS 64-bit TCP PCB sysctl (`net.inet.tcp.pcblist64`) layout from
+    // `<sys/socketvar.h>`, `<netinet/in_pcb.h>`, `<netinet/tcp_fsm.h>`, `<netinet/tcp_var.h>`
+    // (`#pragma pack(4)`). We validate `xig_len`, `xt_len`, `xi_len`, and `xso_len` defensively
+    // so any future ABI change fails closed instead of reading mismatched offsets.
+    const XINPGEN_LEN: usize = 24;
+    const MIN_XTCPCB64_LEN: usize = 472;
+    const XSOCKET64_LEN: u32 = 108;
+    const OFF_FPORT: usize = 20;
+    const OFF_LPORT: usize = 22;
+    const OFF_VFLAG: usize = 96;
+    const OFF_FADDR4: usize = 112;
+    const OFF_LADDR4: usize = 128;
+    const OFF_XSO_LEN: usize = 148;
+    const OFF_SO_UID: usize = 252;
+    const OFF_T_STATE: usize = 292;
+    const INP_IPV4: u8 = 0x1;
+    const TCPS_LISTEN: i32 = 1;
+    const TCPS_ESTABLISHED: i32 = 4;
+    const LOOPBACK_V4: [u8; 4] = [127, 0, 0, 1];
+
+    let name =
+        std::ffi::CString::new("net.inet.tcp.pcblist64").map_err(|_| LocalApiError::Transport)?;
+    let mut size: usize = 0;
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < XINPGEN_LEN {
+        return Err(LocalApiError::Transport);
     }
-    let uid = unsafe { libc::geteuid() };
-    let mut cmd = tokio::process::Command::new(lsof_path);
-    cmd.args(["-n", "-a", &format!("-u{uid}"), "-c", "IPNExtension", "-F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let mut buf = Vec::new();
-    let mut limited = stdout.take(64 * 1024);
-    let read_res = limited.read_to_end(&mut buf).await;
-    let status = child.wait().await.ok()?;
-    if read_res.is_err() || !status.success() {
-        return None;
+    let mut alloc = size.saturating_add(size / 4).saturating_add(4096);
+    let mut buf = vec![0u8; alloc];
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut alloc,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || alloc < XINPGEN_LEN {
+        return Err(LocalApiError::Transport);
     }
-    let text = String::from_utf8_lossy(&buf);
-    for line in text.lines() {
-        let Some((_, after)) = line.split_once(".tailscale.ipn.macos/sameuserproof-") else {
-            continue;
-        };
-        let Some((port_str, token)) = after.split_once('-') else {
-            continue;
-        };
-        if let Ok(port) = port_str.parse::<u16>() {
-            let token = token.trim();
-            if port > 0
-                && !token.is_empty()
-                && token.len() <= 256
-                && !token.chars().any(|c| c.is_control() || c.is_whitespace())
-            {
-                return Some((port, Zeroizing::new(token.to_owned())));
+    buf.truncate(alloc);
+
+    let read_u32 = |slice: &[u8], off: usize| -> u32 {
+        u32::from_ne_bytes(slice[off..off + 4].try_into().unwrap())
+    };
+    let read_i32 = |slice: &[u8], off: usize| -> i32 {
+        i32::from_ne_bytes(slice[off..off + 4].try_into().unwrap())
+    };
+    let read_be_u16 = |slice: &[u8], off: usize| -> u16 {
+        u16::from_be_bytes(slice[off..off + 2].try_into().unwrap())
+    };
+
+    let head_len = read_u32(&buf, 0) as usize;
+    if head_len < XINPGEN_LEN || head_len > buf.len() {
+        return Err(LocalApiError::Transport);
+    }
+    let mut off = head_len;
+    while off.saturating_add(XINPGEN_LEN) <= buf.len() {
+        let xt_len = read_u32(&buf, off) as usize;
+        if xt_len == XINPGEN_LEN {
+            break;
+        }
+        if xt_len < MIN_XTCPCB64_LEN || off.saturating_add(xt_len) > buf.len() {
+            return Err(LocalApiError::Transport);
+        }
+        let rec = &buf[off..off + xt_len];
+        if read_u32(rec, OFF_XSO_LEN) != XSOCKET64_LEN {
+            return Err(LocalApiError::Transport);
+        }
+        if (rec[OFF_VFLAG] & INP_IPV4) != 0 {
+            let lport = read_be_u16(rec, OFF_LPORT);
+            let fport = read_be_u16(rec, OFF_FPORT);
+            let laddr = &rec[OFF_LADDR4..OFF_LADDR4 + 4];
+            let faddr = &rec[OFF_FADDR4..OFF_FADDR4 + 4];
+            let t_state = read_i32(rec, OFF_T_STATE);
+            let matches = match foreign_port {
+                None => laddr == LOOPBACK_V4 && lport == local_port && t_state == TCPS_LISTEN,
+                Some(fp) => {
+                    laddr == LOOPBACK_V4
+                        && faddr == LOOPBACK_V4
+                        && lport == local_port
+                        && fport == fp
+                        && t_state == TCPS_ESTABLISHED
+                }
+            };
+            if matches {
+                return Ok(Some(read_u32(rec, OFF_SO_UID)));
             }
         }
+        off += xt_len;
     }
-    None
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_loopback_listener_uid(port: u16) -> Result<Option<u32>, LocalApiError> {
+    macos_find_loopback_tcp_uid(port, None)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_loopback_peer_uid(local_port: u16, peer_port: u16) -> Result<Option<u32>, LocalApiError> {
+    macos_find_loopback_tcp_uid(peer_port, Some(local_port))
 }
 
 #[cfg(unix)]
@@ -1446,24 +1453,31 @@ async fn get_over_unix_socket(
 #[cfg(target_os = "macos")]
 async fn os_localapi_get(path: &str) -> Result<LocalApiResponse, LocalApiError> {
     // 1. Standalone macOS Tailscale (`macsys`) via `/Library/Tailscale/sameuserproof-<port>`.
+    //    Verify both the listening socket and the connected peer socket are owned by root (uid 0)
+    //    and that `/Library/Tailscale/ipnport` still points to the same port before transmitting
+    //    the Basic auth token, so a stale `ipnport` can never select an unrelated user listener.
+    //    Mac App Store sandboxed `IPNExtension` is intentionally left unavailable until an
+    //    authenticated endpoint is established.
     let macsys_err = match read_macsys_sameuserproof() {
         Ok((port, token)) => {
-            if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
-                return http_get_over_stream(stream, path, Some(token.as_str())).await;
+            if macos_loopback_listener_uid(port).ok() == Some(Some(0)) {
+                if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    let local_port = stream.local_addr().ok().map(|sa| sa.port());
+                    let peer_is_root = local_port
+                        .is_some_and(|lp| macos_loopback_peer_uid(lp, port).ok() == Some(Some(0)));
+                    let port_still_current = read_macsys_ipnport().ok() == Some(port);
+                    if peer_is_root && port_still_current {
+                        return http_get_over_stream(stream, path, Some(token.as_str())).await;
+                    }
+                    drop(stream);
+                }
             }
             Some(LocalApiError::Disconnected)
         }
         Err(err) => Some(err),
     };
 
-    // 2. Mac App Store sandboxed Tailscale (`IPNExtension`).
-    if let Some((port, token)) = read_macos_appstore_sameuserproof().await {
-        if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
-            return http_get_over_stream(stream, path, Some(token.as_str())).await;
-        }
-    }
-
-    // 3. Open-source / Homebrew `tailscaled` Unix socket.
+    // 2. Open-source / Homebrew `tailscaled` Unix socket.
     match get_over_unix_socket(
         std::path::Path::new("/var/run/tailscale/tailscaled.sock"),
         path,
@@ -1707,7 +1721,7 @@ fn windows_verify_strong_host_and_ifindex(
         ts_row.Family = family;
         ts_row.InterfaceIndex = if_index;
     }
-    if unsafe { GetIpInterfaceEntry(&mut ts_row) } != NO_ERROR || ts_row.WeakHostReceive != 0 {
+    if unsafe { GetIpInterfaceEntry(&mut ts_row) } != NO_ERROR || ts_row.WeakHostReceive {
         return Err(TunnelProofError::WeakHostIngress);
     }
 
@@ -1730,7 +1744,7 @@ fn windows_verify_strong_host_and_ifindex(
             InitializeIpInterfaceEntry(&mut check);
             check.Family = family;
             check.InterfaceIndex = row.InterfaceIndex;
-            if GetIpInterfaceEntry(&mut check) != NO_ERROR || check.WeakHostReceive != 0 {
+            if GetIpInterfaceEntry(&mut check) != NO_ERROR || check.WeakHostReceive {
                 all_strong = false;
                 break;
             }
@@ -1754,9 +1768,9 @@ fn set_windows_unicast_if(
     };
     // Per Microsoft Winsock docs: IP_UNICAST_IF takes network byte order; IPV6_UNICAST_IF takes host byte order.
     let (level, opt, val) = if is_ipv6 {
-        (IPPROTO_IPV6 as i32, IPV6_UNICAST_IF as i32, if_index)
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, if_index)
     } else {
-        (IPPROTO_IP as i32, IP_UNICAST_IF as i32, if_index.to_be())
+        (IPPROTO_IP, IP_UNICAST_IF, if_index.to_be())
     };
     let rc = unsafe {
         setsockopt(
@@ -1768,6 +1782,62 @@ fn set_windows_unicast_if(
         )
     };
     rc == 0
+}
+
+pub(crate) fn interface_index_for_candidate(ip: IpAddr, interface: &str) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        let _ = ip;
+        unix_if_nametoindex(interface)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::NO_ERROR;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_TABLE,
+        };
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+        let _ = interface;
+        let local_ip = canonical_ip(ip);
+        let family = match local_ip {
+            IpAddr::V4(_) => AF_INET,
+            IpAddr::V6(_) => AF_INET6,
+        };
+        let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        let rc = unsafe { GetUnicastIpAddressTable(family, &mut table) };
+        if rc != NO_ERROR || table.is_null() {
+            return None;
+        }
+        let mut found = None;
+        unsafe {
+            let count = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+            for row in rows {
+                let row_ip = match local_ip {
+                    IpAddr::V4(_) if row.Address.si_family == AF_INET => {
+                        let bytes = row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
+                        Some(IpAddr::V4(std::net::Ipv4Addr::from(bytes)))
+                    }
+                    IpAddr::V6(_) if row.Address.si_family == AF_INET6 => Some(IpAddr::V6(
+                        std::net::Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte),
+                    )),
+                    _ => None,
+                };
+                if row_ip == Some(local_ip) && row.InterfaceIndex != 0 {
+                    found = Some(row.InterfaceIndex);
+                    break;
+                }
+            }
+            FreeMibTable(table.cast());
+        }
+        found
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (ip, interface);
+        None
+    }
 }
 
 pub(crate) fn verify_os_tunnel_for_ip(local_ip: IpAddr) -> Result<TunnelBinding, TunnelProofError> {
@@ -1869,6 +1939,9 @@ fn try_bind_exclusive_listener(
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
     }
     .map_err(|_| TunnelProofError::SocketBindFailed)?;
+    // Never set SO_REUSEADDR on Windows: Winsock SO_REUSEADDR can steal an occupied port
+    // and silently mask PortConflict instead of returning AddrInUse.
+    #[cfg(unix)]
     let _ = socket.set_reuseaddr(true);
 
     #[cfg(target_os = "macos")]
@@ -2151,7 +2224,10 @@ mod tests {
                 "ID": "nSelf01",
                 "UserID": 42,
                 "DNSName": "macbook.tail1a2b.ts.net.",
-                "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"]
+                "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"],
+                "Online": true,
+                "Expired": false,
+                "InNetworkMap": true
             },
             "User": {
                 "42": {
@@ -2178,25 +2254,6 @@ mod tests {
         )
     }
 
-    fn sample_prefs_json(control_url: &str) -> String {
-        format!(
-            r#"{{
-                "ControlURL": "{control_url}",
-                "CorpDNS": true,
-                "WantRunning": true,
-                "LoggedOut": false,
-                "Config": {{
-                    "NodeID": "nSelf01",
-                    "UserProfile": {{
-                        "ID": 42,
-                        "LoginName": "owner@example.com",
-                        "DisplayName": "Owner"
-                    }}
-                }}
-            }}"#
-        )
-    }
-
     struct WhoIsFixture<'a> {
         node_id: &'a str,
         user_id: u64,
@@ -2207,6 +2264,7 @@ mod tests {
         tags: Option<&'a [&'a str]>,
         sharer: u64,
         sharee: bool,
+        expired: bool,
     }
 
     fn sample_whois_json(f: WhoIsFixture<'_>) -> String {
@@ -2219,6 +2277,7 @@ mod tests {
                 "Addresses": f.addrs,
                 "Tags": f.tags,
                 "StableTailnetID": f.stable_tailnet_id,
+                "Expired": f.expired,
                 "Hostinfo": { "ShareeNode": f.sharee }
             },
             "UserProfile": {
@@ -2231,79 +2290,128 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn headless_profile_403_falls_back_to_verified_readonly_prefs_and_never_lists_profiles() {
-        let mock = Arc::new(MockLocalApi::new());
-        mock.set_json("/localapi/v0/status?peers=false", 200, sample_status_json());
-        mock.set_json(
-            "/localapi/v0/profiles/current",
-            403,
-            "profiles access denied",
-        );
-        mock.set_json(
-            "/localapi/v0/prefs",
-            200,
-            &sample_prefs_json("https://login.tailscale.com"),
-        );
-
-        let provider = LocalApiTailscaleProvider::new(mock.clone());
-        let cancel = CancellationToken::new();
-        let verified = provider.probe_local_identity(&cancel).await.unwrap();
-        assert_eq!(
-            verified.profile_source,
-            ProfileVerificationSource::ReadOnlyPrefs
-        );
-        assert_eq!(verified.scope.profile_id, None);
-        assert_eq!(verified.scope.control_authority, DEFAULT_CONTROL_AUTHORITY);
-        assert_eq!(verified.scope.tailnet_stable_id, "T-self-1");
-        assert_eq!(verified.scope.owner_user_id, 42);
-        assert_eq!(verified.scope.self_node_id, "nSelf01");
-
-        let paths = mock.requested_paths();
-        assert_eq!(
-            paths,
-            vec![
-                "/localapi/v0/status?peers=false",
+    async fn headless_profile_403_and_401_fail_closed_and_never_list_profiles() {
+        for status_code in [403u16, 401u16] {
+            let mock = Arc::new(MockLocalApi::new());
+            mock.set_json("/localapi/v0/status?peers=false", 200, sample_status_json());
+            mock.set_json(
                 "/localapi/v0/profiles/current",
-                "/localapi/v0/prefs",
-            ]
-        );
-        assert!(paths.iter().all(|p| p != "/localapi/v0/profiles/"));
+                status_code,
+                "profiles access denied",
+            );
+
+            let provider = LocalApiTailscaleProvider::new(mock.clone());
+            let cancel = CancellationToken::new();
+            let err = provider.probe_local_identity(&cancel).await.unwrap_err();
+            assert_eq!(err, TailscaleIdentityUnavailable::ProfileAccessDenied);
+
+            let paths = mock.requested_paths();
+            assert_eq!(
+                paths,
+                vec![
+                    "/localapi/v0/status?peers=false",
+                    "/localapi/v0/profiles/current",
+                ]
+            );
+            assert!(paths.iter().all(|p| p != "/localapi/v0/profiles/"));
+            assert!(paths.iter().all(|p| p != "/localapi/v0/prefs"));
+        }
     }
 
     #[tokio::test]
-    async fn denied_profile_without_usable_prefs_refuses_verification() {
+    async fn current_profile_requires_control_authority_and_nonempty_profile_id() {
         let mock = Arc::new(MockLocalApi::new());
         mock.set_json("/localapi/v0/status?peers=false", 200, sample_status_json());
+        let provider = LocalApiTailscaleProvider::new(mock.clone());
+        let cancel = CancellationToken::new();
+
+        // Empty ControlURL in profile is rejected (never guess control authority).
         mock.set_json(
             "/localapi/v0/profiles/current",
-            403,
-            "profiles access denied",
+            200,
+            &sample_current_profile_json(""),
         );
-        mock.set_json("/localapi/v0/prefs", 403, "prefs access denied");
-        let provider = LocalApiTailscaleProvider::new(mock.clone());
-        let err = provider
-            .probe_local_identity(&CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert_eq!(err, TailscaleIdentityUnavailable::ProfileAccessDenied);
-
-        // Empty ControlURL in prefs is also rejected (never guess control authority).
-        mock.set_json("/localapi/v0/prefs", 200, &sample_prefs_json(""));
-        let err = provider
-            .probe_local_identity(&CancellationToken::new())
-            .await
-            .unwrap_err();
         assert_eq!(
-            err,
+            provider.probe_local_identity(&cancel).await.unwrap_err(),
             TailscaleIdentityUnavailable::UnverifiedControlAuthority
         );
+
+        // Empty LoginProfile.ID is rejected (never issue a wildcard grant without profile ID).
+        mock.set_json(
+            "/localapi/v0/profiles/current",
+            200,
+            &sample_current_profile_json(DEFAULT_CONTROL_AUTHORITY).replace("prof-1", ""),
+        );
+        assert_eq!(
+            provider.probe_local_identity(&cancel).await.unwrap_err(),
+            TailscaleIdentityUnavailable::VerificationUnavailable
+        );
+
+        // Legacy login.tailscale.com canonicalizes to controlplane.tailscale.com.
+        mock.set_json(
+            "/localapi/v0/profiles/current",
+            200,
+            &sample_current_profile_json("https://login.tailscale.com"),
+        );
+        let ok = provider.probe_local_identity(&cancel).await.unwrap();
+        assert_eq!(ok.scope.profile_id, "prof-1");
+        assert_eq!(ok.scope.control_authority, DEFAULT_CONTROL_AUTHORITY);
     }
 
     #[tokio::test]
-    async fn local_identity_rejects_userspace_tagged_and_mismatched_profiles() {
+    async fn local_identity_rejects_expired_stale_map_userspace_tagged_and_mismatched_profiles() {
         let mock = Arc::new(MockLocalApi::new());
         let provider = LocalApiTailscaleProvider::new(mock.clone());
         let cancel = CancellationToken::new();
+        mock.set_json(
+            "/localapi/v0/profiles/current",
+            200,
+            &sample_current_profile_json(DEFAULT_CONTROL_AUTHORITY),
+        );
+
+        // Explicit local node expiration (`Self.Expired = true`) is rejected.
+        mock.set_json(
+            "/localapi/v0/status?peers=false",
+            200,
+            &sample_status_json().replace("\"Expired\": false", "\"Expired\": true"),
+        );
+        assert_eq!(
+            provider.probe_local_identity(&cancel).await.unwrap_err(),
+            TailscaleIdentityUnavailable::Disconnected
+        );
+
+        // Stale local map (`Self.Online = false`, control poll offline) is rejected.
+        mock.set_json(
+            "/localapi/v0/status?peers=false",
+            200,
+            &sample_status_json().replace("\"Online\": true", "\"Online\": false"),
+        );
+        assert_eq!(
+            provider.probe_local_identity(&cancel).await.unwrap_err(),
+            TailscaleIdentityUnavailable::Disconnected
+        );
+
+        // Missing `Self.Online` also fails closed.
+        mock.set_json(
+            "/localapi/v0/status?peers=false",
+            200,
+            &sample_status_json().replace("\"Online\": true,", ""),
+        );
+        assert_eq!(
+            provider.probe_local_identity(&cancel).await.unwrap_err(),
+            TailscaleIdentityUnavailable::Disconnected
+        );
+
+        // Explicit `InNetworkMap = false` is rejected.
+        mock.set_json(
+            "/localapi/v0/status?peers=false",
+            200,
+            &sample_status_json().replace("\"InNetworkMap\": true", "\"InNetworkMap\": false"),
+        );
+        assert_eq!(
+            provider.probe_local_identity(&cancel).await.unwrap_err(),
+            TailscaleIdentityUnavailable::Disconnected
+        );
 
         // Userspace tunnel (TUN=false) is ineligible.
         mock.set_json(
@@ -2351,9 +2459,20 @@ mod tests {
         );
         let ok = provider.probe_local_identity(&cancel).await.unwrap();
         assert_eq!(ok.profile_source, ProfileVerificationSource::CurrentProfile);
-        assert_eq!(ok.scope.profile_id.as_deref(), Some("prof-1"));
+        assert_eq!(ok.scope.profile_id, "prof-1");
         assert_eq!(format!("{ok:?}"), "VerifiedLocalTailscale([redacted])");
         assert_eq!(format!("{:?}", ok.scope), "TailscaleOwnerScope([redacted])");
+
+        // Simulating control-poll/freshness loss before commit immediately fails re-probe.
+        mock.set_json(
+            "/localapi/v0/status?peers=false",
+            200,
+            &sample_status_json().replace("\"Online\": true", "\"Online\": false"),
+        );
+        assert_eq!(
+            provider.probe_local_identity(&cancel).await.unwrap_err(),
+            TailscaleIdentityUnavailable::Disconnected
+        );
     }
 
     #[tokio::test]
@@ -2386,6 +2505,7 @@ mod tests {
                 tags: None,
                 sharer: 0,
                 sharee: false,
+                expired: false,
             }),
         );
         let peer = provider
@@ -2395,6 +2515,31 @@ mod tests {
         assert_eq!(peer.stable_node_id, "nPeer02");
         assert_eq!(peer.canonical_dns_name, "studio.tail1a2b.ts.net");
         assert_eq!(format!("{peer:?}"), "VerifiedPeerNode([redacted])");
+
+        // 1b. Expired peer node (`WhoIs Node.Expired = true`) is rejected even with matching fields.
+        mock.set_json(
+            whois_path,
+            200,
+            &sample_whois_json(WhoIsFixture {
+                node_id: "nPeer02",
+                user_id: 42,
+                profile_user_id: 42,
+                name: "studio.tail1a2b.ts.net.",
+                addrs: &["100.64.0.20/32"],
+                stable_tailnet_id: "",
+                tags: None,
+                sharer: 0,
+                sharee: false,
+                expired: true,
+            }),
+        );
+        assert_eq!(
+            provider
+                .verify_peer_endpoint(&local, local_sa, peer_sa, &cancel)
+                .await
+                .unwrap_err(),
+            PeerVerificationError::Expired
+        );
 
         // 2. Conflicting peer StableTailnetID is rejected.
         mock.set_json(
@@ -2410,6 +2555,7 @@ mod tests {
                 tags: None,
                 sharer: 0,
                 sharee: false,
+                expired: false,
             }),
         );
         assert_eq!(
@@ -2434,6 +2580,7 @@ mod tests {
                 tags: Some(&["tag:prod"]),
                 sharer: 0,
                 sharee: false,
+                expired: false,
             }),
         );
         assert_eq!(
@@ -2458,6 +2605,7 @@ mod tests {
                 tags: None,
                 sharer: 99,
                 sharee: false,
+                expired: false,
             }),
         );
         assert_eq!(
@@ -2482,6 +2630,7 @@ mod tests {
                 tags: None,
                 sharer: 0,
                 sharee: false,
+                expired: false,
             }),
         );
         assert_eq!(
@@ -2506,6 +2655,7 @@ mod tests {
                 tags: None,
                 sharer: 0,
                 sharee: false,
+                expired: false,
             }),
         );
         assert_eq!(
@@ -2530,6 +2680,7 @@ mod tests {
                 tags: None,
                 sharer: 0,
                 sharee: false,
+                expired: false,
             }),
         );
         assert_eq!(
@@ -2551,9 +2702,9 @@ mod tests {
     }
 
     #[test]
-    fn scope_comparison_distinguishes_match_confirmed_change_and_temp_unverified() {
+    fn scope_comparison_requires_exact_profile_authority_tailnet_owner_and_node() {
         let base = TailscaleOwnerScope {
-            profile_id: Some("p1".into()),
+            profile_id: "p1".into(),
             control_authority: DEFAULT_CONTROL_AUTHORITY.into(),
             tailnet_stable_id: "T1".into(),
             owner_user_id: 42,
@@ -2561,7 +2712,7 @@ mod tests {
         };
         assert_eq!(base.compare_to_grant(&base), ScopeComparison::Matches);
 
-        // Switching control authority (even with same tailnet/node/user) is a confirmed change.
+        // Switching control authority (even with same tailnet/node/user/profile) is a confirmed change.
         let other_auth = TailscaleOwnerScope {
             control_authority: "https://control.example.com".into(),
             ..base.clone()
@@ -2571,9 +2722,10 @@ mod tests {
             ScopeComparison::ConfirmedChange
         );
 
-        // Switching profile ID is a confirmed change.
+        // Recreating or switching profile ID (even with identical tailnet/node/user/authority)
+        // must never inherit consent.
         let other_prof = TailscaleOwnerScope {
-            profile_id: Some("p2".into()),
+            profile_id: "p2".into(),
             ..base.clone()
         };
         assert_eq!(
@@ -2581,21 +2733,31 @@ mod tests {
             ScopeComparison::ConfirmedChange
         );
 
-        // Temporarily losing PermitWrite (prefs-only check) suspends without wiping a profile-pinned grant.
-        let prefs_only = TailscaleOwnerScope {
-            profile_id: None,
-            ..base.clone()
-        };
+        // Switching tailnet, owner, or self node is each a confirmed change.
         assert_eq!(
-            prefs_only.compare_to_grant(&base),
-            ScopeComparison::TemporarilyUnverified
+            TailscaleOwnerScope {
+                tailnet_stable_id: "T2".into(),
+                ..base.clone()
+            }
+            .compare_to_grant(&base),
+            ScopeComparison::ConfirmedChange
         );
-        // Conversely, a prefs-only grant matches both prefs-only and upgraded profile probes.
         assert_eq!(
-            prefs_only.compare_to_grant(&prefs_only),
-            ScopeComparison::Matches
+            TailscaleOwnerScope {
+                owner_user_id: 99,
+                ..base.clone()
+            }
+            .compare_to_grant(&base),
+            ScopeComparison::ConfirmedChange
         );
-        assert_eq!(base.compare_to_grant(&prefs_only), ScopeComparison::Matches);
+        assert_eq!(
+            TailscaleOwnerScope {
+                self_node_id: "n2".into(),
+                ..base.clone()
+            }
+            .compare_to_grant(&base),
+            ScopeComparison::ConfirmedChange
+        );
     }
 
     #[test]
@@ -2696,6 +2858,7 @@ mod tests {
             tags: None,
             sharer: 0,
             sharee: false,
+            expired: false,
         });
         mock.set_json(
             "/localapi/v0/whois?addr=100.64.0.20&proto=tcp",
@@ -2720,6 +2883,23 @@ mod tests {
                 tags: None,
                 sharer: 0,
                 sharee: false,
+                expired: false,
+            }),
+        );
+        mock.set_json(
+            "/localapi/v0/whois?addr=100.64.0.22&proto=tcp",
+            200,
+            &sample_whois_json(WhoIsFixture {
+                node_id: "nExpired03",
+                user_id: 42,
+                profile_user_id: 42,
+                name: "expired.tail1a2b.ts.net.",
+                addrs: &["100.64.0.22/32"],
+                stable_tailnet_id: "",
+                tags: None,
+                sharer: 0,
+                sharee: false,
+                expired: true,
             }),
         );
 
@@ -2815,7 +2995,44 @@ mod tests {
             ResolveError::NameMismatch
         );
 
-        // 6. Cancelled token aborts immediately.
+        // 6. Expired peer returned by WhoIs is rejected during resolution.
+        provider.dns.lock().unwrap().insert(
+            "expired.tail1a2b.ts.net".into(),
+            Ok(vec!["100.64.0.22".parse().unwrap()]),
+        );
+        assert_eq!(
+            provider
+                .resolve_magicdns_destination("expired.tail1a2b.ts.net", 41920, &cancel)
+                .await
+                .unwrap_err(),
+            ResolveError::VerificationUnavailable
+        );
+
+        // 7. Excess distinct DNS answers (> MAX_DNS_ANSWERS) are rejected instead of truncated.
+        let overflow_ips: Vec<IpAddr> = (1..=(MAX_DNS_ANSWERS as u8 + 1))
+            .map(|n| format!("100.64.1.{n}").parse().unwrap())
+            .collect();
+        provider
+            .dns
+            .lock()
+            .unwrap()
+            .insert("many.tail1a2b.ts.net".into(), Ok(overflow_ips));
+        let paths_before = mock.requested_paths().len();
+        assert_eq!(
+            provider
+                .resolve_magicdns_destination("many.tail1a2b.ts.net", 41920, &cancel)
+                .await
+                .unwrap_err(),
+            ResolveError::MixedOrInvalidAnswers
+        );
+        assert!(
+            mock.requested_paths()[paths_before..]
+                .iter()
+                .all(|p| !p.starts_with("/localapi/v0/whois")),
+            "excess DNS answers must fail before issuing any WhoIs lookups"
+        );
+
+        // 8. Cancelled token aborts immediately.
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert_eq!(
@@ -2825,6 +3042,95 @@ mod tests {
                 .unwrap_err(),
             ResolveError::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn dns_lookup_cancellation_holds_concurrency_permit_until_blocking_job_exits() {
+        let mock = Arc::new(MockLocalApi::new());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let provider = LocalApiTailscaleProvider::with_dns_resolver(
+            mock,
+            1,
+            Arc::new(move |fqdn, _port| {
+                if fqdn == "slow.tail1a2b.ts.net." {
+                    entered_c.wait();
+                    release_c.wait();
+                }
+                Ok(vec!["100.64.0.20".parse().unwrap()])
+            }),
+        );
+
+        let cancel1 = CancellationToken::new();
+        let fut1 = provider.lookup_dns_absolute("slow.tail1a2b.ts.net", 41920, &cancel1);
+        let cancel1_bg = cancel1.clone();
+        let unblock_entered = tokio::task::spawn_blocking(move || {
+            entered.wait();
+            cancel1_bg.cancel();
+        });
+        assert_eq!(fut1.await.unwrap_err(), ResolveError::Cancelled);
+        unblock_entered.await.unwrap();
+
+        // The underlying blocking lookup is still running, so the single DNS permit remains held!
+        assert_eq!(provider.dns_limiter.available_permits(), 0);
+
+        // A second lookup cannot acquire capacity while the cancelled blocking job is still running.
+        let cancel2 = CancellationToken::new();
+        let cancel2_bg = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel2_bg.cancel();
+        });
+        assert_eq!(
+            provider
+                .lookup_dns_absolute("fast.tail1a2b.ts.net", 41920, &cancel2)
+                .await
+                .unwrap_err(),
+            ResolveError::Cancelled
+        );
+
+        // Release the stuck blocking lookup; once it exits, capacity returns and lookup succeeds.
+        tokio::task::spawn_blocking(move || {
+            release.wait();
+        })
+        .await
+        .unwrap();
+        let ips = provider
+            .lookup_dns_absolute("fast.tail1a2b.ts.net", 41920, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ips, vec!["100.64.0.20".parse::<IpAddr>().unwrap()]);
+        assert_eq!(provider.dns_limiter.available_permits(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_loopback_uid_check_rejects_non_root_listener_and_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let self_uid = unsafe { libc::geteuid() };
+
+        // A non-root user listener on loopback must report our UID (never uid 0 / root).
+        let listen_uid = macos_loopback_listener_uid(port).unwrap();
+        assert_eq!(listen_uid, Some(self_uid));
+        if self_uid != 0 {
+            assert_ne!(listen_uid, Some(0));
+        }
+
+        // After connecting, the peer PCB must also report the listener's UID before any bytes flow.
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (_server, _) = accept_task.await.unwrap();
+        let local_port = client.local_addr().unwrap().port();
+        let peer_uid = macos_loopback_peer_uid(local_port, port).unwrap();
+        assert_eq!(peer_uid, Some(self_uid));
+        if self_uid != 0 {
+            assert_ne!(peer_uid, Some(0));
+        }
     }
 
     #[tokio::test]

@@ -175,6 +175,7 @@ pub(super) fn enumerate_lan_interfaces() -> Result<Vec<InterfaceCandidate>, Stri
 pub(super) struct TailscaleCandidate {
     pub interface: String,
     pub ip: IpAddr,
+    pub if_index: Option<u32>,
 }
 
 pub(super) fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
@@ -262,7 +263,11 @@ where
     }
     let mut kept: Vec<TailscaleCandidate> = by_ip
         .into_iter()
-        .map(|(ip, interface)| TailscaleCandidate { interface, ip })
+        .map(|(ip, interface)| TailscaleCandidate {
+            interface,
+            ip,
+            if_index: None,
+        })
         .collect();
     kept.sort_by(|a, b| {
         (
@@ -284,16 +289,19 @@ where
 pub(super) fn enumerate_tailscale_interfaces() -> Result<Vec<TailscaleCandidate>, String> {
     let addrs =
         if_addrs::get_if_addrs().map_err(|e| format!("Could not read network interfaces: {e}"))?;
-    Ok(filter_tailscale_interfaces(
-        addrs
-            .into_iter()
-            .filter(|iface| !iface.is_loopback())
-            .map(|iface| {
+    let mut candidates =
+        filter_tailscale_interfaces(addrs.into_iter().filter(|iface| !iface.is_loopback()).map(
+            |iface| {
                 let ip = iface.ip();
                 let is_up = iface.is_oper_up();
                 (iface.name, ip, is_up)
-            }),
-    ))
+            },
+        ));
+    for candidate in &mut candidates {
+        candidate.if_index =
+            super::tailscale::interface_index_for_candidate(candidate.ip, &candidate.interface);
+    }
+    Ok(candidates)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -662,6 +670,10 @@ impl DirectSleepGate {
 pub(super) struct DirectListenerStatus {
     pub lan: LanListenerStatus,
     pub tailscale: TailscaleListenerStatus,
+    /// True only when every bound Tailscale listener enforced exclusive OS tunnel binding.
+    /// Conventional fallback listeners keep `tailscale_tunnel_verified = false` so ordinary
+    /// paired traffic stays usable while MagicDNS name pairing remains unavailable.
+    pub tailscale_tunnel_verified: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,10 +789,14 @@ type TailscaleInterfaceProvider =
     Arc<dyn Fn() -> Result<Vec<TailscaleCandidate>, String> + Send + Sync>;
 type TailscaleCliProbeFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = TailscaleCliProbe> + Send>> + Send + Sync>;
+type TailscaleBindFn =
+    Arc<dyn Fn(SocketAddr, &str) -> std::io::Result<(TcpListener, bool)> + Send + Sync>;
 
 struct BoundSocket {
     interface: String,
+    if_index: Option<u32>,
     port: u16,
+    tunnel_verified: bool,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -823,12 +839,37 @@ pub(super) fn spawn(
 pub(super) fn spawn_with_providers(
     initial: ListenerTarget,
     signal: Arc<liveness::Signal>,
+    wake_released_rx: watch::Receiver<u64>,
+    sleep_gate: Arc<DirectSleepGate>,
+    cancel: CancellationToken,
+    lan_provider: LanInterfaceProvider,
+    ts_provider: TailscaleInterfaceProvider,
+    ts_cli_probe: TailscaleCliProbeFn,
+) -> (DirectListenerHandle, mpsc::Receiver<AcceptedDirect>) {
+    spawn_with_providers_and_binder(
+        initial,
+        signal,
+        wake_released_rx,
+        sleep_gate,
+        cancel,
+        lan_provider,
+        ts_provider,
+        ts_cli_probe,
+        Arc::new(super::tailscale::bind_tailscale_tcp_listener),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_providers_and_binder(
+    initial: ListenerTarget,
+    signal: Arc<liveness::Signal>,
     mut wake_released_rx: watch::Receiver<u64>,
     sleep_gate: Arc<DirectSleepGate>,
     cancel: CancellationToken,
     lan_provider: LanInterfaceProvider,
     ts_provider: TailscaleInterfaceProvider,
     ts_cli_probe: TailscaleCliProbeFn,
+    ts_binder: TailscaleBindFn,
 ) -> (DirectListenerHandle, mpsc::Receiver<AcceptedDirect>) {
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMsg>(16);
     let (accepted_tx, accepted_rx) = mpsc::channel::<AcceptedDirect>(32);
@@ -915,7 +956,9 @@ pub(super) fn spawn_with_providers(
                             candidate.ipv4,
                             BoundSocket {
                                 interface: candidate.interface.clone(),
+                                if_index: None,
                                 port: target.port,
+                                tunnel_verified: false,
                                 cancel: binding_cancel,
                                 task,
                             },
@@ -959,7 +1002,10 @@ pub(super) fn spawn_with_providers(
         }
 
         enum TailscaleReconcile {
-            Done(TailscaleListenerStatus),
+            Done {
+                status: TailscaleListenerStatus,
+                tunnel_verified: bool,
+            },
             Cancelled,
             PowerChanged(liveness::PowerSnapshot),
         }
@@ -1002,6 +1048,7 @@ pub(super) fn spawn_with_providers(
             bound: &mut BTreeMap<IpAddr, BoundSocket>,
             provider: &TailscaleInterfaceProvider,
             cli_probe: &TailscaleCliProbeFn,
+            ts_binder: &TailscaleBindFn,
             limiter: &Arc<IpLimiter>,
             binding_gen: &Arc<std::sync::atomic::AtomicU64>,
             accepted_tx: &mpsc::Sender<AcceptedDirect>,
@@ -1012,13 +1059,19 @@ pub(super) fn spawn_with_providers(
                 start_snap.sleeping || *wake_released_rx.borrow() < start_snap.generation;
             if !target.tailscale_enabled || sleeping {
                 clear_bound(bound).await;
-                return TailscaleReconcile::Done(TailscaleListenerStatus::Off);
+                return TailscaleReconcile::Done {
+                    status: TailscaleListenerStatus::Off,
+                    tunnel_verified: false,
+                };
             }
             let mut candidates = match (provider)() {
                 Ok(candidates) => candidates,
                 Err(message) => {
                     clear_bound(bound).await;
-                    return TailscaleReconcile::Done(TailscaleListenerStatus::Error { message });
+                    return TailscaleReconcile::Done {
+                        status: TailscaleListenerStatus::Error { message },
+                        tunnel_verified: false,
+                    };
                 }
             };
             let cli = {
@@ -1058,35 +1111,54 @@ pub(super) fn spawn_with_providers(
                     }
                     if candidates.is_empty() {
                         clear_bound(bound).await;
-                        return TailscaleReconcile::Done(TailscaleListenerStatus::Disconnected);
+                        return TailscaleReconcile::Done {
+                            status: TailscaleListenerStatus::Disconnected,
+                            tunnel_verified: false,
+                        };
                     }
                     magic_dns
                 }
                 TailscaleCliProbe::Disconnected => {
                     clear_bound(bound).await;
-                    return TailscaleReconcile::Done(TailscaleListenerStatus::Disconnected);
+                    return TailscaleReconcile::Done {
+                        status: TailscaleListenerStatus::Disconnected,
+                        tunnel_verified: false,
+                    };
                 }
                 TailscaleCliProbe::NotInstalled => {
                     if candidates.is_empty() {
                         clear_bound(bound).await;
-                        return TailscaleReconcile::Done(TailscaleListenerStatus::NotInstalled);
+                        return TailscaleReconcile::Done {
+                            status: TailscaleListenerStatus::NotInstalled,
+                            tunnel_verified: false,
+                        };
                     }
                     None
                 }
                 TailscaleCliProbe::Unavailable => {
                     if candidates.is_empty() {
                         clear_bound(bound).await;
-                        return TailscaleReconcile::Done(TailscaleListenerStatus::Disconnected);
+                        return TailscaleReconcile::Done {
+                            status: TailscaleListenerStatus::Disconnected,
+                            tunnel_verified: false,
+                        };
                     }
                     None
                 }
             };
 
-            let wanted: HashSet<(IpAddr, u16)> =
-                candidates.iter().map(|c| (c.ip, target.port)).collect();
+            // Key staleness on IP, port, interface name AND interface index so a same-IP
+            // tunnel replacement (e.g. utun4 -> utun5 or recreated if_index) always cancels
+            // the old binding generation and rebinds on the new tunnel.
+            let wanted: HashMap<IpAddr, (u16, &str, Option<u32>)> = candidates
+                .iter()
+                .map(|c| (c.ip, (target.port, c.interface.as_str(), c.if_index)))
+                .collect();
             let stale_ips: Vec<IpAddr> = bound
                 .iter()
-                .filter(|(ip, sock)| !wanted.contains(&(**ip, sock.port)))
+                .filter(|(ip, sock)| {
+                    wanted.get(*ip) != Some(&(sock.port, sock.interface.as_str(), sock.if_index))
+                })
                 .map(|(ip, _)| *ip)
                 .collect();
             for ip in stale_ips {
@@ -1102,9 +1174,11 @@ pub(super) fn spawn_with_providers(
                 if candidate.ip.is_unspecified() {
                     continue;
                 }
-                if let Some(existing) = bound.get_mut(&candidate.ip) {
-                    if existing.port == target.port {
-                        existing.interface = candidate.interface.clone();
+                if let Some(existing) = bound.get(&candidate.ip) {
+                    if existing.port == target.port
+                        && existing.interface == candidate.interface
+                        && existing.if_index == candidate.if_index
+                    {
                         continue;
                     }
                 }
@@ -1113,7 +1187,7 @@ pub(super) fn spawn_with_providers(
                     IpAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(v4, target.port)),
                     IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, target.port, 0, 0)),
                 };
-                match super::tailscale::bind_tailscale_tcp_listener(addr, &candidate.interface) {
+                match (ts_binder)(addr, &candidate.interface) {
                     Ok((listener, tunnel_verified)) => {
                         let binding_cancel = CancellationToken::new();
                         let generation = binding_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1131,7 +1205,9 @@ pub(super) fn spawn_with_providers(
                             candidate.ip,
                             BoundSocket {
                                 interface: candidate.interface.clone(),
+                                if_index: candidate.if_index,
                                 port: target.port,
+                                tunnel_verified,
                                 cancel: binding_cancel,
                                 task,
                             },
@@ -1162,26 +1238,36 @@ pub(super) fn spawn_with_providers(
                 return TailscaleReconcile::PowerChanged(*power_rx.borrow_and_update());
             }
 
+            let all_verified = !bound.is_empty() && bound.values().all(|sock| sock.tunnel_verified);
             for candidate in &candidates {
                 if let Some(sock) = bound.get(&candidate.ip) {
-                    return TailscaleReconcile::Done(TailscaleListenerStatus::Listening {
-                        interface: sock.interface.clone(),
-                        magic_dns,
-                        ipv4: candidate.ip.to_string(),
-                        port: sock.port,
-                    });
+                    return TailscaleReconcile::Done {
+                        status: TailscaleListenerStatus::Listening {
+                            interface: sock.interface.clone(),
+                            magic_dns,
+                            ipv4: candidate.ip.to_string(),
+                            port: sock.port,
+                        },
+                        tunnel_verified: all_verified,
+                    };
                 }
             }
             if let Some(error) = first_conflict {
-                TailscaleReconcile::Done(TailscaleListenerStatus::PortConflict {
-                    port: target.port,
-                    error,
-                })
+                TailscaleReconcile::Done {
+                    status: TailscaleListenerStatus::PortConflict {
+                        port: target.port,
+                        error,
+                    },
+                    tunnel_verified: false,
+                }
             } else {
-                TailscaleReconcile::Done(TailscaleListenerStatus::Error {
-                    message: first_error
-                        .unwrap_or_else(|| "Could not bind Tailscale listener".into()),
-                })
+                TailscaleReconcile::Done {
+                    status: TailscaleListenerStatus::Error {
+                        message: first_error
+                            .unwrap_or_else(|| "Could not bind Tailscale listener".into()),
+                    },
+                    tunnel_verified: false,
+                }
             }
         }
 
@@ -1197,6 +1283,7 @@ pub(super) fn spawn_with_providers(
             lan_provider: &LanInterfaceProvider,
             ts_provider: &TailscaleInterfaceProvider,
             ts_cli_probe: &TailscaleCliProbeFn,
+            ts_binder: &TailscaleBindFn,
             limiter: &Arc<IpLimiter>,
             binding_gen: &Arc<std::sync::atomic::AtomicU64>,
             accepted_tx: &mpsc::Sender<AcceptedDirect>,
@@ -1248,6 +1335,7 @@ pub(super) fn spawn_with_providers(
                         ts_bound,
                         ts_provider,
                         ts_cli_probe,
+                        ts_binder,
                         limiter,
                         binding_gen,
                         accepted_tx,
@@ -1255,8 +1343,12 @@ pub(super) fn spawn_with_providers(
                     )
                     .await
                     {
-                        TailscaleReconcile::Done(status) => {
+                        TailscaleReconcile::Done {
+                            status,
+                            tunnel_verified,
+                        } => {
                             current_status.tailscale = status;
+                            current_status.tailscale_tunnel_verified = tunnel_verified;
                         }
                         TailscaleReconcile::Cancelled => {
                             clear_bound(lan_bound).await;
@@ -1333,6 +1425,7 @@ pub(super) fn spawn_with_providers(
             &lan_provider,
             &ts_provider,
             &ts_cli_probe,
+            &ts_binder,
             &limiter,
             &binding_gen,
             &accepted_tx,
@@ -1382,6 +1475,7 @@ pub(super) fn spawn_with_providers(
                         &lan_provider,
                         &ts_provider,
                         &ts_cli_probe,
+                        &ts_binder,
                         &limiter,
                         &binding_gen,
                         &accepted_tx,
@@ -1416,6 +1510,7 @@ pub(super) fn spawn_with_providers(
                         &lan_provider,
                         &ts_provider,
                         &ts_cli_probe,
+                        &ts_binder,
                         &limiter,
                         &binding_gen,
                         &accepted_tx,
@@ -1460,6 +1555,7 @@ pub(super) fn spawn_with_providers(
                                 &lan_provider,
                                 &ts_provider,
                                 &ts_cli_probe,
+                                &ts_binder,
                                 &limiter,
                                 &binding_gen,
                                 &accepted_tx,
@@ -1491,6 +1587,7 @@ pub(super) fn spawn_with_providers(
                                 &lan_provider,
                                 &ts_provider,
                                 &ts_cli_probe,
+                                &ts_binder,
                                 &limiter,
                                 &binding_gen,
                                 &accepted_tx,
@@ -1536,6 +1633,7 @@ pub(super) fn spawn_with_providers(
                         &lan_provider,
                         &ts_provider,
                         &ts_cli_probe,
+                        &ts_binder,
                         &limiter,
                         &binding_gen,
                         &accepted_tx,
@@ -2124,6 +2222,7 @@ mod tests {
             Ok(vec![TailscaleCandidate {
                 interface: "utun4".into(),
                 ip: IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                if_index: Some(4),
             }])
         });
         let started_c = probe_started.clone();
@@ -2487,6 +2586,7 @@ mod tests {
         ts_ifaces.lock().unwrap().push(TailscaleCandidate {
             interface: "utun4".into(),
             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            if_index: Some(4),
         });
         let s = handle
             .configure_scoped(
@@ -2669,6 +2769,7 @@ mod tests {
                 Ok(vec![TailscaleCandidate {
                     interface: "utun4".into(),
                     ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    if_index: Some(4),
                 }])
             }),
             Arc::new(|| {
@@ -2822,7 +2923,9 @@ mod tests {
         // Stop/retire the binding while the detached upgrade task is in flight.
         let bound = BoundSocket {
             interface: "en0".into(),
+            if_index: None,
             port: addr.port(),
+            tunnel_verified: false,
             cancel: binding_cancel,
             task: accept_task,
         };
@@ -2954,5 +3057,159 @@ mod tests {
 
         binding_cancel.cancel();
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tailscale_same_ip_interface_or_index_change_rebinds_cancels_old_gen_and_tracks_readiness(
+    ) {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let signal = Arc::new(liveness::Signal::default());
+        let (_wake_tx, wake_rx) = watch::channel(0u64);
+        let sleep_gate = DirectSleepGate::new();
+        let cancel = CancellationToken::new();
+
+        let candidates = Arc::new(Mutex::new(vec![TailscaleCandidate {
+            interface: "utun4".into(),
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            if_index: Some(4),
+        }]));
+        let verified_flag = Arc::new(AtomicBool::new(true));
+        let bind_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let cand_c = candidates.clone();
+        let ver_c = verified_flag.clone();
+        let binds_c = bind_count.clone();
+        let (handle, mut accepted_rx) = spawn_with_providers_and_binder(
+            ListenerTarget {
+                lan_enabled: false,
+                tailscale_enabled: true,
+                port,
+            },
+            signal.clone(),
+            wake_rx,
+            sleep_gate,
+            cancel.clone(),
+            Arc::new(|| Ok(Vec::new())),
+            Arc::new(move || Ok(cand_c.lock().unwrap().clone())),
+            Arc::new(|| {
+                Box::pin(async {
+                    TailscaleCliProbe::Running {
+                        magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                        ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    }
+                })
+            }),
+            Arc::new(move |addr, _iface| {
+                binds_c.fetch_add(1, Ordering::SeqCst);
+                let listener = bind_tcp_listener(addr)?;
+                Ok((listener, ver_c.load(Ordering::Acquire)))
+            }),
+        );
+
+        let mut status_rx = handle.subscribe_status();
+        let s1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            status_rx
+                .wait_for(|s| matches!(s.tailscale, TailscaleListenerStatus::Listening { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert!(s1.tailscale_tunnel_verified);
+        assert_eq!(bind_count.load(Ordering::SeqCst), 1);
+
+        let connect_ws = |addr: SocketAddr| async move {
+            let req = tokio_tungstenite::tungstenite::http::Request::builder()
+                .uri(format!("ws://{addr}{CHANNEL_PATH}"))
+                .header("Host", addr.to_string())
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header(
+                    "Sec-WebSocket-Key",
+                    tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+                )
+                .body(())
+                .unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            tokio_tungstenite::client_async(req, tcp).await.unwrap().0
+        };
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let c1 = connect_ws(addr).await;
+        let accepted1 = accepted_rx.recv().await.unwrap();
+        assert_eq!(
+            accepted1.socket_meta.tunnel_interface.as_deref(),
+            Some("utun4")
+        );
+        let gen1 = accepted1.socket_meta.binding_generation;
+        let cancel1 = accepted1.binding_cancel.clone();
+        assert!(!cancel1.is_cancelled());
+        drop((c1, accepted1));
+
+        // 1. Replace utun4 -> utun5 retaining the EXACT same IP and port.
+        *candidates.lock().unwrap() = vec![TailscaleCandidate {
+            interface: "utun5".into(),
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            if_index: Some(5),
+        }];
+        let s2 = handle.trigger_rebind().await;
+        assert!(
+            cancel1.is_cancelled(),
+            "old binding_cancel must be cancelled on same-IP interface replacement"
+        );
+        assert_eq!(bind_count.load(Ordering::SeqCst), 2);
+        assert!(s2.tailscale_tunnel_verified);
+        assert!(matches!(
+            s2.tailscale,
+            TailscaleListenerStatus::Listening { ref interface, .. } if interface == "utun5"
+        ));
+
+        let c2 = connect_ws(addr).await;
+        let accepted2 = accepted_rx.recv().await.unwrap();
+        assert_eq!(
+            accepted2.socket_meta.tunnel_interface.as_deref(),
+            Some("utun5")
+        );
+        let gen2 = accepted2.socket_meta.binding_generation;
+        let cancel2 = accepted2.binding_cancel.clone();
+        assert!(gen2 > gen1);
+        assert!(!cancel2.is_cancelled());
+        drop((c2, accepted2));
+
+        // 2. Same interface name "utun5" recreated with a new if_index (5 -> 11) and fallback
+        //    to conventional unverified bind (verified_flag = false): must rebind, cancel gen2,
+        //    and distinguish conventional fallback readiness from verified tunnel readiness.
+        verified_flag.store(false, Ordering::Release);
+        *candidates.lock().unwrap() = vec![TailscaleCandidate {
+            interface: "utun5".into(),
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            if_index: Some(11),
+        }];
+        let s3 = handle.trigger_rebind().await;
+        assert!(
+            cancel2.is_cancelled(),
+            "old binding_cancel must be cancelled when if_index changes with same name/IP"
+        );
+        assert_eq!(bind_count.load(Ordering::SeqCst), 3);
+        assert!(matches!(
+            s3.tailscale,
+            TailscaleListenerStatus::Listening { ref interface, .. } if interface == "utun5"
+        ));
+        assert!(
+            !s3.tailscale_tunnel_verified,
+            "conventional fallback listener must report tailscale_tunnel_verified = false"
+        );
+
+        let _c3 = connect_ws(addr).await;
+        let accepted3 = accepted_rx.recv().await.unwrap();
+        assert!(accepted3.socket_meta.binding_generation > gen2);
+        assert!(!accepted3.socket_meta.tunnel_verified);
+
+        cancel.cancel();
     }
 }

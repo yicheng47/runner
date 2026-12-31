@@ -1969,6 +1969,7 @@ impl Channels {
                 linger,
                 initialize_slots,
                 None,
+                None,
             ))
             .catch_unwind()
             .await;
@@ -2026,7 +2027,7 @@ impl Channels {
             route,
             socket_meta,
             deadline,
-            binding_cancel: _,
+            binding_cancel,
             open_guard,
             handshake_guard,
         } = accepted;
@@ -2088,6 +2089,7 @@ impl Channels {
                 linger,
                 initialize_slots,
                 Some(handshake_guard),
+                Some(binding_cancel),
             ))
             .catch_unwind()
             .await;
@@ -2962,7 +2964,14 @@ async fn serve(
     linger: Arc<crate::companion::LingerStore>,
     initialize_slots: Arc<Semaphore>,
     mut handshake_guard: Option<HandshakeGuard>,
+    binding_cancel: Option<CancellationToken>,
 ) -> Result<(), &'static str> {
+    let binding_retired = async {
+        match binding_cancel.as_ref() {
+            Some(tok) => tok.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
     let handshake = async {
         loop {
             let frame = input.recv().await.ok_or("route closed")?.frame;
@@ -3006,6 +3015,7 @@ async fn serve(
     let transport = tokio::select! {
         biased;
         _ = &mut closing_rx => return Ok(()),
+        _ = binding_retired => return Err("listener binding retired"),
         result = tokio::time::timeout_at(deadline, handshake) => match result {
             Ok(result) => result?,
             Err(_) => {
