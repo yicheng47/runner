@@ -251,6 +251,12 @@ pub(super) enum Event {
         instance: u64,
         err: TailscaleIdentityUnavailable,
     },
+    TailscaleLocalTunnelUnavailable {
+        channel: u32,
+        instance: u64,
+        local: Box<VerifiedLocalTailscale>,
+        err: TailscaleIdentityUnavailable,
+    },
     InstallationProof {
         channel: u32,
         instance: u64,
@@ -603,6 +609,7 @@ struct SaveRequest {
 pub(super) struct TrustWrites {
     boot_epoch: String,
     tailscale_binding_gen: Mutex<Arc<AtomicU64>>,
+    tailscale_listeners_verified: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     issued: AtomicU64,
     saved: Mutex<SavedTrustState>,
     in_flight_writes: Arc<AtomicUsize>,
@@ -657,6 +664,9 @@ impl Default for TrustWrites {
         Self {
             boot_epoch: random_hex_token(),
             tailscale_binding_gen: Mutex::new(Arc::new(AtomicU64::new(0))),
+            tailscale_listeners_verified: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            ))),
             issued: AtomicU64::new(0),
             saved: Mutex::new(SavedTrustState::default()),
             in_flight_writes: Arc::new(AtomicUsize::new(0)),
@@ -743,6 +753,23 @@ impl TrustWrites {
 
     pub(super) fn current_tailscale_binding_generation(&self) -> u64 {
         self.tailscale_binding_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_tailscale_listeners_verified(
+        &self,
+        verified: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        *self
+            .tailscale_listeners_verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = verified;
+    }
+
+    pub(super) fn all_tailscale_listeners_verified(&self) -> bool {
+        self.tailscale_listeners_verified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .load(Ordering::Acquire)
@@ -2108,6 +2135,9 @@ impl TrustWrites {
                             != self.current_tailscale_binding_generation()
                     {
                         return Err(channel::TailscaleRejectReason::PolicyChanged);
+                    }
+                    if !self.all_tailscale_listeners_verified() {
+                        return Err(channel::TailscaleRejectReason::Unavailable);
                     }
                     if policy.pending_grant_clear.is_some()
                         || policy.tailscale_history_unreadable
@@ -4349,6 +4379,12 @@ impl Channels {
                     )));
                     return None;
                 }
+                if !self.writes.all_tailscale_listeners_verified() {
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::Unavailable,
+                    )));
+                    return None;
+                }
                 let Some(host_key) = machine
                     .identity
                     .as_ref()
@@ -4639,6 +4675,36 @@ impl Channels {
                     self.tailscale_feedback.push_back(TailscaleChannelFeedback {
                         confirmed_owner_change: false,
                         observed_local: None,
+                        probe_failed: Some(err),
+                    });
+                }
+                None
+            }
+            Event::TailscaleLocalTunnelUnavailable {
+                channel,
+                instance,
+                local,
+                err,
+            } => {
+                if self
+                    .entries
+                    .get(&channel)
+                    .is_some_and(|entry| entry.instance == instance)
+                {
+                    let changed = self.writes.tailscale_grant().is_some_and(|grant| {
+                        local.scope.compare_to_grant(&grant.scope())
+                            == ScopeComparison::ConfirmedChange
+                    });
+                    if changed {
+                        self.clear_grant_on_confirmed_owner_change(machine, root);
+                    } else {
+                        let next_gen = machine.advance_tailscale_policy_generation();
+                        self.writes.sync_tailscale_policy_generation(next_gen);
+                        self.cancel_pending_tailscale();
+                    }
+                    self.tailscale_feedback.push_back(TailscaleChannelFeedback {
+                        confirmed_owner_change: changed,
+                        observed_local: changed.then_some(*local),
                         probe_failed: Some(err),
                     });
                 }
@@ -5088,6 +5154,12 @@ fn authorize_tailscale_open(
             );
         }
     }
+    if !writes.all_tailscale_listeners_verified() {
+        return (
+            TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Unavailable),
+            false,
+        );
+    }
     let peer_node = verified.peer_node_id();
     match writes.check_tailscale_node_admission(&host_pub, &peer_node, &machine.trust) {
         InstallationAdmissionCheck::Allowed => {}
@@ -5212,6 +5284,13 @@ fn authorize_tailscale_finish(
             reason: channel::TailscaleRejectReason::PolicyChanged,
         };
     }
+    if !writes.all_tailscale_listeners_verified() {
+        entry.is_magicdns_pending = false;
+        return TailscaleHostDecision::RejectEncrypted {
+            transport: Box::new(transport),
+            reason: channel::TailscaleRejectReason::Unavailable,
+        };
+    }
     let Some(host_pub) = machine.host_public_key() else {
         entry.is_magicdns_pending = false;
         return TailscaleHostDecision::RejectEncrypted {
@@ -5275,6 +5354,14 @@ enum VerifyTailscaleOutcome {
     /// Still delivered to the actor so confirmed local owner changes clear any saved grant
     /// independently of peer verification success.
     LocalOnly(VerifiedLocalTailscale),
+    /// Local Tailscale identity succeeded, then live tunnel verification for the actual local
+    /// binding or any OS-present self IP failed. Carries `local` so confirmed owner changes still
+    /// clear any saved grant while same-owner forwarding/tunnel loss updates host status without
+    /// erasing a saved grant.
+    TunnelUnavailable {
+        local: VerifiedLocalTailscale,
+        err: TailscaleIdentityUnavailable,
+    },
     ProbeFailed(TailscaleIdentityUnavailable),
     Cancelled,
 }
@@ -5299,6 +5386,37 @@ async fn verify_tailscale_connection(
         };
         if !local.tailscale_ips.contains(&local_ip) || local.tailscale_ips.contains(&peer_ip) {
             return VerifyTailscaleOutcome::LocalOnly(local);
+        }
+        // Recheck BOTH the actual local socket's tunnel binding AND every OS-present self IP
+        // freshly through the provider so an unbound blocked family or a forwarding/interface
+        // change after accept never slips through before open or final proof.
+        let check_provider = provider.clone();
+        let check_ips = local.tailscale_ips.clone();
+        let expected_iface = meta.tunnel_interface.clone();
+        let tunnel_check = tokio::task::spawn_blocking(move || {
+            let local_ok = match check_provider.verify_tunnel_for_ip(local_ip) {
+                Ok(binding) => expected_iface
+                    .as_deref()
+                    .is_none_or(|iface| binding.interface == iface),
+                Err(_) => false,
+            };
+            let results: Vec<_> = check_ips
+                .iter()
+                .map(|ip| check_provider.verify_tunnel_for_ip(*ip))
+                .collect();
+            let all_check = super::tailscale::classify_host_tunnel_checks(&results);
+            if !local_ok {
+                return match all_check {
+                    Err(err) => Err(err),
+                    Ok(()) => Err(TailscaleIdentityUnavailable::TunnelProofUnavailable),
+                };
+            }
+            all_check
+        })
+        .await
+        .unwrap_or(Err(TailscaleIdentityUnavailable::TunnelProofUnavailable));
+        if let Err(err) = tunnel_check {
+            return VerifyTailscaleOutcome::TunnelUnavailable { local, err };
         }
         match provider
             .verify_peer_endpoint(&local, meta.local_addr, meta.peer_addr, &cancel)
@@ -5422,6 +5540,18 @@ async fn serve(
                             channel: id,
                             instance,
                             local: Box::new(local),
+                        })
+                        .await;
+                    sink.send(Reject::BadHandshake.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                VerifyTailscaleOutcome::TunnelUnavailable { local, err } => {
+                    let _ = tx
+                        .send(Event::TailscaleLocalTunnelUnavailable {
+                            channel: id,
+                            instance,
+                            local: Box::new(local),
+                            err,
                         })
                         .await;
                     sink.send(Reject::BadHandshake.frame()).await?;
@@ -5616,6 +5746,31 @@ async fn serve(
                             channel::TailscaleRejectReason::Disabled
                         } else {
                             channel::TailscaleRejectReason::PolicyChanged
+                        };
+                        let _ = flush_encrypted_record(
+                            &mut records,
+                            &sink,
+                            channel::encode_pre_hello_reject(reason),
+                        )
+                        .await;
+                        return Ok(HandshakeReady::Closed);
+                    }
+                    VerifyTailscaleOutcome::TunnelUnavailable { local, err } => {
+                        let owner_changed =
+                            local.scope.compare_to_grant(&initial_verified.local.scope)
+                                == ScopeComparison::ConfirmedChange;
+                        let _ = tx
+                            .send(Event::TailscaleLocalTunnelUnavailable {
+                                channel: id,
+                                instance,
+                                local: Box::new(local),
+                                err,
+                            })
+                            .await;
+                        let reason = if owner_changed {
+                            channel::TailscaleRejectReason::Disabled
+                        } else {
+                            channel::TailscaleRejectReason::Unavailable
                         };
                         let _ = flush_encrypted_record(
                             &mut records,

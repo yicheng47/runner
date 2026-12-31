@@ -322,7 +322,11 @@ pub(crate) trait TailscaleProvider: Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TunnelProofError {
+    /// Interface enumeration succeeded and the IP is not assigned to any up non-loopback interface.
     NoMatchingInterface,
+    /// OS interface enumeration, interface-index lookup, or unicast-table lookup failed.
+    #[allow(dead_code)]
+    InterfaceLookupFailed,
     AmbiguousInterface,
     NotTunnelInterface,
     #[allow(dead_code)]
@@ -337,18 +341,19 @@ pub(crate) enum TunnelProofError {
 /// Classifies macOS per-family `forwarding` and `check_interface` sysctls on an
 /// otherwise matched `utun` tunnel.
 ///
-/// XNU (`ip_input.c` / `ip6_input.c`) enforces `utun` Hybrid/Strong ES drops only when
-/// `forwarding == 0 && check_interface >= 1`. Forwarding is attributed only on positive
-/// local evidence (`forwarding > 0 && check_interface >= 1`); unreadable or unknown
-/// values fail closed as generic `WeakHostIngress`.
+/// XNU (`ip_input.c` / `ip6_input.c`) enforces `utun` Hybrid (`1`) or Strong (`2`) ES
+/// drops only when `forwarding == 0 && check_interface in {1, 2}`. Forwarding is
+/// attributed only on positive local evidence with a known Hybrid/Strong mode
+/// (`forwarding > 0 && check_interface in {1, 2}`); unreadable, disabled, or unknown
+/// positive modes fail closed as generic `WeakHostIngress`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn classify_macos_tunnel_sysctls(
     forwarding: Option<i32>,
     check_interface: Option<i32>,
 ) -> Result<(), TunnelProofError> {
     match (forwarding, check_interface) {
-        (Some(0), Some(v)) if v >= 1 => Ok(()),
-        (Some(fwd), Some(v)) if fwd > 0 && v >= 1 => Err(TunnelProofError::IpForwardingEnabled),
+        (Some(0), Some(1 | 2)) => Ok(()),
+        (Some(fwd), Some(1 | 2)) if fwd > 0 => Err(TunnelProofError::IpForwardingEnabled),
         _ => Err(TunnelProofError::WeakHostIngress),
     }
 }
@@ -1729,11 +1734,11 @@ fn windows_verify_strong_host_and_ifindex(
         IpAddr::V6(_) => AF_INET6,
     };
 
-    // 1. Locate the exact InterfaceIndex owning `local_ip`.
+    // 1. Locate the exact InterfaceIndex owning `local_ip` (already matched in `get_if_addrs`).
     let mut unicast_table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
     let rc = unsafe { GetUnicastIpAddressTable(family, &mut unicast_table) };
     if rc != NO_ERROR || unicast_table.is_null() {
-        return Err(TunnelProofError::NoMatchingInterface);
+        return Err(TunnelProofError::InterfaceLookupFailed);
     }
     let mut found_if_index: Option<u32> = None;
     let mut duplicate = false;
@@ -1764,9 +1769,9 @@ fn windows_verify_strong_host_and_ifindex(
     if duplicate {
         return Err(TunnelProofError::AmbiguousInterface);
     }
-    let if_index = found_if_index.ok_or(TunnelProofError::NoMatchingInterface)?;
+    let if_index = found_if_index.ok_or(TunnelProofError::InterfaceLookupFailed)?;
     if if_index == 0 {
-        return Err(TunnelProofError::NoMatchingInterface);
+        return Err(TunnelProofError::InterfaceLookupFailed);
     }
 
     // 2. Verify strong-host receive on the Tailscale interface via GetIpInterfaceEntry.
@@ -1900,7 +1905,7 @@ pub(crate) fn verify_os_tunnel_for_ip(local_ip: IpAddr) -> Result<TunnelBinding,
     if !is_tailscale_ip(local_ip) {
         return Err(TunnelProofError::NotTunnelInterface);
     }
-    let addrs = if_addrs::get_if_addrs().map_err(|_| TunnelProofError::NoMatchingInterface)?;
+    let addrs = if_addrs::get_if_addrs().map_err(|_| TunnelProofError::InterfaceLookupFailed)?;
     let mut matched: Vec<String> = Vec::new();
     for iface in addrs {
         if iface.is_loopback() || !iface.is_oper_up() {
@@ -1927,7 +1932,7 @@ pub(crate) fn verify_os_tunnel_for_ip(local_ip: IpAddr) -> Result<TunnelBinding,
             return Err(TunnelProofError::NotTunnelInterface);
         }
         let if_index =
-            unix_if_nametoindex(&interface).ok_or(TunnelProofError::NoMatchingInterface)?;
+            unix_if_nametoindex(&interface).ok_or(TunnelProofError::InterfaceLookupFailed)?;
         macos_verify_strong_es_utun(local_ip.is_ipv6())?;
         Ok(TunnelBinding {
             interface,
@@ -1939,7 +1944,7 @@ pub(crate) fn verify_os_tunnel_for_ip(local_ip: IpAddr) -> Result<TunnelBinding,
     #[cfg(target_os = "linux")]
     {
         let if_index =
-            unix_if_nametoindex(&interface).ok_or(TunnelProofError::NoMatchingInterface)?;
+            unix_if_nametoindex(&interface).ok_or(TunnelProofError::InterfaceLookupFailed)?;
         Ok(TunnelBinding {
             interface,
             if_index,
@@ -3336,8 +3341,12 @@ mod tests {
             (None, None),
             (Some(0), Some(0)),
             (Some(0), Some(-1)),
+            (Some(0), Some(3)),
+            (Some(0), Some(99)),
             (Some(1), Some(0)),
             (Some(1), None),
+            (Some(1), Some(3)),
+            (Some(1), Some(99)),
             (Some(-1), Some(1)),
         ] {
             assert_eq!(
@@ -3407,7 +3416,18 @@ mod tests {
         for case in [
             vec![],
             vec![Err(TunnelProofError::NoMatchingInterface)],
+            vec![Err(TunnelProofError::InterfaceLookupFailed)],
             vec![Err(TunnelProofError::WeakHostIngress)],
+            vec![v4_ok.clone(), Err(TunnelProofError::InterfaceLookupFailed)],
+            vec![Err(TunnelProofError::InterfaceLookupFailed), v6_ok.clone()],
+            vec![
+                Err(TunnelProofError::IpForwardingEnabled),
+                Err(TunnelProofError::InterfaceLookupFailed),
+            ],
+            vec![
+                Err(TunnelProofError::InterfaceLookupFailed),
+                Err(TunnelProofError::IpForwardingEnabled),
+            ],
             vec![
                 Err(TunnelProofError::IpForwardingEnabled),
                 Err(TunnelProofError::WeakHostIngress),
@@ -3458,6 +3478,15 @@ mod tests {
         for errs in [
             vec![TunnelProofError::WeakHostIngress],
             vec![TunnelProofError::NoMatchingInterface],
+            vec![TunnelProofError::InterfaceLookupFailed],
+            vec![
+                TunnelProofError::IpForwardingEnabled,
+                TunnelProofError::InterfaceLookupFailed,
+            ],
+            vec![
+                TunnelProofError::InterfaceLookupFailed,
+                TunnelProofError::IpForwardingEnabled,
+            ],
             vec![
                 TunnelProofError::IpForwardingEnabled,
                 TunnelProofError::WeakHostIngress,

@@ -1853,6 +1853,8 @@ fn spawn_with_signal_and_fresh_profile(
     let trust_writes = Arc::new(channels::TrustWrites::default());
     trust_writes
         .set_tailscale_binding_generation(direct_listener_handle.tailscale_binding_generation());
+    trust_writes
+        .set_tailscale_listeners_verified(direct_listener_handle.tailscale_tunnel_verified_flag());
     let rx = Arc::new(Inbox {
         companion: companion.clone(),
         route_usage_recorder: route_usage_recorder.clone(),
@@ -2709,6 +2711,10 @@ async fn apply_tailscale_admission_commit(
     let config_needs_write = enable_listener
         || port.is_some_and(|p| p != direct_config.direct_port)
         || (target_listener_enabled && direct_config.tailscale_first_use_suggestion);
+    let should_reconcile_tailscale = config_needs_write
+        || (allow_my_devices
+            && matches!(*identity_state, IdentityState::Ready)
+            && direct_config.tailscale_enabled);
     if config_needs_write {
         if let Err(error) = next_config.set_tailscale(target_listener_enabled, port) {
             return Ok(Err(error.into()));
@@ -2739,6 +2745,8 @@ async fn apply_tailscale_admission_commit(
             return Err(error.into());
         }
         *direct_config = next_config;
+    }
+    if should_reconcile_tailscale {
         let allow_listeners = matches!(*identity_state, IdentityState::Ready);
         let _ = inbox
             .direct_listener
@@ -2777,33 +2785,6 @@ async fn apply_tailscale_admission_commit(
         } else if machine.saved.is_none() {
             machine.status.fingerprint = None;
         }
-    } else if allow_my_devices
-        && matches!(*identity_state, IdentityState::Ready)
-        && direct_config.tailscale_enabled
-    {
-        // Reconcile the already-enabled Tailscale listener before committing a grant so a
-        // conventional socket upgrades to exclusive tunnel binding if forwarding was turned
-        // off (or downgrades if forwarding was turned on) without churning unchanged sockets.
-        let _ = inbox
-            .direct_listener
-            .configure_scoped(
-                direct_listener::ListenerTarget {
-                    lan_enabled: direct_config.lan_enabled,
-                    tailscale_enabled: direct_config.tailscale_enabled,
-                    port: direct_config.direct_port,
-                },
-                direct_listener::ReconcileScope::Tailscale,
-            )
-            .await;
-        let latest_direct = direct_status_rx.borrow_and_update().clone();
-        machine.status.lan = latest_direct.lan;
-        *last_raw_direct_tailscale = latest_direct.tailscale;
-        *last_ts_binding_gen = latest_direct
-            .tailscale_binding_generation
-            .max(trust_writes.current_tailscale_binding_generation());
-        *last_ts_probe_gen = latest_direct.tailscale_probe_generation;
-        *last_ts_tunnel_verified = latest_direct.tailscale_tunnel_verified;
-        apply_verified_tailscale_dns(machine, last_raw_direct_tailscale, host_owner_state);
     }
 
     // Step 2: Save consent SECOND. Always invalidate earlier probes, cached probe tokens, and
@@ -5153,13 +5134,18 @@ async fn run(
                     if fb.confirmed_owner_change {
                         ts_owner_probe_epoch = ts_owner_probe_epoch.saturating_add(1);
                         probe_cache.clear();
-                        host_owner_state = match fb.observed_local {
-                            Some(local) => HostTailscaleOwnerState::Verified {
-                                scope: local.scope,
-                                magic_dns_name: (!local.magic_dns_name.is_empty())
-                                    .then_some(local.magic_dns_name),
-                            },
-                            None => HostTailscaleOwnerState::Pending,
+                        host_owner_state = if let Some(err) = fb.probe_failed {
+                            let (reason, message) = map_tailscale_unavailable(err);
+                            HostTailscaleOwnerState::Unavailable { reason, message }
+                        } else {
+                            match fb.observed_local {
+                                Some(local) => HostTailscaleOwnerState::Verified {
+                                    scope: local.scope,
+                                    magic_dns_name: (!local.magic_dns_name.is_empty())
+                                        .then_some(local.magic_dns_name),
+                                },
+                                None => HostTailscaleOwnerState::Pending,
+                            }
                         };
                         feedback_changed = true;
                     } else if let Some(err) = fb.probe_failed {
