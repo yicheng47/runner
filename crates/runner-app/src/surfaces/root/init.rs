@@ -442,6 +442,7 @@ impl NativeRoot {
             composition,
             render_regions: HashMap::new(),
             window_label: window_label.clone(),
+            last_window_title_host: None,
             log_dir,
             closing: false,
             window_active: window.is_window_active(),
