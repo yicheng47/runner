@@ -71,11 +71,25 @@ fn runtime_status_list_with_wsl_snapshot(
 
 pub fn runtime_status_list(state: &AppCore) -> Result<RuntimeStatusResponse> {
     let mut response = runtime_status_list_base(state)?;
-    populate_sign_in_statuses(state, &mut response);
+    populate_sign_in_statuses(state, &mut response, false);
     Ok(response)
 }
 
-fn populate_sign_in_statuses(state: &AppCore, response: &mut RuntimeStatusResponse) {
+/// Like [`runtime_status_list`], preserving non-Windows and Claude Code
+/// single-account sign-in refresh on cold usage fetches while suppressing
+/// duplicate standalone Windows Antigravity `login --status` spawns during
+/// `UsageService::fetch`.
+pub(crate) fn runtime_status_list_for_usage(state: &AppCore) -> Result<RuntimeStatusResponse> {
+    let mut response = runtime_status_list_base(state)?;
+    populate_sign_in_statuses(state, &mut response, true);
+    Ok(response)
+}
+
+fn populate_sign_in_statuses(
+    state: &AppCore,
+    response: &mut RuntimeStatusResponse,
+    suppress_windows_agy_probe: bool,
+) {
     let shell_env = state
         .runtime_shell_env
         .read()
@@ -102,7 +116,13 @@ fn populate_sign_in_statuses(state: &AppCore, response: &mut RuntimeStatusRespon
         entry.sign_in = match entry.name {
             Runtime::ClaudeCode => claude_sign_in_status(state, &shell_env.vars, &usage),
             Runtime::Codex => codex_sign_in_status(&shell_env.vars, &usage),
-            Runtime::Antigravity => antigravity_sign_in_status(&shell_env, &usage),
+            Runtime::Antigravity => antigravity_sign_in_status(
+                state,
+                entry.effective_command.as_deref(),
+                &shell_env,
+                &usage,
+                suppress_windows_agy_probe,
+            ),
             _ => RuntimeSignInStatus::Unknown,
         };
     }
@@ -199,11 +219,83 @@ fn codex_sign_in_status(
     RuntimeSignInStatus::Unknown
 }
 
+fn antigravity_usage_sign_in_status(
+    usage: &runner_core::protocol::UsageSnapshot,
+) -> Option<RuntimeSignInStatus> {
+    #[cfg(windows)]
+    if usage
+        .runtimes
+        .get(&Runtime::Antigravity)
+        .is_some_and(|entry| entry.error == Some(UnavailableReason::SignIn))
+    {
+        return Some(RuntimeSignInStatus::SignInNeeded);
+    }
+    usage_sign_in_status(usage, Runtime::Antigravity)
+}
+
 fn antigravity_sign_in_status(
+    state: &AppCore,
+    effective_command: Option<&str>,
     shell_env: &crate::shell_path::LoginShellEnv,
     usage: &runner_core::protocol::UsageSnapshot,
+    suppress_windows_probe: bool,
 ) -> RuntimeSignInStatus {
-    if let Some(status) = usage_sign_in_status(usage, Runtime::Antigravity) {
+    #[cfg(windows)]
+    if let Some(command) = effective_command {
+        if !suppress_windows_probe && state.usage.take_antigravity_sign_in_recheck() {
+            state
+                .usage
+                .request_antigravity_sign_in_probe(state.clone(), command.to_owned(), true);
+            // Keep any confirmed cached verdict for this command while the
+            // forced recheck runs so retained LKG cannot flip `SignInNeeded`
+            // back to `SignedIn`.
+            if let Some(
+                status @ (RuntimeSignInStatus::SignedIn | RuntimeSignInStatus::SignInNeeded),
+            ) = state.usage.antigravity_sign_in_cached(command)
+            {
+                return status;
+            }
+            return antigravity_usage_sign_in_status(usage).unwrap_or(RuntimeSignInStatus::Unknown);
+        }
+        match state.usage.antigravity_sign_in_cached(command) {
+            Some(RuntimeSignInStatus::Unknown) => {
+                // An earlier `agy login --status` probe failed or was unsupported
+                // and was cached; avoid re-spawning on every `runtime/changed`.
+                if let Some(status) = antigravity_usage_sign_in_status(usage) {
+                    return status;
+                }
+                return if crate::runtimes::antigravity::usage::has_stored_credential(shell_env) {
+                    RuntimeSignInStatus::SignedIn
+                } else {
+                    RuntimeSignInStatus::Unknown
+                };
+            }
+            Some(status) => return status,
+            None => {
+                if let Some(status) = antigravity_usage_sign_in_status(usage) {
+                    return status;
+                }
+                if crate::runtimes::antigravity::usage::has_stored_credential(shell_env) {
+                    return RuntimeSignInStatus::SignedIn;
+                }
+                if !suppress_windows_probe {
+                    // Kick off a single background `agy login --status` check on
+                    // native Windows when no cached sign-in, LKG, or file token
+                    // exists (for example, Credential Manager sign-in with usage
+                    // unchecked).
+                    state.usage.request_antigravity_sign_in_probe(
+                        state.clone(),
+                        command.to_owned(),
+                        false,
+                    );
+                }
+                return RuntimeSignInStatus::Unknown;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (state, effective_command, suppress_windows_probe);
+    if let Some(status) = antigravity_usage_sign_in_status(usage) {
         return status;
     }
     if crate::runtimes::antigravity::usage::has_stored_credential(shell_env) {
@@ -281,7 +373,7 @@ pub fn runtime_wsl_wake_refresh(state: &AppCore) -> Result<RuntimeStatusResponse
     }) {
         state.usage.request_account_refresh(state.clone());
     }
-    populate_sign_in_statuses(state, &mut response);
+    populate_sign_in_statuses(state, &mut response, false);
     Ok(response)
 }
 
@@ -475,6 +567,10 @@ pub fn runtime_set_override(
         log::info!("runtime override saved: runtime={runtime} path={path}");
     }
     invalidate_override_help_flags(state, runtime, previous.as_deref());
+    #[cfg(windows)]
+    if runtime == Runtime::Antigravity {
+        state.usage.invalidate_antigravity_sign_in();
+    }
     state.events.emit("runtime/changed", &());
     request_version_probe(state, runtime);
     runtime_status_list(state).map_err(persistence_error)
@@ -550,6 +646,10 @@ pub fn runtime_clear_override(state: &AppCore, runtime: Runtime) -> Result<Runti
         discovery.pending_install_recovery.remove(&runtime);
     }
     invalidate_override_help_flags(state, runtime, previous.as_deref());
+    #[cfg(windows)]
+    if runtime == Runtime::Antigravity {
+        state.usage.invalidate_antigravity_sign_in();
+    }
     log::info!("runtime override cleared: runtime={runtime}");
     state.events.emit("runtime/changed", &());
     request_version_probe(state, runtime);
@@ -952,6 +1052,8 @@ pub fn runtime_refresh(
         );
     }
     runtime_check_updates(state, true);
+    #[cfg(windows)]
+    state.usage.mark_antigravity_sign_in_recheck();
     let status = runtime_status_list(state)?;
     if status.runtimes.iter().any(|entry| {
         entry.name == Runtime::ClaudeCode

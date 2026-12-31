@@ -5731,6 +5731,86 @@ fn boot_settings_parse_usage_sidebar_and_agent_enablement_defaults_and_overrides
     .unwrap();
     let master_off = Settings::load(dir.path());
     assert!(master_off.usage.sidebar_runtimes().is_empty());
+    assert!(master_off.usage_near_limit_enabled());
+
+    // Malformed notification fields must not reset unrelated daemon settings.
+    std::fs::write(
+        dir.path().join("ui-settings.json"),
+        serde_json::json!({
+            "resumeOnLaunch": false,
+            "disabledAgents": ["codex"],
+            "notifications": {
+                "usage": null
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tolerant = Settings::load(dir.path());
+    assert!(!tolerant.resume_on_launch);
+    assert!(!tolerant.runtimes().contains(&Runtime::Codex));
+    assert!(tolerant.usage_near_limit_enabled());
+
+    // Explicit `notifications.usage.nearLimit = false` is read cleanly alongside badge state.
+    std::fs::write(
+        dir.path().join("ui-settings.json"),
+        serde_json::json!({
+            "usage": {
+                "sidebar": true,
+                "codex": true,
+                "claudeCode": true,
+                "antigravity": false
+            },
+            "notifications": {
+                "usage": {
+                    "nearLimit": false
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let agy_unmetered = Settings::load(dir.path());
+    assert!(!agy_unmetered.usage.badge(Runtime::Antigravity));
+    assert!(!agy_unmetered.usage_near_limit_enabled());
+
+    // On Windows, boot seeding suppresses ONLY native Antigravity launch polling
+    // while keeping Codex/Claude and WSL2 Antigravity untouched.
+    #[cfg(windows)]
+    {
+        use runner_core::wsl_paths::ExecutionPreference;
+
+        let app_dir = tempfile::tempdir().unwrap();
+        let core_native = crate::test_support::test_core_in(app_dir.path().to_owned());
+        let enabled = vec![Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity];
+        core_native.usage.set_enabled(enabled.clone());
+        core_native
+            .usage
+            .seed_unmetered_native_antigravity(&enabled);
+        assert_eq!(
+            core_native.usage.enabled(),
+            vec![Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity]
+        );
+        // Native Antigravity is excluded from launch checks, while Codex and Claude remain checked.
+        assert_eq!(
+            core_native.usage.fetch_runtimes_for_test(false),
+            vec![Runtime::Codex, Runtime::ClaudeCode]
+        );
+
+        // When Antigravity is configured for WSL2, seeding must leave launch checks unchanged.
+        let wsl_dir = tempfile::tempdir().unwrap();
+        let core_wsl = crate::test_support::test_core_in(wsl_dir.path().to_owned());
+        crate::db::set_runtime_execution_preference(
+            &core_wsl.db,
+            Runtime::Antigravity,
+            ExecutionPreference::Wsl2,
+        )
+        .unwrap();
+        core_wsl.usage.set_enabled(enabled.clone());
+        core_wsl.usage.restore(&core_wsl.db, &core_wsl.wsl);
+        core_wsl.usage.seed_unmetered_native_antigravity(&enabled);
+        assert_eq!(core_wsl.usage.fetch_runtimes_for_test(false), enabled);
+    }
 }
 
 #[test]

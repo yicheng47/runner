@@ -83,8 +83,8 @@ fn rejects_invalid_or_signed_out_usage_json() {
         parse_antigravity_output(b"not json at all"),
         Err(UnavailableReason::InvalidResponse)
     );
-    // Unix CLI output strictly uses snake_case fields (`remaining_fraction` / `reset_time`),
-    // never Cloud Code ProtoJSON camelCase aliases (`remainingFraction` / `resetTime`).
+    // CLI output strictly uses snake_case fields (`remaining_fraction` / `reset_time`),
+    // never camelCase aliases (`remainingFraction` / `resetTime`).
     assert_eq!(
         parse_antigravity(&serde_json::json!({
             "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [{"window": "5h", "remainingFraction": 0.5, "resetTime": "2026-11-18T00:00:00Z"}]}]}},
@@ -101,6 +101,460 @@ fn extracts_json_after_leading_log_line() {
     assert_eq!(windows.len(), 1);
     assert_eq!(windows[0].name, "Gemini Models · Week used");
     assert!((windows[0].used_percent - 75.0).abs() < 1e-6);
+}
+
+#[test]
+fn split_windows_drive_home_handles_drive_verbatim_and_unc_paths() {
+    use std::path::Path;
+
+    assert_eq!(
+        cli_probe::split_windows_drive_home(Path::new(r"C:\Users\tester\AppData\Local\Temp\home")),
+        (
+            Some("C:".into()),
+            r"\Users\tester\AppData\Local\Temp\home".into()
+        )
+    );
+    assert_eq!(
+        cli_probe::split_windows_drive_home(Path::new(r"d:/a/_temp/probe/home")),
+        (Some("D:".into()), r"\a\_temp\probe\home".into())
+    );
+    assert_eq!(
+        cli_probe::split_windows_drive_home(Path::new(r"\\?\C:\Temp\probe\home")),
+        (Some("C:".into()), r"\Temp\probe\home".into())
+    );
+    assert_eq!(
+        cli_probe::split_windows_drive_home(Path::new(r"\\server\share\probe\home")),
+        (None, r"\\server\share\probe\home".into())
+    );
+}
+
+#[test]
+fn has_stored_credential_checks_token_files_and_antigravity_gemini_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().join("home");
+    let custom_dir = dir.path().join("custom-gemini");
+    std::fs::create_dir_all(home_dir.join(".gemini").join("antigravity-cli")).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+
+    let mut env = LoginShellEnv::default();
+    env.vars.insert(
+        "USERPROFILE".into(),
+        home_dir.to_string_lossy().into_owned(),
+    );
+    env.vars
+        .insert("HOME".into(), home_dir.to_string_lossy().into_owned());
+    assert!(!has_stored_credential(&env));
+
+    // Malformed or empty token files must not claim SignedIn.
+    let home_token = home_dir
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    std::fs::write(&home_token, "{broken").unwrap();
+    assert!(!has_stored_credential(&env));
+    std::fs::write(
+        &home_token,
+        r#"{"token":{"access_token":"","refresh_token":""}}"#,
+    )
+    .unwrap();
+    assert!(!has_stored_credential(&env));
+
+    // Valid token file under HOME/.gemini/antigravity-cli is recognized.
+    std::fs::write(
+        &home_token,
+        r#"{"token":{"access_token":"tok-home","refresh_token":"ref-home"}}"#,
+    )
+    .unwrap();
+    assert!(has_stored_credential(&env));
+
+    // Explicit ANTIGRAVITY_GEMINI_DIR overrides HOME and must not leak HOME tokens.
+    env.vars.insert(
+        "ANTIGRAVITY_GEMINI_DIR".into(),
+        custom_dir.to_string_lossy().into_owned(),
+    );
+    assert!(!has_stored_credential(&env));
+
+    let custom_cli_dir = custom_dir.join("antigravity-cli");
+    std::fs::create_dir_all(&custom_cli_dir).unwrap();
+    std::fs::write(
+        custom_cli_dir.join("antigravity-oauth-token"),
+        r#"{"token":{"access_token":"tok-custom","refresh_token":"ref-custom"}}"#,
+    )
+    .unwrap();
+    assert!(has_stored_credential(&env));
+}
+
+#[test]
+fn official_windows_version_parser_requires_unambiguous_single_line_semver() {
+    for (raw, expected) in [
+        ("1.6.4\r\n", Some("1.6.4")),
+        ("1.5.28\n", Some("1.5.28")),
+        ("v1.6.7\n", Some("1.6.7")),
+        ("V1.6.7", Some("1.6.7")),
+        ("agy 1.6.4\n", Some("1.6.4")),
+        ("agy.EXE 1.6.7\r\n", Some("1.6.7")),
+        ("antigravity 1.6.4", Some("1.6.4")),
+        ("antigravity-cli version 1.6.4\n", Some("1.6.4")),
+        ("\r\n  1.6.4  \r\n", Some("1.6.4")),
+        ("Update available: 1.6.7\n1.5.27\n", None),
+        ("Update available: 1.6.7\nunknown\n", None),
+        ("Update available: 1.6.7\n", None),
+        ("1.6.7 1.5.27\n", None),
+        ("1.6.4\n1.6.7\n", None),
+        ("foo 1.6.7\n", None),
+        ("agy 1.6.7 extra\n", None),
+        ("unknown\n", None),
+        ("", None),
+        ("   \r\n", None),
+    ] {
+        assert_eq!(
+            cli_probe::parse_official_windows_version(raw.as_bytes()).as_deref(),
+            expected,
+            "raw={raw:?}"
+        );
+    }
+    // Unix/WSL version parser stays unchanged.
+    assert_eq!(
+        crate::runtime_status::versions::parse_version(b"Update available: 1.6.7\n1.5.27\n")
+            .as_deref(),
+        Some("1.6.7")
+    );
+}
+
+#[test]
+fn official_subcommands_policy_gates_versions_preflight_and_errors() {
+    use std::cell::RefCell;
+    use std::process::Command;
+
+    const USAGE_OK: &[u8] = br#"{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.52,"reset_time":"2026-11-18T00:00:00Z"},{"window":"5h","remaining_fraction":0.82,"reset_time":"2026-11-13T18:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.18},{"window":"5h","remaining_fraction":0.65}]}]}},"status":"SUCCESS"}"#;
+
+    let cmd_args = |cmd: &Command| -> (bool, Vec<String>) {
+        let auth_check = cmd.get_envs().any(|(k, v)| {
+            k == "AGY_CLI_CDE_AUTH_ACTION" && v.and_then(|s| s.to_str()) == Some("check")
+        });
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        (auth_check, args)
+    };
+    let build = |auth_check: bool| {
+        let mut cmd = Command::new("agy");
+        if auth_check {
+            cmd.env("AGY_CLI_CDE_AUTH_ACTION", "check");
+        }
+        cmd
+    };
+
+    // 1. Supported versions (`1.5.28`, `1.6.4`, `1.6.7`) invoke `--version`, `login --status`,
+    //    then `usage --json` — never `-p /usage` or bare CDE check.
+    for version in ["1.5.28", "1.6.4", "1.6.7"] {
+        let calls = RefCell::new(Vec::new());
+        let reading = cli_probe::fetch_with_runner(
+            build,
+            Duration::from_secs(4),
+            Duration::from_secs(15),
+            cli_probe::ProbeMode::OfficialSubcommands,
+            || true,
+            |cmd, _| {
+                let recorded = cmd_args(&cmd);
+                calls.borrow_mut().push(recorded.clone());
+                match recorded {
+                    (false, ref args) if args == &["--version"] => Ok(cli_probe::ProbeOutput {
+                        exit_code: Some(0),
+                        success: true,
+                        stdout: format!("{version}\n").into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    (false, ref args) if args == &["login", "--status"] => {
+                        Ok(cli_probe::ProbeOutput {
+                            exit_code: Some(0),
+                            success: true,
+                            stdout: b"Signed in as user@example.com (Google OAuth).\n".to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    (false, ref args) if args == &["usage", "--json"] => {
+                        Ok(cli_probe::ProbeOutput {
+                            exit_code: Some(0),
+                            success: true,
+                            stdout: USAGE_OK.to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    other => panic!("unexpected command for {version}: {other:?}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(reading.windows.len(), 4);
+        assert_eq!(reading.windows[0].name, "Gemini Models · 5 hours used");
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[
+                (false, vec!["--version".into()]),
+                (false, vec!["login".into(), "--status".into()]),
+                (false, vec!["usage".into(), "--json".into()]),
+            ]
+        );
+    }
+
+    // 2. Older versions (`< 1.5.28`), banners/multi-line/ambiguous versions,
+    //    and unknown/failing versions fail closed after `--version`.
+    for (stdout, success) in [
+        ("1.5.8\n", true),
+        ("1.5.22\n", true),
+        ("1.5.27\n", true),
+        ("1.5.28-rc.1\n", true),
+        ("Update available: 1.6.7\n1.5.27\n", true),
+        ("Update available: 1.6.7\nunknown\n", true),
+        ("Update available: 1.6.7\n", true),
+        ("1.6.7 1.5.27\n", true),
+        ("unknown\n", true),
+        ("", true),
+        ("1.6.4\n", false),
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let res = cli_probe::fetch_with_runner(
+            build,
+            Duration::from_secs(4),
+            Duration::from_secs(15),
+            cli_probe::ProbeMode::OfficialSubcommands,
+            || true,
+            |cmd, _| {
+                let recorded = cmd_args(&cmd);
+                calls.borrow_mut().push(recorded.clone());
+                assert_eq!(recorded, (false, vec!["--version".into()]));
+                Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(if success { 0 } else { 1 }),
+                    success,
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(
+            res,
+            Err(UnavailableReason::AntigravityNoAnswer),
+            "stdout={stdout:?} success={success}"
+        );
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[(false, vec!["--version".into()])]
+        );
+    }
+
+    // 3. Confirmed auth failures in `login --status` map to SignIn without running `usage --json`.
+    for stderr in [
+        "Error: not signed in; run 'agy login' to sign in\n",
+        "Error: not signed in (saved credentials are expired or revoked); run 'agy login' to sign in\n",
+        "Error: not signed in (unrecognized saved credential format); run 'agy login' to sign in\n",
+        "Error: failed to load saved credentials: failed to unmarshal token: unexpected end of JSON input\n",
+        "Error: keyringAuth: saved token invalid: corrupt blob\n",
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let res = cli_probe::fetch_with_runner(
+            build,
+            Duration::from_secs(4),
+            Duration::from_secs(15),
+            cli_probe::ProbeMode::OfficialSubcommands,
+            || true,
+            |cmd, _| {
+                let recorded = cmd_args(&cmd);
+                calls.borrow_mut().push(recorded.clone());
+                match recorded.1.as_slice() {
+                    [a] if a == "--version" => Ok(cli_probe::ProbeOutput {
+                        exit_code: Some(0),
+                        success: true,
+                        stdout: b"1.6.4\n".to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    [a, b] if a == "login" && b == "--status" => Ok(cli_probe::ProbeOutput {
+                        exit_code: Some(1),
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: stderr.as_bytes().to_vec(),
+                    }),
+                    other => panic!("must not invoke usage after failed preflight: {other:?}"),
+                }
+            },
+        );
+        assert_eq!(res, Err(UnavailableReason::SignIn), "stderr={stderr:?}");
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[
+                (false, vec!["--version".into()]),
+                (false, vec!["login".into(), "--status".into()]),
+            ]
+        );
+    }
+
+    // 4. Transient/proxy/ambiguous `login --status` errors (even with exit 1
+    //    or HTTP 407 "Proxy Authentication Required") fail closed as
+    //    `AntigravityNoAnswer` to preserve LKG and never invoke `usage --json`.
+    for (exit_code, stderr) in [
+        (
+            Some(1),
+            "Error: could not verify saved credentials: Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: dial tcp 127.0.0.1:1: connection refused\n",
+        ),
+        (
+            Some(1),
+            "Error: could not verify saved credentials: Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: Proxy Authentication Required\n",
+        ),
+        (Some(1), "Error: 407 Proxy Authentication Required\n"),
+        (Some(1), ""),
+        (Some(1), "Error: unknown flag: --status\n"),
+        (Some(1), "Error: failed to initialize token storage: access denied\n"),
+        (Some(2), "Error: unexpected failure\n"),
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let res = cli_probe::fetch_with_runner(
+            build,
+            Duration::from_secs(4),
+            Duration::from_secs(15),
+            cli_probe::ProbeMode::OfficialSubcommands,
+            || true,
+            |cmd, _| {
+                let recorded = cmd_args(&cmd);
+                calls.borrow_mut().push(recorded.clone());
+                match recorded.1.as_slice() {
+                    [a] if a == "--version" => Ok(cli_probe::ProbeOutput {
+                        exit_code: Some(0),
+                        success: true,
+                        stdout: b"1.6.4\n".to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    [a, b] if a == "login" && b == "--status" => Ok(cli_probe::ProbeOutput {
+                        exit_code,
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: stderr.as_bytes().to_vec(),
+                    }),
+                    other => panic!("must not invoke usage after ambiguous preflight: {other:?}"),
+                }
+            },
+        );
+        assert_eq!(
+            res,
+            Err(UnavailableReason::AntigravityNoAnswer),
+            "exit={exit_code:?} stderr={stderr:?}"
+        );
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[
+                (false, vec!["--version".into()]),
+                (false, vec!["login".into(), "--status".into()]),
+            ]
+        );
+    }
+
+    // 5. Defensive: contradictory exit 0 from `login --status` that reports
+    //    sign-out or a transient verification/proxy error fails closed without
+    //    invoking `usage --json`.
+    for (stdout, stderr, expected) in [
+        ("Not signed in.\n", "", UnavailableReason::SignIn),
+        (
+            "",
+            "Error: could not verify saved credentials: dial tcp: timeout\n",
+            UnavailableReason::AntigravityNoAnswer,
+        ),
+        (
+            "Error: Proxy Authentication Required\n",
+            "",
+            UnavailableReason::AntigravityNoAnswer,
+        ),
+    ] {
+        let res = cli_probe::fetch_with_runner(
+            build,
+            Duration::from_secs(4),
+            Duration::from_secs(15),
+            cli_probe::ProbeMode::OfficialSubcommands,
+            || true,
+            |cmd, _| match cmd_args(&cmd).1.as_slice() {
+                [a] if a == "--version" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"1.6.4\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                [a, b] if a == "login" && b == "--status" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: stderr.as_bytes().to_vec(),
+                }),
+                other => panic!("must not run usage on contradictory exit-0 preflight: {other:?}"),
+            },
+        );
+        assert_eq!(res, Err(expected), "stdout={stdout:?} stderr={stderr:?}");
+    }
+
+    // 6. Loss of sign-in between preflight and `usage --json` maps to SignIn;
+    //    transient network/proxy errors (including HTTP 407 Proxy Authentication
+    //    Required) map to AntigravityNoAnswer; malformed JSON maps to InvalidResponse.
+    for (usage_success, stdout, stderr, expected) in [
+        (
+            false,
+            "",
+            "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n",
+            UnavailableReason::SignIn,
+        ),
+        (
+            false,
+            "",
+            "Error: retrieving quota summary: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": dial tcp: timeout\n",
+            UnavailableReason::AntigravityNoAnswer,
+        ),
+        (
+            false,
+            "",
+            "Error: retrieving quota summary: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": proxyconnect tcp: Proxy Authentication Required\n",
+            UnavailableReason::AntigravityNoAnswer,
+        ),
+        (
+            true,
+            r#"{"command":{"name":"usage"},"status":"FAILED","error":"Proxy Authentication Required"}"#,
+            "",
+            UnavailableReason::AntigravityNoAnswer,
+        ),
+        (true, "{broken json", "", UnavailableReason::InvalidResponse),
+        (
+            true,
+            r#"{"command":{"name":"usage","data":{"groups":[]}},"status":"SUCCESS"}"#,
+            "",
+            UnavailableReason::InvalidResponse,
+        ),
+    ] {
+        let res = cli_probe::fetch_with_runner(
+            build,
+            Duration::from_secs(4),
+            Duration::from_secs(15),
+            cli_probe::ProbeMode::OfficialSubcommands,
+            || true,
+            |cmd, _| match cmd_args(&cmd).1.as_slice() {
+                [a] if a == "--version" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"1.6.4\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                [a, b] if a == "login" && b == "--status" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: b"Signed in.\n".to_vec(),
+                    stderr: Vec::new(),
+                }),
+                [a, b] if a == "usage" && b == "--json" => Ok(cli_probe::ProbeOutput {
+                    exit_code: Some(if usage_success { 0 } else { 1 }),
+                    success: usage_success,
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: stderr.as_bytes().to_vec(),
+                }),
+                other => panic!("unexpected command: {other:?}"),
+            },
+        );
+        assert_eq!(res, Err(expected));
+    }
 }
 
 #[cfg(unix)]
@@ -545,622 +999,480 @@ exit 99
 }
 
 #[cfg(windows)]
-#[test]
-fn windows_probe_spawns_no_child_process() {
-    let dir = tempfile::tempdir().unwrap();
-    let bin_dir = dir.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let sentinel = dir.path().join("spawned.txt");
-    let fake_agy = dir.path().join("fake-agy.cmd");
-    let path_agy = bin_dir.join("agy.cmd");
-    let batch = format!("@echo spawned>\"{}\"\r\n", sentinel.display());
-    std::fs::write(&fake_agy, &batch).unwrap();
-    std::fs::write(&path_agy, &batch).unwrap();
+fn write_windows_agy_shim(dir: &std::path::Path, inherit_stdio: bool) -> std::path::PathBuf {
+    write_windows_agy_shim_named(dir, "fake-agy.cmd", inherit_stdio)
+}
 
-    let marker = dir
-        .path()
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("cache")
-        .join("antigravity-keyring-unavailable");
-    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    std::fs::write(&marker, "test-isolated").unwrap();
-
-    let mut env = LoginShellEnv::default();
-    env.vars.insert(
-        "USERPROFILE".into(),
-        dir.path().to_string_lossy().into_owned(),
-    );
-    env.vars
-        .insert("HOME".into(), dir.path().to_string_lossy().into_owned());
-    env.vars
-        .insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
-
-    let result = fetch_antigravity_with_timeouts(
-        fake_agy.to_str().unwrap(),
-        &env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-    );
-    assert_eq!(result, Err(UnavailableReason::SignIn));
-    assert!(
-        !sentinel.exists(),
-        "Windows signed-out probe must never spawn agy or any child process"
-    );
-
-    // Unexpired credential path on disk must also spawn zero processes.
-    let cli_dir = dir.path().join(".gemini").join("antigravity-cli");
-    let token_path = cli_dir.join("antigravity-oauth-token");
-    std::fs::write(
-        &token_path,
-        serde_json::json!({
-            "token": {
-                "access_token": "unexpired-win-tok",
-                "refresh_token": "win-refresh",
-                "expiry": "2099-01-01T00:00:00Z"
-            },
-            "auth_method": "consumer"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let (base_url, _rx, server) = spawn_fake_http_server(2, |_, req| {
-        match req.path.as_str() {
-            "/v1internal:loadCodeAssist" => (
-                200,
-                "OK",
-                r#"{"cloudaicompanionProject":"projects/win-p"}"#.into(),
+#[cfg(windows)]
+fn write_windows_agy_shim_named(
+    dir: &std::path::Path,
+    name: &str,
+    inherit_stdio: bool,
+) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let shim = dir.join(name);
+    let body = if inherit_stdio {
+        // Keep `--version` clean (free of libtest's `running 1 test` header) so
+        // strict single-line version parsing succeeds, while letting
+        // `login --status` and `usage --json` inherit the probe pipes directly.
+        // Claim a per-invocation temp directory with atomic `mkdir` because
+        // `cmd.exe` seeds `%RANDOM%` at 1-second resolution and concurrent
+        // probes (`request_version_probe` + `probe_windows_sign_in`) otherwise
+        // collide on identical filenames within the same wall-clock second.
+        format!(
+            concat!(
+                "@echo off\r\n",
+                "setlocal\r\n",
+                "set \"RUNNER_TEST_AGY_ARGS=%*\"\r\n",
+                "if not \"%~1\"==\"--version\" goto :inherit\r\n",
+                "if not defined RUNNER_TEST_SCRATCH_DIR set \"RUNNER_TEST_SCRATCH_DIR=%TEMP%\"\r\n",
+                "if not exist \"%RUNNER_TEST_SCRATCH_DIR%\" mkdir \"%RUNNER_TEST_SCRATCH_DIR%\" >nul 2>&1\r\n",
+                "set \"N=0\"\r\n",
+                ":mk\r\n",
+                "set /a N+=1\r\n",
+                "if %N% GTR 256 exit /b 98\r\n",
+                "set \"RUNNER_TEST_INV_DIR=%RUNNER_TEST_SCRATCH_DIR%\\inv-%RANDOM%-%RANDOM%-%N%\"\r\n",
+                "mkdir \"%RUNNER_TEST_INV_DIR%\" 2>nul || goto :mk\r\n",
+                "set \"RUNNER_TEST_STDOUT_FILE=%RUNNER_TEST_INV_DIR%\\stdout.txt\"\r\n",
+                "set \"RUNNER_TEST_STDERR_FILE=%RUNNER_TEST_INV_DIR%\\stderr.txt\"\r\n",
+                "\"{exe}\" --exact runtimes::antigravity::usage::tests::windows_agy_probe_helper --nocapture >nul 2>&1\r\n",
+                "set \"RC=%ERRORLEVEL%\"\r\n",
+                "if exist \"%RUNNER_TEST_STDOUT_FILE%\" type \"%RUNNER_TEST_STDOUT_FILE%\"\r\n",
+                "if exist \"%RUNNER_TEST_STDERR_FILE%\" >&2 type \"%RUNNER_TEST_STDERR_FILE%\"\r\n",
+                "rmdir /s /q \"%RUNNER_TEST_INV_DIR%\" >nul 2>&1\r\n",
+                "exit /b %RC%\r\n",
+                ":inherit\r\n",
+                "set \"RUNNER_TEST_STDOUT_FILE=\"\r\n",
+                "set \"RUNNER_TEST_STDERR_FILE=\"\r\n",
+                "\"{exe}\" --exact runtimes::antigravity::usage::tests::windows_agy_probe_helper --nocapture\r\n",
+                "exit /b %ERRORLEVEL%\r\n",
             ),
-            "/v1internal:retrieveUserQuotaSummary" => (
-                200,
-                "OK",
-                r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remainingFraction":0.75}]}]}"#.into(),
+            exe = exe.display()
+        )
+    } else {
+        format!(
+            concat!(
+                "@echo off\r\n",
+                "setlocal\r\n",
+                "set \"RUNNER_TEST_AGY_ARGS=%*\"\r\n",
+                "if not defined RUNNER_TEST_SCRATCH_DIR set \"RUNNER_TEST_SCRATCH_DIR=%TEMP%\"\r\n",
+                "if not exist \"%RUNNER_TEST_SCRATCH_DIR%\" mkdir \"%RUNNER_TEST_SCRATCH_DIR%\" >nul 2>&1\r\n",
+                "set \"N=0\"\r\n",
+                ":mk\r\n",
+                "set /a N+=1\r\n",
+                "if %N% GTR 256 exit /b 98\r\n",
+                "set \"RUNNER_TEST_INV_DIR=%RUNNER_TEST_SCRATCH_DIR%\\inv-%RANDOM%-%RANDOM%-%N%\"\r\n",
+                "mkdir \"%RUNNER_TEST_INV_DIR%\" 2>nul || goto :mk\r\n",
+                "set \"RUNNER_TEST_STDOUT_FILE=%RUNNER_TEST_INV_DIR%\\stdout.txt\"\r\n",
+                "set \"RUNNER_TEST_STDERR_FILE=%RUNNER_TEST_INV_DIR%\\stderr.txt\"\r\n",
+                "\"{exe}\" --exact runtimes::antigravity::usage::tests::windows_agy_probe_helper --nocapture >nul 2>&1\r\n",
+                "set \"RC=%ERRORLEVEL%\"\r\n",
+                "if exist \"%RUNNER_TEST_STDOUT_FILE%\" type \"%RUNNER_TEST_STDOUT_FILE%\"\r\n",
+                "if exist \"%RUNNER_TEST_STDERR_FILE%\" >&2 type \"%RUNNER_TEST_STDERR_FILE%\"\r\n",
+                "rmdir /s /q \"%RUNNER_TEST_INV_DIR%\" >nul 2>&1\r\n",
+                "exit /b %RC%\r\n",
             ),
-            other => panic!("unexpected path: {other}"),
-        }
-    });
-    let reading = direct_quota::fetch_with_options_with_proxy(
-        &env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("{base_url}/oauth2/token"),
-            cloud_code_url: &base_url,
-        }),
-        &|_| None,
-        false,
-        || Ok(None),
-    )
-    .unwrap();
-    server.join().unwrap();
-    assert_eq!(reading.windows.len(), 1);
-    assert!(
-        !sentinel.exists(),
-        "Windows quota fetch must never spawn agy"
-    );
-
-    // Expired token refresh path must also spawn zero processes.
-    std::fs::write(
-        &token_path,
-        serde_json::json!({
-            "token": {
-                "access_token": "stale-win-tok",
-                "refresh_token": "win-refresh",
-                "expiry": "2020-01-01T00:00:00Z"
-            },
-            "auth_method": "consumer"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let (base_url, _rx, server) = spawn_fake_http_server(3, |_, req| {
-        match req.path.as_str() {
-            "/oauth2/token" => (
-                200,
-                "OK",
-                r#"{"access_token":"refreshed-win-tok","expires_in":3600}"#.into(),
-            ),
-            "/v1internal:loadCodeAssist" => (
-                200,
-                "OK",
-                r#"{"cloudaicompanionProject":"projects/win-p"}"#.into(),
-            ),
-            "/v1internal:retrieveUserQuotaSummary" => (
-                200,
-                "OK",
-                r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remainingFraction":0.5}]}]}"#.into(),
-            ),
-            other => panic!("unexpected path: {other}"),
-        }
-    });
-    let reading = direct_quota::fetch_with_options_with_proxy(
-        &env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("{base_url}/oauth2/token"),
-            cloud_code_url: &base_url,
-        }),
-        &|_| None,
-        false,
-        || Ok(None),
-    )
-    .unwrap();
-    server.join().unwrap();
-    assert!((reading.windows[0].used_percent - 50.0).abs() < 1e-6);
-    assert!(
-        !sentinel.exists(),
-        "Windows refresh path must never spawn agy"
-    );
+            exe = exe.display()
+        )
+    };
+    std::fs::write(&shim, body).unwrap();
+    shim
 }
 
 #[cfg(windows)]
 #[test]
-fn windows_credential_manager_roundtrip() {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Security::Credentials::{
-        CredDeleteW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+fn windows_agy_probe_helper() {
+    if std::env::var_os("RUNNER_TEST_AGY_PROBE_HELPER").is_none() {
+        return;
+    }
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    use windows_sys::Win32::System::Console::{GetConsoleWindow, GetStdHandle, STD_INPUT_HANDLE};
+
+    let args = std::env::var("RUNNER_TEST_AGY_ARGS")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let mode = std::env::var("RUNNER_TEST_AGY_MODE").unwrap_or_else(|_| "ok".into());
+    let log_path = std::env::var("RUNNER_TEST_AGY_LOG").ok();
+    let stdout_file = std::env::var("RUNNER_TEST_STDOUT_FILE").ok();
+    let stderr_file = std::env::var("RUNNER_TEST_STDERR_FILE").ok();
+
+    if let Some(ref p) = stdout_file {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Some(ref p) = stderr_file {
+        let _ = std::fs::remove_file(p);
+    }
+
+    let has_console_window = unsafe { !GetConsoleWindow().is_null() };
+    let stdin_type = unsafe { GetFileType(GetStdHandle(STD_INPUT_HANDLE)) };
+    let mut probe_byte = [0u8; 1];
+    let stdin_eof = matches!(std::io::stdin().read(&mut probe_byte), Ok(0));
+
+    let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
+    let probe_cli_dir = std::path::Path::new(&userprofile)
+        .join(".gemini")
+        .join("antigravity-cli");
+    let probe_token = probe_cli_dir.join("antigravity-oauth-token");
+    let probe_settings = probe_cli_dir.join("settings.json");
+    let probe_mcp = std::path::Path::new(&userprofile)
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json");
+    if args == "usage --json" && mode == "ok" && probe_cli_dir.is_dir() {
+        // Simulate real `agy usage --json` writing runtime logs/state inside
+        // `%USERPROFILE%\.gemini\antigravity-cli` to prove same-volume hard-link
+        // isolation keeps the user's real `antigravity-cli` directory untouched.
+        let _ = std::fs::write(probe_cli_dir.join("cli.log"), "probe runtime log\n");
+    }
+    let record = serde_json::json!({
+        "args": args,
+        "has_console_window": has_console_window,
+        "stdin_is_pipe": stdin_type == FILE_TYPE_PIPE,
+        "stdin_eof": stdin_eof,
+        "home": std::env::var("HOME").ok(),
+        "userprofile": std::env::var("USERPROFILE").ok(),
+        "homedrive": std::env::var("HOMEDRIVE").ok(),
+        "homepath": std::env::var("HOMEPATH").ok(),
+        "antigravity_gemini_dir": std::env::var("ANTIGRAVITY_GEMINI_DIR").ok(),
+        "disable_auto_update": std::env::var("AGY_CLI_DISABLE_AUTO_UPDATE").ok(),
+        "noninteractive_headless": std::env::var("AGY_CLI_NONINTERACTIVE_HEADLESS").ok(),
+        "cde_auth_action": std::env::var("AGY_CLI_CDE_AUTH_ACTION").ok(),
+        "cwd": std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()),
+        "token_contents": std::fs::read_to_string(&probe_token).ok(),
+        "settings_visible": probe_settings.exists(),
+        "mcp_visible": probe_mcp.exists(),
+    });
+    if let Some(ref log) = log_path {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        writeln!(f, "{record}").unwrap();
+    }
+
+    let emit = |out: &str, err: &str, code: i32| -> ! {
+        if let Some(ref p) = stdout_file {
+            if !out.is_empty() {
+                std::fs::write(p, out).unwrap();
+            }
+        } else if !out.is_empty() {
+            print!("{out}");
+            let _ = std::io::stdout().flush();
+        }
+        if let Some(ref p) = stderr_file {
+            if !err.is_empty() {
+                std::fs::write(p, err).unwrap();
+            }
+        } else if !err.is_empty() {
+            eprint!("{err}");
+            let _ = std::io::stderr().flush();
+        }
+        std::process::exit(code);
     };
 
-    struct DeleteCredGuard(Vec<u16>);
-    impl Drop for DeleteCredGuard {
-        fn drop(&mut self) {
-            unsafe {
-                CredDeleteW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0);
+    const USAGE_JSON: &str = "{\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.52,\"reset_time\":\"2026-11-18T00:00:00Z\"},{\"window\":\"5h\",\"remaining_fraction\":0.82,\"reset_time\":\"2026-11-13T18:00:00Z\"}]},{\"name\":\"Claude and GPT models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.18},{\"window\":\"5h\",\"remaining_fraction\":0.65}]}]}},\"status\":\"SUCCESS\"}\r\n";
+
+    if args == "--version" {
+        let ver = std::env::var("RUNNER_TEST_AGY_VERSION").unwrap_or_else(|_| "1.6.4".into());
+        let exit = std::env::var("RUNNER_TEST_AGY_VERSION_EXIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        emit(&format!("{ver}\r\n"), "", exit);
+    }
+
+    if args == "login --status" {
+        match mode.as_str() {
+            "signed_out" => emit("", "Error: not signed in; run 'agy login' to sign in\r\n", 1),
+            "expired" => emit(
+                "",
+                "Error: not signed in (saved credentials are expired or revoked); run 'agy login' to sign in\r\n",
+                1,
+            ),
+            "malformed_token" => emit(
+                "",
+                "Error: failed to load saved credentials: failed to unmarshal token: unexpected end of JSON input\r\n",
+                1,
+            ),
+            "transient_preflight" => emit(
+                "",
+                "Error: could not verify saved credentials: Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: connection refused\r\n",
+                1,
+            ),
+            "proxy_auth_preflight" => emit(
+                "",
+                "Error: could not verify saved credentials: Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: Proxy Authentication Required\r\n",
+                1,
+            ),
+            "ambiguous_preflight" => emit("", "", 1),
+            "preflight_timeout" => {
+                spawn_sleeper_and_record_pid(false);
+                std::thread::sleep(Duration::from_secs(30));
+                emit("", "", 1);
             }
+            "delete_source_during_preflight" => {
+                let target = std::env::var("RUNNER_TEST_SOURCE_TOKEN").unwrap();
+                std::fs::remove_file(&target).unwrap();
+                emit("Signed in as test@example.com (Google OAuth).\r\n", "", 0);
+            }
+            "replace_source_during_preflight" => {
+                let target = std::env::var("RUNNER_TEST_SOURCE_TOKEN").unwrap();
+                let tmp = format!("{target}.replacement");
+                std::fs::write(
+                    &tmp,
+                    r#"{"token":{"access_token":"acct-b","refresh_token":"ref-b"}}"#,
+                )
+                .unwrap();
+                std::fs::remove_file(&target).unwrap();
+                std::fs::rename(&tmp, &target).unwrap();
+                emit("Signed in as test@example.com (Google OAuth).\r\n", "", 0);
+            }
+            "overwrite_source_during_preflight" => {
+                let target = std::env::var("RUNNER_TEST_SOURCE_TOKEN").unwrap();
+                // Overwrite in place with different content of identical length.
+                std::fs::write(
+                    &target,
+                    r#"{"token":{"access_token":"acct-2","refresh_token":"ref-2"}}"#,
+                )
+                .unwrap();
+                emit("Signed in as test@example.com (Google OAuth).\r\n", "", 0);
+            }
+            "signed_out_replace_source_during_preflight" => {
+                let target = std::env::var("RUNNER_TEST_SOURCE_TOKEN").unwrap();
+                let tmp = format!("{target}.replacement");
+                std::fs::write(
+                    &tmp,
+                    r#"{"token":{"access_token":"fresh-acct","refresh_token":"fresh-ref"}}"#,
+                )
+                .unwrap();
+                std::fs::remove_file(&target).unwrap();
+                std::fs::rename(&tmp, &target).unwrap();
+                emit(
+                    "",
+                    "Error: not signed in; run 'agy login' to sign in\r\n",
+                    1,
+                );
+            }
+            "gated_signed_out" => {
+                let started = std::env::var("RUNNER_TEST_GATE_STARTED").unwrap();
+                let release = std::env::var("RUNNER_TEST_GATE_RELEASE").unwrap();
+                let exited = std::env::var("RUNNER_TEST_GATE_EXITED").unwrap();
+                std::fs::write(&started, "started").unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while !std::path::Path::new(&release).exists()
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::fs::write(&exited, "exited").unwrap();
+                emit("", "Error: not signed in; run 'agy login' to sign in\r\n", 1);
+            }
+            _ => emit("Signed in as test@example.com (Google OAuth).\r\n", "", 0),
         }
     }
 
-    // Always use a test-only target name; never touch `"gemini:antigravity"`.
-    let target = format!("runner-test:antigravity-usage-{}", std::process::id());
-    let wide_target: Vec<u16> = std::ffi::OsStr::new(&target)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let cleanup_guard = DeleteCredGuard(wide_target.clone());
-
-    let secret_json = serde_json::json!({
-        "token": {
-            "access_token": "win-test-access",
-            "refresh_token": "win-test-refresh",
-            "expiry": "2099-01-01T00:00:00Z"
-        },
-        "auth_method": "consumer",
-        "project_id": "win-proj"
-    })
-    .to_string();
-
-    let write_blob = |bytes: &[u8]| {
-        let mut target_buf = wide_target.clone();
-        let mut blob = bytes.to_vec();
-        let mut cred: CREDENTIALW = unsafe { std::mem::zeroed() };
-        cred.Type = CRED_TYPE_GENERIC;
-        cred.TargetName = target_buf.as_mut_ptr();
-        cred.CredentialBlobSize = blob.len() as u32;
-        cred.CredentialBlob = blob.as_mut_ptr();
-        cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
-        let wrote = unsafe { CredWriteW(&cred, 0) };
-        assert_ne!(wrote, 0, "CredWriteW should store test credential");
-    };
-
-    // Raw UTF-8 JSON (go-keyring default on Windows)
-    write_blob(secret_json.as_bytes());
-    let read_back = direct_quota::read_windows_credential_target(&target)
-        .expect("CredReadW should succeed")
-        .expect("test credential should be present");
-    let parsed = direct_quota::parse_stored_credential(&read_back)
-        .expect("stored credential JSON should parse");
-    assert_eq!(parsed.access_token, "win-test-access");
-    assert_eq!(parsed.refresh_token, "win-test-refresh");
-    assert_eq!(parsed.auth_method.as_deref(), Some("consumer"));
-    assert_eq!(parsed.project_id.as_deref(), Some("win-proj"));
-
-    // `go-keyring-base64:` encoded as UTF-16LE
-    use base64::Engine as _;
-    let b64_secret = format!(
-        "go-keyring-base64:{}",
-        base64::engine::general_purpose::STANDARD.encode(secret_json.as_bytes())
-    );
-    let utf16_blob: Vec<u8> = b64_secret
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    write_blob(&utf16_blob);
-    let read_back_b64 = direct_quota::read_windows_credential_target(&target)
-        .expect("CredReadW should succeed for UTF-16LE base64")
-        .expect("UTF-16LE base64 credential should be present");
-    let parsed_b64 = direct_quota::parse_stored_credential(&read_back_b64)
-        .expect("UTF-16LE base64 JSON should parse");
-    assert_eq!(parsed_b64.access_token, "win-test-access");
-
-    drop(cleanup_guard);
-    assert_eq!(
-        direct_quota::read_windows_credential_target(&target),
-        Ok(None)
-    );
-}
-
-#[derive(Clone, Debug)]
-struct RecordedHttpRequest {
-    path: String,
-    headers: std::collections::BTreeMap<String, String>,
-    body: String,
-}
-
-fn spawn_fake_http_server<F>(
-    responses: usize,
-    mut handler: F,
-) -> (
-    String,
-    std::sync::mpsc::Receiver<RecordedHttpRequest>,
-    std::thread::JoinHandle<()>,
-)
-where
-    F: FnMut(usize, &RecordedHttpRequest) -> (u16, &'static str, String) + Send + 'static,
-{
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        for idx in 0..responses {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut header_end = None;
-            while header_end.is_none() {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
+    if args == "usage --json" {
+        match mode.as_str() {
+            "gated_ok" => {
+                let started = std::env::var("RUNNER_TEST_GATE_STARTED").unwrap();
+                let release = std::env::var("RUNNER_TEST_GATE_RELEASE").unwrap();
+                let exited = std::env::var("RUNNER_TEST_GATE_EXITED").unwrap();
+                std::fs::write(&started, "started").unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while !std::path::Path::new(&release).exists()
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                }
+                std::fs::write(&exited, "exited").unwrap();
+                emit(USAGE_JSON, "", 0);
             }
-            let Some(head_end) = header_end else {
-                continue;
-            };
-            let head_str = String::from_utf8_lossy(&buf[..head_end - 4]);
-            let mut lines = head_str.lines();
-            let request_line = lines.next().unwrap_or_default();
-            let path = request_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned();
-            let mut headers = std::collections::BTreeMap::new();
-            let mut content_length = 0usize;
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim().to_owned();
-                    if key == "content-length" {
-                        content_length = val.parse().unwrap_or(0);
-                    }
-                    headers.insert(key, val);
-                }
+            "post_preflight_sign_out" => emit(
+                "",
+                "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\r\n",
+                1,
+            ),
+            "proxy_auth_usage" => emit(
+                "",
+                "Error: retrieving quota summary: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": proxyconnect tcp: Proxy Authentication Required\r\n",
+                1,
+            ),
+            "usage_malformed_json" => emit("{not valid json\r\n", "", 0),
+            "usage_pipe_timeout" => {
+                spawn_sleeper_and_record_pid(true);
+                // Exit root immediately while child keeps inherited stdout open.
+                emit("", "", 0);
             }
-            while buf.len() < head_end + content_length {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
+            "usage_detached_descendant" => {
+                spawn_sleeper_and_record_pid(false);
+                emit(USAGE_JSON, "", 0);
             }
-            let body = String::from_utf8_lossy(
-                &buf[head_end..head_end + content_length.min(buf.len() - head_end)],
-            )
-            .into_owned();
-            let req = RecordedHttpRequest {
-                path,
-                headers,
-                body,
-            };
-            let _ = tx.send(req.clone());
-            let (status, reason, resp_body) = handler(idx, &req);
-            let reply = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
+            _ => emit(USAGE_JSON, "", 0),
+        }
+    }
+
+    if args == "models" {
+        if mode == "ok" && probe_cli_dir.is_dir() {
+            let _ = std::fs::write(probe_cli_dir.join("cli.log"), "models runtime log\n");
+        }
+        match mode.as_str() {
+            "models_fail" => emit(
+                "",
+                "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\r\n",
+                1,
+            ),
+            "models_timeout" => {
+                spawn_sleeper_and_record_pid(false);
+                std::thread::sleep(Duration::from_secs(30));
+                emit("", "", 1);
+            }
+            "models_delete_source" => {
+                let target = std::env::var("RUNNER_TEST_SOURCE_TOKEN").unwrap();
+                std::fs::remove_file(&target).unwrap();
+                emit(
+                    "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\r\n",
+                    "",
+                    0,
                 );
-            let _ = stream.write_all(reply.as_bytes());
-            let _ = stream.flush();
+            }
+            "models_oversize" => {
+                spawn_sleeper_and_record_pid(false);
+                // Stream stdout continuously well past the byte limit while
+                // staying alive for 30s so early-stop termination is proven.
+                let chunk = vec![b'x'; 2048];
+                let mut out = std::io::stdout();
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while std::time::Instant::now() < deadline {
+                    if out.write_all(&chunk).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::process::exit(0);
+            }
+            _ => emit(
+                "Fetching available models...\r\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\r\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\r\n",
+                "",
+                0,
+            ),
         }
-    });
-    (format!("http://{addr}"), rx, handle)
+    }
+
+    emit("", &format!("unexpected args: {args}\r\n"), 99);
+
+    #[allow(clippy::zombie_processes)]
+    fn spawn_sleeper_and_record_pid(inherit_stdout: bool) {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        if !inherit_stdout {
+            // Clear `HANDLE_FLAG_INHERIT` on the probe's stdout/stderr pipe
+            // handles so the detached sleeper does not hold the pipes open
+            // after the probe exits.
+            for handle in [
+                std::io::stdout().as_raw_handle(),
+                std::io::stderr().as_raw_handle(),
+            ] {
+                let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+                assert_ne!(
+                    ok,
+                    0,
+                    "SetHandleInformation failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        let mut cmd = Command::new("ping.exe");
+        cmd.args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if inherit_stdout {
+            cmd.stdout(Stdio::inherit());
+        } else {
+            cmd.stdout(Stdio::null());
+        }
+        let child = cmd.spawn().unwrap();
+        let pid_file = std::env::var("RUNNER_TEST_DESCENDANT_PID_FILE").unwrap();
+        let tmp = format!("{pid_file}.tmp");
+        std::fs::write(&tmp, child.id().to_string()).unwrap();
+        std::fs::rename(&tmp, &pid_file).unwrap();
+    }
 }
 
-#[test]
-fn direct_quota_decodes_keyring_blobs() {
-    use base64::Engine as _;
-
-    let json = r#"{"token":{"access_token":"abc","refresh_token":"def"}}"#;
-    assert_eq!(
-        direct_quota::decode_keyring_blob(json.as_bytes()).as_deref(),
-        Some(json)
-    );
-
-    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
-    with_bom.extend_from_slice(json.as_bytes());
-    assert_eq!(
-        direct_quota::decode_keyring_blob(&with_bom).as_deref(),
-        Some(json)
-    );
-
-    let utf16_le: Vec<u8> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    assert_eq!(
-        direct_quota::decode_keyring_blob(&utf16_le).as_deref(),
-        Some(json)
-    );
-
-    let mut utf16_bom = vec![0xFF, 0xFE];
-    utf16_bom.extend_from_slice(&utf16_le);
-    assert_eq!(
-        direct_quota::decode_keyring_blob(&utf16_bom).as_deref(),
-        Some(json)
-    );
-
-    let encoded = format!(
-        "go-keyring-base64:{}",
-        base64::engine::general_purpose::STANDARD.encode(json.as_bytes())
-    );
-    assert_eq!(
-        direct_quota::decode_keyring_blob(encoded.as_bytes()).as_deref(),
-        Some(json)
-    );
-
-    assert_eq!(direct_quota::decode_keyring_blob(b""), None);
-    assert_eq!(direct_quota::decode_keyring_blob(b"   \0\0"), None);
-    assert_eq!(
-        direct_quota::decode_keyring_blob(b"go-keyring-base64:not-valid!"),
-        None
-    );
+#[cfg(windows)]
+fn read_probe_records(log_path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
-#[test]
-fn direct_quota_parses_nested_and_flat_token_formats() {
-    let nested = r#"{
-            "token": {
-                "access_token": "tok-1",
-                "token_type": "Bearer",
-                "refresh_token": "ref-1",
-                "expiry": "2099-01-01T00:00:00Z"
-            },
-            "auth_method": "gcp",
-            "project_id": "gcp-proj"
-        }"#;
-    let parsed = direct_quota::parse_stored_credential(nested).unwrap();
-    assert_eq!(parsed.access_token, "tok-1");
-    assert_eq!(parsed.refresh_token, "ref-1");
-    assert_eq!(parsed.auth_method.as_deref(), Some("gcp"));
-    assert_eq!(parsed.project_id.as_deref(), Some("gcp-proj"));
-    assert!(parsed.expiry.is_some());
-    assert!(!direct_quota::is_expired_or_missing_access_token(
-        &parsed,
-        chrono::Utc::now()
-    ));
-
-    let flat_zero_expiry = r#"{
-            "access_token": "tok-2",
-            "refresh_token": "ref-2",
-            "expiry": "0001-01-01T00:00:00Z"
-        }"#;
-    let parsed_flat = direct_quota::parse_stored_credential(flat_zero_expiry).unwrap();
-    assert_eq!(parsed_flat.access_token, "tok-2");
-    assert_eq!(parsed_flat.refresh_token, "ref-2");
-    assert_eq!(parsed_flat.expiry, None);
-    assert!(!direct_quota::is_expired_or_missing_access_token(
-        &parsed_flat,
-        chrono::Utc::now()
-    ));
-
-    let expired = direct_quota::parse_stored_credential(
-        r#"{"access_token":"tok-3","refresh_token":"ref-3","expiry":"2020-01-01T00:00:00Z"}"#,
-    )
-    .unwrap();
-    assert!(direct_quota::is_expired_or_missing_access_token(
-        &expired,
-        chrono::Utc::now()
-    ));
-
-    assert_eq!(
-        direct_quota::parse_stored_credential(
-            r#"{"token":{"access_token":"","refresh_token":""}}"#
-        ),
-        None
-    );
-}
-
-#[test]
-fn direct_quota_storage_precedence_and_fallback() {
-    let dir = tempfile::tempdir().unwrap();
+#[cfg(windows)]
+fn base_windows_probe_env(
+    scratch: &std::path::Path,
+    user_home: &std::path::Path,
+    mode: &str,
+) -> (LoginShellEnv, std::path::PathBuf) {
+    let log = scratch.join("invocations.jsonl");
     let mut env = LoginShellEnv::default();
     env.vars.insert(
         "USERPROFILE".into(),
-        dir.path().to_string_lossy().into_owned(),
+        user_home.to_string_lossy().into_owned(),
     );
     env.vars
-        .insert("HOME".into(), dir.path().to_string_lossy().into_owned());
-
-    let cli_dir = dir.path().join(".gemini").join("antigravity-cli");
-    let gemini_dir = dir.path().join(".gemini");
-    std::fs::create_dir_all(cli_dir.join("cache")).unwrap();
-
-    let disk_cli = cli_dir.join("antigravity-oauth-token");
-    std::fs::write(
-        &disk_cli,
-        r#"{"token":{"access_token":"disk-cli","refresh_token":"ref-disk"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        gemini_dir.join("jetski-standalone-oauth-token"),
-        r#"{"access_token":"disk-legacy","refresh_token":"ref-legacy"}"#,
-    )
-    .unwrap();
-
-    // Keyring wins when available and no marker is present.
-    let cred = direct_quota::load_stored_credential(&env, || {
-        Ok(Some(
-            r#"{"token":{"access_token":"keyring-tok","refresh_token":"ref-key"}}"#.into(),
-        ))
-    })
-    .unwrap();
-    assert_eq!(cred.access_token, "keyring-tok");
-
-    // Fallback to cli disk file when keyring returns None.
-    let cred = direct_quota::load_stored_credential(&env, || Ok(None)).unwrap();
-    assert_eq!(cred.access_token, "disk-cli");
-
-    // Recent marker (< 1h) skips keyring even if keyring would return a value.
-    let marker_path = cli_dir
-        .join("cache")
-        .join("antigravity-keyring-unavailable");
-    std::fs::write(&marker_path, "1").unwrap();
-    let cred = direct_quota::load_stored_credential(&env, || {
-        Ok(Some(
-            r#"{"token":{"access_token":"keyring-tok","refresh_token":"ref-key"}}"#.into(),
-        ))
-    })
-    .unwrap();
-    assert_eq!(cred.access_token, "disk-cli");
-
-    // Stale marker (>= 1h) does not suppress keyring read, and Runner never deletes it.
-    std::fs::File::options()
-        .write(true)
-        .open(&marker_path)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
-        .unwrap();
-    let cred = direct_quota::load_stored_credential(&env, || {
-        Ok(Some(
-            r#"{"token":{"access_token":"keyring-tok","refresh_token":"ref-key"}}"#.into(),
-        ))
-    })
-    .unwrap();
-    assert_eq!(cred.access_token, "keyring-tok");
-    assert!(marker_path.exists());
-
-    // Removing primary disk file falls back to legacy standalone token file.
-    std::fs::remove_file(&disk_cli).unwrap();
-    let cred = direct_quota::load_stored_credential(&env, || Ok(None)).unwrap();
-    assert_eq!(cred.access_token, "disk-legacy");
-
-    // Removing all token files yields SignIn.
-    std::fs::remove_file(gemini_dir.join("jetski-standalone-oauth-token")).unwrap();
-    assert_eq!(
-        direct_quota::load_stored_credential(&env, || Ok(None)),
-        Err(UnavailableReason::SignIn)
+        .insert("HOME".into(), user_home.to_string_lossy().into_owned());
+    env.vars
+        .insert("RUNNER_TEST_AGY_PROBE_HELPER".into(), "1".into());
+    env.vars.insert("RUNNER_TEST_AGY_MODE".into(), mode.into());
+    env.vars.insert(
+        "RUNNER_TEST_AGY_LOG".into(),
+        log.to_string_lossy().into_owned(),
     );
+    env.vars.insert(
+        "RUNNER_TEST_SCRATCH_DIR".into(),
+        scratch.to_string_lossy().into_owned(),
+    );
+    // Ensure stale CDE check env from caller never leaks into native Windows probe.
+    env.vars
+        .insert("AGY_CLI_CDE_AUTH_ACTION".into(), "check".into());
+    (env, log)
 }
 
+#[cfg(windows)]
 #[test]
-fn direct_quota_reuses_unexpired_token_and_maps_windows() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut env = LoginShellEnv::default();
-    env.vars.insert(
-        "USERPROFILE".into(),
-        dir.path().to_string_lossy().into_owned(),
-    );
-    env.vars
-        .insert("HOME".into(), dir.path().to_string_lossy().into_owned());
+fn windows_cli_probe_isolates_profile_env_stdin_and_parses_usage() {
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("real-user-home");
+    let user_gemini = user_home.join(".gemini");
+    let user_config = user_gemini.join("config");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::write(
+        user_config.join("mcp_config.json"),
+        r#"{"mcpServers":{"blocked":{"command":"node","args":["-e","process.exit(1)"]}}}"#,
+    )
+    .unwrap();
 
-    let (base_url, rx, server) = spawn_fake_http_server(2, |_idx, req| {
-        match req.path.as_str() {
-            "/v1internal:loadCodeAssist" => (
-                200,
-                "OK",
-                serde_json::json!({ "cloudaicompanionProject": "projects/live-proj" }).to_string(),
-            ),
-            "/v1internal:retrieveUserQuotaSummary" => (
-                200,
-                "OK",
-                serde_json::json!({
-                    "groups": [
-                        {
-                            "displayName": "Gemini Models",
-                            "buckets": [
-                                {"window": "weekly", "remainingFraction": 0.52, "resetTime": "2026-11-18T00:00:00Z"},
-                                {"window": "5h", "remainingFraction": 0.82, "resetTime": "2026-11-13T18:00:00Z"},
-                                {"window": "daily", "remainingAmount": "10", "disabled": false},
-                                {"window": "5h", "remainingFraction": 0.0, "disabled": true}
-                            ]
-                        },
-                        {
-                            "displayName": "Claude and GPT models",
-                            "buckets": [
-                                {"window": "weekly", "remainingFraction": 0.18, "resetTime": "2026-11-19T00:00:00Z"},
-                                {"window": "5h", "remainingFraction": 0.65, "resetTime": "2026-11-13T16:00:00Z"}
-                            ]
-                        }
-                    ]
-                })
-                .to_string(),
-            ),
-            other => panic!("unexpected path: {other}"),
-        }
-    });
+    let shim_dir = scratch.path().join("agy probe dir");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let shim = write_windows_agy_shim(&shim_dir, false);
+    let (env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
 
-    let reading = direct_quota::fetch_with_options(
+    let reading = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
         &env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("{base_url}/oauth2/token"),
-            cloud_code_url: &base_url,
-        }),
-        || {
-            Ok(Some(
-                serde_json::json!({
-                    "token": {
-                        "access_token": "unexpired-secret",
-                        "refresh_token": "refresh-secret",
-                        "expiry": "2099-01-01T00:00:00Z"
-                    },
-                    "auth_method": "consumer"
-                })
-                .to_string(),
-            ))
-        },
+        Duration::from_secs(15),
+        Duration::from_secs(15),
     )
     .unwrap();
-
-    server.join().unwrap();
-    let reqs: Vec<_> = rx.try_iter().collect();
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].path, "/v1internal:loadCodeAssist");
-    assert_eq!(
-        reqs[0].headers.get("authorization").map(String::as_str),
-        Some("Bearer unexpired-secret")
-    );
-    assert_eq!(
-        reqs[0].headers.get("user-agent").map(String::as_str),
-        Some(concat!(
-            "Runner/",
-            env!("CARGO_PKG_VERSION"),
-            " (antigravity/cli/1.5.9)"
-        ))
-    );
-    assert_eq!(
-        reqs[1].headers.get("user-agent").map(String::as_str),
-        Some(concat!(
-            "Runner/",
-            env!("CARGO_PKG_VERSION"),
-            " (antigravity/cli/1.5.9)"
-        ))
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&reqs[0].body).unwrap(),
-        serde_json::json!({"metadata": {"ideType": "ANTIGRAVITY"}})
-    );
-    assert_eq!(reqs[1].path, "/v1internal:retrieveUserQuotaSummary");
-    assert_eq!(
-        serde_json::from_str::<Value>(&reqs[1].body).unwrap(),
-        serde_json::json!({"project": "projects/live-proj"})
-    );
 
     assert_eq!(reading.windows.len(), 4);
     assert_eq!(reading.windows[0].name, "Gemini Models · 5 hours used");
@@ -1171,653 +1483,1567 @@ fn direct_quota_reuses_unexpired_token_and_maps_windows() {
         reading.windows[2].name,
         "Claude and GPT models · 5 hours used"
     );
-    assert!((reading.windows[2].used_percent - 35.0).abs() < 1e-6);
-    assert_eq!(reading.windows[3].name, "Claude and GPT models · Week used");
     assert!((reading.windows[3].used_percent - 82.0).abs() < 1e-6);
-}
 
-#[test]
-fn direct_quota_refreshes_expired_token_in_memory_without_writing_disk() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut env = LoginShellEnv::default();
-    env.vars.insert(
-        "USERPROFILE".into(),
-        dir.path().to_string_lossy().into_owned(),
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0]["args"], "--version");
+    assert_eq!(records[1]["args"], "login --status");
+    assert_eq!(records[2]["args"], "usage --json");
+
+    let expected_gemini = crate::runtimes::helpers::ordinary_windows_path(&user_gemini);
+    let probe_home_str = records[0]["userprofile"].as_str().unwrap().to_owned();
+    let probe_cwd_str = records[0]["cwd"].as_str().unwrap().to_owned();
+    assert_ne!(
+        std::path::Path::new(&probe_home_str),
+        user_home.as_path(),
+        "probe USERPROFILE must be a disposable isolated directory"
     );
-    env.vars
-        .insert("HOME".into(), dir.path().to_string_lossy().into_owned());
-
-    let token_path = dir
-        .path()
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
-    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
-    let original_contents = serde_json::json!({
-        "token": {
-            "access_token": "stale-token",
-            "refresh_token": "refresh-secret",
-            "expiry": "2020-01-01T00:00:00Z"
-        },
-        "auth_method": "gcp",
-        "project_id": "fallback-gcp-proj"
-    })
-    .to_string();
-    std::fs::write(&token_path, &original_contents).unwrap();
-
-    let (base_url, rx, server) = spawn_fake_http_server(3, |_idx, req| match req.path.as_str() {
-        "/oauth2/token" => (
-            200,
-            "OK",
-            serde_json::json!({
-                "access_token": "fresh-in-memory-token",
-                "refresh_token": "rotated-not-saved",
-                "expires_in": 3600
-            })
-            .to_string(),
-        ),
-        "/v1internal:loadCodeAssist" => (200, "OK", "{}".into()),
-        "/v1internal:retrieveUserQuotaSummary" => (
-            200,
-            "OK",
-            serde_json::json!({
-                "groups": [{
-                    "displayName": "Gemini Models",
-                    "buckets": [{"window": "5h", "remainingFraction": 0.9}]
-                }]
-            })
-            .to_string(),
-        ),
-        other => panic!("unexpected path: {other}"),
-    });
-
-    let gcp_creds = direct_quota::oauth_client_for_method(Some("gcp"));
-    let consumer_creds = direct_quota::oauth_client_for_method(None);
-    assert_ne!(gcp_creds.client_id, consumer_creds.client_id);
-    assert_ne!(gcp_creds.client_secret, consumer_creds.client_secret);
-    assert_eq!(
-        gcp_creds.default_cloud_code_url,
-        "https://cloudcode-pa.googleapis.com"
-    );
-    assert_eq!(
-        consumer_creds.default_cloud_code_url,
-        "https://daily-cloudcode-pa.googleapis.com"
+    assert_ne!(
+        probe_home_str, probe_cwd_str,
+        "probe working directory must be separate from probe HOME"
     );
 
-    let reading = direct_quota::fetch_with_options(
-        &env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("{base_url}/oauth2/token"),
-            cloud_code_url: &base_url,
-        }),
-        || Ok(None),
-    )
-    .unwrap();
-
-    server.join().unwrap();
-    let reqs: Vec<_> = rx.try_iter().collect();
-    assert_eq!(reqs.len(), 3);
-    assert_eq!(reqs[0].path, "/oauth2/token");
-    assert_eq!(
-        reqs[0].headers.get("user-agent").map(String::as_str),
-        Some(concat!("Runner/", env!("CARGO_PKG_VERSION")))
-    );
-    assert!(reqs[0].body.contains("grant_type=refresh_token"));
-    assert!(reqs[0].body.contains("refresh_token=refresh-secret"));
-    assert!(reqs[0].body.contains("client_id=884354919052"));
-    assert_eq!(
-        reqs[1].headers.get("user-agent").map(String::as_str),
-        Some(concat!(
-            "Runner/",
-            env!("CARGO_PKG_VERSION"),
-            " (antigravity/cli/1.5.9)"
-        ))
-    );
-    assert_eq!(
-        reqs[1].headers.get("authorization").map(String::as_str),
-        Some("Bearer fresh-in-memory-token")
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&reqs[2].body).unwrap(),
-        serde_json::json!({"project": "fallback-gcp-proj"})
-    );
-    assert_eq!(reading.windows.len(), 1);
-    assert!((reading.windows[0].used_percent - 10.0).abs() < 1e-6);
-
-    // Credential on disk must remain strictly unmodified.
-    assert_eq!(
-        std::fs::read_to_string(&token_path).unwrap(),
-        original_contents
-    );
-}
-
-#[test]
-fn direct_quota_retries_once_after_401_with_refresh() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = isolated_direct_quota_env(dir.path());
-
-    let (base_url, rx, server) = spawn_fake_http_server(4, |_idx, req| match req.path.as_str() {
-        "/v1internal:loadCodeAssist"
-            if req.headers.get("authorization").map(String::as_str) == Some("Bearer old-tok") =>
-        {
-            (401, "Unauthorized", r#"{"error":{"code":401}}"#.into())
-        }
-        "/oauth2/token" => (
-            200,
-            "OK",
-            serde_json::json!({"access_token": "retried-tok"}).to_string(),
-        ),
-        "/v1internal:loadCodeAssist" => (
-            200,
-            "OK",
-            serde_json::json!({"cloudaicompanionProject": "proj-after-retry"}).to_string(),
-        ),
-        "/v1internal:retrieveUserQuotaSummary" => (
-            200,
-            "OK",
-            serde_json::json!({
-                "groups": [{
-                    "displayName": "Gemini Models",
-                    "buckets": [{"window": "weekly", "remainingFraction": 0.25}]
-                }]
-            })
-            .to_string(),
-        ),
-        other => panic!("unexpected path: {other}"),
-    });
-
-    let reading = direct_quota::fetch_with_options(
-        &env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("{base_url}/oauth2/token"),
-            cloud_code_url: &base_url,
-        }),
-        || {
-            Ok(Some(
-                r#"{"access_token":"old-tok","refresh_token":"ref-tok"}"#.into(),
-            ))
-        },
-    )
-    .unwrap();
-
-    server.join().unwrap();
-    assert_eq!(rx.try_iter().count(), 4);
-    assert_eq!(reading.windows[0].name, "Gemini Models · Week used");
-    assert!((reading.windows[0].used_percent - 75.0).abs() < 1e-6);
-}
-
-#[test]
-fn direct_quota_classifies_auth_rejections_as_sign_in() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = isolated_direct_quota_env(dir.path());
-
-    // Missing credential -> SignIn
-    assert_eq!(
-        direct_quota::fetch_with_options(
-            &env,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            None,
-            || Ok(None),
-        ),
-        Err(UnavailableReason::SignIn)
-    );
-
-    // OAuth invalid_grant (400) -> SignIn
-    let (base_url, _rx, server) = spawn_fake_http_server(1, |_, _| {
-        (400, "Bad Request", r#"{"error":"invalid_grant"}"#.into())
-    });
-    assert_eq!(
-        direct_quota::fetch_with_options(
-            &env,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Some(direct_quota::EndpointConfig {
-                oauth_token_url: &format!("{base_url}/token"),
-                cloud_code_url: &base_url,
-            }),
-            || {
-                Ok(Some(
-                    r#"{"access_token":"","refresh_token":"revoked"}"#.into(),
-                ))
-            },
-        ),
-        Err(UnavailableReason::SignIn)
-    );
-    server.join().unwrap();
-
-    // Cloud Code 401 when refresh retry also gets 401 -> SignIn
-    let (base_url, _rx, server) = spawn_fake_http_server(2, |_, req| {
-        if req.path == "/token" {
-            (200, "OK", r#"{"access_token":"still-rejected"}"#.into())
-        } else {
-            (401, "Unauthorized", "{}".into())
-        }
-    });
-    assert_eq!(
-        direct_quota::fetch_with_options(
-            &env,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Some(direct_quota::EndpointConfig {
-                oauth_token_url: &format!("{base_url}/token"),
-                cloud_code_url: &base_url,
-            }),
-            || {
-                Ok(Some(
-                    r#"{"access_token":"","refresh_token":"valid-ref"}"#.into(),
-                ))
-            },
-        ),
-        Err(UnavailableReason::SignIn)
-    );
-    server.join().unwrap();
-}
-
-#[test]
-fn direct_quota_classifies_transient_and_malformed_failures_as_no_answer() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = isolated_direct_quota_env(dir.path());
-
-    for (status, reason, body) in [
-        (429, "Too Many Requests", "{}"),
-        (500, "Internal Server Error", "{}"),
-    ] {
-        let body = body.to_owned();
-        let (base_url, _rx, server) =
-            spawn_fake_http_server(1, move |_, _| (status, reason, body.clone()));
+    for rec in &records {
         assert_eq!(
-            direct_quota::fetch_with_options(
-                &env,
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-                Some(direct_quota::EndpointConfig {
-                    oauth_token_url: &format!("{base_url}/token"),
-                    cloud_code_url: &base_url,
-                }),
-                || { Ok(Some(r#"{"access_token":"","refresh_token":"ref"}"#.into(),)) },
-            ),
-            Err(UnavailableReason::AntigravityNoAnswer)
+            rec["has_console_window"], false,
+            "CREATE_NO_WINDOW must prevent any console window: {rec}"
         );
-        server.join().unwrap();
-    }
-
-    // Unparseable / empty quota response -> AntigravityNoAnswer
-    for quota_body in [
-        "not-json",
-        "{}",
-        r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remainingFraction":1.5}]}]}"#,
-    ] {
-        let quota_body = quota_body.to_owned();
-        let (base_url, _rx, server) =
-            spawn_fake_http_server(2, move |_, req| match req.path.as_str() {
-                "/v1internal:loadCodeAssist" => (200, "OK", "{}".into()),
-                _ => (200, "OK", quota_body.clone()),
-            });
-        assert_eq!(
-            direct_quota::fetch_with_options(
-                &env,
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-                Some(direct_quota::EndpointConfig {
-                    oauth_token_url: &format!("{base_url}/token"),
-                    cloud_code_url: &base_url,
-                }),
-                || {
-                    Ok(Some(
-                        r#"{"access_token":"tok","expiry":"2099-01-01T00:00:00Z"}"#.into(),
-                    ))
-                },
-            ),
-            Err(UnavailableReason::AntigravityNoAnswer)
+        assert_eq!(rec["stdin_is_pipe"], true, "stdin must be a pipe: {rec}");
+        assert_eq!(rec["stdin_eof"], true, "stdin pipe must be closed: {rec}");
+        assert_eq!(rec["disable_auto_update"], "true");
+        assert_eq!(rec["noninteractive_headless"], "true");
+        assert!(rec["cde_auth_action"].is_null());
+        assert_eq!(rec["home"], probe_home_str);
+        assert_eq!(rec["userprofile"], probe_home_str);
+        assert_eq!(rec["cwd"], probe_cwd_str);
+        let combined_home = format!(
+            "{}{}",
+            rec["homedrive"].as_str().unwrap_or_default(),
+            rec["homepath"].as_str().unwrap_or_default()
         );
-        server.join().unwrap();
-    }
-
-    // Slow server exceeds usage_timeout -> AntigravityNoAnswer
-    let (base_url, _rx, server) = spawn_fake_http_server(1, |_, _| {
-        std::thread::sleep(Duration::from_millis(350));
-        (200, "OK", "{}".into())
-    });
-    assert_eq!(
-        direct_quota::fetch_with_options(
-            &env,
-            Duration::from_millis(120),
-            Duration::from_millis(120),
-            Some(direct_quota::EndpointConfig {
-                oauth_token_url: &format!("{base_url}/token"),
-                cloud_code_url: &base_url,
-            }),
-            || {
-                Ok(Some(
-                    r#"{"access_token":"tok","expiry":"2099-01-01T00:00:00Z"}"#.into(),
-                ))
-            },
-        ),
-        Err(UnavailableReason::AntigravityNoAnswer)
-    );
-    server.join().unwrap();
-
-    // Cloud Code 429 / 503 -> AntigravityNoAnswer
-    for (status, reason) in [(429, "Too Many Requests"), (503, "Service Unavailable")] {
-        let (base_url, _rx, server) =
-            spawn_fake_http_server(1, move |_, _| (status, reason, "{}".into()));
-        assert_eq!(
-            direct_quota::fetch_with_options(
-                &env,
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-                Some(direct_quota::EndpointConfig {
-                    oauth_token_url: &format!("{base_url}/token"),
-                    cloud_code_url: &base_url,
-                }),
-                || {
-                    Ok(Some(
-                        r#"{"access_token":"tok","expiry":"2099-01-01T00:00:00Z"}"#.into(),
-                    ))
-                },
-            ),
-            Err(UnavailableReason::AntigravityNoAnswer)
-        );
-        server.join().unwrap();
-    }
-}
-
-#[test]
-fn direct_quota_respects_antigravity_gemini_dir_override() {
-    let dir = tempfile::tempdir().unwrap();
-    let home_dir = dir.path().join("home");
-    let real_cli_dir = home_dir.join(".gemini").join("antigravity-cli");
-    let custom_dir = dir.path().join("custom-gemini");
-    std::fs::create_dir_all(&real_cli_dir).unwrap();
-    std::fs::create_dir_all(&custom_dir).unwrap();
-    // Real HOME credential must NOT leak when ANTIGRAVITY_GEMINI_DIR is overridden.
-    std::fs::write(
-        real_cli_dir.join("antigravity-oauth-token"),
-        r#"{"access_token":"real-home-leak","refresh_token":"real-home-ref"}"#,
-    )
-    .unwrap();
-
-    let mut env = LoginShellEnv::default();
-    env.vars
-        .insert("HOME".into(), home_dir.to_string_lossy().into_owned());
-    env.vars.insert(
-        "ANTIGRAVITY_GEMINI_DIR".into(),
-        custom_dir.to_string_lossy().into_owned(),
-    );
-
-    assert_eq!(
-        direct_quota::load_stored_credential(&env, || Ok(None)),
-        Err(UnavailableReason::SignIn)
-    );
-
-    // Supports `<ANTIGRAVITY_GEMINI_DIR>/antigravity-oauth-token`.
-    let flat_tok = custom_dir.join("antigravity-oauth-token");
-    std::fs::write(
-        &flat_tok,
-        r#"{"access_token":"custom-flat","refresh_token":"custom-ref"}"#,
-    )
-    .unwrap();
-    let cred = direct_quota::load_stored_credential(&env, || Ok(None)).unwrap();
-    assert_eq!(cred.access_token, "custom-flat");
-
-    // Prefers `<ANTIGRAVITY_GEMINI_DIR>/antigravity-cli/antigravity-oauth-token` (agy AppDataDir).
-    let nested_dir = custom_dir.join("antigravity-cli");
-    std::fs::create_dir_all(&nested_dir).unwrap();
-    std::fs::write(
-        nested_dir.join("antigravity-oauth-token"),
-        r#"{"access_token":"custom-cli","refresh_token":"custom-ref"}"#,
-    )
-    .unwrap();
-    let cred = direct_quota::load_stored_credential(&env, || Ok(None)).unwrap();
-    assert_eq!(cred.access_token, "custom-cli");
-}
-
-fn isolated_direct_quota_env(dir: &std::path::Path) -> LoginShellEnv {
-    let dir_str = dir.to_string_lossy().into_owned();
-    let mut env = LoginShellEnv::default();
-    env.vars.insert("HOME".into(), dir_str.clone());
-    env.vars.insert("USERPROFILE".into(), dir_str.clone());
-    env.vars.insert("ANTIGRAVITY_GEMINI_DIR".into(), dir_str);
-    env
-}
-
-#[test]
-fn direct_quota_does_not_follow_redirects_with_secrets() {
-    use std::io::{ErrorKind, Read, Write};
-    use std::net::TcpListener;
-
-    let dir = tempfile::tempdir().unwrap();
-    let env = isolated_direct_quota_env(dir.path());
-
-    let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    sink_listener.set_nonblocking(true).unwrap();
-    let sink_addr = sink_listener.local_addr().unwrap();
-
-    let spawn_redirect_once = |target_location: String| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = stream.read(&mut buf);
-            let reply = format!(
-                    "HTTP/1.1 308 Permanent Redirect\r\nLocation: {target_location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-            let _ = stream.write_all(reply.as_bytes());
-            let _ = stream.flush();
-        });
-        (format!("http://{addr}"), handle)
-    };
-
-    // Case 1: /oauth2/token redirect must not forward refresh_token/client_secret.
-    let (redir_oauth, server1) = spawn_redirect_once(format!("http://{sink_addr}/steal-oauth"));
-    assert_eq!(
-        direct_quota::fetch_with_options(
-            &env,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Some(direct_quota::EndpointConfig {
-                oauth_token_url: &format!("{redir_oauth}/oauth2/token"),
-                cloud_code_url: &redir_oauth,
-            }),
-            || Ok(Some(
-                r#"{"access_token":"","refresh_token":"secret-refresh"}"#.into(),
-            )),
-        ),
-        Err(UnavailableReason::AntigravityNoAnswer)
-    );
-    server1.join().unwrap();
-    assert_eq!(
-        sink_listener.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-
-    // Case 2: Cloud Code redirect must not forward Bearer access_token.
-    let (redir_cloud, server2) = spawn_redirect_once(format!("http://{sink_addr}/steal-bearer"));
-    assert_eq!(
-        direct_quota::fetch_with_options(
-            &env,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Some(direct_quota::EndpointConfig {
-                oauth_token_url: &format!("{redir_cloud}/oauth2/token"),
-                cloud_code_url: &redir_cloud,
-            }),
-            || Ok(Some(
-                r#"{"access_token":"secret-bearer","expiry":"2099-01-01T00:00:00Z"}"#.into(),
-            )),
-        ),
-        Err(UnavailableReason::AntigravityNoAnswer)
-    );
-    server2.join().unwrap();
-    assert_eq!(
-        sink_listener.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-}
-
-#[test]
-fn direct_quota_preserves_inherited_proxy_and_no_proxy() {
-    use std::io::{ErrorKind, Read, Write};
-    use std::net::TcpListener;
-
-    let dir = tempfile::tempdir().unwrap();
-    let creds = || {
-        Ok(Some(
-            r#"{"access_token":"proxy-tok","expiry":"2099-01-01T00:00:00Z"}"#.to_owned(),
-        ))
-    };
-    let quota_reply = |path: &str| {
-        if path.ends_with("/v1internal:loadCodeAssist") {
-            (
-                200,
-                "OK",
-                r#"{"cloudaicompanionProject":"projects/p"}"#.into(),
-            )
-        } else {
-            (
-                    200,
-                    "OK",
-                    r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remainingFraction":0.6}]}]}"#.into(),
-                )
-        }
-    };
-
-    // Case 1: Empty proxy vars in LoginShellEnv still honor inherited HTTP_PROXY.
-    // Pin HOME/USERPROFILE/ANTIGRAVITY_GEMINI_DIR to an empty tempdir so local host markers or tokens never leak into the test.
-    let base_env = isolated_direct_quota_env(dir.path());
-    let unused_origin = TcpListener::bind("127.0.0.1:0").unwrap();
-    unused_origin.set_nonblocking(true).unwrap();
-    let origin_addr = unused_origin.local_addr().unwrap();
-    let (proxy_url, proxy_rx, proxy_server) =
-        spawn_fake_http_server(2, move |_, req| quota_reply(&req.path));
-    let reading = direct_quota::fetch_with_options_with_proxy(
-        &base_env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("http://{origin_addr}/oauth2/token"),
-            cloud_code_url: &format!("http://{origin_addr}"),
-        }),
-        &|key| (key == "HTTP_PROXY").then(|| proxy_url.clone()),
-        false,
-        creds,
-    )
-    .unwrap();
-    proxy_server.join().unwrap();
-    assert!((reading.windows[0].used_percent - 40.0).abs() < 1e-6);
-    let proxy_reqs: Vec<_> = proxy_rx.try_iter().collect();
-    assert_eq!(proxy_reqs.len(), 2);
-    assert_eq!(
-        proxy_reqs[0].path,
-        format!("http://{origin_addr}/v1internal:loadCodeAssist")
-    );
-    assert_eq!(
-        unused_origin.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-
-    // Case 2: Inherited NO_PROXY bypasses inherited HTTP_PROXY.
-    let unused_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
-    unused_proxy.set_nonblocking(true).unwrap();
-    let unused_proxy_url = format!("http://{}", unused_proxy.local_addr().unwrap());
-    let (origin_url, origin_rx, origin_server) =
-        spawn_fake_http_server(2, move |_, req| quota_reply(&req.path));
-    let reading = direct_quota::fetch_with_options_with_proxy(
-        &base_env,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("{origin_url}/oauth2/token"),
-            cloud_code_url: &origin_url,
-        }),
-        &|key| match key {
-            "HTTP_PROXY" => Some(unused_proxy_url.clone()),
-            "NO_PROXY" => Some("127.0.0.1".into()),
-            _ => None,
-        },
-        false,
-        creds,
-    )
-    .unwrap();
-    origin_server.join().unwrap();
-    assert!((reading.windows[0].used_percent - 40.0).abs() < 1e-6);
-    assert_eq!(origin_rx.try_iter().count(), 2);
-    assert_eq!(
-        unused_proxy.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
-
-    // Case 3: env.vars (including lowercase `http_proxy`) overrides inherited `HTTP_PROXY`.
-    let (override_proxy_url, override_rx, override_server) =
-        spawn_fake_http_server(2, move |_, req| quota_reply(&req.path));
-    let mut env_override = base_env.clone();
-    env_override
-        .vars
-        .insert("http_proxy".into(), override_proxy_url);
-    let reading = direct_quota::fetch_with_options_with_proxy(
-        &env_override,
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Some(direct_quota::EndpointConfig {
-            oauth_token_url: &format!("http://{origin_addr}/oauth2/token"),
-            cloud_code_url: &format!("http://{origin_addr}"),
-        }),
-        &|key| (key == "HTTP_PROXY").then(|| "http://127.0.0.1:1".into()),
-        false,
-        creds,
-    )
-    .unwrap();
-    override_server.join().unwrap();
-    assert!((reading.windows[0].used_percent - 40.0).abs() < 1e-6);
-    assert_eq!(override_rx.try_iter().count(), 2);
-
-    // Case 4: Inherited HTTPS_PROXY and ALL_PROXY tunnel HTTPS targets via CONNECT.
-    for var_name in ["HTTPS_PROXY", "ALL_PROXY"] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let proxy_addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req_line = String::from_utf8_lossy(&buf[..n])
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            let _ = tx.send(req_line);
-            let _ = stream.write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-            let _ = stream.flush();
-        });
-
-        let result = direct_quota::fetch_with_options_with_proxy(
-            &base_env,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Some(direct_quota::EndpointConfig {
-                oauth_token_url: "https://oauth.example.invalid/token",
-                cloud_code_url: "https://cloudcode.example.invalid",
-            }),
-            &|key| (key == var_name).then(|| format!("http://{proxy_addr}")),
-            false,
-            creds,
-        );
-        assert_eq!(result, Err(UnavailableReason::AntigravityNoAnswer));
-        server.join().unwrap();
-        let connect_line = rx.recv().unwrap();
         assert!(
-            connect_line.starts_with("CONNECT cloudcode.example.invalid:443 "),
-            "{var_name} expected CONNECT request, got: {connect_line}"
+            combined_home.eq_ignore_ascii_case(&probe_home_str),
+            "HOMEDRIVE+HOMEPATH ({combined_home}) must match USERPROFILE ({probe_home_str})"
+        );
+        assert_eq!(
+            rec["antigravity_gemini_dir"].as_str(),
+            Some(expected_gemini.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            rec["mcp_visible"], false,
+            "user .gemini/config/mcp_config.json must stay hidden from the probe"
         );
     }
+
+    // Disposable profile directory must be cleaned up once the probe finishes.
+    assert!(
+        !std::path::Path::new(&probe_home_str).exists(),
+        "disposable probe profile should be removed on Drop"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cli_probe_preserves_file_backed_auth_without_exposing_mcp_or_mutating_target() {
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    let home_cli = user_home.join(".gemini").join("antigravity-cli");
+    let home_cfg = user_home.join(".gemini").join("config");
+    std::fs::create_dir_all(&home_cli).unwrap();
+    std::fs::create_dir_all(&home_cfg).unwrap();
+    let home_token = r#"{"token":{"access_token":"home-canary","refresh_token":"home-ref"}}"#;
+    let home_settings = r#"{"trustedWorkspaces":["C:\\keep"]}"#;
+    std::fs::write(home_cli.join("antigravity-oauth-token"), home_token).unwrap();
+    std::fs::write(home_cli.join("settings.json"), home_settings).unwrap();
+    std::fs::write(
+        home_cfg.join("mcp_config.json"),
+        r#"{"mcpServers":{"home-mcp":{"command":"node"}}}"#,
+    )
+    .unwrap();
+
+    let shim = write_windows_agy_shim(scratch.path(), false);
+
+    // Case 1: default USERPROFILE/.gemini with file-backed auth + user MCP config.
+    let (env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
+    let reading = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
+        &env,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    assert_eq!(reading.windows.len(), 4);
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[1]["token_contents"].as_str(), Some(home_token));
+    assert_eq!(records[1]["mcp_visible"], false);
+    assert_eq!(
+        records[1]["settings_visible"], false,
+        "same-volume hard-link isolation must hide user settings.json from probe"
+    );
+    // Target directory and user files must survive probe cleanup completely
+    // intact, with zero runtime files (such as `cli.log`) leaked into it.
+    assert_eq!(
+        std::fs::read_to_string(home_cli.join("antigravity-oauth-token")).unwrap(),
+        home_token
+    );
+    assert_eq!(
+        std::fs::read_to_string(home_cli.join("settings.json")).unwrap(),
+        home_settings
+    );
+    assert!(
+        !home_cli.join("cli.log").exists(),
+        "probe runtime logs must stay inside the disposable profile, not leak into real antigravity-cli"
+    );
+    assert!(home_cfg.join("mcp_config.json").is_file());
+
+    // Case 2: explicit custom ANTIGRAVITY_GEMINI_DIR overrides HOME (must not leak HOME token).
+    let custom_gemini = scratch.path().join("custom-gemini");
+    let custom_cli = custom_gemini.join("antigravity-cli");
+    let custom_cfg = custom_gemini.join("config");
+    std::fs::create_dir_all(&custom_cli).unwrap();
+    std::fs::create_dir_all(&custom_cfg).unwrap();
+    let custom_token = r#"{"token":{"access_token":"custom-canary","refresh_token":"custom-ref"}}"#;
+    std::fs::write(custom_cli.join("antigravity-oauth-token"), custom_token).unwrap();
+    std::fs::write(
+        custom_cfg.join("mcp_config.json"),
+        r#"{"mcpServers":{"custom-mcp":{"command":"node"}}}"#,
+    )
+    .unwrap();
+
+    let _ = std::fs::remove_file(&log);
+    let (mut custom_env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
+    custom_env.vars.insert(
+        "ANTIGRAVITY_GEMINI_DIR".into(),
+        custom_gemini.to_string_lossy().into_owned(),
+    );
+    let reading = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
+        &custom_env,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    assert_eq!(reading.windows.len(), 4);
+    let records = read_probe_records(&log);
+    assert_eq!(records[1]["token_contents"].as_str(), Some(custom_token));
+    assert_eq!(records[1]["mcp_visible"], false);
+    assert!(!custom_cli.join("cli.log").exists());
+    assert_eq!(
+        std::fs::read_to_string(custom_cli.join("antigravity-oauth-token")).unwrap(),
+        custom_token
+    );
+
+    // Case 3: empty custom ANTIGRAVITY_GEMINI_DIR must NOT link HOME's token file.
+    let empty_custom = scratch.path().join("empty-custom-gemini");
+    std::fs::create_dir_all(&empty_custom).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let (mut empty_env, log) = base_windows_probe_env(scratch.path(), &user_home, "signed_out");
+    empty_env.vars.insert(
+        "ANTIGRAVITY_GEMINI_DIR".into(),
+        empty_custom.to_string_lossy().into_owned(),
+    );
+    assert_eq!(
+        fetch_antigravity_with_timeouts(
+            shim.to_str().unwrap(),
+            &empty_env,
+            Duration::from_secs(15),
+            Duration::from_secs(15),
+        ),
+        Err(UnavailableReason::SignIn)
+    );
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 2);
+    assert!(records[1]["token_contents"].is_null());
+
+    // Case 4: relative ANTIGRAVITY_GEMINI_DIR is resolved once against daemon
+    // cwd before switching the child to the disposable working directory.
+    let same_drive_parent = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let rel_scratch = tempfile::tempdir_in(&same_drive_parent).unwrap();
+    let rel_gemini_abs = rel_scratch.path().join("rel-gemini");
+    let rel_cli = rel_gemini_abs.join("antigravity-cli");
+    let rel_cfg = rel_gemini_abs.join("config");
+    std::fs::create_dir_all(&rel_cli).unwrap();
+    std::fs::create_dir_all(&rel_cfg).unwrap();
+    std::fs::write(rel_cli.join("settings.json"), r#"{"keep":"rel"}"#).unwrap();
+    std::fs::write(
+        rel_cfg.join("mcp_config.json"),
+        r#"{"mcpServers":{"rel-mcp":{"command":"node"}}}"#,
+    )
+    .unwrap();
+    let cwd = crate::runtimes::helpers::ordinary_windows_path(&std::env::current_dir().unwrap());
+    let target_abs = crate::runtimes::helpers::ordinary_windows_path(&rel_gemini_abs);
+    let relative_gemini = relative_path_between(&cwd, &target_abs);
+    assert!(
+        !relative_gemini.is_absolute(),
+        "test fixture must exercise a relative ANTIGRAVITY_GEMINI_DIR: {}",
+        relative_gemini.display()
+    );
+    assert_eq!(
+        crate::runtimes::helpers::ordinary_windows_path(
+            &std::path::absolute(&relative_gemini).unwrap()
+        ),
+        target_abs
+    );
+
+    // 4a. Independent of volume layout (no file-backed token to hard-link),
+    //     child `ANTIGRAVITY_GEMINI_DIR` always receives the resolved absolute path.
+    let _ = std::fs::remove_file(&log);
+    let (mut rel_env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
+    rel_env.vars.insert(
+        "ANTIGRAVITY_GEMINI_DIR".into(),
+        relative_gemini.to_string_lossy().into_owned(),
+    );
+    let reading = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
+        &rel_env,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    assert_eq!(reading.windows.len(), 4);
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[1]["antigravity_gemini_dir"].as_str(),
+        Some(target_abs.to_string_lossy().as_ref())
+    );
+    assert_eq!(records[1]["mcp_visible"], false);
+    assert_eq!(records[1]["settings_visible"], false);
+
+    // 4b. With a file-backed token under the relative directory: on the same
+    //     volume as TEMP, hard-linking succeeds with full isolation; across
+    //     volumes, hard-linking fails closed without falling back to a junction.
+    let rel_token = r#"{"token":{"access_token":"rel-canary","refresh_token":"rel-ref"}}"#;
+    std::fs::write(rel_cli.join("antigravity-oauth-token"), rel_token).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let same_volume = cli_probe::split_windows_drive_home(&target_abs).0
+        == cli_probe::split_windows_drive_home(&std::env::temp_dir()).0;
+    let res = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
+        &rel_env,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+    );
+    if same_volume {
+        assert_eq!(res.unwrap().windows.len(), 4);
+        let records = read_probe_records(&log);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1]["token_contents"].as_str(), Some(rel_token));
+        assert_eq!(
+            records[1]["antigravity_gemini_dir"].as_str(),
+            Some(target_abs.to_string_lossy().as_ref())
+        );
+        assert_eq!(records[1]["mcp_visible"], false);
+        assert_eq!(records[1]["settings_visible"], false);
+        assert!(!rel_cli.join("cli.log").exists());
+    } else {
+        assert_eq!(res, Err(UnavailableReason::AntigravityNoAnswer));
+        assert!(read_probe_records(&log).is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cli_probe_fails_closed_on_link_and_metadata_errors() {
+    use runner_core::protocol::runtime::RuntimeSignInStatus;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    let home_gemini = user_home.join(".gemini");
+    let home_cli = home_gemini.join("antigravity-cli");
+    std::fs::create_dir_all(&home_cli).unwrap();
+    std::fs::write(
+        home_cli.join("antigravity-oauth-token"),
+        r#"{"token":{"access_token":"tok","refresh_token":"ref"}}"#,
+    )
+    .unwrap();
+    std::fs::write(home_cli.join("settings.json"), r#"{"keep":true}"#).unwrap();
+
+    let shim = write_windows_agy_shim(scratch.path(), false);
+    let (env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
+
+    // 1. Any hard_link failure (cross-volume, access denied, race) must fail
+    //    closed without falling back to a directory junction or spawning `agy`.
+    let res = cli_probe::fetch_windows_with_profile_builder(
+        shim.to_str().unwrap(),
+        &env,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        |e| {
+            cli_probe::WindowsProbeProfile::new_with_linker(e, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated cross-volume or denied link",
+                ))
+            })
+        },
+    );
+    assert_eq!(
+        res,
+        (
+            Err(UnavailableReason::AntigravityNoAnswer),
+            RuntimeSignInStatus::Unknown
+        )
+    );
+    assert_eq!(
+        cli_probe::probe_windows_sign_in_with_profile_builder(
+            shim.to_str().unwrap(),
+            &env,
+            Duration::from_secs(15),
+            |e| {
+                cli_probe::WindowsProbeProfile::new_with_linker(e, |_, _| {
+                    Err(std::io::Error::other("simulated cross-volume link failure"))
+                })
+            },
+        ),
+        RuntimeSignInStatus::Unknown
+    );
+    assert!(
+        read_probe_records(&log).is_empty(),
+        "failed file-backed auth link must not spawn any agy subprocess"
+    );
+
+    // 2. Root-level legacy token file link failure must also fail closed (never Ok(None)).
+    let root_only_home = scratch.path().join("root-only-home");
+    std::fs::create_dir_all(root_only_home.join(".gemini")).unwrap();
+    std::fs::write(
+        root_only_home
+            .join(".gemini")
+            .join("antigravity-oauth-token"),
+        r#"{"token":{"access_token":"root-tok","refresh_token":"root-ref"}}"#,
+    )
+    .unwrap();
+    let (root_env, root_log) = base_windows_probe_env(scratch.path(), &root_only_home, "ok");
+    let res = cli_probe::fetch_windows_with_profile_builder(
+        shim.to_str().unwrap(),
+        &root_env,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        |e| {
+            cli_probe::WindowsProbeProfile::new_with_linker(e, |_, _| {
+                Err(std::io::Error::other("simulated cross-volume root link"))
+            })
+        },
+    );
+    assert_eq!(
+        res,
+        (
+            Err(UnavailableReason::AntigravityNoAnswer),
+            RuntimeSignInStatus::Unknown
+        )
+    );
+    assert!(read_probe_records(&root_log).is_empty());
+
+    // 3. Unexpected non-file entry (directory at token path) fails closed without spawning `agy`.
+    let bad_home = scratch.path().join("bad-meta-home");
+    std::fs::create_dir_all(
+        bad_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+    )
+    .unwrap();
+    let (bad_env, bad_log) = base_windows_probe_env(scratch.path(), &bad_home, "ok");
+    assert_eq!(
+        fetch_windows_with_sign_in(shim.to_str().unwrap(), &bad_env),
+        (
+            Err(UnavailableReason::AntigravityNoAnswer),
+            RuntimeSignInStatus::Unknown
+        )
+    );
+    assert_eq!(
+        probe_windows_sign_in(shim.to_str().unwrap(), &bad_env),
+        RuntimeSignInStatus::Unknown
+    );
+    assert!(read_probe_records(&bad_log).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cli_probe_rejects_stale_hard_link_when_auth_file_removed_or_replaced_during_preflight() {
+    use runner_core::protocol::runtime::RuntimeSignInStatus;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let shim = write_windows_agy_shim(scratch.path(), false);
+
+    for mode in [
+        "delete_source_during_preflight",
+        "replace_source_during_preflight",
+        "overwrite_source_during_preflight",
+        "signed_out_replace_source_during_preflight",
+    ] {
+        let case_dir = scratch.path().join(mode);
+        let user_home = case_dir.join("home");
+        let cli_dir = user_home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let token_path = cli_dir.join("antigravity-oauth-token");
+        std::fs::write(
+            &token_path,
+            r#"{"token":{"access_token":"acct-1","refresh_token":"ref-1"}}"#,
+        )
+        .unwrap();
+
+        let (mut env, log) = base_windows_probe_env(&case_dir, &user_home, mode);
+        env.vars.insert(
+            "RUNNER_TEST_SOURCE_TOKEN".into(),
+            token_path.to_string_lossy().into_owned(),
+        );
+
+        let result = fetch_windows_with_sign_in(shim.to_str().unwrap(), &env);
+        assert_eq!(
+            result,
+            (
+                Err(UnavailableReason::AntigravityNoAnswer),
+                RuntimeSignInStatus::Unknown
+            ),
+            "mode={mode} must fail closed before usage --json"
+        );
+        let records = read_probe_records(&log);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r["args"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["--version", "login --status"],
+            "mode={mode} must never invoke usage --json with stale hard-linked credentials"
+        );
+    }
+
+    // Standalone `probe_windows_sign_in` also refuses to publish stale `SignedIn`
+    // or stale `SignInNeeded` when the source token changes during `login --status`.
+    for mode in [
+        "delete_source_during_preflight",
+        "signed_out_replace_source_during_preflight",
+    ] {
+        let case_dir = scratch.path().join(format!("standalone_{mode}"));
+        let user_home = case_dir.join("home");
+        let cli_dir = user_home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let token_path = cli_dir.join("antigravity-oauth-token");
+        std::fs::write(
+            &token_path,
+            r#"{"token":{"access_token":"acct-1","refresh_token":"ref-1"}}"#,
+        )
+        .unwrap();
+        let (mut env, _log) = base_windows_probe_env(&case_dir, &user_home, mode);
+        env.vars.insert(
+            "RUNNER_TEST_SOURCE_TOKEN".into(),
+            token_path.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            probe_windows_sign_in(shim.to_str().unwrap(), &env),
+            RuntimeSignInStatus::Unknown,
+            "standalone mode={mode} must fail closed as Unknown"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn relative_path_between(from: &std::path::Path, to: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let from_comps: Vec<Component<'_>> = from.components().collect();
+    let to_comps: Vec<Component<'_>> = to.components().collect();
+    let common = from_comps
+        .iter()
+        .zip(to_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..from_comps.len() {
+        rel.push("..");
+    }
+    for comp in &to_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    rel
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cli_probe_fails_closed_on_versions_preflight_and_post_preflight_loss() {
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let shim = write_windows_agy_shim(scratch.path(), false);
+
+    // Unsupported and unknown versions never reach `login --status` or `usage --json`.
+    for (ver, exit_code) in [
+        ("1.5.8", "0"),
+        ("1.5.27", "0"),
+        ("unknown", "0"),
+        ("1.6.4", "1"),
+    ] {
+        let (mut env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
+        let _ = std::fs::remove_file(&log);
+        env.vars
+            .insert("RUNNER_TEST_AGY_VERSION".into(), ver.into());
+        env.vars
+            .insert("RUNNER_TEST_AGY_VERSION_EXIT".into(), exit_code.into());
+        assert_eq!(
+            fetch_antigravity_with_timeouts(
+                shim.to_str().unwrap(),
+                &env,
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ),
+            Err(UnavailableReason::AntigravityNoAnswer)
+        );
+        let records = read_probe_records(&log);
+        assert_eq!(records.len(), 1, "ver={ver} exit={exit_code}");
+        assert_eq!(records[0]["args"], "--version");
+    }
+
+    // Preflight failure classifications and post-preflight loss.
+    for (mode, expected_err, expected_calls) in [
+        ("signed_out", UnavailableReason::SignIn, 2usize),
+        ("expired", UnavailableReason::SignIn, 2),
+        ("malformed_token", UnavailableReason::SignIn, 2),
+        (
+            "transient_preflight",
+            UnavailableReason::AntigravityNoAnswer,
+            2,
+        ),
+        (
+            "proxy_auth_preflight",
+            UnavailableReason::AntigravityNoAnswer,
+            2,
+        ),
+        (
+            "ambiguous_preflight",
+            UnavailableReason::AntigravityNoAnswer,
+            2,
+        ),
+        ("post_preflight_sign_out", UnavailableReason::SignIn, 3),
+        (
+            "proxy_auth_usage",
+            UnavailableReason::AntigravityNoAnswer,
+            3,
+        ),
+        (
+            "usage_malformed_json",
+            UnavailableReason::InvalidResponse,
+            3,
+        ),
+    ] {
+        let (env, log) = base_windows_probe_env(scratch.path(), &user_home, mode);
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(
+            fetch_antigravity_with_timeouts(
+                shim.to_str().unwrap(),
+                &env,
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ),
+            Err(expected_err),
+            "mode={mode}"
+        );
+        let records = read_probe_records(&log);
+        assert_eq!(records.len(), expected_calls, "mode={mode}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cli_probe_timeout_and_normal_exit_clean_up_descendants() {
+    use crate::session::process::wait_for_process_exit_until;
+    use std::time::Instant;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let shim = write_windows_agy_shim(scratch.path(), true);
+
+    let inherit_env = |mode: &str, pid_file: &std::path::Path| {
+        let (mut env, log) = base_windows_probe_env(scratch.path(), &user_home, mode);
+        env.vars.insert(
+            "RUNNER_TEST_DESCENDANT_PID_FILE".into(),
+            pid_file.to_string_lossy().into_owned(),
+        );
+        (env, log)
+    };
+
+    let read_pid = |pid_file: &std::path::Path| -> i32 {
+        std::fs::read_to_string(pid_file)
+            .unwrap_or_else(|e| panic!("descendant pid file missing ({}): {e}", pid_file.display()))
+            .trim()
+            .parse::<i32>()
+            .unwrap()
+    };
+
+    // 1. Preflight timeout kills descendant and never invokes `usage --json`.
+    let pid_file = scratch.path().join("preflight-descendant.pid");
+    let (env, log) = inherit_env("preflight_timeout", &pid_file);
+    let result = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
+        &env,
+        Duration::from_secs(3),
+        Duration::from_secs(15),
+    );
+    assert_eq!(result, Err(UnavailableReason::AntigravityNoAnswer));
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["args"], "--version");
+    assert_eq!(records[1]["args"], "login --status");
+    let pid = read_pid(&pid_file);
+    assert!(
+        wait_for_process_exit_until(pid, Instant::now() + Duration::from_secs(5)),
+        "preflight timeout descendant {pid} survived"
+    );
+
+    // 2. Usage timeout bounds a pipe-holding descendant and kills it via Job Object.
+    let pid_file = scratch.path().join("pipe-descendant.pid");
+    let _ = std::fs::remove_file(&log);
+    let (env, log) = inherit_env("usage_pipe_timeout", &pid_file);
+    let started = Instant::now();
+    let result = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
+        &env,
+        Duration::from_secs(15),
+        Duration::from_secs(3),
+    );
+    assert_eq!(result, Err(UnavailableReason::AntigravityNoAnswer));
+    assert!(
+        started.elapsed() < Duration::from_secs(12),
+        "usage pipe timeout exceeded bounded deadline: {:?}",
+        started.elapsed()
+    );
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2]["args"], "usage --json");
+    let pid = read_pid(&pid_file);
+    assert!(
+        wait_for_process_exit_until(pid, Instant::now() + Duration::from_secs(5)),
+        "pipe-holding descendant {pid} survived timeout"
+    );
+
+    // 3. Normal exit kills a detached background descendant via Job Object cleanup.
+    let pid_file = scratch.path().join("detached-descendant.pid");
+    let _ = std::fs::remove_file(&log);
+    let (env, log) = inherit_env("usage_detached_descendant", &pid_file);
+    let reading = fetch_antigravity_with_timeouts(
+        shim.to_str().unwrap(),
+        &env,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    assert_eq!(reading.windows.len(), 4);
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 3);
+    let pid = read_pid(&pid_file);
+    assert!(
+        wait_for_process_exit_until(pid, Instant::now() + Duration::from_secs(5)),
+        "detached descendant {pid} survived normal exit"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_usage_refresh_updates_startup_sign_in_status_and_emits_runtime_changed() {
+    use runner_core::protocol::runtime::RuntimeSignInStatus;
+    use runner_core::protocol::usage::RefreshReason;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let shim = write_windows_agy_shim(scratch.path(), false);
+    let (env, _log) = base_windows_probe_env(scratch.path(), &user_home, "signed_out");
+
+    let mut core = crate::test_support::test_core_in(scratch.path().join("app-data"));
+    core.usage = Arc::new(crate::usage::UsageService::default());
+    core.usage
+        .set_enabled(vec![crate::model::Runtime::Antigravity]);
+    core.usage
+        .set_checked(vec![crate::model::Runtime::Antigravity]);
+    {
+        let mut shell_env = core.runtime_shell_env.write().unwrap();
+        *shell_env = env;
+    }
+    crate::db::set_runtime_override(
+        &core.db,
+        crate::model::Runtime::Antigravity.key(),
+        Some(shim.to_str().unwrap()),
+    )
+    .unwrap();
+    core.runtime_discovery.write().unwrap().checking = false;
+
+    let agy_sign_in = || {
+        crate::ops::runtime::runtime_status_list(&core)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.name == crate::model::Runtime::Antigravity)
+            .unwrap()
+            .sign_in
+    };
+    let wait_refresh = |rx: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut usage_events = 0usize;
+        let mut saw_runtime_changed = false;
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(evt) => {
+                    if evt.name == "runtime/changed" {
+                        saw_runtime_changed = true;
+                    } else if evt.name == "usage/updated" {
+                        usage_events += 1;
+                        if usage_events >= 2 && !core.usage.snapshot().refreshing {
+                            return (true, saw_runtime_changed);
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        (false, saw_runtime_changed)
+    };
+
+    // Cold startup with no LKG and no file token begins Unknown.
+    // Run `request_refresh` first so the initial signed-out check comes from
+    // the usage refresh path (while `runtime_status_list_for_usage` suppresses
+    // any duplicate standalone probe).
+    assert_eq!(
+        crate::ops::runtime::runtime_status_list_for_usage(&core)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.name == crate::model::Runtime::Antigravity)
+            .unwrap()
+            .sign_in,
+        RuntimeSignInStatus::Unknown
+    );
+
+    // 1. Signed-out refresh transitions Unknown -> SignInNeeded and emits `runtime/changed`.
+    let mut rx = core.events.subscribe();
+    core.usage
+        .request_refresh(core.clone(), RefreshReason::Button);
+    let (finished, runtime_changed) = wait_refresh(&mut rx);
+    assert!(finished, "signed-out refresh did not finish");
+    assert!(
+        runtime_changed,
+        "Unknown -> SignInNeeded must emit runtime/changed"
+    );
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignInNeeded);
+
+    // 2. Passing `login --status` followed by transient `usage --json` error
+    //    (HTTP 407 proxy auth) STILL transitions SignInNeeded -> SignedIn and
+    //    emits `runtime/changed`, while recording the quota error in usage.
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "proxy_auth_usage".into());
+    core.usage
+        .request_refresh(core.clone(), RefreshReason::Button);
+    let (finished, runtime_changed) = wait_refresh(&mut rx);
+    assert!(
+        finished,
+        "passing-preflight / failing-usage refresh did not finish"
+    );
+    assert!(
+        runtime_changed,
+        "SignInNeeded -> SignedIn must emit runtime/changed even when usage --json fails transiently"
+    );
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignedIn);
+    assert_eq!(
+        core.usage
+            .snapshot()
+            .get(crate::model::Runtime::Antigravity),
+        None
+    );
+    assert_eq!(
+        core.usage
+            .snapshot()
+            .error(crate::model::Runtime::Antigravity),
+        Some(UnavailableReason::AntigravityNoAnswer)
+    );
+
+    // 3. Subsequent full signed-in usage reading keeps SignedIn and emits no redundant `runtime/changed`.
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "ok".into());
+    core.usage
+        .request_refresh(core.clone(), RefreshReason::Button);
+    let (finished, runtime_changed) = wait_refresh(&mut rx);
+    assert!(finished, "signed-in refresh did not finish");
+    assert!(
+        !runtime_changed,
+        "unchanged SignedIn status must not emit redundant runtime/changed"
+    );
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignedIn);
+    assert!(core
+        .usage
+        .snapshot()
+        .get(crate::model::Runtime::Antigravity)
+        .is_some());
+
+    // 4. Subsequent confirmed sign-out with LKG present transitions SignedIn -> SignInNeeded
+    //    and emits `runtime/changed` while preserving LKG on the usage snapshot.
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "signed_out".into());
+    core.usage
+        .request_refresh(core.clone(), RefreshReason::Button);
+    let (finished, runtime_changed) = wait_refresh(&mut rx);
+    assert!(finished, "post-LKG sign-out refresh did not finish");
+    assert!(
+        runtime_changed,
+        "SignedIn -> SignInNeeded with LKG present must emit runtime/changed"
+    );
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignInNeeded);
+    assert!(
+        core.usage
+            .snapshot()
+            .get(crate::model::Runtime::Antigravity)
+            .is_some(),
+        "LKG reading must remain preserved on native Windows"
+    );
+
+    // 5. Transient preflight failure after confirmed sign-out with LKG present
+    //    must keep SignInNeeded (never flipping back to SignedIn via LKG) and
+    //    emit no `runtime/changed`.
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "proxy_auth_preflight".into());
+    core.usage
+        .request_refresh(core.clone(), RefreshReason::Button);
+    let (finished, runtime_changed) = wait_refresh(&mut rx);
+    assert!(
+        finished,
+        "transient preflight after sign-out did not finish"
+    );
+    assert!(
+        !runtime_changed,
+        "transient preflight after confirmed sign-out must not emit runtime/changed"
+    );
+    assert_eq!(
+        agy_sign_in(),
+        RuntimeSignInStatus::SignInNeeded,
+        "retained LKG must not undo confirmed SignInNeeded on transient failure"
+    );
+    assert!(
+        core.usage
+            .snapshot()
+            .get(crate::model::Runtime::Antigravity)
+            .is_some(),
+        "LKG reading must stay visible for display"
+    );
+
+    // 6. Explicit Setup recheck hitting a transient failure also keeps
+    //    SignInNeeded without falling back to old LKG.
+    while rx.try_recv().is_ok() {}
+    core.usage.mark_antigravity_sign_in_recheck();
+    assert_eq!(
+        agy_sign_in(),
+        RuntimeSignInStatus::SignInNeeded,
+        "explicit recheck must keep SignInNeeded while probing, not fall back to LKG"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while core.usage.antigravity_sign_in_active_threads() > 0 {
+        assert!(Instant::now() < deadline, "recheck probe did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignInNeeded);
+    assert!(
+        rx.try_recv().is_err(),
+        "transient recheck after SignInNeeded must emit no spurious runtime/changed"
+    );
+
+    // 7. Real sign-in recovery transitions SignInNeeded -> SignedIn and emits `runtime/changed`.
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "ok".into());
+    core.usage
+        .request_refresh(core.clone(), RefreshReason::Button);
+    let (finished, runtime_changed) = wait_refresh(&mut rx);
+    assert!(finished, "recovery refresh did not finish");
+    assert!(
+        runtime_changed,
+        "SignInNeeded -> SignedIn recovery must emit runtime/changed"
+    );
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignedIn);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unchecked_startup_sign_in_probe_resolves_credential_manager_without_running_usage() {
+    use runner_core::protocol::runtime::RuntimeSignInStatus;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let shim = write_windows_agy_shim(scratch.path(), false);
+    let (env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
+
+    let mut core = crate::test_support::test_core_in(scratch.path().join("app-data"));
+    core.usage = Arc::new(crate::usage::UsageService::default());
+    // Usage checking is disabled for Antigravity (e.g. sidebar off & near-limit off),
+    // with no LKG and no file-backed token (Credential Manager-only sign-in).
+    core.usage
+        .set_enabled(vec![crate::model::Runtime::Antigravity]);
+    core.usage.set_checked(Vec::new());
+    {
+        let mut shell_env = core.runtime_shell_env.write().unwrap();
+        *shell_env = env;
+    }
+    crate::db::set_runtime_override(
+        &core.db,
+        crate::model::Runtime::Antigravity.key(),
+        Some(shim.to_str().unwrap()),
+    )
+    .unwrap();
+    core.runtime_discovery.write().unwrap().checking = false;
+
+    let agy_sign_in = || {
+        crate::ops::runtime::runtime_status_list(&core)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.name == crate::model::Runtime::Antigravity)
+            .unwrap()
+            .sign_in
+    };
+    let wait_runtime_changed =
+        |rx: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                match rx.try_recv() {
+                    Ok(evt) if evt.name == "runtime/changed" => return true,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+            false
+        };
+
+    // 1. Initial status call returns Unknown and starts a one-shot background
+    //    `agy --version` + `agy login --status` probe (never `usage --json`).
+    let mut rx = core.events.subscribe();
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::Unknown);
+    assert!(
+        wait_runtime_changed(&mut rx),
+        "unchecked startup sign-in probe must emit runtime/changed on Unknown -> SignedIn"
+    );
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignedIn);
+    assert_eq!(
+        core.usage
+            .snapshot()
+            .get(crate::model::Runtime::Antigravity),
+        None
+    );
+    assert_eq!(
+        core.usage
+            .snapshot()
+            .error(crate::model::Runtime::Antigravity),
+        None
+    );
+    let records = read_probe_records(&log);
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r["args"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["--version", "login --status"],
+        "startup sign-in fallback must never invoke usage --json"
+    );
+
+    // 2. Repeated status reads use the cache and do not re-spawn `agy`.
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignedIn);
+    assert_eq!(read_probe_records(&log).len(), 2);
+
+    // 3. Explicit forced re-probe (`request_antigravity_sign_in_probe(..., true)`,
+    //    as invoked by `runtime_refresh`) bypasses the cache and reflects sign-out.
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "signed_out".into());
+    core.usage.request_antigravity_sign_in_probe(
+        core.clone(),
+        shim.to_str().unwrap().to_owned(),
+        true,
+    );
+    assert!(
+        wait_runtime_changed(&mut rx),
+        "forced re-probe must emit runtime/changed on SignedIn -> SignInNeeded"
+    );
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::SignInNeeded);
+    let records = read_probe_records(&log);
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r["args"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["--version", "login --status", "--version", "login --status"]
+    );
+
+    // 4. After invalidation, a transient preflight failure is cached as Unknown
+    //    without retrying on subsequent status reads.
+    core.usage.invalidate_antigravity_sign_in();
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "transient_preflight".into());
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::Unknown);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while core
+        .usage
+        .antigravity_sign_in_cached(shim.to_str().unwrap())
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "transient sign-in probe did not cache Unknown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        core.usage
+            .antigravity_sign_in_cached(shim.to_str().unwrap()),
+        Some(RuntimeSignInStatus::Unknown)
+    );
+    let count_after_error = read_probe_records(&log).len();
+    assert_eq!(count_after_error, 6);
+    assert_eq!(agy_sign_in(), RuntimeSignInStatus::Unknown);
+    assert_eq!(
+        read_probe_records(&log).len(),
+        count_after_error,
+        "cached Unknown must prevent retry loops on repeated status reads"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_recheck_survives_delayed_discovery_and_rejects_stale_in_flight_probes() {
+    use runner_core::protocol::runtime::{RuntimeRowState, RuntimeSignInStatus};
+    use runner_core::protocol::usage::RefreshReason;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    let bin_dir = scratch.path().join("bin");
+    let run_a = scratch.path().join("run-a");
+    let run_b = scratch.path().join("run-b");
+    let run_c = scratch.path().join("run-c");
+    for d in [&user_home, &bin_dir, &run_a, &run_b, &run_c] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // Genuine PATH-detected `agy.cmd` (not an override!) so `runtime_refresh`
+    // transitions it through `Checking -> Detected`.
+    let _agy_cmd = write_windows_agy_shim_named(&bin_dir, "agy.cmd", false);
+    let (env_initial, log_initial) = base_windows_probe_env(&run_a, &user_home, "ok");
+
+    let mut core = crate::test_support::test_core_in(scratch.path().join("app-data"));
+    core.usage = Arc::new(crate::usage::UsageService::default());
+    core.usage
+        .set_enabled(vec![crate::model::Runtime::Antigravity]);
+    core.usage.set_checked(Vec::new());
+    crate::test_support::isolate_runtime_path(&core, Some(&bin_dir));
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .extend(env_initial.vars);
+
+    let agy_entry = || {
+        crate::ops::runtime::runtime_status_list(&core)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.name == crate::model::Runtime::Antigravity)
+            .unwrap()
+    };
+    fn wait_until(desc: &str, mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for {desc}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let wait_runtime_changed =
+        |rx: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                match rx.try_recv() {
+                    Ok(evt) if evt.name == "runtime/changed" => return true,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+            false
+        };
+
+    // 1. Cold startup on PATH-detected `agy.cmd` resolves Unknown -> SignedIn.
+    let mut rx = core.events.subscribe();
+    let initial = agy_entry();
+    assert_eq!(initial.state, RuntimeRowState::Detected);
+    assert_eq!(initial.sign_in, RuntimeSignInStatus::Unknown);
+    assert!(wait_runtime_changed(&mut rx));
+    assert_eq!(agy_entry().sign_in, RuntimeSignInStatus::SignedIn);
+
+    // 2. Explicit recheck while discovery is still `Checking` must preserve
+    //    `recheck_pending` across intermediate status reads and run a forced
+    //    `login --status` probe once discovery completes (`Checking -> Detected`).
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "signed_out".into());
+    core.runtime_discovery.write().unwrap().checking = true;
+    core.usage.mark_antigravity_sign_in_recheck();
+    let while_checking = agy_entry();
+    assert_eq!(while_checking.state, RuntimeRowState::Checking);
+    assert_eq!(while_checking.sign_in, RuntimeSignInStatus::Unknown);
+    assert_eq!(
+        read_probe_records(&log_initial).len(),
+        2,
+        "must not spawn probe while PATH discovery is Checking"
+    );
+
+    // Finish discovery -> next `runtime_status_list` consumes `recheck_pending`
+    // and resolves the new `SignInNeeded` state.
+    core.runtime_discovery.write().unwrap().checking = false;
+    while rx.try_recv().is_ok() {}
+    let after_discovery = agy_entry();
+    assert_eq!(after_discovery.state, RuntimeRowState::Detected);
+    assert!(wait_runtime_changed(&mut rx));
+    assert_eq!(agy_entry().sign_in, RuntimeSignInStatus::SignInNeeded);
+
+    // 3. Real `runtime_refresh(&core, &[])` on PATH-detected `agy.cmd` with
+    //    metering off refreshes `SignInNeeded -> SignedIn` across async discovery.
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .insert("RUNNER_TEST_AGY_MODE".into(), "ok".into());
+    while rx.try_recv().is_ok() {}
+    let _ = crate::ops::runtime::runtime_refresh(&core, &[]).unwrap();
+    wait_until(
+        "real runtime_refresh discovery + forced sign-in probe",
+        || {
+            let entry = agy_entry();
+            entry.state == RuntimeRowState::Detected
+                && entry.sign_in == RuntimeSignInStatus::SignedIn
+        },
+    );
+    wait_until("active probe threads settled", || {
+        core.usage.antigravity_sign_in_active_threads() == 0
+    });
+
+    // 4. Invalidation while a slow standalone probe is in flight must NOT drop
+    //    the replacement probe, and late completion of the slow probe must NOT
+    //    overwrite the newer cached verdict.
+    let gate_started = scratch.path().join("gate-a.started");
+    let gate_release = scratch.path().join("gate-a.release");
+    let gate_exited = scratch.path().join("gate-a.exited");
+    let (mut env_slow, _) = base_windows_probe_env(&run_a, &user_home, "gated_signed_out");
+    env_slow.vars.insert(
+        "RUNNER_TEST_GATE_STARTED".into(),
+        gate_started.to_string_lossy().into_owned(),
+    );
+    env_slow.vars.insert(
+        "RUNNER_TEST_GATE_RELEASE".into(),
+        gate_release.to_string_lossy().into_owned(),
+    );
+    env_slow.vars.insert(
+        "RUNNER_TEST_GATE_EXITED".into(),
+        gate_exited.to_string_lossy().into_owned(),
+    );
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .extend(env_slow.vars);
+    core.usage.invalidate_antigravity_sign_in();
+    assert_eq!(agy_entry().sign_in, RuntimeSignInStatus::Unknown);
+    wait_until("slow probe A started", || gate_started.exists());
+
+    // While slow probe A is still blocked, invalidate and switch to fast probe B (`ok`).
+    let (env_fast, _) = base_windows_probe_env(&run_b, &user_home, "ok");
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .extend(env_fast.vars);
+    core.usage.invalidate_antigravity_sign_in();
+    while rx.try_recv().is_ok() {}
+    assert_eq!(agy_entry().sign_in, RuntimeSignInStatus::Unknown);
+    assert!(
+        wait_runtime_changed(&mut rx),
+        "replacement probe B must not be dropped while slow probe A is still running"
+    );
+    assert_eq!(agy_entry().sign_in, RuntimeSignInStatus::SignedIn);
+
+    // Release slow probe A and wait until its background thread fully completes;
+    // its stale `SignInNeeded` verdict must be rejected.
+    std::fs::write(&gate_release, "go").unwrap();
+    wait_until("slow probe A exited", || gate_exited.exists());
+    wait_until("all standalone probe threads exited", || {
+        core.usage.antigravity_sign_in_active_threads() == 0
+    });
+    assert_eq!(
+        agy_entry().sign_in,
+        RuntimeSignInStatus::SignedIn,
+        "stale slow probe A must not overwrite replacement probe B"
+    );
+
+    // 5. A standalone probe already running when a usage refresh starts must
+    //    not overwrite the usage refresh's newer `SignedIn` verdict.
+    let gate2_started = scratch.path().join("gate-c.started");
+    let gate2_release = scratch.path().join("gate-c.release");
+    let gate2_exited = scratch.path().join("gate-c.exited");
+    let (mut env_slow2, _) = base_windows_probe_env(&run_a, &user_home, "gated_signed_out");
+    env_slow2.vars.insert(
+        "RUNNER_TEST_GATE_STARTED".into(),
+        gate2_started.to_string_lossy().into_owned(),
+    );
+    env_slow2.vars.insert(
+        "RUNNER_TEST_GATE_RELEASE".into(),
+        gate2_release.to_string_lossy().into_owned(),
+    );
+    env_slow2.vars.insert(
+        "RUNNER_TEST_GATE_EXITED".into(),
+        gate2_exited.to_string_lossy().into_owned(),
+    );
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .extend(env_slow2.vars);
+    core.usage.invalidate_antigravity_sign_in();
+    assert_eq!(agy_entry().sign_in, RuntimeSignInStatus::Unknown);
+    wait_until("slow standalone probe started", || gate2_started.exists());
+
+    // Now start a usage refresh with fast signed-in env (`run_c`) without
+    // invalidating first — simulating a usage refresh overtaking an in-flight
+    // standalone probe.
+    let (env_usage, _) = base_windows_probe_env(&run_c, &user_home, "ok");
+    core.runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .extend(env_usage.vars);
+    core.usage
+        .set_checked(vec![crate::model::Runtime::Antigravity]);
+    core.usage
+        .request_refresh(core.clone(), RefreshReason::Button);
+    wait_until("usage refresh finished with SignedIn", || {
+        !core.usage.snapshot().refreshing
+            && core
+                .usage
+                .snapshot()
+                .get(crate::model::Runtime::Antigravity)
+                .is_some()
+    });
+    assert_eq!(agy_entry().sign_in, RuntimeSignInStatus::SignedIn);
+
+    // Release slow standalone probe and wait until its thread fully finishes;
+    // its older sequence must be rejected.
+    std::fs::write(&gate2_release, "go").unwrap();
+    wait_until("slow standalone probe exited", || gate2_exited.exists());
+    wait_until("slow standalone probe thread exited", || {
+        core.usage.antigravity_sign_in_active_threads() == 0
+    });
+    assert_eq!(
+        agy_entry().sign_in,
+        RuntimeSignInStatus::SignedIn,
+        "older standalone probe must not overwrite newer usage refresh sign-in verdict"
+    );
+
+    // 6. Changing override A -> B while A's `UsageService::fetch` is already
+    //    in flight must NOT suppress B's standalone probe and must NOT let A's
+    //    superseded reading overwrite snapshot/LKG or sign-in for B.
+    let shim_a = write_windows_agy_shim_named(scratch.path(), "agy-a.cmd", false);
+    let shim_b = write_windows_agy_shim_named(scratch.path(), "agy-b.cmd", false);
+    let run_d = scratch.path().join("run-d");
+    let run_e = scratch.path().join("run-e");
+    std::fs::create_dir_all(&run_d).unwrap();
+    std::fs::create_dir_all(&run_e).unwrap();
+
+    let mut core2 = crate::test_support::test_core_in(scratch.path().join("app-data-2"));
+    core2.usage = Arc::new(crate::usage::UsageService::default());
+    core2
+        .usage
+        .set_enabled(vec![crate::model::Runtime::Antigravity]);
+    core2
+        .usage
+        .set_checked(vec![crate::model::Runtime::Antigravity]);
+    crate::test_support::isolate_runtime_path(&core2, None);
+    crate::db::set_runtime_override(
+        &core2.db,
+        crate::model::Runtime::Antigravity.key(),
+        Some(shim_a.to_str().unwrap()),
+    )
+    .unwrap();
+
+    let gate3_started = scratch.path().join("gate-d.started");
+    let gate3_release = scratch.path().join("gate-d.release");
+    let gate3_exited = scratch.path().join("gate-d.exited");
+    let (mut env_a, _) = base_windows_probe_env(&run_d, &user_home, "gated_ok");
+    env_a.vars.insert(
+        "RUNNER_TEST_GATE_STARTED".into(),
+        gate3_started.to_string_lossy().into_owned(),
+    );
+    env_a.vars.insert(
+        "RUNNER_TEST_GATE_RELEASE".into(),
+        gate3_release.to_string_lossy().into_owned(),
+    );
+    env_a.vars.insert(
+        "RUNNER_TEST_GATE_EXITED".into(),
+        gate3_exited.to_string_lossy().into_owned(),
+    );
+    core2
+        .runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .extend(env_a.vars);
+
+    // Start usage fetch on override A (which will return `Ok(windows)` + `SignedIn` when released).
+    core2
+        .usage
+        .request_refresh(core2.clone(), RefreshReason::Button);
+    wait_until("override A usage fetch started", || gate3_started.exists());
+
+    // While A's usage fetch is in flight, switch override to B (signed out).
+    let (env_b, _) = base_windows_probe_env(&run_e, &user_home, "signed_out");
+    core2
+        .runtime_shell_env
+        .write()
+        .unwrap()
+        .vars
+        .extend(env_b.vars);
+    let mut rx2 = core2.events.subscribe();
+    crate::ops::runtime::runtime_set_override(
+        &core2,
+        crate::model::Runtime::Antigravity,
+        shim_b.to_str().unwrap(),
+    )
+    .unwrap();
+    // B's standalone probe must NOT be suppressed by A's in-flight refresh.
+    wait_until("override B standalone probe resolved SignInNeeded", || {
+        let _ = rx2.try_recv();
+        crate::ops::runtime::runtime_status_list(&core2)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.name == crate::model::Runtime::Antigravity)
+            .unwrap()
+            .sign_in
+            == RuntimeSignInStatus::SignInNeeded
+    });
+
+    // Now release A's superseded usage fetch; it must NOT publish A's quota/LKG
+    // or overwrite B's `SignInNeeded` verdict.
+    std::fs::write(&gate3_release, "go").unwrap();
+    wait_until("override A usage fetch exited", || {
+        gate3_exited.exists() && !core2.usage.snapshot().refreshing
+    });
+    assert_eq!(
+        core2
+            .usage
+            .snapshot()
+            .get(crate::model::Runtime::Antigravity),
+        None,
+        "superseded override A fetch must not publish quota for override B"
+    );
+    assert_eq!(
+        crate::db::usage_lkg(&core2.db).unwrap(),
+        None,
+        "superseded override A fetch must not persist LKG"
+    );
+    assert_eq!(
+        crate::ops::runtime::runtime_status_list(&core2)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .find(|r| r.name == crate::model::Runtime::Antigravity)
+            .unwrap()
+            .sign_in,
+        RuntimeSignInStatus::SignInNeeded,
+        "superseded override A fetch must not overwrite override B sign-in"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_models_query_isolates_profile_hides_mcp_and_fails_closed() {
+    use crate::runtime_status::models::Reason;
+    use crate::session::process::wait_for_process_exit_until;
+    use std::time::Instant;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let user_home = scratch.path().join("home");
+    let home_cli = user_home.join(".gemini").join("antigravity-cli");
+    let home_cfg = user_home.join(".gemini").join("config");
+    std::fs::create_dir_all(&home_cli).unwrap();
+    std::fs::create_dir_all(&home_cfg).unwrap();
+    let token = r#"{"token":{"access_token":"models-tok","refresh_token":"models-ref"}}"#;
+    let token_path = home_cli.join("antigravity-oauth-token");
+    std::fs::write(&token_path, token).unwrap();
+    std::fs::write(home_cli.join("settings.json"), r#"{"keep":"models"}"#).unwrap();
+    std::fs::write(
+        home_cfg.join("mcp_config.json"),
+        r#"{"mcpServers":{"blocked":{"command":"node"}}}"#,
+    )
+    .unwrap();
+
+    let shim = write_windows_agy_shim(scratch.path(), false);
+    let (env, log) = base_windows_probe_env(scratch.path(), &user_home, "ok");
+
+    // 1. Native Windows `agy models` runs in the isolated disposable profile
+    //    (hiding MCP and settings, hard-linking only file-backed auth, zero
+    //    runtime log leakage into real `antigravity-cli`) and parses models.
+    let catalog = crate::runtimes::antigravity::models::query(shim.to_str().unwrap(), &env)
+        .expect("isolated native Windows agy models should succeed");
+    assert_eq!(catalog.models.len(), 2);
+    assert_eq!(catalog.models[0].value, "gemini-4-hydrogen");
+    assert_eq!(catalog.models[1].value, "claude-opus-5-5");
+    let records = read_probe_records(&log);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["args"], "models");
+    assert_eq!(records[0]["has_console_window"], false);
+    assert_eq!(records[0]["stdin_is_pipe"], true);
+    assert_eq!(records[0]["stdin_eof"], true);
+    assert_eq!(records[0]["disable_auto_update"], "true");
+    assert_eq!(records[0]["noninteractive_headless"], "true");
+    assert_eq!(records[0]["mcp_visible"], false);
+    assert_eq!(records[0]["settings_visible"], false);
+    assert_eq!(records[0]["token_contents"].as_str(), Some(token));
+    assert!(!home_cli.join("cli.log").exists());
+
+    // 2. Link failure fails closed as QueryFailed without spawning `agy`.
+    let _ = std::fs::remove_file(&log);
+    let link_err = cli_probe::run_windows_isolated_models_with_profile_builder(
+        shim.to_str().unwrap(),
+        &env,
+        Duration::from_secs(15),
+        |e| {
+            cli_probe::WindowsProbeProfile::new_with_linker(e, |_, _| {
+                Err(std::io::Error::other("simulated link error"))
+            })
+        },
+    );
+    assert_eq!(link_err, Err(Reason::QueryFailed));
+    assert!(read_probe_records(&log).is_empty());
+
+    // 3. Isolated test PATH guard blocks bare `agy` when missing from PATH.
+    let mut isolated_env = env.clone();
+    isolated_env.path = Some(scratch.path().join("empty-bin").display().to_string());
+    isolated_env.vars.insert(
+        crate::runtime_status::TEST_ISOLATE_PATH_ENV.into(),
+        "1".into(),
+    );
+    assert_eq!(
+        crate::runtimes::antigravity::models::query("agy", &isolated_env),
+        Err(Reason::QueryFailed)
+    );
+
+    // 4. Timeout maps to Reason::Timeout and cleans up descendants via Job Object.
+    let pid_file = scratch.path().join("models-timeout.pid");
+    let (mut timeout_env, _) = base_windows_probe_env(scratch.path(), &user_home, "models_timeout");
+    timeout_env.vars.insert(
+        "RUNNER_TEST_DESCENDANT_PID_FILE".into(),
+        pid_file.to_string_lossy().into_owned(),
+    );
+    let inherit_shim = write_windows_agy_shim_named(scratch.path(), "models-inherit.cmd", true);
+    assert_eq!(
+        run_windows_isolated_models(
+            inherit_shim.to_str().unwrap(),
+            &timeout_env,
+            Duration::from_secs(3),
+        ),
+        Err(Reason::Timeout)
+    );
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wait_for_process_exit_until(pid, Instant::now() + Duration::from_secs(5)),
+        "models timeout descendant {pid} survived"
+    );
+
+    // 5. Oversized continuous writer stops early with Reason::InvalidOutput
+    //    well before the timeout and terminates its descendant via Job Object.
+    let oversize_pid_file = scratch.path().join("models-oversize.pid");
+    let (mut oversize_env, _) =
+        base_windows_probe_env(scratch.path(), &user_home, "models_oversize");
+    oversize_env.vars.insert(
+        "RUNNER_TEST_DESCENDANT_PID_FILE".into(),
+        oversize_pid_file.to_string_lossy().into_owned(),
+    );
+    let started = Instant::now();
+    assert_eq!(
+        cli_probe::run_windows_isolated_models_with_limit(
+            inherit_shim.to_str().unwrap(),
+            &oversize_env,
+            Duration::from_secs(15),
+            1024,
+            cli_probe::WindowsProbeProfile::new,
+        ),
+        Err(Reason::InvalidOutput)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "oversized models writer must stop early rather than waiting for timeout: {:?}",
+        started.elapsed()
+    );
+    let oversize_pid: i32 = std::fs::read_to_string(&oversize_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wait_for_process_exit_until(oversize_pid, Instant::now() + Duration::from_secs(5)),
+        "oversized models descendant {oversize_pid} survived early stop"
+    );
+
+    // 6. Removing source token mid-flight fails closed as QueryFailed.
+    let (mut del_env, _) =
+        base_windows_probe_env(scratch.path(), &user_home, "models_delete_source");
+    del_env.vars.insert(
+        "RUNNER_TEST_SOURCE_TOKEN".into(),
+        token_path.to_string_lossy().into_owned(),
+    );
+    assert_eq!(
+        crate::runtimes::antigravity::models::query(shim.to_str().unwrap(), &del_env),
+        Err(Reason::QueryFailed)
+    );
 }
 
 #[test]
@@ -1864,7 +3090,7 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
         build,
         Duration::from_secs(4),
         Duration::from_secs(15),
-        true,
+        cli_probe::ProbeMode::WslHybrid,
         || false,
         |cmd, _| {
             calls.borrow_mut().push(cmd_args(&cmd));
@@ -1881,7 +3107,7 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
         build,
         Duration::from_secs(4),
         Duration::from_secs(15),
-        true,
+        cli_probe::ProbeMode::WslHybrid,
         || *running.borrow(),
         |cmd, _| {
             let recorded = cmd_args(&cmd);
@@ -1909,7 +3135,7 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
         build,
         Duration::from_secs(4),
         Duration::from_secs(15),
-        true,
+        cli_probe::ProbeMode::WslHybrid,
         || *running.borrow(),
         |cmd, _| {
             let recorded = cmd_args(&cmd);
@@ -1949,7 +3175,7 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
         build,
         Duration::from_secs(4),
         Duration::from_secs(15),
-        true,
+        cli_probe::ProbeMode::WslHybrid,
         || true,
         |cmd, _| {
             let recorded = cmd_args(&cmd);
@@ -1987,7 +3213,7 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
         build,
         Duration::from_secs(4),
         Duration::from_secs(15),
-        true,
+        cli_probe::ProbeMode::WslHybrid,
         || *running.borrow(),
         |cmd, _| {
             let recorded = cmd_args(&cmd);
@@ -2027,7 +3253,7 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
         build,
         Duration::from_secs(4),
         Duration::from_secs(15),
-        true,
+        cli_probe::ProbeMode::WslHybrid,
         || *running.borrow(),
         |cmd, _| match cmd_args(&cmd).1.as_slice() {
             [arg] if arg == "--version" => Ok(cli_probe::ProbeOutput {
@@ -2055,13 +3281,39 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
     );
     assert_eq!(res, Err(UnavailableReason::AntigravityNoAnswer));
 
-    // 7. Native policy (`allow_login_status == false`) keeps bare CDE check even on 1.6.1.
+    // 7. Running WSL distro `login --status` exit 1 with empty output preserves
+    //    existing WSL2 `SignIn` classification so stale WSL usage clears.
+    let res = cli_probe::fetch_with_runner(
+        build,
+        Duration::from_secs(4),
+        Duration::from_secs(15),
+        cli_probe::ProbeMode::WslHybrid,
+        || true,
+        |cmd, _| match cmd_args(&cmd).1.as_slice() {
+            [arg] if arg == "--version" => Ok(cli_probe::ProbeOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: b"1.6.1\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+            [a, b] if a == "login" && b == "--status" => Ok(cli_probe::ProbeOutput {
+                exit_code: Some(1),
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            other => panic!("unexpected stage after WSL exit-1 preflight: {other:?}"),
+        },
+    );
+    assert_eq!(res, Err(UnavailableReason::SignIn));
+
+    // 8. Native Unix policy (`LegacyCde`) keeps bare CDE check even on 1.6.1.
     let calls = RefCell::new(Vec::new());
     let reading = cli_probe::fetch_with_runner(
         build,
         Duration::from_secs(4),
         Duration::from_secs(15),
-        false,
+        cli_probe::ProbeMode::LegacyCde,
         || true,
         |cmd, _| {
             let recorded = cmd_args(&cmd);
@@ -2087,7 +3339,7 @@ fn wsl_cli_probe_stage_guards_stop_without_waking_and_distinguish_confirmed_sign
                         stderr: Vec::new(),
                     })
                 }
-                other => panic!("native path must not invoke login --status: {other:?}"),
+                other => panic!("native Unix path must not invoke login --status: {other:?}"),
             }
         },
     )

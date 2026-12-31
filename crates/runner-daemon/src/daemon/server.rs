@@ -46,6 +46,17 @@ impl Default for UsageSettings {
     }
 }
 impl UsageSettings {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn badge(&self, runtime: crate::model::Runtime) -> bool {
+        self.sidebar
+            && match runtime {
+                crate::model::Runtime::Codex => self.codex,
+                crate::model::Runtime::ClaudeCode => self.claude_code,
+                crate::model::Runtime::Antigravity => self.antigravity,
+                _ => false,
+            }
+    }
+
     fn sidebar_runtimes(&self) -> Vec<crate::model::Runtime> {
         if !self.sidebar {
             return Vec::new();
@@ -67,6 +78,9 @@ struct Settings {
     disabled_agents: Vec<String>,
     enabled_agents: Vec<String>,
     usage: UsageSettings,
+    // Read tolerantly so a malformed/typed notification field never resets
+    // unrelated daemon settings on boot.
+    notifications: serde_json::Value,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -75,6 +89,7 @@ impl Default for Settings {
             disabled_agents: Vec::new(),
             enabled_agents: Vec::new(),
             usage: UsageSettings::default(),
+            notifications: serde_json::Value::Null,
         }
     }
 }
@@ -102,6 +117,14 @@ impl Settings {
                             .any(|key| key.trim() == runtime.key()))
             })
             .collect()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn usage_near_limit_enabled(&self) -> bool {
+        self.notifications
+            .pointer("/usage/nearLimit")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
     }
 }
 
@@ -136,7 +159,14 @@ pub unsafe fn run(config: Config) -> Result<()> {
     }
     let hash = daemon_process::executable_hash(&std::env::current_exe()?)?;
     let settings = Settings::load(&config.paths.app_data_dir);
-    let core = super::boot::boot(&config.paths, settings.runtimes(), false)?;
+    let runtimes = settings.runtimes();
+    let core = super::boot::boot(&config.paths, runtimes.clone(), false)?;
+    #[cfg(windows)]
+    if !settings.usage.badge(crate::model::Runtime::Antigravity)
+        && !settings.usage_near_limit_enabled()
+    {
+        core.usage.seed_unmetered_native_antigravity(&runtimes);
+    }
     core.usage.set_sidebar(settings.usage.sidebar_runtimes());
     if config.isolated {
         core.runtime_discovery.write().unwrap().checking = false;

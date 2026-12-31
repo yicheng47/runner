@@ -81,7 +81,8 @@ impl Reason {
 
 /// Internal env markers passed via `LoginShellEnv.vars` to execute a runtime's
 /// `model_discovery()` query inside a running WSL2 distribution (#988).
-const WSL_MODEL_DISTRO_ENV: &str = "__RUNNER_WSL_MODEL_DISTRO";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WSL_MODEL_DISTRO_ENV: &str = "__RUNNER_WSL_MODEL_DISTRO";
 const WSL_MODEL_USER_ENV: &str = "__RUNNER_WSL_MODEL_USER";
 const WSL_MODEL_HOME_ENV: &str = "__RUNNER_WSL_MODEL_HOME";
 

@@ -9,6 +9,25 @@ use crate::shell_path::LoginShellEnv;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) fn query(executable: &str, env: &LoginShellEnv) -> Result<ModelCatalog, Reason> {
+    #[cfg(windows)]
+    let output = if !env
+        .vars
+        .contains_key(crate::runtime_status::models::WSL_MODEL_DISTRO_ENV)
+    {
+        // Isolate native Windows `agy models` in the same disposable profile
+        // used for quota probes so user/project MCP shims never launch on
+        // startup or Setup -> Recheck (#1816).
+        super::usage::run_windows_isolated_models(executable, env, TIMEOUT)?
+    } else {
+        crate::runtime_status::models::run(Query {
+            executable,
+            args: &["models"],
+            stdin: None,
+            env,
+            timeout: TIMEOUT,
+        })?
+    };
+    #[cfg(not(windows))]
     let output = crate::runtime_status::models::run(Query {
         executable,
         args: &["models"],
