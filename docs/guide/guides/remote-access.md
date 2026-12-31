@@ -6,7 +6,7 @@ Control Runner on your Mac, Windows, or Linux computers from another desktop or 
 
 ## Three connection routes
 
-Use the switches under **Settings → Remote access → Allow connections to this computer** to turn **Local network** and **Tailscale** on or off independently, or click **Sign in** on **Runner relay**. With all three off, nothing on this computer can be reached remotely and **Pair a device** stays unavailable until at least one route is listening or signed in and active. While a direct route is listening, click **Listening** on its tile to open the details menu to copy addresses or change the shared direct port.
+Use the switches under **Settings → Remote access → Allow connections to this computer** to turn **Local network** and **Tailscale** on or off independently, or click **Sign in** on **Runner relay**. Once signed in, use the **Runner relay** switch to pause or resume Relay while keeping your account, PIN, and existing pairings intact, and click its status (such as **Connected**) to open its details menu. With all three off, nothing on this computer can be reached remotely and **Pair a device** stays unavailable until at least one route is listening or signed in and active. While a direct route is listening, click **Listening** on its tile to open the details menu to copy addresses or change the shared direct port.
 
 | Route | Account required | Best for | Notes |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ Use the switches under **Settings → Remote access → Allow connections to thi
 
 By default, Runner prefers **Local network → Tailscale → Runner relay** and upgrades automatically when a higher-priority configured route becomes available without interrupting open terminals. Drag **Route order** in **Settings → Remote access** to change the global order, or open any paired computer's page to customize its route order, test addresses, or toggle individual routes.
 
-To request a Runner Relay beta invite, join the [Runner Discord](https://discord.gg/6BrfZdHKNf) or the WeChat group from the [README Community section](https://github.com/yicheng47/runner#community).
+To request a Runner Relay beta invite, visit [runnersh.dev/beta](https://runnersh.dev/beta/) or join the [Runner Discord](https://discord.gg/6BrfZdHKNf) or the WeChat group from the [README Community section](https://github.com/yicheng47/runner#community).
 
 ## Switch computers
 
@@ -84,7 +84,7 @@ If the CLI loses the reply to a remote change, follow the inspection command in 
 
 ## Pause, revoke, or reset
 
-- **Turn off one route:** Switch **Local network** or **Tailscale** off on its tile in **Settings → Remote access**, or select **Connected → Pause Runner relay** on **Runner relay**. Active viewers automatically stay connected on any remaining enabled route. Turning off all incoming routes stops other devices from reaching this computer and disables **Pair a device**, while still letting you connect out to other hosts. A computer that only connects out hides its hosting fingerprint in Settings and `runner remote status` while all incoming routes, enrollment, pairing windows, and incoming pairings are off.
+- **Turn off one route:** Switch **Local network**, **Tailscale**, or **Runner relay** off on its tile in **Settings → Remote access** (switching **Runner relay** off pauses Relay while keeping your account, PIN, and pairings intact; you can also choose **Connected → Pause Runner relay**). Active viewers automatically stay connected on any remaining enabled route. Turning off all incoming routes stops other devices from reaching this computer and disables **Pair a device**, while still letting you connect out to other hosts. A computer that only connects out hides its hosting fingerprint in Settings and `runner remote status` while all incoming routes, enrollment, pairing windows, and incoming pairings are off.
 - **Forget vs. Revoke:** **Forget** removes only this computer's outgoing key for another host, leaving reverse access and host-side records intact. **Revoke incoming access** (or `runner remote revoke <fingerprint>`) revokes only the selected incoming pairing key, disconnects its channels across every route, and saves a local block against future automatic pairing for its verified installation while preserving other incoming keys and reverse access; if an older key had no verified installation binding yet, Runner still revokes that exact key and notes that no verified installation was blocked. Neither stops running agents.
 - **Reset remote access:** Deliberately creates a fresh host identity and fingerprint, clears local pairings in both directions, clears the relay PIN, closes any open pairing window, and signs out of the relay—leaving your agents and sessions untouched. Upgrading Runner never invokes reset.
 

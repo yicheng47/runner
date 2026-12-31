@@ -261,8 +261,8 @@ impl ListenerState {
             Self::Disconnected => "remote.disconnected_short",
             Self::Conflict(_) => "remote.lan_error_badge",
             Self::Error => "remote.lan_error_badge",
-            Self::SignedOut => "account.sign_in",
-            Self::Paused => "ui.resume",
+            Self::SignedOut => "remote.signed_out_short",
+            Self::Paused => "remote.paused",
             Self::Connecting => "remote.connecting",
             Self::Reconnecting => "remote.reconnecting",
             Self::Connected => "remote.link_connected",
@@ -462,7 +462,7 @@ impl NativeRoot {
             Error if route == RouteKind::Lan => "REMOTE_LAN_ERROR",
             Error => "REMOTE_TAILSCALE_ERROR",
             SignedOut => "REMOTE_SIGN_IN",
-            Paused => "REMOTE_RELAY_RESUME",
+            Paused => "REMOTE_RELAY_PAUSED",
             _ => "REMOTE_RELAY_STATUS",
         };
         let anchor = Rc::new(std::cell::Cell::new(None));
@@ -488,8 +488,24 @@ impl NativeRoot {
                     )
                     .into_any_element()
             }
-            RouteKind::Relay if state == SignedOut => {
+            RouteKind::Relay if account::signed_in(status) => {
                 let root = cx.entity();
+                div()
+                    .debug_selector(|| "REMOTE_RELAY_TOGGLE".into())
+                    .flex_none()
+                    .ml_auto()
+                    .child(
+                        Toggle::new("remote-relay-toggle", state != Paused)
+                            .disabled(busy)
+                            .on_change(move |next_on, _, cx| {
+                                root.update(cx, |root, cx| root.set_listener(route, next_on, cx));
+                            }),
+                    )
+                    .into_any_element()
+            }
+            RouteKind::Relay => {
+                let root = cx.entity();
+                let enrolling = state == Enrolling;
                 div()
                     .flex_none()
                     .ml_auto()
@@ -499,97 +515,17 @@ impl NativeRoot {
                             .variant(ButtonVariant::Secondary)
                             .size(ButtonSize::Sm)
                             .radius(6.)
-                            .disabled(busy)
+                            .disabled(busy || enrolling)
+                            .loading(enrolling)
                             .on_press(move |_, cx| {
                                 root.update(cx, |root, cx| root.remote_connect(cx));
                             }),
                     )
                     .into_any_element()
             }
-            RouteKind::Relay => {
-                let popover_anchor = anchor.clone();
-                let popover_target = target.clone();
-                div()
-                    .id(status_selector)
-                    .debug_selector(move || status_selector.into())
-                    .flex_none()
-                    .ml_auto()
-                    .rounded_full()
-                    .px(rems(7. / 16.))
-                    .h(rems(21. / 16.))
-                    .border_1()
-                    .border_color(if expanded {
-                        color
-                    } else {
-                        theme::surface_border(color)
-                    })
-                    .bg(if active {
-                        theme::surface_bg(color)
-                    } else {
-                        theme::bg()
-                    })
-                    .text_size(theme::text_caption())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if color == theme::muted() {
-                        theme::text()
-                    } else {
-                        color
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .when(active, |el| el.px_1().gap_0p5())
-                    .when(matches!(state, Connecting | Reconnecting), |el| {
-                        el.text_size(theme::text_micro())
-                    })
-                    .when(state == Connected, |el| {
-                        el.child(div().size(rems(5. / 16.)).rounded_full().bg(color))
-                    })
-                    .when(state == Connecting, |el| {
-                        el.child(runner_app::ui::button::spinner(status_selector, 10., color))
-                    })
-                    .child(state.label())
-                    .when(active, |el| {
-                        el.child(
-                            svg()
-                                .path(if expanded {
-                                    "chevron-up.svg"
-                                } else {
-                                    "chevron-down.svg"
-                                })
-                                .size(rems(10. / 16.))
-                                .text_color(color),
-                        )
-                    })
-                    .when(!busy && state != Enrolling, |el| {
-                        el.cursor_pointer()
-                            .tab_index(0)
-                            .focus_visible(focus_outline)
-                            .hover(move |el| el.border_color(color))
-                            .on_key_down(|event: &KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    cx.stop_propagation();
-                                }
-                            })
-                            .on_click(cx.listener(move |root, _, window, cx| match state {
-                                Paused => root.set_listener(route, true, cx),
-                                _ => {
-                                    if let Some(anchor) = popover_anchor.get() {
-                                        root.open_remote_popover(
-                                            popover_target.clone(),
-                                            anchor,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }
-                            }))
-                    })
-                    .into_any_element()
-            }
         };
 
-        let make_direct_status_trigger = |content: gpui::Div| {
+        let make_status_trigger = |content: gpui::Div| {
             let popover_anchor = anchor.clone();
             let popover_target = target.clone();
             content
@@ -646,7 +582,7 @@ impl NativeRoot {
                     "remote.ts_off_short"
                 },
             ))),
-            Waiting => bottom.child(make_direct_status_trigger(
+            Waiting => bottom.child(make_status_trigger(
                 div()
                     .child(runner_app::ui::button::spinner(status_selector, 10., color))
                     .child(
@@ -666,7 +602,7 @@ impl NativeRoot {
                     unreachable!()
                 };
                 let display = format_host_and_port(ipv4, *port);
-                let trigger = make_direct_status_trigger(
+                let trigger = make_status_trigger(
                     div()
                         .flex_none()
                         .whitespace_nowrap()
@@ -704,7 +640,7 @@ impl NativeRoot {
                 let tooltip = magic_dns
                     .as_deref()
                     .map_or_else(|| display.clone(), |dns| format!("{dns} · {display}"));
-                let trigger = make_direct_status_trigger(
+                let trigger = make_status_trigger(
                     div()
                         .flex_none()
                         .whitespace_nowrap()
@@ -746,7 +682,7 @@ impl NativeRoot {
                     }
                 };
                 let tooltip = error.clone();
-                let trigger = make_direct_status_trigger(
+                let trigger = make_status_trigger(
                     div()
                         .child(
                             svg()
@@ -794,7 +730,7 @@ impl NativeRoot {
                 ))
             }
             Missing | Disconnected => {
-                let trigger = make_direct_status_trigger(
+                let trigger = make_status_trigger(
                     div()
                         .child(
                             svg()
@@ -851,50 +787,166 @@ impl NativeRoot {
                         root.enter_settings_pane(SettingsPane::Account, window, cx)
                     }));
                 if signed_in {
-                    bottom.child(self.pin_shortcut(trust, cx)).child(
-                        link.child(
+                    let middle = link
+                        .self_start()
+                        .max_w_full()
+                        .text_size(theme::text_meta())
+                        .line_height(rems(15. / 16.))
+                        .text_color(theme::muted())
+                        .child(
                             div()
                                 .debug_selector(|| "REMOTE_RELAY_USERNAME".into())
                                 .min_w_0()
                                 .truncate()
+                                .font_family(theme::SYSTEM_MONOSPACE_FONT)
                                 .child(format!("@{}", account::username(status))),
                         )
-                        .child(div().flex_none().child("→")),
-                    )
+                        .child(
+                            svg()
+                                .path("arrow-up-right.svg")
+                                .size(rems(11. / 16.))
+                                .flex_none()
+                                .text_color(theme::muted()),
+                        );
+                    let status_control: AnyElement = match state {
+                        Paused => div()
+                            .debug_selector(|| "REMOTE_RELAY_PAUSED".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::muted())
+                            .child(state.label())
+                            .into_any_element(),
+                        Connecting => make_status_trigger(
+                            div()
+                                .child(runner_app::ui::button::spinner(
+                                    "relay-connecting-spinner",
+                                    10.,
+                                    color,
+                                ))
+                                .child(div().min_w_0().truncate().child(state.label()))
+                                .child(
+                                    svg()
+                                        .path(if expanded {
+                                            "chevron-up.svg"
+                                        } else {
+                                            "chevron-down.svg"
+                                        })
+                                        .size(rems(12. / 16.))
+                                        .flex_none()
+                                        .text_color(color),
+                                ),
+                        )
+                        .into_any_element(),
+                        _ => make_status_trigger(
+                            div()
+                                .child(
+                                    div()
+                                        .size(rems(5. / 16.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(color),
+                                )
+                                .child(div().min_w_0().truncate().child(state.label()))
+                                .child(
+                                    svg()
+                                        .path(if expanded {
+                                            "chevron-up.svg"
+                                        } else {
+                                            "chevron-down.svg"
+                                        })
+                                        .size(rems(12. / 16.))
+                                        .flex_none()
+                                        .text_color(color),
+                                ),
+                        )
+                        .into_any_element(),
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(6. / 16.))
+                        .min_w_0()
+                        .child(middle)
+                        .child(
+                            bottom
+                                .child(status_control)
+                                .child(self.pin_shortcut(trust, cx)),
+                        )
                 } else {
-                    bottom
+                    let status_text: AnyElement = if state == Enrolling {
+                        div()
+                            .debug_selector(|| "REMOTE_RELAY_STATUS".into())
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(theme::muted())
+                            .child(runner_app::ui::button::spinner(
+                                "relay-enrolling-spinner",
+                                10.,
+                                theme::muted(),
+                            ))
+                            .child(div().min_w_0().truncate().child(state.label()))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .debug_selector(|| "REMOTE_RELAY_SIGNED_OUT_STATUS".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::muted())
+                            .child(state.label())
+                            .into_any_element()
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(6. / 16.))
+                        .min_w_0()
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
+                                .text_size(theme::text_meta())
+                                .line_height(rems(15. / 16.))
+                                .text_color(theme::muted())
                                 .child(crate::i18n::text("remote.discovery_push")),
                         )
                         .child(
-                            link.flex_none()
-                                .child(crate::i18n::text("remote.account_link")),
+                            bottom.child(status_text).child(
+                                link.flex_none()
+                                    .child(crate::i18n::text("remote.account_link")),
+                            ),
                         )
                 }
             }
         };
         let title = div()
             .text_size(theme::text_ui())
+            .line_height(rems(1.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(route_display_name(route));
         let title = if route == RouteKind::Relay {
             div()
-                .flex_none()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap(rems(1. / 16.))
-                .whitespace_nowrap()
-                .child(title.debug_selector(|| "REMOTE_RELAY_TITLE".into()))
+                .child(
+                    title
+                        .debug_selector(|| "REMOTE_RELAY_TITLE".into())
+                        .max_w_full()
+                        .truncate(),
+                )
                 .child(
                     div()
                         .debug_selector(|| "REMOTE_RELAY_TILE_BETA".into())
                         .text_size(theme::text_micro())
+                        .line_height(rems(12. / 16.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::warning())
+                        .whitespace_nowrap()
                         .child(crate::i18n::text("remote.private_beta")),
                 )
         } else {
@@ -913,7 +965,8 @@ impl NativeRoot {
                 el.debug_selector(|| "REMOTE_RELAY_SIGNED_OUT".into())
             })
             .w_full()
-            .min_h(rems(88. / 16.))
+            .flex_1()
+            .min_h(rems(104. / 16.))
             .flex()
             .flex_col()
             .justify_between()
@@ -926,15 +979,28 @@ impl NativeRoot {
             .py(rems(10. / 16.))
             .child(
                 div()
+                    .debug_selector(move || {
+                        match route {
+                            RouteKind::Lan => "REMOTE_LAN_HEADER",
+                            RouteKind::Tailscale => "REMOTE_TAILSCALE_HEADER",
+                            RouteKind::Relay => "REMOTE_RELAY_HEADER",
+                        }
+                        .into()
+                    })
+                    .h(rems(32. / 16.))
                     .flex()
                     .items_center()
-                    .gap(if route == RouteKind::Relay {
-                        rems(4. / 16.)
-                    } else {
-                        rems(8. / 16.)
-                    })
+                    .gap_2()
                     .child(
                         div()
+                            .debug_selector(move || {
+                                match route {
+                                    RouteKind::Lan => "REMOTE_LAN_ICON",
+                                    RouteKind::Tailscale => "REMOTE_TAILSCALE_ICON",
+                                    RouteKind::Relay => "REMOTE_RELAY_ICON",
+                                }
+                                .into()
+                            })
                             .size(rems(24. / 16.))
                             .flex_none()
                             .rounded_md()
@@ -956,6 +1022,8 @@ impl NativeRoot {
         div()
             .flex_1()
             .min_w(rems(228. / 16.))
+            .flex()
+            .flex_col()
             .on_children_prepainted(move |children, _, _| capture.set(children.first().copied()))
             .child(tile)
             .into_any_element()

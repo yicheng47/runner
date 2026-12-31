@@ -280,7 +280,7 @@ impl NativeRoot {
             .map(|overlay| deferred(overlay).with_priority(100));
         let computer_pair = self
             .remote_client
-            .render_computer_pair(cx)
+            .render_computer_pair(self.remote_settings_busy(), cx)
             .map(|dialog| deferred(dialog).with_priority(110));
         let computer_picker = self
             .remote_client
