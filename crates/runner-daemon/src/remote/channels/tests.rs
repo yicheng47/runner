@@ -9339,11 +9339,20 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
         );
     }
 
-    // 4. Confirmed owner change alongside blocked second IP MUST still clear the saved grant,
-    //    AND on an actor-first schedule before flush must keep the matching entry alive while
-    //    cancelling other pending MagicDNS entries!
-    {
+    // 4. Confirmed owner change MUST still clear the saved grant even when the second IP has
+    //    forwarding enabled, AND on an actor-first schedule before flush BOTH
+    //    `TailscaleLocalTunnelUnavailable` and `TailscaleConfirmedOwnerChange` must keep the
+    //    exact matching entry alive (writer un-aborted) while cancelling sibling pending entries!
+    for use_direct_owner_change_event in [false, true] {
         provider.tunnel_errors_by_ip.lock().unwrap().clear();
+        provider
+            .local
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .scope
+            .owner_user_id = 42;
         // Step 3 revoked `nCli1`; use a fresh unrevoked client node `nCli2` for Step 4.
         provider
             .peer
@@ -9353,6 +9362,23 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
             .unwrap()
             .stable_node_id = "nCli2".into();
         listeners_verified.store(true, Ordering::Release);
+        if relay.writes.tailscale_grant().is_none() {
+            let policy_gen = relay.machine.advance_tailscale_policy_generation();
+            relay.writes.sync_tailscale_policy_generation(policy_gen);
+            let receipt = relay
+                .writes
+                .set_tailscale_owner_grant(
+                    relay.machine.identity_generation,
+                    host_pub.clone(),
+                    Some(grant.clone()),
+                    policy_gen,
+                    relay.machine.trust.clone(),
+                    relay.root.path().to_path_buf(),
+                )
+                .await
+                .unwrap();
+            relay.writes.reconcile_receipt(&receipt, &mut relay.machine);
+        }
         let rev = relay.writes.tailscale_policy_revision();
         let host_pub_bytes: [u8; 32] = host_key.public.clone().try_into().unwrap();
         let mut step4_prologue = make_prologue(channel::TailscalePairOp::Confirm);
@@ -9417,26 +9443,34 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
         let (target_id, target_inst) = pending[0];
         let (other_id, _) = pending[1];
 
-        provider.tunnel_errors_by_ip.lock().unwrap().insert(
-            host_v6,
-            super::super::tailscale::TunnelProofError::IpForwardingEnabled,
-        );
-        provider
-            .local
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .scope
-            .owner_user_id = 999;
-        let changed_owner_local = provider.local.lock().unwrap().as_ref().unwrap().clone();
-        relay.routes.as_mut().unwrap().handle(
+        let event = if use_direct_owner_change_event {
+            Event::TailscaleConfirmedOwnerChange {
+                channel: target_id,
+                instance: target_inst,
+            }
+        } else {
+            provider.tunnel_errors_by_ip.lock().unwrap().insert(
+                host_v6,
+                super::super::tailscale::TunnelProofError::IpForwardingEnabled,
+            );
+            provider
+                .local
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .scope
+                .owner_user_id = 999;
+            let changed_owner_local = provider.local.lock().unwrap().as_ref().unwrap().clone();
             Event::TailscaleLocalTunnelUnavailable {
                 channel: target_id,
                 instance: target_inst,
                 local: Box::new(changed_owner_local),
                 err: super::super::tailscale::TailscaleIdentityUnavailable::IpForwardingEnabled,
-            },
+            }
+        };
+        relay.routes.as_mut().unwrap().handle(
+            event,
             &mut relay.machine,
             &relay.pairing_window,
             relay.root.path(),
@@ -9454,7 +9488,7 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
         assert!(feedback.iter().any(|fb| fb.confirmed_owner_change));
         assert!(
             relay.writes.tailscale_grant().is_none(),
-            "confirmed owner change must still clear saved grant even when second IP has forwarding enabled"
+            "confirmed owner change must clear saved grant"
         );
         let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {

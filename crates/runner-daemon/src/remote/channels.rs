@@ -4423,6 +4423,14 @@ impl Channels {
                 match refreshed.local.scope.compare_to_grant(&grant.scope()) {
                     ScopeComparison::Matches => {}
                     ScopeComparison::ConfirmedChange => {
+                        if let Some(entry) = self
+                            .entries
+                            .get_mut(&channel)
+                            .filter(|entry| entry.instance == instance)
+                        {
+                            entry.is_magicdns_pending = false;
+                            entry.pair = None;
+                        }
                         self.clear_grant_on_confirmed_owner_change(machine, root);
                         self.tailscale_feedback.push_back(TailscaleChannelFeedback {
                             confirmed_owner_change: true,
@@ -4620,11 +4628,13 @@ impl Channels {
                 None
             }
             Event::TailscaleConfirmedOwnerChange { channel, instance } => {
-                if self
+                if let Some(entry) = self
                     .entries
-                    .get(&channel)
-                    .is_some_and(|entry| entry.instance == instance)
+                    .get_mut(&channel)
+                    .filter(|entry| entry.instance == instance)
                 {
+                    entry.is_magicdns_pending = false;
+                    entry.pair = None;
                     self.clear_grant_on_confirmed_owner_change(machine, root);
                     self.tailscale_feedback.push_back(TailscaleChannelFeedback {
                         confirmed_owner_change: true,
