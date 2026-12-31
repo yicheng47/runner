@@ -16,7 +16,7 @@
 1. **在主机电脑上：** 打开 **设置 → 远程访问（Settings → Remote access）**，在 **允许其他设备访问本机** 下开启 **局域网** 和/或 **Tailscale**，然后点击 **配对设备（Pair a device）**。窗口会打开一个 5 分钟、一次性有效的配对会话，显示二维码、`runner://pair` 链接与主机指纹。
 2. **配对手机或另一台电脑**（窗口为一次性有效；要继续配对另一台设备时，点击 **重新生成（New link）** 用新窗口替换旧链接）：
    - **在 iPhone 或 Android 手机上：** 打开 Runner（[iOS TestFlight](https://testflight.apple.com/join/CRdfZzmS) 或 [Android APK](https://github.com/yicheng47/runner-android/releases/latest)），选择添加电脑并扫描二维码。
-   - **在另一台电脑上：** 打开 **设置 → 远程访问**，点击 **+ 添加电脑（+ Add computer）**，粘贴 `runner://pair` 链接，核对主机名与指纹后点击 **连接并配对（Connect & pair）**。
+   - **在另一台电脑上：** 打开 **设置 → 远程访问**，点击 **+ 添加电脑（+ Add computer）**，粘贴 `runner://pair` 链接，核对主机名与指纹后点击 **连接并配对（Connect & pair）**。直连链接无需 Runner 账号即可配对；未登录时，**添加电脑** 也会在下方提供 **使用 Runner 中继（Use Runner relay）** 登录入口以及 [runnersh.dev/beta](https://runnersh.dev/beta/) 邀请申请链接。
 
 关闭配对弹窗、点击 **重新生成（New link）**、超过 5 分钟或完成一次配对都会立即结束当前配对窗口，不影响已配对设备。
 
@@ -25,7 +25,7 @@
 
 ## 通过 Runner 中继配对（6 位 PIN）
 
-1. **在两端登录账号：** 打开 **设置 → 账户（Settings → Account）**（或 **设置 → 远程访问** 中的 **Runner 中继** 卡片），点击 **登录（Sign in）**，在浏览器核对指纹并批准这台电脑。（Runner 中继目前为中国大陆邀请制内测。）
+1. **在两端登录账号：** 打开 **设置 → 账户（Settings → Account）**、**设置 → 远程访问** 中的 **Runner 中继** 卡片，或 **+ 添加电脑** 弹窗中的 **使用 Runner 中继**，点击 **登录（Sign in）**，在浏览器核对指纹并批准这台电脑。（Runner 中继目前为中国大陆邀请制内测，可访问 [runnersh.dev/beta](https://runnersh.dev/beta/) 申请邀请。）仅登录本身绝不会自动配对任何电脑。
 2. **在主机设置中继 PIN：** 在 **Runner 中继** 卡片点击 **设置 PIN（Set PIN）**（或 **更改 PIN**），设置 6 位数字。Runner 绝不会将 PIN 发送给中继服务器。
 3. **在另一台设备配对：** 打开 **设置 → 远程访问**（或底部 **电脑** 弹出列表），选择未配对的电脑，核对指纹并输入 6 位 PIN 完成配对。
 

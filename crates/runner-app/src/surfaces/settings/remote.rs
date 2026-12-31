@@ -296,6 +296,17 @@ impl NativeRoot {
             + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.remote_request_inner(open_browser, open_browser, request, cx);
+    }
+    fn remote_request_inner(
+        &mut self,
+        open_browser: bool,
+        prompt_pin: bool,
+        request: impl FnOnce(DaemonClient) -> Result<RemoteStatus, runner_core::protocol::ClientError>
+            + Send
+            + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings_page.remote.busy {
             return;
         }
@@ -308,7 +319,8 @@ impl NativeRoot {
         let task = if open_browser {
             let requests = self.app_store.read(cx).enrollment_requests.clone();
             let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            self.settings_page.remote.prompt_pin_after_sign_in = Some(abandoned.clone());
+            self.settings_page.remote.prompt_pin_after_sign_in =
+                prompt_pin.then(|| abandoned.clone());
             let cancelled = abandoned.clone();
             let task = cx
                 .background_spawn(async move {
@@ -410,7 +422,21 @@ impl NativeRoot {
         cx.notify();
     }
     fn remote_connect(&mut self, cx: &mut Context<Self>) {
-        self.remote_request(true, |c| c.remote_enroll_start(None, false), cx);
+        self.remote_request_inner(true, true, |c| c.remote_enroll_start(None, false), cx);
+    }
+
+    pub(crate) fn remote_connect_from_add_computer(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.remote.busy {
+            return;
+        }
+        self.remote_client.close_computer_pair(Some(window), cx);
+        self.reset_settings_scroll(cx);
+        self.remote_request_inner(true, false, |c| c.remote_enroll_start(None, false), cx);
+        self.focus_settings_page(window, cx);
     }
     pub(crate) fn remote_finish_sign_in(&mut self, cx: &mut Context<Self>) {
         let Some(attempt) = self.settings_page.remote.prompt_pin_after_sign_in.take() else {
@@ -932,7 +958,6 @@ impl NativeRoot {
             .map(crate::platform_ui::window_scrim)
             .into_any_element()
     }
-    #[cfg(test)]
     pub(crate) fn remote_settings_busy(&self) -> bool {
         self.settings_page.remote.busy
     }

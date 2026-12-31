@@ -1,8 +1,10 @@
 use super::*;
 use crate::surfaces::settings::remote::pin::PinField;
 use runner_app::ui::{FieldValidation, TextField};
-use runner_core::remote::{PairingLink, RouteKind, Secret};
+use runner_core::remote::{PairingLink, RemoteState, RouteKind, Secret};
 use std::rc::Rc;
+
+pub(crate) const BETA_INVITE_URL: &str = "https://runnersh.dev/beta/";
 
 #[derive(Clone, Copy)]
 pub(super) enum Purpose {
@@ -257,8 +259,11 @@ pub(crate) struct PairDialog {
     changed: bool,
     last_text: String,
     focus: FocusHandle,
+    relay_sign_in: FocusHandle,
+    invite_link: FocusHandle,
     secondary: FocusHandle,
     primary: FocusHandle,
+    scroll: gpui::ScrollHandle,
     generation: u64,
     _subscription: Subscription,
 }
@@ -268,11 +273,16 @@ impl PairDialog {
         matches!(self.mode, PairMode::Pin(_))
     }
 
-    pub(super) fn link_field(&self) -> Option<&Entity<TextField>> {
+    pub(crate) fn link_field(&self) -> Option<&Entity<TextField>> {
         match &self.mode {
             PairMode::Link(field) => Some(field),
             PairMode::Pin(_) => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_max_y(&self) -> gpui::Pixels {
+        self.scroll.max_offset().y
     }
 
     pub(super) fn pin_field(&self) -> Option<&Entity<PinField>> {
@@ -442,8 +452,11 @@ impl RemoteClient {
             last_text: String::new(),
             _subscription: subscription,
             focus: cx.focus_handle(),
+            relay_sign_in: cx.focus_handle(),
+            invite_link: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
+            scroll: gpui::ScrollHandle::new(),
             generation: self.ui.pair_generation,
         });
         cx.notify();
@@ -512,8 +525,11 @@ impl RemoteClient {
             last_text: String::new(),
             _subscription: subscription,
             focus: cx.focus_handle(),
+            relay_sign_in: cx.focus_handle(),
+            invite_link: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
+            scroll: gpui::ScrollHandle::new(),
             generation: self.ui.pair_generation,
         });
         cx.notify();
@@ -600,8 +616,11 @@ impl RemoteClient {
             last_text: String::new(),
             _subscription: subscription,
             focus: cx.focus_handle(),
+            relay_sign_in: cx.focus_handle(),
+            invite_link: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
+            scroll: gpui::ScrollHandle::new(),
             generation: self.ui.pair_generation,
         });
         cx.notify();
@@ -623,7 +642,7 @@ impl RemoteClient {
         }
     }
 
-    pub(super) fn close_computer_pair(
+    pub(crate) fn close_computer_pair(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<NativeRoot>,
@@ -1311,12 +1330,16 @@ impl RemoteClient {
             .map(|(text, _, _)| text)
     }
 
-    pub(crate) fn render_computer_pair(&self, cx: &mut Context<NativeRoot>) -> Option<AnyElement> {
+    pub(crate) fn render_computer_pair(
+        &self,
+        remote_busy: bool,
+        cx: &mut Context<NativeRoot>,
+    ) -> Option<AnyElement> {
         let dialog = self.ui.pair.as_ref()?;
         match &dialog.mode {
             PairMode::Pin(pin_field) => Some(self.render_computer_pin_pair(dialog, pin_field, cx)),
             PairMode::Link(link_field) => {
-                Some(self.render_computer_link_pair(dialog, link_field, cx))
+                Some(self.render_computer_link_pair(dialog, link_field, remote_busy, cx))
             }
         }
     }
@@ -1638,6 +1661,7 @@ impl RemoteClient {
         &self,
         dialog: &PairDialog,
         link_field: &Entity<TextField>,
+        remote_busy: bool,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let raw_text = link_field.read(cx).text().trim().to_owned();
@@ -1646,6 +1670,13 @@ impl RemoteClient {
         let parse_invalid = parse_result.as_ref().is_some_and(|res| res.is_err());
 
         let status = self.app_store.read(cx).remote_status.as_ref();
+        let signed_in = status.is_some_and(crate::surfaces::settings::remote::account::signed_in);
+        let enrolling = status.is_some_and(|status| {
+            matches!(
+                status.state,
+                RemoteState::Enrolling { .. } | RemoteState::Confirming { .. }
+            )
+        });
         let link_problem = parsed.and_then(|link| {
             validate_link(
                 link,
@@ -1672,6 +1703,7 @@ impl RemoteClient {
 
         let offline = dialog.state == PairState::TargetOffline;
         let checking = dialog.state == PairState::Checking;
+        let show_relay_shortcut = dialog.computer.is_none() && !offline && !signed_in && !enrolling;
         let can_submit = if offline {
             true
         } else {
@@ -1811,17 +1843,122 @@ impl RemoteClient {
         let cancel = cx.weak_entity();
         let close = cx.weak_entity();
         let submit = cx.weak_entity();
+        let sign_in = cx.weak_entity();
         let field = link_field.clone();
         let mut stops = if checking || offline {
             Vec::new()
         } else {
             vec![field.read(cx).focus_handle()]
         };
+        if show_relay_shortcut && !checking {
+            if !remote_busy {
+                stops.push(dialog.relay_sign_in.clone());
+            }
+            stops.push(dialog.invite_link.clone());
+        }
         stops.push(dialog.secondary.clone());
         if can_submit {
             stops.push(dialog.primary.clone());
         }
         let focus = dialog.focus.clone();
+
+        let relay_shortcut = show_relay_shortcut.then(|| {
+            let sign_in_disabled = checking || remote_busy;
+            div()
+                .debug_selector(|| "COMPUTER_PAIR_RELAY_SHORTCUT".into())
+                .flex()
+                .flex_col()
+                .gap(rems(6. / 16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(2. / 16.))
+                                .child(
+                                    div()
+                                        .text_size(theme::text_body())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(crate::i18n::text("client.use_runner_relay")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme::text_ui())
+                                        .line_height(rems(18. / 16.))
+                                        .text_color(theme::muted())
+                                        .child(crate::i18n::text("client.use_runner_relay_detail")),
+                                ),
+                        )
+                        .child(
+                            Button::new("pair-relay-sign-in", crate::i18n::text("account.sign_in"))
+                                .debug_selector("COMPUTER_PAIR_RELAY_SIGN_IN")
+                                .variant(ButtonVariant::Tinted)
+                                .size(ButtonSize::Compact)
+                                .radius(6.)
+                                .focus_handle(dialog.relay_sign_in.clone())
+                                .disabled(sign_in_disabled)
+                                .on_press(move |window, cx| {
+                                    let _ = sign_in.update(cx, |root, cx| {
+                                        root.remote_connect_from_add_computer(window, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("pair-relay-beta-invite")
+                        .debug_selector(|| "COMPUTER_PAIR_BETA_INVITE".into())
+                        .self_start()
+                        .track_focus(&dialog.invite_link)
+                        .tab_index(0)
+                        .rounded_sm()
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .flex()
+                        .items_center()
+                        .gap(rems(4. / 16.))
+                        .text_size(theme::text_ui())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent())
+                        .hover(|link| link.underline())
+                        .focus_visible(|style| {
+                            style.shadow(vec![gpui::BoxShadow {
+                                color: theme::border_strong(),
+                                offset: gpui::point(gpui::px(0.), gpui::px(0.)),
+                                blur_radius: gpui::px(0.),
+                                spread_radius: gpui::px(2.),
+                                inset: false,
+                            }])
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|event, _, cx| {
+                            if !event.is_keyboard() {
+                                cx.open_url(BETA_INVITE_URL);
+                            }
+                        })
+                        .on_key_down(|event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                cx.open_url(BETA_INVITE_URL);
+                            }
+                        })
+                        .child(crate::i18n::text("client.relay_beta_invite"))
+                        .child(
+                            svg()
+                                .flex_none()
+                                .path("arrow-up-right.svg")
+                                .size(rems(12. / 16.))
+                                .text_color(theme::accent()),
+                        ),
+                )
+        });
 
         div()
             .absolute()
@@ -1871,10 +2008,11 @@ impl RemoteClient {
                     .debug_selector(|| "COMPUTER_PAIR_DIALOG".into())
                     .w_full()
                     .max_w(rems(480. / 16.))
+                    .max_h_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .p(rems(22. / 16.))
                     .rounded(rems(12. / 16.))
                     .border_1()
                     .border_color(theme::border())
@@ -1882,6 +2020,9 @@ impl RemoteClient {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .flex_none()
+                            .px(rems(22. / 16.))
+                            .pt(rems(22. / 16.))
                             .flex()
                             .items_center()
                             .gap(rems(10. / 16.))
@@ -1889,7 +2030,11 @@ impl RemoteClient {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(
                                 svg()
-                                    .path(if offline { "monitor.svg" } else { "link-2.svg" })
+                                    .path(if offline || dialog.computer.is_none() {
+                                        "monitor.svg"
+                                    } else {
+                                        "link-2.svg"
+                                    })
                                     .size(rems(18. / 16.))
                                     .flex_none()
                                     .text_color(if offline {
@@ -1902,63 +2047,98 @@ impl RemoteClient {
                     )
                     .child(
                         div()
-                            .text_size(theme::text_body())
-                            .line_height(rems(20. / 16.))
-                            .text_color(theme::muted())
-                            .child(SharedString::from(detail)),
+                            .id("computer-pair-link-body")
+                            .debug_selector(|| "COMPUTER_PAIR_LINK_BODY".into())
+                            .min_h(px(0.))
+                            .flex_auto()
+                            .overflow_y_scroll()
+                            .track_scroll(&dialog.scroll)
+                            .px(rems(22. / 16.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_body())
+                                            .line_height(rems(20. / 16.))
+                                            .text_color(theme::muted())
+                                            .child(SharedString::from(detail)),
+                                    )
+                                    .when(!offline, |body| {
+                                        body.child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "COMPUTER_PAIR_LINK_INPUT".into()
+                                                })
+                                                .py(rems(6. / 16.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .debug_selector(|| {
+                                                            "COMPUTER_PAIR_LINK_LABEL".into()
+                                                        })
+                                                        .text_size(theme::text_ui())
+                                                        .text_color(theme::muted())
+                                                        .child(crate::i18n::text(
+                                                            "client.pairing_link",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .debug_selector(|| {
+                                                            "COMPUTER_PAIR_LINK_FIELD".into()
+                                                        })
+                                                        .child(field),
+                                                ),
+                                        )
+                                    })
+                                    .children(preview_card)
+                                    .children(status_line.map(|(text, is_error, is_warning)| {
+                                        div()
+                                            .debug_selector(move || {
+                                                if is_error {
+                                                    "COMPUTER_PAIR_ERROR"
+                                                } else {
+                                                    "COMPUTER_PAIR_STATUS"
+                                                }
+                                                .into()
+                                            })
+                                            .text_size(theme::text_meta())
+                                            .line_height(rems(1.))
+                                            .text_color(if is_error {
+                                                theme::danger()
+                                            } else if is_warning {
+                                                theme::warning()
+                                            } else {
+                                                theme::faint()
+                                            })
+                                            .child(SharedString::from(text))
+                                    }))
+                                    .children(relay_shortcut)
+                                    .children(footnote.map(|note| {
+                                        div()
+                                            .text_size(theme::text_meta())
+                                            .line_height(rems(1.))
+                                            .text_color(theme::faint())
+                                            .child(SharedString::from(note))
+                                    })),
+                            ),
                     )
-                    .when(!offline, |body| {
-                        body.child(
-                            div()
-                                .debug_selector(|| "COMPUTER_PAIR_LINK_INPUT".into())
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(theme::text_ui())
-                                        .text_color(theme::muted())
-                                        .child(crate::i18n::text("client.pairing_link")),
-                                )
-                                .child(field),
-                        )
-                    })
-                    .children(preview_card)
-                    .children(status_line.map(|(text, is_error, is_warning)| {
-                        div()
-                            .debug_selector(move || {
-                                if is_error {
-                                    "COMPUTER_PAIR_ERROR"
-                                } else {
-                                    "COMPUTER_PAIR_STATUS"
-                                }
-                                .into()
-                            })
-                            .text_size(theme::text_meta())
-                            .line_height(rems(1.))
-                            .text_color(if is_error {
-                                theme::danger()
-                            } else if is_warning {
-                                theme::warning()
-                            } else {
-                                theme::faint()
-                            })
-                            .child(SharedString::from(text))
-                    }))
-                    .children(footnote.map(|note| {
-                        div()
-                            .text_size(theme::text_meta())
-                            .line_height(rems(1.))
-                            .text_color(theme::faint())
-                            .child(SharedString::from(note))
-                    }))
                     .child(
                         div()
+                            .flex_none()
+                            .px(rems(22. / 16.))
+                            .pb(rems(22. / 16.))
                             .flex()
                             .justify_end()
                             .gap_2()
                             .child(
                                 Button::new("cancel-computer-pair", crate::i18n::text("ui.cancel"))
+                                    .debug_selector("COMPUTER_PAIR_CANCEL")
                                     .variant(ButtonVariant::Secondary)
                                     .size(ButtonSize::Md)
                                     .radius(8.)

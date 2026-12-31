@@ -6,7 +6,7 @@
 
 ## 三种连接线路
 
-在 **设置 → 远程访问 → 允许其他设备访问本机（Settings → Remote access → Allow connections to this computer）** 中，可通过开关独立开启或关闭 **局域网** 和 **Tailscale**，或在 **Runner 中继** 卡片上点击 **登录（Sign in）**。三条线路全部关闭时，其他设备无法访问本机，且 **配对设备（Pair a device）** 会保持不可用，直到至少有一条线路正在监听或已登录且未暂停。直连线路监听时，点击卡片上的 **正在监听（Listening）** 可打开详情菜单，用于复制地址或更改共用直连端口。
+在 **设置 → 远程访问 → 允许其他设备访问本机（Settings → Remote access → Allow connections to this computer）** 中，可通过开关独立开启或关闭 **局域网** 和 **Tailscale**，或在 **Runner 中继** 卡片上点击 **登录（Sign in）**。登录后，可直接使用 **Runner 中继** 卡片上的开关暂停或恢复中继，同时保留账号、PIN 与现有配对；点击其状态（如 **已连接**）可打开详情菜单。三条线路全部关闭时，其他设备无法访问本机，且 **配对设备（Pair a device）** 会保持不可用，直到至少有一条线路正在监听或已登录且未暂停。直连线路监听时，点击卡片上的 **正在监听（Listening）** 可打开详情菜单，用于复制地址或更改共用直连端口。
 
 | 线路 | 需要账号 | 适用场景 | 说明 |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@
 
 默认按 **局域网 → Tailscale → Runner 中继** 的优先级连接；当更高优先级的已配置线路恢复可用时，Runner 会无感切换而不中断已打开的终端。在 **设置 → 远程访问** 中拖动 **线路顺序（Route order）** 可调整全局优先级，点进任意已配对电脑页面还可单独调整其线路顺序、测试地址或开关单条线路。
 
-如需申请 Runner 中继内测邀请码，可加入 [Runner Discord](https://discord.gg/6BrfZdHKNf) 或通过 [README 社区板块](https://github.com/yicheng47/runner/blob/main/README.zh-CN.md#社区)扫码进入微信用户群。
+如需申请 Runner 中继内测邀请码，可访问 [runnersh.dev/beta](https://runnersh.dev/beta/)，或加入 [Runner Discord](https://discord.gg/6BrfZdHKNf) 或通过 [README 社区板块](https://github.com/yicheng47/runner/blob/main/README.zh-CN.md#社区)扫码进入微信用户群。
 
 ## 切换电脑
 
@@ -84,7 +84,7 @@
 
 ## 暂停、撤销或重置
 
-- **关闭单条线路：** 在 **设置 → 远程访问** 中关闭 **局域网** 或 **Tailscale** 卡片上的开关，或在 **Runner 中继** 卡片上选择 **已连接（Connected） → 暂停 Runner 中继（Pause Runner relay）**；已连接的查看端会自动保持在其他可用线路上。关闭所有入站线路会阻止其他设备访问本机并禁用 **配对设备**，但本机仍可主动连接其他主机。仅主动外连的电脑在所有入站线路、注册状态、配对窗口与入站配对均关闭时，会在设置和 `runner remote status` 中隐藏主机指纹。
+- **关闭单条线路：** 在 **设置 → 远程访问** 中关闭 **局域网**、**Tailscale** 或 **Runner 中继** 卡片上的开关（关闭 **Runner 中继** 开关会暂停中继并保留账号、PIN 与已有配对；也可选择 **已连接（Connected） → 暂停 Runner 中继（Pause Runner relay）**）；已连接的查看端会自动保持在其他可用线路上。关闭所有入站线路会阻止其他设备访问本机并禁用 **配对设备**，但本机仍可主动连接其他主机。仅主动外连的电脑在所有入站线路、注册状态、配对窗口与入站配对均关闭时，会在设置和 `runner remote status` 中隐藏主机指纹。
 - **忘记与撤销：** **忘记（Forget）** 仅删除本机连接另一台主机的出站密钥，不影响反向访问或对方主机上的记录。**撤销访问权限（Revoke incoming access）**（或 `runner remote revoke <fingerprint>`）仅撤销所选的单个入站配对密钥，在所有线路上断开该密钥的连接，并为已验证的安装实例保存阻止未来自动配对的本地记录，同时保留其他入站密钥与反向访问；若旧密钥尚未验证安装绑定，Runner 仍会撤销该精确密钥并提示未能封禁安装身份。两者都不会停止运行中的智能体。
 - **重置远程访问：** 主动生成新的主机身份与指纹、清除双向本地配对、清除中继 PIN、关闭配对窗口并退出中继登录，同时保持你的智能体与会话正常运行。升级 Runner 绝不会触发重置。
 

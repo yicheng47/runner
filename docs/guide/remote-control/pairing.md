@@ -16,7 +16,7 @@ Each pairing creates a dedicated key and pins the host's identity fingerprint. A
 1. **On the host computer:** Open **Settings → Remote access**, turn on **Local network** and/or **Tailscale** under **Allow connections to this computer**, then click **Pair a device**. This opens a single-use, 5-minute pairing window showing a QR code, a one-time `runner://pair` link, and the host fingerprint.
 2. **Pair either a phone or another desktop** (the window is single-use, so click **New link** to replace the prior link with a fresh window when pairing another device):
    - **On iPhone or Android:** Open Runner ([iOS TestFlight](https://testflight.apple.com/join/CRdfZzmS) or [Android APK](https://github.com/yicheng47/runner-android/releases/latest)), choose to add a computer, and scan the QR code.
-   - **On another desktop:** Open **Settings → Remote access**, click **+ Add computer**, paste the `runner://pair` link, verify the host name and fingerprint, and click **Connect & pair**.
+   - **On another desktop:** Open **Settings → Remote access**, click **+ Add computer**, paste the `runner://pair` link, verify the host name and fingerprint, and click **Connect & pair**. Direct links work without a Runner account; while signed out, **Add computer** also offers a **Use Runner relay** sign-in shortcut and a link to [runnersh.dev/beta](https://runnersh.dev/beta/) if you want to pair with a Relay PIN instead.
 
 Closing the pairing dialog, choosing **New link**, letting the 5-minute window expire, or completing one pairing ends the active window immediately while leaving already-paired devices connected.
 
@@ -25,7 +25,7 @@ Closing the pairing dialog, choosing **New link**, letting the 5-minute window e
 
 ## Pair over Runner Relay (6-digit PIN)
 
-1. **Sign in on both devices:** Open **Settings → Account** (or the **Runner relay** tile in **Settings → Remote access**), click **Sign in**, verify the fingerprint in your browser, and approve the computer. (Runner Relay is currently an invite-only private beta in mainland China.)
+1. **Sign in on both devices:** Open **Settings → Account**, the **Runner relay** tile in **Settings → Remote access**, or **Use Runner relay** inside **+ Add computer**, click **Sign in**, verify the fingerprint in your browser, and approve the computer. (Runner Relay is currently an invite-only private beta in mainland China; visit [runnersh.dev/beta](https://runnersh.dev/beta/) to request an invite.) Signing in alone never pairs a computer.
 2. **Set a relay PIN on the host:** On the **Runner relay** tile, click **Set PIN** (or **Change PIN**) and choose a 6-digit PIN. Runner never sends the PIN to the relay server.
 3. **Pair from the other device:** Open **Settings → Remote access** (or the **Computers** popup), choose the unpaired computer, verify its fingerprint, enter the 6-digit PIN, and click **Pair**.
 
