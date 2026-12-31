@@ -76,9 +76,105 @@ pub(super) struct TailscaleAdmissionDialog {
     pub(super) allow_my_devices: bool,
     pub(super) error: Option<String>,
     pub(super) focus: FocusHandle,
+    pub(super) toggle_focus: FocusHandle,
     pub(super) cancel_focus: FocusHandle,
     pub(super) primary_focus: FocusHandle,
     pub(super) generation: u64,
+}
+
+async fn spawn_blocking_tailscale_rpc<T: Send + 'static>(
+    name: &'static str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .ok()?;
+    rx.await.ok()
+}
+
+fn localized_tailscale_owner_unavailable(
+    reason: Option<runner_core::remote::TailscaleOwnerUnavailableReason>,
+) -> &'static str {
+    use runner_core::remote::TailscaleOwnerUnavailableReason as Reason;
+    let key = match reason {
+        Some(Reason::NotInstalled) => "remote.ts_unavail_not_installed",
+        Some(Reason::NotRunning) => "remote.ts_unavail_not_running",
+        Some(Reason::MagicDnsDisabled) => "remote.ts_unavail_magic_dns_disabled",
+        Some(Reason::TaggedDevice) => "remote.ts_unavail_tagged_device",
+        Some(Reason::UserspaceNetworking) => "remote.ts_unavail_userspace",
+        Some(Reason::ProfileAccessDenied) => "remote.ts_unavail_profile_access_denied",
+        Some(Reason::UnverifiedControlAuthority) => "remote.ts_unavail_unverified_control",
+        Some(Reason::NoPersonalOwner) => "remote.ts_unavail_no_personal_owner",
+        Some(Reason::TunnelVerificationUnavailable) => "remote.ts_unavail_tunnel_verification",
+        Some(Reason::TrustHistoryUnavailable) => "remote.ts_unavail_trust_history",
+        Some(Reason::ResetPending) => "remote.ts_unavail_reset_pending",
+        Some(Reason::Unavailable) | None => "remote.ts_unavail_generic",
+    };
+    crate::i18n::text(key)
+}
+
+fn localized_tailscale_admission_reason(status: &RemoteStatus) -> &'static str {
+    let admission = &status.tailscale_admission;
+    if let Some(raw) = admission.reason.as_deref() {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("retry turning it off") || lower.contains("could not save disabling") {
+            return crate::i18n::text("remote.ts_unavail_failed_disable_save");
+        }
+        if lower.contains("history could not be verified") {
+            return crate::i18n::text("remote.ts_unavail_trust_history");
+        }
+        if lower.contains("reset") {
+            return crate::i18n::text("remote.ts_unavail_reset_pending");
+        }
+        if lower.contains("denied access") || lower.contains("active profile") {
+            return crate::i18n::text("remote.ts_unavail_profile_access_denied");
+        }
+        if lower.contains("tagged") {
+            return crate::i18n::text("remote.ts_unavail_tagged_device");
+        }
+        if lower.contains("userspace") {
+            return crate::i18n::text("remote.ts_unavail_userspace");
+        }
+        if lower.contains("magicdns") {
+            return crate::i18n::text("remote.ts_unavail_magic_dns_disabled");
+        }
+        if lower.contains("tunnel") {
+            return crate::i18n::text("remote.ts_unavail_tunnel_verification");
+        }
+        if lower.contains("control authority") {
+            return crate::i18n::text("remote.ts_unavail_unverified_control");
+        }
+        if lower.contains("personal") && lower.contains("owner") && lower.contains("no ") {
+            return crate::i18n::text("remote.ts_unavail_no_personal_owner");
+        }
+        if lower.contains("not installed") {
+            return crate::i18n::text("remote.ts_unavail_not_installed");
+        }
+        if lower.contains("not running") || lower.contains("not connected") {
+            return crate::i18n::text("remote.ts_unavail_not_running");
+        }
+        if lower.contains("checking your tailscale account") {
+            return crate::i18n::text("remote.ts_suspended_checking");
+        }
+    }
+    match &status.tailscale {
+        TailscaleListenerStatus::Off => crate::i18n::text("remote.ts_suspended_listener_off"),
+        TailscaleListenerStatus::NotInstalled => {
+            crate::i18n::text("remote.ts_unavail_not_installed")
+        }
+        TailscaleListenerStatus::Disconnected => crate::i18n::text("remote.ts_unavail_not_running"),
+        TailscaleListenerStatus::PortConflict { .. } | TailscaleListenerStatus::Error { .. } => {
+            crate::i18n::text("remote.ts_suspended_listener_not_ready")
+        }
+        TailscaleListenerStatus::Listening { .. } => match admission.state {
+            TailscaleAdmissionState::Suspended => crate::i18n::text("remote.ts_suspended_checking"),
+            _ => crate::i18n::text("remote.ts_unavail_generic"),
+        },
+    }
 }
 
 fn format_owner_for_disclosure(owner: &TailscaleVerifiedOwnerInfo) -> String {
@@ -1827,17 +1923,19 @@ impl NativeRoot {
                     TailscaleAdmissionState::Active => {
                         crate::i18n::text("remote.tailscale_allow_my_devices_on_hint").to_owned()
                     }
-                    TailscaleAdmissionState::Suspended | TailscaleAdmissionState::Unavailable => {
-                        let reason = admission.reason.as_deref().unwrap_or("");
-                        if reason.is_empty() {
-                            crate::i18n::text("remote.tailscale_allow_my_devices_on_hint")
-                                .to_owned()
-                        } else {
-                            tr(
-                                "remote.tailscale_allow_my_devices_suspended_hint",
-                                &[("reason", reason)],
-                            )
-                        }
+                    TailscaleAdmissionState::Suspended => {
+                        let reason = localized_tailscale_admission_reason(status);
+                        tr(
+                            "remote.tailscale_allow_my_devices_suspended_hint",
+                            &[("reason", reason)],
+                        )
+                    }
+                    TailscaleAdmissionState::Unavailable => {
+                        let reason = localized_tailscale_admission_reason(status);
+                        tr(
+                            "remote.tailscale_allow_my_devices_unavailable_hint",
+                            &[("reason", reason)],
+                        )
                     }
                     TailscaleAdmissionState::Off => {
                         crate::i18n::text("remote.tailscale_allow_my_devices_off_hint").to_owned()
@@ -2228,6 +2326,7 @@ impl NativeRoot {
         self.settings_page.remote.tailscale_dialog_generation += 1;
         let generation = self.settings_page.remote.tailscale_dialog_generation;
         let focus = cx.focus_handle();
+        let toggle_focus = cx.focus_handle();
         let cancel_focus = cx.focus_handle();
         let primary_focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -2239,14 +2338,22 @@ impl NativeRoot {
             allow_my_devices: false,
             error: None,
             focus,
+            toggle_focus,
             cancel_focus,
             primary_focus,
             generation,
         });
         let client = self.core(cx).clone();
-        let task = cx.background_spawn(async move { client.remote_tailscale_probe() });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = task.await;
+            let result = spawn_blocking_tailscale_rpc("remote-tailscale-probe", move || {
+                client.remote_tailscale_probe()
+            })
+            .await
+            .unwrap_or_else(|| {
+                Err(runner_core::protocol::ClientError::msg(
+                    "Tailscale probe worker exited unexpectedly.",
+                ))
+            });
             let _ = weak.update_in(cx, |root, window, cx| {
                 let Some(dialog) = root
                     .settings_page
@@ -2271,9 +2378,9 @@ impl NativeRoot {
                         dialog.error = None;
                         dialog.primary_focus.focus(window, cx);
                     }
-                    Err(err) => {
+                    Err(_) => {
                         dialog.allow_my_devices = false;
-                        dialog.error = Some(runner_core::remote::redact(&err.message));
+                        dialog.error = Some(crate::i18n::text("remote.ts_unavail_generic").into());
                         dialog.cancel_focus.focus(window, cx);
                     }
                 }
@@ -2339,16 +2446,22 @@ impl NativeRoot {
             return;
         };
         let client = self.core(cx).clone();
-        let task = cx.background_spawn(async move {
-            client.remote_set_tailscale_admission(
-                enable_listener,
-                allow_my_devices,
-                None,
-                probe_ref,
-            )
-        });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = task.await;
+            let result =
+                spawn_blocking_tailscale_rpc("remote-tailscale-admission-set", move || {
+                    client.remote_set_tailscale_admission(
+                        enable_listener,
+                        allow_my_devices,
+                        None,
+                        probe_ref,
+                    )
+                })
+                .await
+                .unwrap_or_else(|| {
+                    Err(runner_core::protocol::ClientError::msg(
+                        "Tailscale settings worker exited unexpectedly.",
+                    ))
+                });
             let _ = weak.update_in(cx, |root, window, cx| {
                 let matches_gen = root
                     .settings_page
@@ -2356,30 +2469,44 @@ impl NativeRoot {
                     .tailscale_dialog
                     .as_ref()
                     .is_some_and(|d| d.generation == generation);
-                if !matches_gen {
-                    return;
-                }
                 match result {
                     Ok(set_result) => {
+                        // Always apply the committed daemon status and surface any partial-save
+                        // consent failure even if the dialog state changed while the RPC ran.
                         root.app_store.update(cx, |store, cx| {
                             store.apply_remote_status(set_result.status, false);
                             cx.notify();
                         });
-                        root.close_tailscale_admission_dialog(Some(window), cx);
-                        if let Some(consent_err) = set_result.consent_error {
+                        if matches_gen {
+                            root.close_tailscale_admission_dialog(Some(window), cx);
+                        }
+                        if set_result.consent_error.is_some() {
                             root.show_toast(
-                                runner_core::remote::redact(&consent_err),
+                                crate::i18n::text("remote.tailscale_admission_save_failed"),
                                 crate::toast::ToastTone::Error,
                                 cx,
                             );
                         }
                     }
-                    Err(err) => {
-                        if let Some(dialog) = root.settings_page.remote.tailscale_dialog.as_mut() {
-                            dialog.submitting = false;
-                            dialog.error = Some(runner_core::remote::redact(&err.message));
+                    Err(_) => {
+                        if matches_gen {
+                            if let Some(dialog) =
+                                root.settings_page.remote.tailscale_dialog.as_mut()
+                            {
+                                dialog.submitting = false;
+                                dialog.error = Some(
+                                    crate::i18n::text("remote.tailscale_admission_save_failed")
+                                        .into(),
+                                );
+                            }
+                            cx.notify();
+                        } else {
+                            root.show_toast(
+                                crate::i18n::text("remote.tailscale_admission_save_failed"),
+                                crate::toast::ToastTone::Error,
+                                cx,
+                            );
                         }
-                        cx.notify();
                     }
                 }
             });
@@ -2403,7 +2530,9 @@ impl NativeRoot {
             .and_then(|probe| probe.verified_owner.as_ref());
         let has_owner = owner.is_some();
         let first_enable = dialog.mode == TailscaleDialogMode::FirstEnable;
-        let can_submit = !dialog.loading && !dialog.submitting && (first_enable || has_owner);
+        let submitting = dialog.submitting;
+        let can_submit = !dialog.loading && !submitting && (first_enable || has_owner);
+        let can_toggle = first_enable && !dialog.loading && !submitting && has_owner;
 
         let title = crate::i18n::text(if first_enable {
             "remote.tailscale_turn_on_title"
@@ -2425,11 +2554,9 @@ impl NativeRoot {
                 &[("owner", &owner_label), ("computer", &computer)],
             )
         } else {
-            let reason = dialog
-                .probe
-                .as_ref()
-                .and_then(|probe| probe.unavailable_message.as_deref())
-                .unwrap_or("");
+            let reason = localized_tailscale_owner_unavailable(
+                dialog.probe.as_ref().and_then(|p| p.unavailable_reason),
+            );
             tr(
                 "remote.tailscale_allow_my_devices_unavailable",
                 &[("reason", reason)],
@@ -2440,7 +2567,15 @@ impl NativeRoot {
         let close_root = cx.weak_entity();
         let submit_root = cx.weak_entity();
         let toggle_root = cx.weak_entity();
-        let mut stops = vec![dialog.cancel_focus.clone()];
+        let toggle_focus = dialog.toggle_focus.clone();
+        let cancel_focus = dialog.cancel_focus.clone();
+        let mut stops = Vec::new();
+        if can_toggle {
+            stops.push(dialog.toggle_focus.clone());
+        }
+        if !submitting {
+            stops.push(dialog.cancel_focus.clone());
+        }
         if can_submit {
             stops.push(dialog.primary_focus.clone());
         }
@@ -2456,17 +2591,26 @@ impl NativeRoot {
             .bg(theme::scrim())
             .track_focus(&dialog.focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                let _ = cancel_root.update(cx, |root, cx| {
-                    root.close_tailscale_admission_dialog(Some(window), cx);
-                });
+                if !submitting {
+                    let _ = cancel_root.update(cx, |root, cx| {
+                        root.close_tailscale_admission_dialog(Some(window), cx);
+                    });
+                }
             })
             .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => {
-                        root.close_tailscale_admission_dialog(Some(window), cx);
+                        if !submitting {
+                            root.close_tailscale_admission_dialog(Some(window), cx);
+                        }
                         cx.stop_propagation();
                     }
-                    "enter" if !event.is_held && can_submit => {
+                    "enter"
+                        if !event.is_held
+                            && can_submit
+                            && !toggle_focus.is_focused(window)
+                            && !cancel_focus.is_focused(window) =>
+                    {
                         root.submit_tailscale_admission_dialog(window, cx);
                         cx.stop_propagation();
                     }
@@ -2580,9 +2724,8 @@ impl NativeRoot {
                                                 "remote-tailscale-first-use-toggle",
                                                 dialog.allow_my_devices && has_owner,
                                             )
-                                            .disabled(
-                                                dialog.loading || dialog.submitting || !has_owner,
-                                            )
+                                            .focus_handle(dialog.toggle_focus.clone())
+                                            .disabled(!can_toggle)
                                             .on_change(move |next_on, _, cx| {
                                                 let _ = toggle_root.update(cx, |root, cx| {
                                                     if let Some(d) = root
@@ -2622,10 +2765,13 @@ impl NativeRoot {
                                 .size(ButtonSize::Md)
                                 .radius(8.)
                                 .focus_handle(dialog.cancel_focus.clone())
+                                .disabled(submitting)
                                 .on_press(move |window, cx| {
-                                    let _ = close_root.update(cx, |root, cx| {
-                                        root.close_tailscale_admission_dialog(Some(window), cx);
-                                    });
+                                    if !submitting {
+                                        let _ = close_root.update(cx, |root, cx| {
+                                            root.close_tailscale_admission_dialog(Some(window), cx);
+                                        });
+                                    }
                                 }),
                             )
                             .child(

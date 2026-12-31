@@ -202,6 +202,9 @@ pub struct TextField {
     compact_path: bool,
     /// The compacted path last chosen for this text: `(text, shown)`.
     compact_shown: Rc<RefCell<Option<(String, String)>>>,
+    /// Set by `on_paste` and cleared on direct typing/reset so callers can distinguish
+    /// pasted values from incremental keystrokes.
+    last_edit_was_paste: bool,
 }
 
 impl Focusable for TextField {

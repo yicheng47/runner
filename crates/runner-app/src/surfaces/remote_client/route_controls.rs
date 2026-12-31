@@ -344,6 +344,13 @@ fn parse_editor_endpoint(
     raw_addr: &str,
     raw_port: &str,
 ) -> Option<DirectEndpoint> {
+    if route == RouteKind::Tailscale {
+        let (split_host, split_port) = runner_core::remote::split_direct_host_port(raw_addr.trim());
+        if let Some(port_str) = split_port {
+            let port = parse_required_port(&port_str)?;
+            return normalize_direct_endpoint(route, &split_host, port).ok();
+        }
+    }
     let port = parse_required_port(raw_port)?;
     normalize_direct_endpoint(route, raw_addr, port).ok()
 }
@@ -362,10 +369,19 @@ fn validate_direct_address_field(
         };
     }
     if normalize_direct_endpoint(route, trimmed, DEFAULT_DIRECT_PORT).is_ok() {
-        FieldValidation::Valid
-    } else {
-        FieldValidation::error(crate::i18n::message(address_invalid_key(route)))
+        return FieldValidation::Valid;
     }
+    if route == RouteKind::Tailscale {
+        let (split_host, split_port) = runner_core::remote::split_direct_host_port(trimmed);
+        if let Some(port_str) = split_port {
+            if parse_required_port(&port_str).is_some()
+                && normalize_direct_endpoint(route, &split_host, DEFAULT_DIRECT_PORT).is_ok()
+            {
+                return FieldValidation::Valid;
+            }
+        }
+    }
+    FieldValidation::error(crate::i18n::message(address_invalid_key(route)))
 }
 
 fn address_invalid_key(route: RouteKind) -> &'static str {
@@ -1107,6 +1123,7 @@ impl RemoteClient {
 
         let addr_sub = cx.observe(&address_field, |root, field, cx| {
             let mut text = field.read(cx).text().to_owned();
+            let was_pasted = field.update(cx, |f, _| f.take_pasted());
             let (route, had_saved, port_field_handle) = root
                 .remote_client
                 .ui
@@ -1121,7 +1138,8 @@ impl RemoteClient {
                     )
                 })
                 .unwrap_or((RouteKind::Lan, false, None));
-            if route == RouteKind::Tailscale {
+            let mut pasted_port_update: Option<String> = None;
+            if route == RouteKind::Tailscale && was_pasted {
                 let (split_host, split_port) = runner_core::remote::split_direct_host_port(&text);
                 if let Some(port_str) = split_port {
                     text = split_host.clone();
@@ -1141,15 +1159,7 @@ impl RemoteClient {
                             pf.set_validation(port_val, pf_cx);
                         });
                     }
-                    if let Some(editor) = root
-                        .remote_client
-                        .ui
-                        .computer_page
-                        .as_mut()
-                        .and_then(|p| p.editor.as_mut())
-                    {
-                        editor.last_port = port_str;
-                    }
+                    pasted_port_update = Some(port_str);
                 }
             }
             let validation = validate_direct_address_field(route, &text, !had_saved);
@@ -1158,15 +1168,26 @@ impl RemoteClient {
                     field.set_validation(validation, field_cx)
                 });
             }
-            let cancel_in_flight = root
+            let changed = root
                 .remote_client
                 .ui
                 .computer_page
                 .as_ref()
                 .and_then(|p| p.editor.as_ref())
                 .is_some_and(|e| {
-                    e.last_addr != text && matches!(e.probe, InlineProbeState::Testing { .. })
+                    e.last_addr != text
+                        || pasted_port_update
+                            .as_deref()
+                            .is_some_and(|p| e.last_port != p)
                 });
+            let cancel_in_flight = changed
+                && root
+                    .remote_client
+                    .ui
+                    .computer_page
+                    .as_ref()
+                    .and_then(|p| p.editor.as_ref())
+                    .is_some_and(|e| matches!(e.probe, InlineProbeState::Testing { .. }));
             if cancel_in_flight {
                 root.remote_client.cancel_active_inline_probe(cx);
             }
@@ -1177,8 +1198,11 @@ impl RemoteClient {
                 .as_mut()
                 .and_then(|p| p.editor.as_mut())
             {
-                if editor.last_addr != text {
+                if changed {
                     editor.last_addr = text;
+                    if let Some(port_str) = pasted_port_update {
+                        editor.last_port = port_str;
+                    }
                     editor.error = None;
                     editor.probe = InlineProbeState::Idle;
                 }
@@ -1327,35 +1351,63 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
-        let Some((computer_id, page_gen, editor_id, route, saved_endpoint, raw_addr, raw_port)) =
-            self.ui.computer_page.as_ref().and_then(|p| {
-                let editor = p.editor.as_ref()?;
-                if matches!(editor.probe, InlineProbeState::Testing { .. }) {
-                    return None;
+        let Some((
+            computer_id,
+            page_gen,
+            editor_id,
+            route,
+            saved_endpoint,
+            raw_addr,
+            raw_port,
+            split_on_submit,
+        )) = self.ui.computer_page.as_ref().and_then(|p| {
+            let editor = p.editor.as_ref()?;
+            if matches!(editor.probe, InlineProbeState::Testing { .. }) {
+                return None;
+            }
+            let mut raw_addr = editor.address_field.read(cx).text().to_owned();
+            let mut raw_port = editor.port_field.read(cx).text().to_owned();
+            let mut split_on_submit = false;
+            if editor.route == RouteKind::Tailscale {
+                let (split_host, split_port) =
+                    runner_core::remote::split_direct_host_port(&raw_addr);
+                if let Some(port_str) = split_port {
+                    raw_addr = split_host;
+                    raw_port = port_str;
+                    split_on_submit = true;
                 }
-                let mut raw_addr = editor.address_field.read(cx).text().to_owned();
-                let mut raw_port = editor.port_field.read(cx).text().to_owned();
-                if editor.route == RouteKind::Tailscale {
-                    let (split_host, split_port) =
-                        runner_core::remote::split_direct_host_port(&raw_addr);
-                    if let Some(port_str) = split_port {
-                        raw_addr = split_host;
-                        raw_port = port_str;
-                    }
-                }
-                Some((
-                    p.computer_id.clone(),
-                    p.generation,
-                    editor.editor_id,
-                    editor.route,
-                    editor.saved_endpoint.clone(),
-                    raw_addr,
-                    raw_port,
-                ))
-            })
+            }
+            Some((
+                p.computer_id.clone(),
+                p.generation,
+                editor.editor_id,
+                editor.route,
+                editor.saved_endpoint.clone(),
+                raw_addr,
+                raw_port,
+                split_on_submit,
+            ))
+        })
         else {
             return;
         };
+        if split_on_submit {
+            if let Some(editor) = self
+                .ui
+                .computer_page
+                .as_mut()
+                .and_then(|p| p.editor.as_mut())
+            {
+                editor.last_addr = raw_addr.clone();
+                editor.last_port = raw_port.clone();
+                editor
+                    .address_field
+                    .update(cx, |f, f_cx| f.reset(raw_addr.clone(), f_cx));
+                editor
+                    .port_field
+                    .update(cx, |f, f_cx| f.reset(raw_port.clone(), f_cx));
+            }
+        }
 
         let addr_validation = validate_direct_address_field(route, &raw_addr, false);
         if addr_validation != FieldValidation::Valid {

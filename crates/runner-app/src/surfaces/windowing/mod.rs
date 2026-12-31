@@ -557,6 +557,7 @@ impl NativeRoot {
             palette.dismiss_without_focus(palette_cx)
         });
         self.dismiss_remote_dialog(cx);
+        self.remote_client.close_computer_pair(None, cx);
         self.all_hosts_follows.clear();
         self.remote_client.disconnect();
         self.side_panel.files.release(cx);

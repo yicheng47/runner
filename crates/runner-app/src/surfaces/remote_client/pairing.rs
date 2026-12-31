@@ -243,6 +243,10 @@ fn format_wrong_origin(parsed: Option<&PairingLink>) -> String {
     crate::i18n::tf("client.pair_wrong_origin", &[("origin", origin.to_owned())])
 }
 
+#[cfg(test)]
+pub(super) static MAGIC_DNS_CALLBACKS_PROCESSED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 async fn spawn_blocking_magic_dns_rpc<T: Send + 'static>(
     name: &'static str,
     work: impl FnOnce() -> T + Send + 'static,
@@ -261,6 +265,7 @@ fn spawn_detached_magic_dns_rpc(name: &'static str, work: impl FnOnce() + Send +
     let _ = std::thread::Builder::new().name(name.into()).spawn(work);
 }
 
+#[derive(Clone)]
 pub(super) enum MagicDnsStep {
     Entry,
     Checking {
@@ -280,23 +285,29 @@ pub(super) enum MagicDnsStep {
         port: u16,
         fingerprint: String,
     },
-    Revoked {
-        message: String,
-    },
+    Revoked,
     Interrupted {
-        message: String,
-        attempted_fingerprint: String,
+        attempted_fingerprint: Option<String>,
         host_name: String,
         local_save_failed: bool,
     },
 }
 
+#[derive(Clone)]
 pub(super) struct MagicDnsUiError {
     pub(super) kind: MagicDnsErrorKind,
-    pub(super) message: String,
     pub(super) attempted_port: Option<u16>,
     pub(super) matching_computer_id: Option<String>,
     pub(super) matching_computer_name: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct MagicDnsReturnContext {
+    pub(super) typed_name: String,
+    pub(super) step: MagicDnsStep,
+    pub(super) error: Option<MagicDnsUiError>,
+    pub(super) copied_fingerprint: bool,
+    pub(super) copied_revoke_cmd: bool,
 }
 
 pub(super) struct MagicDnsDialog {
@@ -306,6 +317,13 @@ pub(super) struct MagicDnsDialog {
     pub(super) error: Option<MagicDnsUiError>,
     pub(super) copied_fingerprint: bool,
     pub(super) copied_revoke_cmd: bool,
+    pub(super) error_link_focus: FocusHandle,
+    pub(super) error_open_focus: FocusHandle,
+    pub(super) copy_fp_focus: FocusHandle,
+    pub(super) copy_cmd_focus: FocusHandle,
+    pub(super) notice_copy_fp_focus: FocusHandle,
+    pub(super) notice_copy_cmd_focus: FocusHandle,
+    pub(super) notice_dismiss_focus: FocusHandle,
 }
 
 pub(super) enum PairMode {
@@ -313,10 +331,10 @@ pub(super) enum PairMode {
     Link {
         field: Entity<TextField>,
         back_to_chooser: bool,
-        back_to_magic_dns: Option<String>,
+        back_to_magic_dns: Option<Box<MagicDnsReturnContext>>,
     },
     Pin(Entity<PinField>),
-    MagicDns(MagicDnsDialog),
+    MagicDns(Box<MagicDnsDialog>),
 }
 
 pub(crate) struct PairDialog {
@@ -443,6 +461,96 @@ fn format_magic_dns_destination(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+fn localized_magic_dns_error(kind: MagicDnsErrorKind, attempted_port: Option<u16>) -> String {
+    match kind {
+        MagicDnsErrorKind::InvalidInput => crate::i18n::text("client.magic_dns_invalid").to_owned(),
+        MagicDnsErrorKind::TailscaleUnavailable => {
+            crate::i18n::text("client.magic_dns_err_tailscale_unavailable").to_owned()
+        }
+        MagicDnsErrorKind::MagicDnsDisabled => {
+            crate::i18n::text("client.magic_dns_err_magic_dns_disabled").to_owned()
+        }
+        MagicDnsErrorKind::ResolutionFailed => {
+            crate::i18n::text("client.magic_dns_err_resolution_failed").to_owned()
+        }
+        MagicDnsErrorKind::SelfConnection => {
+            crate::i18n::text("client.magic_dns_err_self").to_owned()
+        }
+        MagicDnsErrorKind::NoResponse => {
+            if let Some(port) = attempted_port {
+                crate::i18n::tf(
+                    "client.magic_dns_no_response_port",
+                    &[("port", port.to_string())],
+                )
+            } else {
+                crate::i18n::text("client.magic_dns_err_no_response").to_owned()
+            }
+        }
+        MagicDnsErrorKind::HostDeclined => {
+            crate::i18n::text("client.magic_dns_err_host_declined").to_owned()
+        }
+        MagicDnsErrorKind::OwnerMismatch => {
+            crate::i18n::text("client.magic_dns_err_owner_mismatch").to_owned()
+        }
+        MagicDnsErrorKind::AccessRevoked => {
+            crate::i18n::text("client.magic_dns_revoked_detail").to_owned()
+        }
+        MagicDnsErrorKind::PolicyChanged => {
+            crate::i18n::text("client.magic_dns_err_policy_changed").to_owned()
+        }
+        MagicDnsErrorKind::HostKeyChanged => {
+            crate::i18n::text("client.magic_dns_err_host_key_changed").to_owned()
+        }
+        MagicDnsErrorKind::HandleExpired => {
+            crate::i18n::text("client.magic_dns_err_handle_expired").to_owned()
+        }
+        MagicDnsErrorKind::AlreadyPaired => {
+            crate::i18n::text("client.pair_already_paired").to_owned()
+        }
+        MagicDnsErrorKind::Cancelled => {
+            crate::i18n::text("client.magic_dns_err_cancelled").to_owned()
+        }
+        MagicDnsErrorKind::Sleeping => {
+            crate::i18n::text("client.magic_dns_err_sleeping").to_owned()
+        }
+        MagicDnsErrorKind::ResetPending => {
+            crate::i18n::text("client.magic_dns_err_reset_pending").to_owned()
+        }
+        MagicDnsErrorKind::Transport => {
+            crate::i18n::text("client.magic_dns_err_transport").to_owned()
+        }
+    }
+}
+
+fn record_stale_interrupted_magic_dns(
+    root: &mut NativeRoot,
+    host_name: String,
+    attempted_fingerprint: Option<String>,
+    local_save_failed: bool,
+    cx: &mut Context<NativeRoot>,
+) {
+    let toast = if let Some(fp) = attempted_fingerprint.as_ref() {
+        crate::i18n::tf(
+            "client.magic_dns_interrupted_toast",
+            &[("computer", host_name.clone()), ("fingerprint", fp.clone())],
+        )
+    } else {
+        crate::i18n::tf(
+            "client.magic_dns_interrupted_toast_unknown",
+            &[("computer", host_name.clone())],
+        )
+    };
+    root.remote_client.ui.interrupted_magicdns_notice = Some(super::InterruptedMagicDnsNotice {
+        host_name,
+        attempted_fingerprint,
+        local_save_failed,
+        copied_fingerprint: false,
+        copied_revoke_cmd: false,
+    });
+    root.show_toast(toast, crate::toast::ToastTone::Warning, cx);
+    cx.notify();
 }
 
 fn make_link_field(cx: &mut Context<NativeRoot>) -> Entity<TextField> {
@@ -614,7 +722,7 @@ impl RemoteClient {
         &mut self,
         purpose: Purpose,
         back_to_chooser: bool,
-        back_to_magic_dns: Option<String>,
+        back_to_magic_dns: Option<MagicDnsReturnContext>,
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
@@ -633,7 +741,7 @@ impl RemoteClient {
             mode: PairMode::Link {
                 field,
                 back_to_chooser,
-                back_to_magic_dns,
+                back_to_magic_dns: back_to_magic_dns.map(Box::new),
             },
             state: PairState::Entry,
             error_detail: None,
@@ -656,12 +764,38 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
+        self.open_add_computer_magic_dns_with_context(
+            purpose,
+            MagicDnsReturnContext {
+                typed_name: initial_name.unwrap_or_default(),
+                step: MagicDnsStep::Entry,
+                error: None,
+                copied_fingerprint: false,
+                copied_revoke_cmd: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_add_computer_magic_dns_with_context(
+        &mut self,
+        purpose: Purpose,
+        ctx: MagicDnsReturnContext,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
         self.cancel_active_magic_dns_attempt(cx);
-        let initial = initial_name.unwrap_or_default();
+        let initial = ctx.typed_name;
         let field = make_magic_dns_field(initial.clone(), cx);
         let subscription = observe_magic_dns_field(&field, cx);
+        let secondary = cx.focus_handle();
         let primary = cx.focus_handle();
-        field.read(cx).focus_handle().focus(window, cx);
+        match &ctx.step {
+            MagicDnsStep::Revoked => primary.focus(window, cx),
+            MagicDnsStep::Interrupted { .. } => secondary.focus(window, cx),
+            _ => field.read(cx).focus_handle().focus(window, cx),
+        }
         self.ui.pair_generation += 1;
         self.ui.picker_open = false;
         self.ui.pair = Some(PairDialog {
@@ -669,14 +803,21 @@ impl RemoteClient {
             target_missing: false,
             allow_missing_target: false,
             purpose,
-            mode: PairMode::MagicDns(MagicDnsDialog {
+            mode: PairMode::MagicDns(Box::new(MagicDnsDialog {
                 field,
-                step: MagicDnsStep::Entry,
+                step: ctx.step,
                 active_attempt_id: None,
-                error: None,
-                copied_fingerprint: false,
-                copied_revoke_cmd: false,
-            }),
+                error: ctx.error,
+                copied_fingerprint: ctx.copied_fingerprint,
+                copied_revoke_cmd: ctx.copied_revoke_cmd,
+                error_link_focus: cx.focus_handle(),
+                error_open_focus: cx.focus_handle(),
+                copy_fp_focus: cx.focus_handle(),
+                copy_cmd_focus: cx.focus_handle(),
+                notice_copy_fp_focus: cx.focus_handle(),
+                notice_copy_cmd_focus: cx.focus_handle(),
+                notice_dismiss_focus: cx.focus_handle(),
+            })),
             state: PairState::Entry,
             error_detail: None,
             again: false,
@@ -684,7 +825,7 @@ impl RemoteClient {
             last_text: initial,
             _subscription: Some(subscription),
             focus: cx.focus_handle(),
-            secondary: cx.focus_handle(),
+            secondary,
             primary,
             generation: self.ui.pair_generation,
         });
@@ -716,7 +857,7 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
-        let Some((raw_full, raw, target_display, field)) =
+        let Some((purpose, raw_full, raw, target_display, field)) =
             self.ui.pair.as_ref().and_then(|dialog| {
                 let PairMode::MagicDns(md) = &dialog.mode else {
                     return None;
@@ -729,7 +870,7 @@ impl RemoteClient {
                 }
                 let raw_full = md.field.read(cx).text().to_owned();
                 let raw = raw_full.trim().to_owned();
-                Some((raw_full, raw.clone(), raw, md.field.clone()))
+                Some((dialog.purpose, raw_full, raw.clone(), raw, md.field.clone()))
             })
         else {
             return;
@@ -745,8 +886,7 @@ impl RemoteClient {
             return;
         }
         self.cancel_active_magic_dns_attempt(cx);
-        self.ui.next_magicdns_attempt_id = self.ui.next_magicdns_attempt_id.wrapping_add(1).max(1);
-        let attempt_id = self.ui.next_magicdns_attempt_id;
+        let attempt_id = super::route_controls::next_probe_id();
         self.ui.pair_generation += 1;
         let generation = self.ui.pair_generation;
         if let Some(dialog) = self.ui.pair.as_mut() {
@@ -787,6 +927,8 @@ impl RemoteClient {
                         )
                 });
                 if !matches {
+                    #[cfg(test)]
+                    MAGIC_DNS_CALLBACKS_PROCESSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
                 match result {
@@ -821,33 +963,58 @@ impl RemoteClient {
                         port,
                         ..
                     }) => {
+                        if let Some(PairMode::MagicDns(md)) =
+                            root.remote_client.ui.pair.as_mut().map(|d| &mut d.mode)
+                        {
+                            md.active_attempt_id = None;
+                        }
                         let existing = root
                             .remote_client
                             .current_computer_snapshot(&computer_id, cx);
-                        root.remote_client.close_computer_pair(Some(window), cx);
+                        let is_known_revoked = existing.as_ref().is_some_and(|computer| {
+                            let clients = state(&root.app_store, cx).read(cx);
+                            clients.connection(&computer.id) == Connection::Revoked
+                                || clients.changed_identities.contains(&computer.id)
+                        });
                         if let Some(computer) = existing {
-                            let status = root
-                                .app_store
-                                .read(cx)
-                                .remote_status
-                                .clone()
-                                .unwrap_or_default();
-                            root.route = crate::AppRoute::Settings;
-                            root.settings_page.pane =
-                                crate::surfaces::settings::page::SettingsPane::Remote;
-                            root.remote_client
-                                .open_computer_route_page_with_tailscale_prefill(
-                                    &computer,
-                                    &status,
-                                    DirectEndpoint {
-                                        address: tailscale_address,
-                                        port,
-                                    },
-                                    window,
+                            if is_known_revoked {
+                                root.remote_client.open_computer_explicit_link_pair(
+                                    computer, purpose, window, cx,
+                                );
+                            } else if computer.paired {
+                                root.remote_client.close_computer_pair(Some(window), cx);
+                                let status = root
+                                    .app_store
+                                    .read(cx)
+                                    .remote_status
+                                    .clone()
+                                    .unwrap_or_default();
+                                root.route = crate::AppRoute::Settings;
+                                root.settings_page.pane =
+                                    crate::surfaces::settings::page::SettingsPane::Remote;
+                                root.remote_client
+                                    .open_computer_route_page_with_tailscale_prefill(
+                                        &computer,
+                                        &status,
+                                        DirectEndpoint {
+                                            address: tailscale_address,
+                                            port,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                root.reset_settings_scroll(cx);
+                            } else {
+                                root.remote_client.close_computer_pair(Some(window), cx);
+                                root.remote_client.refresh_computers(cx);
+                                root.show_toast(
+                                    crate::i18n::text("client.pair_already_paired"),
+                                    crate::toast::ToastTone::Info,
                                     cx,
                                 );
-                            root.reset_settings_scroll(cx);
+                            }
                         } else {
+                            root.remote_client.close_computer_pair(Some(window), cx);
                             root.remote_client.refresh_computers(cx);
                             root.show_toast(
                                 crate::i18n::text("client.pair_already_paired"),
@@ -858,25 +1025,23 @@ impl RemoteClient {
                     }
                     Ok(MagicDnsPreviewResult::Failed {
                         error,
-                        message,
                         attempted_port,
                         matching_computer_id,
                         matching_computer_name,
+                        ..
                     }) => {
-                        let redacted = runner_core::remote::redact(&message);
                         if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
                             if let PairMode::MagicDns(md) = &mut dialog.mode {
                                 md.active_attempt_id = None;
                                 md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
                                 if error == MagicDnsErrorKind::AccessRevoked {
                                     md.error = None;
-                                    md.step = MagicDnsStep::Revoked { message: redacted };
+                                    md.step = MagicDnsStep::Revoked;
                                     dialog.primary.focus(window, cx);
                                 } else {
                                     md.step = MagicDnsStep::Entry;
                                     md.error = Some(MagicDnsUiError {
                                         kind: error,
-                                        message: redacted,
                                         attempted_port,
                                         matching_computer_id,
                                         matching_computer_name,
@@ -886,8 +1051,7 @@ impl RemoteClient {
                             }
                         }
                     }
-                    Err(err) => {
-                        let redacted = runner_core::remote::redact(&err.message);
+                    Err(_) => {
                         if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
                             if let PairMode::MagicDns(md) = &mut dialog.mode {
                                 md.active_attempt_id = None;
@@ -895,7 +1059,6 @@ impl RemoteClient {
                                 md.step = MagicDnsStep::Entry;
                                 md.error = Some(MagicDnsUiError {
                                     kind: MagicDnsErrorKind::Transport,
-                                    message: redacted,
                                     attempted_port: None,
                                     matching_computer_id: None,
                                     matching_computer_name: None,
@@ -917,34 +1080,43 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
-        let Some((purpose, attempt_id, review_handle)) = self.ui.pair.as_mut().and_then(|dialog| {
-            let PairMode::MagicDns(md) = &mut dialog.mode else {
-                return None;
-            };
-            let current = std::mem::replace(&mut md.step, MagicDnsStep::Entry);
-            match current {
-                MagicDnsStep::Review {
-                    attempt_id,
-                    review_handle,
-                    host_name,
-                    destination_host,
-                    port,
-                    fingerprint,
-                } => {
-                    md.step = MagicDnsStep::Confirming {
+        let Some((purpose, attempt_id, review_handle, confirm_host_name, confirm_port)) =
+            self.ui.pair.as_mut().and_then(|dialog| {
+                let PairMode::MagicDns(md) = &mut dialog.mode else {
+                    return None;
+                };
+                let current = std::mem::replace(&mut md.step, MagicDnsStep::Entry);
+                match current {
+                    MagicDnsStep::Review {
+                        attempt_id,
+                        review_handle,
                         host_name,
                         destination_host,
                         port,
                         fingerprint,
-                    };
-                    Some((dialog.purpose, attempt_id, review_handle))
+                    } => {
+                        let confirm_host_name = host_name.clone();
+                        md.step = MagicDnsStep::Confirming {
+                            host_name,
+                            destination_host,
+                            port,
+                            fingerprint,
+                        };
+                        Some((
+                            dialog.purpose,
+                            attempt_id,
+                            review_handle,
+                            confirm_host_name,
+                            port,
+                        ))
+                    }
+                    other => {
+                        md.step = other;
+                        None
+                    }
                 }
-                other => {
-                    md.step = other;
-                    None
-                }
-            }
-        }) else {
+            })
+        else {
             return;
         };
         self.ui.pair_generation += 1;
@@ -973,26 +1145,6 @@ impl RemoteClient {
                 if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
                     return;
                 }
-                if let Ok(MagicDnsConfirmResult::Paired { computer }) = &result {
-                    let paired = (**computer).clone();
-                    state(&root.app_store, cx).update(cx, |clients, cx| {
-                        if let Some(row) =
-                            clients.computers.iter_mut().find(|row| row.id == paired.id)
-                        {
-                            *row = paired.clone();
-                        } else {
-                            clients.computers.push(paired.clone());
-                            clients.computers.sort_by_key(|c| !c.is_self);
-                        }
-                        clients.changed_identities.remove(&paired.id);
-                        clients.connections.remove(&paired.id);
-                        clients.invalidate_capabilities(&paired.id);
-                        let epoch = clients.pair_epochs.entry(paired.id.clone()).or_default();
-                        *epoch = epoch.wrapping_add(1);
-                        clients.send(Command::Paired(paired.id.clone()));
-                        clients.refresh(cx);
-                    });
-                }
                 let matches = root.remote_client.ui.pair.as_ref().is_some_and(|dialog| {
                     dialog.generation == generation
                         && matches!(
@@ -1001,33 +1153,100 @@ impl RemoteClient {
                         )
                 });
                 if !matches {
+                    match result {
+                        Ok(MagicDnsConfirmResult::Paired { .. }) => {
+                            // Never overwrite newer local state directly from a stale confirm;
+                            // ask the daemon for authoritative computer state instead.
+                            root.remote_client.refresh_computers(cx);
+                        }
+                        Ok(MagicDnsConfirmResult::Interrupted {
+                            attempted_fingerprint,
+                            host_name,
+                            local_save_failed,
+                            ..
+                        }) => {
+                            record_stale_interrupted_magic_dns(
+                                root,
+                                host_name,
+                                Some(attempted_fingerprint),
+                                local_save_failed,
+                                cx,
+                            );
+                        }
+                        Ok(MagicDnsConfirmResult::Failed {
+                            safe_to_retry: false,
+                            ..
+                        })
+                        | Err(_) => {
+                            record_stale_interrupted_magic_dns(
+                                root,
+                                confirm_host_name,
+                                None,
+                                false,
+                                cx,
+                            );
+                        }
+                        Ok(MagicDnsConfirmResult::Failed {
+                            safe_to_retry: true,
+                            ..
+                        }) => {}
+                    }
+                    #[cfg(test)]
+                    MAGIC_DNS_CALLBACKS_PROCESSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
                 match result {
                     Ok(MagicDnsConfirmResult::Paired { computer }) => {
+                        let paired = (*computer).clone();
+                        state(&root.app_store, cx).update(cx, |clients, cx| {
+                            if let Some(row) =
+                                clients.computers.iter_mut().find(|row| row.id == paired.id)
+                            {
+                                *row = paired.clone();
+                            } else {
+                                clients.computers.push(paired.clone());
+                                clients.computers.sort_by_key(|c| !c.is_self);
+                            }
+                            clients.changed_identities.remove(&paired.id);
+                            clients.connections.remove(&paired.id);
+                            clients.invalidate_capabilities(&paired.id);
+                            let epoch = clients.pair_epochs.entry(paired.id.clone()).or_default();
+                            *epoch = epoch.wrapping_add(1);
+                            clients.send(Command::Paired(paired.id.clone()));
+                            clients.refresh(cx);
+                        });
+                        if let Some(PairMode::MagicDns(md)) =
+                            root.remote_client.ui.pair.as_mut().map(|d| &mut d.mode)
+                        {
+                            md.active_attempt_id = None;
+                        }
                         root.remote_client.close_computer_pair(None, cx);
                         if let Purpose::Open { new_window } = purpose {
                             if !new_window {
                                 root.clear_template_import_modal();
                             }
-                            root.remote_client.open_computer(*computer, new_window, cx);
+                            root.remote_client.open_computer(paired, new_window, cx);
                         }
                     }
-                    Ok(MagicDnsConfirmResult::Failed { error, message, .. }) => {
-                        let redacted = runner_core::remote::redact(&message);
+                    Ok(MagicDnsConfirmResult::Failed {
+                        error,
+                        safe_to_retry: true,
+                        ..
+                    }) => {
                         if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
                             if let PairMode::MagicDns(md) = &mut dialog.mode {
                                 md.active_attempt_id = None;
+                                md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
                                 if error == MagicDnsErrorKind::AccessRevoked {
                                     md.error = None;
-                                    md.step = MagicDnsStep::Revoked { message: redacted };
+                                    md.step = MagicDnsStep::Revoked;
                                     dialog.primary.focus(window, cx);
                                 } else {
                                     md.step = MagicDnsStep::Entry;
                                     md.error = Some(MagicDnsUiError {
                                         kind: error,
-                                        message: redacted,
-                                        attempted_port: None,
+                                        attempted_port: (error == MagicDnsErrorKind::NoResponse)
+                                            .then_some(confirm_port),
                                         matching_computer_id: None,
                                         matching_computer_name: None,
                                     });
@@ -1036,45 +1255,47 @@ impl RemoteClient {
                             }
                         }
                     }
-                    Ok(MagicDnsConfirmResult::Interrupted {
-                        message,
-                        attempted_fingerprint,
-                        host_name,
-                        local_save_failed,
+                    Ok(MagicDnsConfirmResult::Failed {
+                        safe_to_retry: false,
                         ..
-                    }) => {
-                        let redacted = runner_core::remote::redact(&message);
+                    })
+                    | Err(_) => {
                         if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
                             if let PairMode::MagicDns(md) = &mut dialog.mode {
                                 md.active_attempt_id = None;
                                 md.error = None;
                                 md.copied_fingerprint = false;
                                 md.copied_revoke_cmd = false;
+                                md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
                                 md.step = MagicDnsStep::Interrupted {
-                                    message: redacted,
-                                    attempted_fingerprint,
-                                    host_name,
-                                    local_save_failed,
+                                    attempted_fingerprint: None,
+                                    host_name: confirm_host_name,
+                                    local_save_failed: false,
                                 };
                             }
                             dialog.secondary.focus(window, cx);
                         }
                     }
-                    Err(err) => {
-                        let redacted = runner_core::remote::redact(&err.message);
+                    Ok(MagicDnsConfirmResult::Interrupted {
+                        attempted_fingerprint,
+                        host_name,
+                        local_save_failed,
+                        ..
+                    }) => {
                         if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
                             if let PairMode::MagicDns(md) = &mut dialog.mode {
                                 md.active_attempt_id = None;
-                                md.step = MagicDnsStep::Entry;
-                                md.error = Some(MagicDnsUiError {
-                                    kind: MagicDnsErrorKind::Transport,
-                                    message: redacted,
-                                    attempted_port: None,
-                                    matching_computer_id: None,
-                                    matching_computer_name: None,
-                                });
-                                md.field.read(cx).focus_handle().focus(window, cx);
+                                md.error = None;
+                                md.copied_fingerprint = false;
+                                md.copied_revoke_cmd = false;
+                                md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
+                                md.step = MagicDnsStep::Interrupted {
+                                    attempted_fingerprint: Some(attempted_fingerprint),
+                                    host_name,
+                                    local_save_failed,
+                                };
                             }
+                            dialog.secondary.focus(window, cx);
                         }
                     }
                 }
@@ -1124,12 +1345,40 @@ impl RemoteClient {
             let PairMode::MagicDns(md) = &dialog.mode else {
                 return None;
             };
-            Some((dialog.purpose, md.field.read(cx).text().to_owned()))
+            let step = match &md.step {
+                MagicDnsStep::Entry => MagicDnsStep::Entry,
+                MagicDnsStep::Revoked => MagicDnsStep::Revoked,
+                MagicDnsStep::Interrupted {
+                    attempted_fingerprint,
+                    host_name,
+                    local_save_failed,
+                } => MagicDnsStep::Interrupted {
+                    attempted_fingerprint: attempted_fingerprint.clone(),
+                    host_name: host_name.clone(),
+                    local_save_failed: *local_save_failed,
+                },
+                MagicDnsStep::Checking { .. }
+                | MagicDnsStep::Review { .. }
+                | MagicDnsStep::Confirming { .. } => MagicDnsStep::Entry,
+            };
+            let error = matches!(step, MagicDnsStep::Entry)
+                .then(|| md.error.clone())
+                .flatten();
+            Some((
+                dialog.purpose,
+                MagicDnsReturnContext {
+                    typed_name: md.field.read(cx).text().to_owned(),
+                    step,
+                    error,
+                    copied_fingerprint: md.copied_fingerprint,
+                    copied_revoke_cmd: md.copied_revoke_cmd,
+                },
+            ))
         });
-        let Some((purpose, typed_name)) = info else {
+        let Some((purpose, return_ctx)) = info else {
             return;
         };
-        self.open_add_computer_link(purpose, true, Some(typed_name), window, cx);
+        self.open_add_computer_link(purpose, true, Some(return_ctx), window, cx);
     }
 
     pub(super) fn open_computer_pair(
@@ -1160,6 +1409,7 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
+        self.cancel_active_magic_dns_attempt(cx);
         let clients = state(&self.app_store, cx);
         let Some(computer) = clients.read(cx).pairing_target(&computer).cloned() else {
             self.refresh_computers(cx);
@@ -1230,6 +1480,7 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
+        self.cancel_active_magic_dns_attempt(cx);
         let clients = state(&self.app_store, cx);
         let signed_in = self.app_store.read(cx).remote_signed_in();
         let forgotten = clients.read(cx).connection(&computer.id) == Connection::Forgotten;
@@ -2003,6 +2254,257 @@ impl RemoteClient {
             .map(|(text, _, _)| text)
     }
 
+    pub(super) fn render_interrupted_magic_dns_notice(
+        &self,
+        id_prefix: &'static str,
+        focus_handles: Option<(FocusHandle, FocusHandle, FocusHandle)>,
+        cx: &mut Context<NativeRoot>,
+    ) -> Option<AnyElement> {
+        let notice = self.ui.interrupted_magicdns_notice.as_ref()?;
+        let is_settings = id_prefix == "settings";
+        let container_selector = if is_settings {
+            "REMOTE_INTERRUPTED_MAGIC_DNS_NOTICE"
+        } else {
+            "COMPUTER_PAIR_INTERRUPTED_NOTICE"
+        };
+        let fp_selector = if is_settings {
+            "REMOTE_INTERRUPTED_FINGERPRINT"
+        } else {
+            "COMPUTER_PAIR_NOTICE_FINGERPRINT"
+        };
+        let copy_fp_selector = if is_settings {
+            "REMOTE_INTERRUPTED_COPY_FP"
+        } else {
+            "COMPUTER_PAIR_NOTICE_COPY_FP"
+        };
+        let copy_cmd_selector = if is_settings {
+            "REMOTE_INTERRUPTED_COPY_CMD"
+        } else {
+            "COMPUTER_PAIR_NOTICE_COPY_CMD"
+        };
+        let dismiss_selector = if is_settings {
+            "REMOTE_INTERRUPTED_DISMISS"
+        } else {
+            "COMPUTER_PAIR_NOTICE_DISMISS"
+        };
+
+        let title = crate::i18n::tf(
+            "client.magic_dns_interrupted_banner_title",
+            &[("computer", notice.host_name.clone())],
+        );
+        let detail = if notice.attempted_fingerprint.is_some() {
+            crate::i18n::tf(
+                if notice.local_save_failed {
+                    "client.magic_dns_interrupted_save_failed"
+                } else {
+                    "client.magic_dns_interrupted_detail"
+                },
+                &[("computer", notice.host_name.clone())],
+            )
+        } else {
+            crate::i18n::tf(
+                "client.magic_dns_interrupted_unknown",
+                &[("computer", notice.host_name.clone())],
+            )
+        };
+        let steps = if let Some(fp) = notice.attempted_fingerprint.as_ref() {
+            crate::i18n::tf(
+                "client.magic_dns_recovery_steps",
+                &[
+                    ("computer", notice.host_name.clone()),
+                    ("fingerprint", fp.clone()),
+                ],
+            )
+        } else {
+            crate::i18n::text("client.magic_dns_recovery_steps_unknown").to_owned()
+        };
+
+        let (copy_fp_focus, copy_cmd_focus, dismiss_focus) = match focus_handles {
+            Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+            None => (None, None, None),
+        };
+        let copy_fp_root = cx.weak_entity();
+        let copy_cmd_root = cx.weak_entity();
+        let dismiss_root = cx.weak_entity();
+
+        let mut banner = div()
+            .debug_selector(move || container_selector.into())
+            .rounded(rems(8. / 16.))
+            .border_1()
+            .border_color(theme::surface_border(theme::warning()))
+            .bg(theme::surface_bg(theme::warning()))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div().flex().items_center().justify_between().gap_2().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(theme::text_ui())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::warning())
+                        .child(icon("triangle-alert.svg", theme::warning()))
+                        .child(SharedString::from(title)),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(theme::text_meta())
+                    .line_height(rems(18. / 16.))
+                    .text_color(theme::text())
+                    .whitespace_normal()
+                    .child(SharedString::from(detail)),
+            );
+
+        if let Some(fp) = notice.attempted_fingerprint.clone() {
+            let fp_for_copy = fp.clone();
+            let revoke_cmd = format!("runner remote revoke \"{fp}\"");
+            let mut copy_fp_btn = Button::new(
+                SharedString::from(format!("{id_prefix}-notice-copy-fp")),
+                crate::i18n::text(if notice.copied_fingerprint {
+                    "ui.copied"
+                } else {
+                    "ui.copy"
+                }),
+            )
+            .debug_selector(copy_fp_selector)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .on_press(move |_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(fp_for_copy.clone()));
+                let _ = copy_fp_root.update(cx, |root, cx| {
+                    if let Some(n) = root.remote_client.ui.interrupted_magicdns_notice.as_mut() {
+                        n.copied_fingerprint = true;
+                        cx.notify();
+                    }
+                });
+            });
+            if let Some(handle) = copy_fp_focus {
+                copy_fp_btn = copy_fp_btn.focus_handle(handle);
+            }
+
+            let mut copy_cmd_btn = Button::new(
+                SharedString::from(format!("{id_prefix}-notice-copy-cmd")),
+                crate::i18n::text(if notice.copied_revoke_cmd {
+                    "ui.copied"
+                } else {
+                    "client.magic_dns_copy_revoke_cmd"
+                }),
+            )
+            .debug_selector(copy_cmd_selector)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .icon("copy.svg")
+            .on_press(move |_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(revoke_cmd.clone()));
+                let _ = copy_cmd_root.update(cx, |root, cx| {
+                    if let Some(n) = root.remote_client.ui.interrupted_magicdns_notice.as_mut() {
+                        n.copied_revoke_cmd = true;
+                        cx.notify();
+                    }
+                });
+            });
+            if let Some(handle) = copy_cmd_focus {
+                copy_cmd_btn = copy_cmd_btn.focus_handle(handle);
+            }
+
+            banner = banner
+                .child(
+                    div()
+                        .rounded(rems(6. / 16.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::bg())
+                        .px_2p5()
+                        .py_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(theme::text_meta())
+                                .text_color(theme::faint())
+                                .child(crate::i18n::text("client.magic_dns_attempted_fingerprint")),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || fp_selector.into())
+                                .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                .text_size(theme::text_ui())
+                                .text_color(theme::text())
+                                .whitespace_normal()
+                                .child(SharedString::from(fp)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme::text_meta())
+                        .line_height(rems(18. / 16.))
+                        .text_color(theme::muted())
+                        .whitespace_normal()
+                        .child(SharedString::from(steps)),
+                )
+                .child({
+                    let mut dismiss_btn = Button::new(
+                        SharedString::from(format!("{id_prefix}-notice-dismiss")),
+                        crate::i18n::text("client.magic_dns_dismiss_notice"),
+                    )
+                    .debug_selector(dismiss_selector)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .on_press(move |_, cx| {
+                        let _ = dismiss_root.update(cx, |root, cx| {
+                            root.remote_client.ui.interrupted_magicdns_notice = None;
+                            cx.notify();
+                        });
+                    });
+                    if let Some(handle) = dismiss_focus {
+                        dismiss_btn = dismiss_btn.focus_handle(handle);
+                    }
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(copy_fp_btn)
+                        .child(copy_cmd_btn)
+                        .child(dismiss_btn)
+                });
+        } else {
+            let mut dismiss_btn = Button::new(
+                SharedString::from(format!("{id_prefix}-notice-dismiss")),
+                crate::i18n::text("client.magic_dns_dismiss_notice"),
+            )
+            .debug_selector(dismiss_selector)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .on_press(move |_, cx| {
+                let _ = dismiss_root.update(cx, |root, cx| {
+                    root.remote_client.ui.interrupted_magicdns_notice = None;
+                    cx.notify();
+                });
+            });
+            if let Some(handle) = dismiss_focus {
+                dismiss_btn = dismiss_btn.focus_handle(handle);
+            }
+            banner = banner
+                .child(
+                    div()
+                        .text_size(theme::text_meta())
+                        .line_height(rems(18. / 16.))
+                        .text_color(theme::muted())
+                        .whitespace_normal()
+                        .child(SharedString::from(steps)),
+                )
+                .child(div().flex().items_center().gap_2().child(dismiss_btn));
+        }
+
+        Some(banner.into_any_element())
+    }
+
     pub(crate) fn render_computer_pair(&self, cx: &mut Context<NativeRoot>) -> Option<AnyElement> {
         let dialog = self.ui.pair.as_ref()?;
         match &dialog.mode {
@@ -2369,6 +2871,7 @@ impl RemoteClient {
                             )
                             .child(crate::i18n::text("client.add_computer")),
                     )
+                    .children(self.render_interrupted_magic_dns_notice("chooser", None, cx))
                     .child(
                         div()
                             .flex()
@@ -2448,7 +2951,8 @@ impl RemoteClient {
             md.step,
             MagicDnsStep::Review { .. } | MagicDnsStep::Confirming { .. }
         );
-        let is_revoked = matches!(md.step, MagicDnsStep::Revoked { .. });
+        let purpose = dialog.purpose;
+        let is_revoked = matches!(md.step, MagicDnsStep::Revoked);
         let is_interrupted = matches!(md.step, MagicDnsStep::Interrupted { .. });
 
         let title = match &md.step {
@@ -2458,9 +2962,7 @@ impl RemoteClient {
             MagicDnsStep::Review { host_name, .. } | MagicDnsStep::Confirming { host_name, .. } => {
                 label("client.pair_title", host_name)
             }
-            MagicDnsStep::Revoked { .. } => {
-                crate::i18n::text("client.magic_dns_revoked_title").to_owned()
-            }
+            MagicDnsStep::Revoked => crate::i18n::text("client.magic_dns_revoked_title").to_owned(),
             MagicDnsStep::Interrupted { .. } => {
                 crate::i18n::text("client.magic_dns_interrupted_title").to_owned()
             }
@@ -2478,7 +2980,7 @@ impl RemoteClient {
             MagicDnsStep::Entry => input_valid,
             MagicDnsStep::Checking { .. } | MagicDnsStep::Confirming { .. } => false,
             MagicDnsStep::Review { .. } => true,
-            MagicDnsStep::Revoked { .. } | MagicDnsStep::Interrupted { .. } => true,
+            MagicDnsStep::Revoked | MagicDnsStep::Interrupted { .. } => true,
         };
 
         let primary_label = match &md.step {
@@ -2487,16 +2989,74 @@ impl RemoteClient {
             }
             MagicDnsStep::Review { .. } => crate::i18n::text("client.connect_and_pair"),
             MagicDnsStep::Confirming { .. } => crate::i18n::text("client.pairing"),
-            MagicDnsStep::Revoked { .. } | MagicDnsStep::Interrupted { .. } => {
+            MagicDnsStep::Revoked | MagicDnsStep::Interrupted { .. } => {
                 crate::i18n::text("client.add_method_link")
             }
         };
 
+        let show_notice_banner =
+            matches!(md.step, MagicDnsStep::Entry | MagicDnsStep::Checking { .. })
+                && self.ui.interrupted_magicdns_notice.is_some();
+        let notice_has_fp = self
+            .ui
+            .interrupted_magicdns_notice
+            .as_ref()
+            .is_some_and(|n| n.attempted_fingerprint.is_some());
+
+        let error_show_link = md.error.as_ref().is_some_and(|err| {
+            matches!(
+                err.kind,
+                MagicDnsErrorKind::HostDeclined
+                    | MagicDnsErrorKind::TailscaleUnavailable
+                    | MagicDnsErrorKind::MagicDnsDisabled
+                    | MagicDnsErrorKind::OwnerMismatch
+                    | MagicDnsErrorKind::HostKeyChanged
+            )
+        });
+        let error_show_open = md.error.as_ref().is_some_and(|err| {
+            err.kind == MagicDnsErrorKind::HostDeclined
+                && err.matching_computer_id.is_some()
+                && err.matching_computer_name.is_some()
+        });
+        let interrupted_has_fp = matches!(
+            &md.step,
+            MagicDnsStep::Interrupted {
+                attempted_fingerprint: Some(_),
+                ..
+            }
+        );
+
         let mut stops = Vec::new();
+        let mut non_primary_buttons = Vec::new();
+        if show_notice_banner {
+            if notice_has_fp {
+                stops.push(md.notice_copy_fp_focus.clone());
+                stops.push(md.notice_copy_cmd_focus.clone());
+                non_primary_buttons.push(md.notice_copy_fp_focus.clone());
+                non_primary_buttons.push(md.notice_copy_cmd_focus.clone());
+            }
+            stops.push(md.notice_dismiss_focus.clone());
+            non_primary_buttons.push(md.notice_dismiss_focus.clone());
+        }
         if matches!(md.step, MagicDnsStep::Entry) {
             stops.push(md.field.read(cx).focus_handle());
+            if error_show_link {
+                stops.push(md.error_link_focus.clone());
+                non_primary_buttons.push(md.error_link_focus.clone());
+            }
+            if error_show_open {
+                stops.push(md.error_open_focus.clone());
+                non_primary_buttons.push(md.error_open_focus.clone());
+            }
+        }
+        if interrupted_has_fp {
+            stops.push(md.copy_fp_focus.clone());
+            stops.push(md.copy_cmd_focus.clone());
+            non_primary_buttons.push(md.copy_fp_focus.clone());
+            non_primary_buttons.push(md.copy_cmd_focus.clone());
         }
         stops.push(dialog.secondary.clone());
+        non_primary_buttons.push(dialog.secondary.clone());
         if can_primary {
             stops.push(dialog.primary.clone());
         }
@@ -2507,23 +3067,21 @@ impl RemoteClient {
                     MagicDnsStep::Checking { target_display } => Some(target_display.clone()),
                     _ => None,
                 };
+                let notice_banner = self.render_interrupted_magic_dns_notice(
+                    "magic-dns",
+                    Some((
+                        md.notice_copy_fp_focus.clone(),
+                        md.notice_copy_cmd_focus.clone(),
+                        md.notice_dismiss_focus.clone(),
+                    )),
+                    cx,
+                );
                 let error_block = md.error.as_ref().map(|err| {
-                    let show_link_action = matches!(
-                        err.kind,
-                        MagicDnsErrorKind::HostDeclined
-                            | MagicDnsErrorKind::TailscaleUnavailable
-                            | MagicDnsErrorKind::MagicDnsDisabled
-                            | MagicDnsErrorKind::OwnerMismatch
-                            | MagicDnsErrorKind::HostKeyChanged
-                    );
+                    let show_link_action = error_show_link;
                     let show_already_paired_hint = err.kind == MagicDnsErrorKind::HostDeclined;
+                    let primary_error_text =
+                        localized_magic_dns_error(err.kind, err.attempted_port);
                     let extra_hint = match err.kind {
-                        MagicDnsErrorKind::NoResponse => err.attempted_port.map(|port| {
-                            crate::i18n::tf(
-                                "client.magic_dns_no_response_port",
-                                &[("port", port.to_string())],
-                            )
-                        }),
                         MagicDnsErrorKind::ResolutionFailed => {
                             Some(crate::i18n::text("client.magic_dns_dns_hint").to_owned())
                         }
@@ -2546,6 +3104,8 @@ impl RemoteClient {
                         .zip(err.matching_computer_name.clone());
                     let use_link = use_link_root.clone();
                     let open_match = open_match_root.clone();
+                    let error_link_focus = md.error_link_focus.clone();
+                    let error_open_focus = md.error_open_focus.clone();
                     div()
                         .debug_selector(|| "COMPUTER_PAIR_ERROR".into())
                         .rounded(rems(8. / 16.))
@@ -2562,7 +3122,7 @@ impl RemoteClient {
                                 .line_height(rems(18. / 16.))
                                 .text_color(theme::danger())
                                 .whitespace_normal()
-                                .child(SharedString::from(err.message.clone())),
+                                .child(SharedString::from(primary_error_text)),
                         )
                         .children(extra_hint.map(|hint| {
                             div()
@@ -2590,6 +3150,7 @@ impl RemoteClient {
                                                 .debug_selector("COMPUTER_PAIR_USE_LINK")
                                                 .variant(ButtonVariant::Secondary)
                                                 .size(ButtonSize::Sm)
+                                                .focus_handle(error_link_focus)
                                                 .on_press(move |window, cx| {
                                                     let _ = use_link.update(cx, |root, cx| {
                                                         root.remote_client
@@ -2609,31 +3170,52 @@ impl RemoteClient {
                                             .debug_selector("COMPUTER_PAIR_OPEN_MATCHED")
                                             .variant(ButtonVariant::Secondary)
                                             .size(ButtonSize::Sm)
+                                            .focus_handle(error_open_focus)
                                             .on_press(move |window, cx| {
                                                 let comp_id = comp_id.clone();
                                                 let _ = open_match.update(cx, |root, cx| {
                                                     let existing = root
                                                         .remote_client
                                                         .current_computer_snapshot(&comp_id, cx);
-                                                    root.remote_client
-                                                        .close_computer_pair(Some(window), cx);
+                                                    let is_known_revoked = existing.as_ref().is_some_and(|computer| {
+                                                        let clients = state(&root.app_store, cx).read(cx);
+                                                        clients.connection(&computer.id) == Connection::Revoked
+                                                            || clients.changed_identities.contains(&computer.id)
+                                                    });
                                                     if let Some(computer) = existing {
-                                                        let status = root
-                                                            .app_store
-                                                            .read(cx)
-                                                            .remote_status
-                                                            .clone()
-                                                            .unwrap_or_default();
-                                                        root.route = crate::AppRoute::Settings;
-                                                        root.settings_page.pane = crate::surfaces::settings::page::SettingsPane::Remote;
-                                                        root.remote_client.open_computer_route_page(
-                                                            &computer,
-                                                            &status,
-                                                            Some(RouteKind::Tailscale),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        root.reset_settings_scroll(cx);
+                                                        if is_known_revoked {
+                                                            root.remote_client
+                                                                .open_computer_explicit_link_pair(
+                                                                    computer, purpose, window, cx,
+                                                                );
+                                                        } else if computer.paired {
+                                                            root.remote_client
+                                                                .close_computer_pair(Some(window), cx);
+                                                            let status = root
+                                                                .app_store
+                                                                .read(cx)
+                                                                .remote_status
+                                                                .clone()
+                                                                .unwrap_or_default();
+                                                            root.route = crate::AppRoute::Settings;
+                                                            root.settings_page.pane = crate::surfaces::settings::page::SettingsPane::Remote;
+                                                            root.remote_client.open_computer_route_page(
+                                                                &computer,
+                                                                &status,
+                                                                Some(RouteKind::Tailscale),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            root.reset_settings_scroll(cx);
+                                                        } else {
+                                                            root.remote_client
+                                                                .close_computer_pair(Some(window), cx);
+                                                            root.remote_client.refresh_computers(cx);
+                                                        }
+                                                    } else {
+                                                        root.remote_client
+                                                            .close_computer_pair(Some(window), cx);
+                                                        root.remote_client.refresh_computers(cx);
                                                     }
                                                 });
                                             })
@@ -2646,6 +3228,7 @@ impl RemoteClient {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .children(notice_banner)
                     .child(
                         div()
                             .text_size(theme::text_body())
@@ -2760,10 +3343,11 @@ impl RemoteClient {
                             .child(
                                 div()
                                     .flex()
-                                    .gap_5()
+                                    .flex_col()
+                                    .gap_2p5()
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .w_full()
                                             .min_w_0()
                                             .flex()
                                             .flex_col()
@@ -2776,16 +3360,19 @@ impl RemoteClient {
                                             )
                                             .child(
                                                 div()
+                                                    .debug_selector(|| {
+                                                        "COMPUTER_PAIR_REVIEW_DESTINATION".into()
+                                                    })
                                                     .font_family(theme::SYSTEM_MONOSPACE_FONT)
                                                     .text_size(theme::text_ui())
                                                     .text_color(theme::text())
-                                                    .truncate()
+                                                    .whitespace_normal()
                                                     .child(SharedString::from(destination)),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .w_full()
                                             .min_w_0()
                                             .flex()
                                             .flex_col()
@@ -2798,10 +3385,13 @@ impl RemoteClient {
                                             )
                                             .child(
                                                 div()
+                                                    .debug_selector(|| {
+                                                        "COMPUTER_PAIR_REVIEW_FINGERPRINT".into()
+                                                    })
                                                     .font_family(theme::SYSTEM_MONOSPACE_FONT)
                                                     .text_size(theme::text_ui())
                                                     .text_color(theme::text())
-                                                    .truncate()
+                                                    .whitespace_normal()
                                                     .child(SharedString::from(fingerprint.clone())),
                                             ),
                                     ),
@@ -2837,7 +3427,7 @@ impl RemoteClient {
                     })
                     .into_any_element()
             }
-            MagicDnsStep::Revoked { message } => div()
+            MagicDnsStep::Revoked => div()
                 .debug_selector(|| "COMPUTER_PAIR_REVOKED".into())
                 .flex()
                 .flex_col()
@@ -2850,41 +3440,36 @@ impl RemoteClient {
                         .whitespace_normal()
                         .child(crate::i18n::text("client.magic_dns_revoked_detail")),
                 )
-                .when(!message.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(theme::text_meta())
-                            .text_color(theme::danger())
-                            .whitespace_normal()
-                            .child(SharedString::from(message.clone())),
-                    )
-                })
                 .into_any_element(),
             MagicDnsStep::Interrupted {
-                message,
                 attempted_fingerprint,
                 host_name,
                 local_save_failed,
-                ..
             } => {
-                let detail = crate::i18n::tf(
-                    if *local_save_failed {
-                        "client.magic_dns_interrupted_save_failed"
-                    } else {
-                        "client.magic_dns_interrupted_detail"
-                    },
-                    &[("computer", host_name.clone())],
-                );
-                let steps = crate::i18n::tf(
-                    "client.magic_dns_recovery_steps",
-                    &[
-                        ("computer", host_name.clone()),
-                        ("fingerprint", attempted_fingerprint.clone()),
-                    ],
-                );
-                let fp_copy = attempted_fingerprint.clone();
-                let revoke_cmd = format!("runner remote revoke \"{attempted_fingerprint}\"");
-                div()
+                let detail = if attempted_fingerprint.is_some() {
+                    crate::i18n::tf(
+                        if *local_save_failed {
+                            "client.magic_dns_interrupted_save_failed"
+                        } else {
+                            "client.magic_dns_interrupted_detail"
+                        },
+                        &[("computer", host_name.clone())],
+                    )
+                } else {
+                    crate::i18n::tf(
+                        "client.magic_dns_interrupted_unknown",
+                        &[("computer", host_name.clone())],
+                    )
+                };
+                let steps = if let Some(fp) = attempted_fingerprint.as_ref() {
+                    crate::i18n::tf(
+                        "client.magic_dns_recovery_steps",
+                        &[("computer", host_name.clone()), ("fingerprint", fp.clone())],
+                    )
+                } else {
+                    crate::i18n::text("client.magic_dns_recovery_steps_unknown").to_owned()
+                };
+                let mut body = div()
                     .debug_selector(|| "COMPUTER_PAIR_INTERRUPTED".into())
                     .flex()
                     .flex_col()
@@ -2896,84 +3481,122 @@ impl RemoteClient {
                             .text_color(theme::muted())
                             .whitespace_normal()
                             .child(SharedString::from(detail)),
-                    )
-                    .when(!message.is_empty(), |el| {
-                        el.child(
+                    );
+                if let Some(fp) = attempted_fingerprint.clone() {
+                    let fp_copy = fp.clone();
+                    let revoke_cmd = format!("runner remote revoke \"{fp}\"");
+                    body = body
+                        .child(
                             div()
-                                .text_size(theme::text_meta())
-                                .text_color(theme::warning())
-                                .whitespace_normal()
-                                .child(SharedString::from(message.clone())),
-                        )
-                    })
-                    .child(
-                        div()
-                            .rounded(rems(8. / 16.))
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::bg())
-                            .p_3()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(theme::text_meta())
-                                            .text_color(theme::faint())
-                                            .child(crate::i18n::text(
-                                                "client.magic_dns_attempted_fingerprint",
-                                            )),
+                                .rounded(rems(8. / 16.))
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::bg())
+                                .p_3()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_size(theme::text_meta())
+                                                .text_color(theme::faint())
+                                                .child(crate::i18n::text(
+                                                    "client.magic_dns_attempted_fingerprint",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "COMPUTER_PAIR_INTERRUPTED_FINGERPRINT".into()
+                                                })
+                                                .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                                .text_size(theme::text_ui())
+                                                .text_color(theme::text())
+                                                .whitespace_normal()
+                                                .child(SharedString::from(fp)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(
+                                        "copy-interrupted-fp",
+                                        crate::i18n::text(if md.copied_fingerprint {
+                                            "ui.copied"
+                                        } else {
+                                            "ui.copy"
+                                        }),
                                     )
-                                    .child(
-                                        div()
-                                            .debug_selector(|| {
-                                                "COMPUTER_PAIR_INTERRUPTED_FINGERPRINT".into()
-                                            })
-                                            .font_family(theme::SYSTEM_MONOSPACE_FONT)
-                                            .text_size(theme::text_ui())
-                                            .text_color(theme::text())
-                                            .truncate()
-                                            .child(SharedString::from(
-                                                attempted_fingerprint.clone(),
-                                            )),
-                                    ),
-                            )
-                            .child(
+                                    .debug_selector("COMPUTER_PAIR_COPY_ATTEMPTED_FP")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ButtonSize::Sm)
+                                    .focus_handle(md.copy_fp_focus.clone())
+                                    .on_press(move |_, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            fp_copy.clone(),
+                                        ));
+                                        let _ = copy_fp_root.update(cx, |root, cx| {
+                                            if let Some(PairMode::MagicDns(md)) = root
+                                                .remote_client
+                                                .ui
+                                                .pair
+                                                .as_mut()
+                                                .map(|d| &mut d.mode)
+                                            {
+                                                md.copied_fingerprint = true;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "COMPUTER_PAIR_INTERRUPTED_STEPS".into())
+                                .text_size(theme::text_meta())
+                                .line_height(rems(18. / 16.))
+                                .text_color(theme::muted())
+                                .whitespace_normal()
+                                .child(SharedString::from(steps)),
+                        )
+                        .child(
+                            div().flex().items_center().gap_2().child(
                                 Button::new(
-                                    "copy-interrupted-fp",
-                                    crate::i18n::text(if md.copied_fingerprint {
+                                    "copy-interrupted-revoke",
+                                    crate::i18n::text(if md.copied_revoke_cmd {
                                         "ui.copied"
                                     } else {
-                                        "ui.copy"
+                                        "client.magic_dns_copy_revoke_cmd"
                                     }),
                                 )
-                                .debug_selector("COMPUTER_PAIR_COPY_ATTEMPTED_FP")
+                                .debug_selector("COMPUTER_PAIR_COPY_REVOKE_CMD")
                                 .variant(ButtonVariant::Secondary)
                                 .size(ButtonSize::Sm)
+                                .icon("copy.svg")
+                                .focus_handle(md.copy_cmd_focus.clone())
                                 .on_press(move |_, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        fp_copy.clone(),
+                                        revoke_cmd.clone(),
                                     ));
-                                    let _ = copy_fp_root.update(cx, |root, cx| {
+                                    let _ = copy_cmd_root.update(cx, |root, cx| {
                                         if let Some(PairMode::MagicDns(md)) =
                                             root.remote_client.ui.pair.as_mut().map(|d| &mut d.mode)
                                         {
-                                            md.copied_fingerprint = true;
+                                            md.copied_revoke_cmd = true;
                                             cx.notify();
                                         }
                                     });
                                 }),
                             ),
-                    )
-                    .child(
+                        );
+                } else {
+                    body = body.child(
                         div()
                             .debug_selector(|| "COMPUTER_PAIR_INTERRUPTED_STEPS".into())
                             .text_size(theme::text_meta())
@@ -2981,37 +3604,9 @@ impl RemoteClient {
                             .text_color(theme::muted())
                             .whitespace_normal()
                             .child(SharedString::from(steps)),
-                    )
-                    .child(
-                        div().flex().items_center().gap_2().child(
-                            Button::new(
-                                "copy-interrupted-revoke",
-                                crate::i18n::text(if md.copied_revoke_cmd {
-                                    "ui.copied"
-                                } else {
-                                    "client.magic_dns_copy_revoke_cmd"
-                                }),
-                            )
-                            .debug_selector("COMPUTER_PAIR_COPY_REVOKE_CMD")
-                            .variant(ButtonVariant::Secondary)
-                            .size(ButtonSize::Sm)
-                            .icon("copy.svg")
-                            .on_press(move |_, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    revoke_cmd.clone(),
-                                ));
-                                let _ = copy_cmd_root.update(cx, |root, cx| {
-                                    if let Some(PairMode::MagicDns(md)) =
-                                        root.remote_client.ui.pair.as_mut().map(|d| &mut d.mode)
-                                    {
-                                        md.copied_revoke_cmd = true;
-                                        cx.notify();
-                                    }
-                                });
-                            }),
-                        ),
-                    )
-                    .into_any_element()
+                    );
+                }
+                body.into_any_element()
             }
         };
 
@@ -3038,7 +3633,13 @@ impl RemoteClient {
                         root.root_focus.focus(window, cx);
                         cx.stop_propagation();
                     }
-                    "enter" if !event.is_held && can_primary => {
+                    "enter"
+                        if !event.is_held
+                            && can_primary
+                            && !non_primary_buttons
+                                .iter()
+                                .any(|handle| handle.is_focused(window)) =>
+                    {
                         if is_revoked || is_interrupted {
                             root.remote_client.switch_magic_dns_to_link(window, cx);
                         } else if is_review {
@@ -3474,7 +4075,7 @@ impl RemoteClient {
         dialog: &PairDialog,
         link_field: &Entity<TextField>,
         back_to_chooser: bool,
-        back_to_magic_dns: Option<&str>,
+        back_to_magic_dns: Option<&MagicDnsReturnContext>,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let raw_text = link_field.read(cx).text().trim().to_owned();
@@ -3811,17 +4412,15 @@ impl RemoteClient {
                                 .radius(8.)
                                 .focus_handle(dialog.secondary.clone())
                                 .on_press({
-                                    let back_magic = back_to_magic_dns.map(str::to_owned);
+                                    let back_magic = back_to_magic_dns.cloned();
                                     let purpose = dialog.purpose;
                                     move |window, cx| {
                                         let _ = close.update(cx, |root, cx| {
-                                            if let Some(name) = back_magic.clone() {
-                                                root.remote_client.open_add_computer_magic_dns(
-                                                    purpose,
-                                                    Some(name),
-                                                    window,
-                                                    cx,
-                                                );
+                                            if let Some(ctx) = back_magic.clone() {
+                                                root.remote_client
+                                                    .open_add_computer_magic_dns_with_context(
+                                                        purpose, ctx, window, cx,
+                                                    );
                                             } else if back_to_chooser {
                                                 root.remote_client
                                                     .open_add_computer(purpose, window, cx);

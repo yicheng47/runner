@@ -267,6 +267,14 @@ type ImportRoutesRequest = (
     Option<runner_core::remote::DirectEndpoint>,
 );
 
+type TailscaleAdmissionGateQueue = std::sync::Mutex<
+    std::collections::VecDeque<(
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    )>,
+>;
+
 #[derive(Default)]
 struct RemoteRequests {
     calls: std::sync::Mutex<Vec<&'static str>>,
@@ -292,6 +300,7 @@ struct RemoteRequests {
     tailscale_admission_set_requests: std::sync::Mutex<Vec<TailscaleAdmissionSetCall>>,
     tailscale_admission_set_result:
         std::sync::Mutex<Option<runner_core::remote::TailscaleAdmissionSetResult>>,
+    tailscale_admission_set_gates: TailscaleAdmissionGateQueue,
     tailscale_disable_calls: std::sync::atomic::AtomicUsize,
     fail_trust: std::sync::atomic::AtomicBool,
     fail_status: std::sync::atomic::AtomicBool,
@@ -381,6 +390,16 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     }
                 });
             *self.status.lock().unwrap() = res.status.clone();
+            let gate = self
+                .tailscale_admission_set_gates
+                .lock()
+                .unwrap()
+                .pop_front();
+            if let Some((entered_tx, release_rx, done_tx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+            }
             return Ok(Response::remote_set_tailscale_admission(Ok(res)));
         }
         if let Request::remote_disable_tailscale_admission {} = request {
@@ -9136,7 +9155,28 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
             // 1. First-use Tailscale toggle opens Turn on Tailscale? dialog; Cancel writes nothing!
             let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
             visual.simulate_click(ts_toggle.center(), Default::default());
-            cx.run_until_parked();
+            let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page
+                            .remote
+                            .tailscale_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.loading)
+                    })
+                    .unwrap();
+                if ready {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < probe_deadline,
+                    "first-use Tailscale probe should complete"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
             assert!(visual
                 .debug_bounds("REMOTE_TAILSCALE_ADMISSION_DIALOG")
                 .is_some());
@@ -9163,7 +9203,114 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                 .unwrap()
                 .is_empty());
 
-            // 2. Unavailable owner keeps first-use toggle OFF and allows listener-only setup.
+            // 1b. Keyboard-only opt-out during first-use setup: Tab reaches the preselected
+            //     toggle, Space turns it off, Tab moves to Submit, Enter commits listener-only!
+            let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
+            visual.simulate_click(ts_toggle.center(), Default::default());
+            let kb_probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page
+                            .remote
+                            .tailscale_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.loading)
+                    })
+                    .unwrap();
+                if ready {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < kb_probe_deadline,
+                    "keyboard opt-out probe should complete"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
+            // Focus starts on Submit; Tab cycles [toggle_focus, cancel_focus, primary_focus] -> toggle_focus.
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |root, window, _| {
+                    let dlg = root.settings_page.remote.tailscale_dialog.as_ref().unwrap();
+                    assert!(
+                        dlg.toggle_focus.is_focused(window),
+                        "Tab must traverse the preselected first-use toggle"
+                    );
+                })
+                .unwrap();
+            visual.simulate_keystrokes("space");
+            visual.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            visual.run_until_parked();
+            window
+                .read_with(&visual, |root, _| {
+                    let dlg = root.settings_page.remote.tailscale_dialog.as_ref().unwrap();
+                    assert!(
+                        !dlg.allow_my_devices,
+                        "Space on focused toggle must opt out before enabling Tailscale"
+                    );
+                })
+                .unwrap();
+            // Tab to Cancel, then Tab to Submit, then Enter to commit listener-only setup.
+            visual.simulate_keystrokes("tab");
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            visual.simulate_keystrokes("enter");
+            let kb_submit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let closed = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page.remote.tailscale_dialog.is_none()
+                    })
+                    .unwrap();
+                if closed {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < kb_submit_deadline,
+                    "keyboard listener-only submit should finish"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                *requests.tailscale_admission_set_requests.lock().unwrap(),
+                vec![(true, false, None, false)]
+            );
+            requests
+                .tailscale_admission_set_requests
+                .lock()
+                .unwrap()
+                .clear();
+
+            // Reset to Off for the unavailable-owner first-use test.
+            let off_status = RemoteStatus {
+                host_name: Some("Mac Studio".into()),
+                fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                direct_port: 42920,
+                tailscale: TailscaleListenerStatus::Off,
+                tailscale_admission: TailscaleAdmissionStatus {
+                    first_use_suggestion: true,
+                    saved_allowed: false,
+                    state: TailscaleAdmissionState::Off,
+                    reason: None,
+                    can_disable: false,
+                },
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = off_status.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(off_status);
+                cx.notify();
+            });
+            visual.run_until_parked();
+
+            // 2. Unavailable owner keeps first-use toggle OFF, uses localized reason (no raw
+            //    English daemon text in zh-hans), and allows listener-only setup.
             *requests.tailscale_probe_result.lock().unwrap() = Some(TailscaleAdmissionProbe {
                 listener_enabled: false,
                 direct_port: 42920,
@@ -9173,12 +9320,33 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                 verified_owner: None,
                 unavailable_reason: Some(TailscaleOwnerUnavailableReason::TaggedDevice),
                 unavailable_message: Some(
-                    "Tagged device cannot use personal owner pairing.".into(),
+                    "RAW_ENGLISH_TAGGED_DAEMON_TEXT should never render verbatim.".into(),
                 ),
             });
             let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
             visual.simulate_click(ts_toggle.center(), Default::default());
-            cx.run_until_parked();
+            let unavail_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page
+                            .remote
+                            .tailscale_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.loading)
+                    })
+                    .unwrap();
+                if ready {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < unavail_deadline,
+                    "unavailable-owner probe should complete"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
             window
                 .read_with(&cx, |root, _| {
                     let dlg = root.settings_page.remote.tailscale_dialog.as_ref().unwrap();
@@ -9186,13 +9354,30 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                         !dlg.allow_my_devices,
                         "unavailable owner must never preselect allow_my_devices"
                     );
+                    assert!(dlg.error.is_none());
                 })
                 .unwrap();
             let submit = visual
                 .debug_bounds("REMOTE_TAILSCALE_ADMISSION_SUBMIT")
                 .unwrap();
             visual.simulate_click(submit.center(), Default::default());
-            cx.run_until_parked();
+            let submit2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let closed = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page.remote.tailscale_dialog.is_none()
+                    })
+                    .unwrap();
+                if closed {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < submit2_deadline,
+                    "unavailable-owner listener-only submit should finish"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
             assert_eq!(
                 *requests.tailscale_admission_set_requests.lock().unwrap(),
                 vec![(true, false, None, false)]
@@ -9335,7 +9520,8 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                 );
             }
 
-            // 5. Partial setup consent_error displays error toast while reflecting saved listener!
+            // 5. Delayed submission disables Cancel, Escape, and scrim dismissal while in flight,
+            //    and retains actual status + localized consent_error toast upon completion!
             let mut partial_status = active_status.clone();
             partial_status.tailscale_admission.saved_allowed = false;
             partial_status.tailscale_admission.state = TailscaleAdmissionState::Off;
@@ -9343,8 +9529,18 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                 Some(TailscaleAdmissionSetResult {
                     status: partial_status,
                     copyable_name: None,
-                    consent_error: Some("Could not save Tailscale pairing permission.".into()),
+                    consent_error: Some(
+                        "RAW_ENGLISH_CONSENT_ERROR must be replaced with localized toast.".into(),
+                    ),
                 });
+            let (set_entered_tx, set_entered_rx) = std::sync::mpsc::channel();
+            let (set_release_tx, set_release_rx) = std::sync::mpsc::channel();
+            let (set_done_tx, set_done_rx) = std::sync::mpsc::channel();
+            requests
+                .tailscale_admission_set_gates
+                .lock()
+                .unwrap()
+                .push_back((set_entered_tx, set_release_rx, set_done_tx));
             *requests.tailscale_probe_result.lock().unwrap() = Some(TailscaleAdmissionProbe {
                 listener_enabled: true,
                 direct_port: 42920,
@@ -9369,26 +9565,97 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                     );
                 })
                 .unwrap();
-            cx.run_until_parked();
+            let p2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page
+                            .remote
+                            .tailscale_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.loading)
+                    })
+                    .unwrap();
+                if ready {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < p2_deadline,
+                    "EnableAdmission probe should complete"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
             let submit = visual
                 .debug_bounds("REMOTE_TAILSCALE_ADMISSION_SUBMIT")
                 .unwrap();
             visual.simulate_click(submit.center(), Default::default());
-            cx.run_until_parked();
+            let enter_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while set_entered_rx.try_recv().is_err() {
+                assert!(
+                    std::time::Instant::now() < enter_deadline,
+                    "delayed Tailscale admission set RPC should enter gate"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
+            // Attempt Escape, Cancel button click, and scrim click while submitting: dialog must remain open!
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+            let cancel_btn = visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_CANCEL")
+                .unwrap();
+            visual.simulate_click(cancel_btn.center(), Default::default());
+            visual.run_until_parked();
+            visual.simulate_click(gpui::point(px(10.), px(10.)), Default::default());
+            visual.run_until_parked();
+            assert!(
+                visual
+                    .debug_bounds("REMOTE_TAILSCALE_ADMISSION_DIALOG")
+                    .is_some(),
+                "Cancel, Escape, and scrim click must not dismiss while admission request is submitting"
+            );
+            let _ = set_release_tx.send(());
+            set_done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("delayed admission set RPC should finish");
+            let done_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let closed = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page.remote.tailscale_dialog.is_none()
+                    })
+                    .unwrap();
+                if closed {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < done_deadline,
+                    "dialog should close after admission set completes"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
             window
                 .read_with(&cx, |root, _| {
                     let toast = root.toasts.active().unwrap();
                     assert_eq!(toast.tone, crate::toast::ToastTone::Error);
-                    assert!(toast.message.contains("Could not save"));
+                    assert_eq!(
+                        toast.message,
+                        crate::i18n::text("remote.tailscale_admission_save_failed")
+                    );
+                    assert!(!toast.message.contains("RAW_ENGLISH_CONSENT_ERROR"));
                 })
                 .unwrap();
 
-            // 6. All 4 revoke coverage combinations produce distinct toasts (or none for both)!
+            // 6. All 4 revoke coverage combinations produce explicit localized notices!
             for (inst_blk, node_blk, expected_key) in [
-                (true, true, None),
-                (true, false, Some("remote.revoke_install_only_notice")),
-                (false, true, Some("remote.revoke_node_only_notice")),
-                (false, false, Some("remote.revoke_key_only_notice")),
+                (true, true, "remote.revoke_both_blocked_notice"),
+                (true, false, "remote.revoke_install_only_notice"),
+                (false, true, "remote.revoke_node_only_notice"),
+                (false, false, "remote.revoke_key_only_notice"),
             ] {
                 let fp = format!(
                     "aaaa bbbb cccc dddd {:04}",
@@ -9435,13 +9702,10 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                     .unwrap();
                 cx.run_until_parked();
                 window
-                    .read_with(&cx, |root, _| match expected_key {
-                        None => assert!(root.toasts.active().is_none()),
-                        Some(key) => {
-                            let toast = root.toasts.active().unwrap();
-                            assert_eq!(toast.tone, crate::toast::ToastTone::Info);
-                            assert_eq!(toast.message, crate::i18n::text(key));
-                        }
+                    .read_with(&cx, |root, _| {
+                        let toast = root.toasts.active().unwrap();
+                        assert_eq!(toast.tone, crate::toast::ToastTone::Info);
+                        assert_eq!(toast.message, crate::i18n::text(expected_key));
                     })
                     .unwrap();
             }

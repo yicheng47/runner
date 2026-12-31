@@ -96,6 +96,7 @@ impl TextField {
             truncate_unfocused: false,
             compact_path: false,
             compact_shown: Rc::new(RefCell::new(None)),
+            last_edit_was_paste: false,
         }
     }
 
@@ -199,6 +200,7 @@ impl TextField {
     pub fn reset(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.buffer.reset(text);
         self.vertical_goal = None;
+        self.last_edit_was_paste = false;
         cx.notify();
     }
 
@@ -218,7 +220,12 @@ impl TextField {
         self.buffer.set_text(&text.into());
         self.vertical_goal = None;
         self.buffer.edited = true;
+        self.last_edit_was_paste = false;
         cx.notify();
+    }
+
+    pub fn take_pasted(&mut self) -> bool {
+        std::mem::replace(&mut self.last_edit_was_paste, false)
     }
 
     /// Replaces a UTF-8 byte range as one undo step, leaving the caret after
@@ -235,6 +242,7 @@ impl TextField {
         }
         self.vertical_goal = None;
         self.caret_row_end = None;
+        self.last_edit_was_paste = false;
         self.reveal_caret();
         cx.notify();
         true

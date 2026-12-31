@@ -97,6 +97,7 @@ impl TextField {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.buffer.replace_selection(&text);
             self.vertical_goal = None;
+            self.last_edit_was_paste = true;
             self.reveal_caret();
             cx.notify();
         }
@@ -170,6 +171,7 @@ impl EntityInputHandler for TextField {
         }
         self.buffer.replace_text_in_range(range, text);
         self.vertical_goal = None;
+        self.last_edit_was_paste = false;
         self.reveal_caret();
         cx.notify();
     }
@@ -188,6 +190,7 @@ impl EntityInputHandler for TextField {
         self.buffer
             .replace_and_mark_text_in_range(range, new_text, new_selected_range);
         self.vertical_goal = None;
+        self.last_edit_was_paste = false;
         self.reveal_caret();
         cx.notify();
     }

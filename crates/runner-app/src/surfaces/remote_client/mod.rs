@@ -416,6 +416,15 @@ pub(crate) struct RemoteSelection {
     pub(crate) mission_state: Option<crate::surfaces::mission_workspace::RemoteMissionSnapshot>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct InterruptedMagicDnsNotice {
+    pub(crate) host_name: String,
+    pub(crate) attempted_fingerprint: Option<String>,
+    pub(crate) local_save_failed: bool,
+    pub(crate) copied_fingerprint: bool,
+    pub(crate) copied_revoke_cmd: bool,
+}
+
 pub(crate) struct ClientUi {
     pub(crate) picker_open: bool,
     pub(crate) picker_signed_in: bool,
@@ -424,12 +433,12 @@ pub(crate) struct ClientUi {
     pub(crate) anchor: Option<Bounds<Pixels>>,
     pub(crate) footer_left: Option<Pixels>,
     pub(crate) pair: Option<PairDialog>,
+    pub(crate) interrupted_magicdns_notice: Option<InterruptedMagicDnsNotice>,
     pub(crate) computer_page: Option<route_controls::ComputerRoutePage>,
     pub(crate) route_controls_generation: u64,
     pub(crate) hovered_peer: Option<String>,
     menus: std::cell::RefCell<HashMap<String, Entity<PopoverMenu>>>,
     pub(crate) pair_generation: u64,
-    pub(crate) next_magicdns_attempt_id: u64,
     pub(crate) epoch: u64,
     pub(crate) selections: HashMap<String, RemoteSelection>,
 }
@@ -443,12 +452,12 @@ impl ClientUi {
             anchor: None,
             footer_left: None,
             pair: None,
+            interrupted_magicdns_notice: None,
             computer_page: None,
             route_controls_generation: 0,
             hovered_peer: None,
             menus: Default::default(),
             pair_generation: 0,
-            next_magicdns_attempt_id: 0,
             epoch: 0,
             selections: HashMap::new(),
         }
@@ -905,18 +914,20 @@ pub(crate) fn spawn_revoke_incoming_device(
                 Ok((revoked, matches)) => {
                     let notice_key =
                         match (revoked.installation_blocked, revoked.tailscale_node_blocked) {
-                            (true, true) => None,
-                            (true, false) => Some("remote.revoke_install_only_notice"),
-                            (false, true) => Some("remote.revoke_node_only_notice"),
-                            (false, false) => Some("remote.revoke_key_only_notice"),
+                            (true, true) => "remote.revoke_both_blocked_notice",
+                            (true, false) => "remote.revoke_install_only_notice",
+                            (false, true) => "remote.revoke_node_only_notice",
+                            (false, false) => "remote.revoke_key_only_notice",
                         };
                     store.update(cx, |store, cx| {
                         store.apply_guarded_remote_refresh(token, Some(revoked.trust), matches);
                         cx.notify();
                     });
-                    if let Some(key) = notice_key {
-                        root.show_toast(crate::i18n::text(key), crate::toast::ToastTone::Info, cx);
-                    }
+                    root.show_toast(
+                        crate::i18n::text(notice_key),
+                        crate::toast::ToastTone::Info,
+                        cx,
+                    );
                 }
                 Err((error, trust, matches)) => {
                     let trust_refreshed = trust.is_some();
@@ -1615,11 +1626,13 @@ impl RemoteClient {
                     ),
             );
         }
+        let interrupted_banner = self.render_interrupted_magic_dns_notice("settings", None, cx);
         div()
             .debug_selector(|| "REMOTE_DEVICES".into())
             .flex()
             .flex_col()
             .gap_2()
+            .children(interrupted_banner)
             .child(
                 div()
                     .flex()

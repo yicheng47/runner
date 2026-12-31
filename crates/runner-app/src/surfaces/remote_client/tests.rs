@@ -134,14 +134,17 @@ pub(crate) struct Fake {
     magicdns_preview_results: Mutex<
         std::collections::VecDeque<Result<runner_core::remote::MagicDnsPreviewResult, ClientError>>,
     >,
-    magicdns_preview_gates:
-        Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    magicdns_preview_gates: MagicDnsRpcGateQueue,
     magicdns_confirm_calls: Mutex<Vec<(String, u64)>>,
     magicdns_confirm_results: Mutex<
         std::collections::VecDeque<Result<runner_core::remote::MagicDnsConfirmResult, ClientError>>,
     >,
+    magicdns_confirm_gates: MagicDnsRpcGateQueue,
+    magicdns_confirm_skip_upsert: AtomicBool,
     magicdns_cancel_calls: Mutex<Vec<u64>>,
 }
+type MagicDnsRpcGateQueue =
+    Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>, mpsc::Sender<()>)>>;
 type AttachmentFetchKey = (u32, runner_core::remote::RemoteAttachmentVariant);
 type AttachmentFetchGateMap =
     HashMap<AttachmentFetchKey, std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>;
@@ -670,9 +673,10 @@ impl Transport for Fake {
                         Err(ClientError::msg("unexpected tailscale preview in Fake"))
                     });
                 let gate = self.magicdns_preview_gates.lock().unwrap().pop_front();
-                if let Some((entered_tx, release_rx)) = gate {
+                if let Some((entered_tx, release_rx, done_tx)) = gate {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
+                    let _ = done_tx.send(());
                 }
                 Response::remote_tailscale_preview(result)
             }
@@ -692,13 +696,24 @@ impl Transport for Fake {
                     .unwrap_or_else(|| {
                         Err(ClientError::msg("unexpected tailscale confirm in Fake"))
                     });
-                if let Ok(runner_core::remote::MagicDnsConfirmResult::Paired { computer }) = &result
-                {
-                    let mut computers = self.computers.lock().unwrap();
-                    if let Some(existing) = computers.iter_mut().find(|row| row.id == computer.id) {
-                        *existing = (**computer).clone();
-                    } else {
-                        computers.push((**computer).clone());
+                let gate = self.magicdns_confirm_gates.lock().unwrap().pop_front();
+                if let Some((entered_tx, release_rx, done_tx)) = gate {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                }
+                if !self.magicdns_confirm_skip_upsert.load(Ordering::SeqCst) {
+                    if let Ok(runner_core::remote::MagicDnsConfirmResult::Paired { computer }) =
+                        &result
+                    {
+                        let mut computers = self.computers.lock().unwrap();
+                        if let Some(existing) =
+                            computers.iter_mut().find(|row| row.id == computer.id)
+                        {
+                            *existing = (**computer).clone();
+                        } else {
+                            computers.push((**computer).clone());
+                        }
                     }
                 }
                 Response::remote_tailscale_confirm(result)
@@ -1238,6 +1253,8 @@ pub(crate) fn fixture(
         magicdns_preview_gates: Mutex::new(std::collections::VecDeque::new()),
         magicdns_confirm_calls: Mutex::new(Vec::new()),
         magicdns_confirm_results: Mutex::new(std::collections::VecDeque::new()),
+        magicdns_confirm_gates: Mutex::new(std::collections::VecDeque::new()),
+        magicdns_confirm_skip_upsert: AtomicBool::new(false),
         magicdns_cancel_calls: Mutex::new(Vec::new()),
     });
     let clients = cx.new(|cx| model::ClientState::new(fake.client(), store.downgrade(), cx));
@@ -25481,13 +25498,15 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 "IP literal must be rejected before preview RPC"
             );
 
-            // Gate an in-flight preview, press Back, verify cancel RPC fires and late reply is ignored!
+            // Gate an in-flight preview, press Back, verify cancel RPC fires WHILE blocked,
+            // then release & synchronize late reply and verify it is discarded!
             let (entered_tx, entered_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
             fake.magicdns_preview_gates
                 .lock()
                 .unwrap()
-                .push_back((entered_tx, release_rx));
+                .push_back((entered_tx, release_rx, done_tx));
             fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
                 MagicDnsPreviewResult::Review {
                     review_handle: Secret("stale-handle".into()),
@@ -25532,7 +25551,6 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 .1;
             let back_btn = visual.debug_bounds("COMPUTER_PAIR_SECONDARY").unwrap();
             visual.simulate_click(back_btn.center(), Default::default());
-            let _ = release_tx.send(());
             let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !fake
                 .magicdns_cancel_calls
@@ -25542,7 +25560,25 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
             {
                 assert!(
                     std::time::Instant::now() < cancel_deadline,
-                    "cancel RPC should fire for cancelled preview attempt"
+                    "cancel RPC must fire BEFORE blocked preview is released"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            // Now release the blocked preview and synchronize its late UI callback!
+            let before_cb =
+                pairing::MAGIC_DNS_CALLBACKS_PROCESSED.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = release_tx.send(());
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("late preview worker should finish after release");
+            let late_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pairing::MAGIC_DNS_CALLBACKS_PROCESSED.load(std::sync::atomic::Ordering::SeqCst)
+                == before_cb
+            {
+                assert!(
+                    std::time::Instant::now() < late_dl,
+                    "late preview UI callback should execute after release"
                 );
                 visual.run_until_parked();
                 std::thread::yield_now();
@@ -25553,11 +25589,12 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 "late preview reply after Back must be discarded"
             );
 
-            // 3. HostDeclined shows Already paired? + Use a pairing link + Back preserves typed name!
+            // 3. HostDeclined shows localized error + Already paired? + Use a pairing link;
+            //    Use a pairing link -> Back restores HostDeclined error AND typed name!
             fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
                 MagicDnsPreviewResult::Failed {
                     error: MagicDnsErrorKind::HostDeclined,
-                    message: "This computer declined MagicDNS name pairing.".into(),
+                    message: "RAW_ENGLISH_HOST_DECLINED".into(),
                     attempted_port: Some(42920),
                     matching_computer_id: Some("aaaa bbbb cccc dddd eeee".into()),
                     matching_computer_name: Some("Existing Studio".into()),
@@ -25578,6 +25615,37 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 std::thread::yield_now();
             }
             assert!(visual.debug_bounds("COMPUTER_PAIR_OPEN_MATCHED").is_some());
+            // Tab from input reaches recovery actions (Use a pairing link -> Open settings)!
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |root, window, _| {
+                    let pairing::PairMode::MagicDns(md) =
+                        &root.remote_client.ui.pair.as_ref().unwrap().mode
+                    else {
+                        panic!("expected MagicDns dialog");
+                    };
+                    assert!(
+                        md.error_link_focus.is_focused(window),
+                        "Tab from Entry field must reach HostDeclined Use a pairing link action"
+                    );
+                })
+                .unwrap();
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |root, window, _| {
+                    let pairing::PairMode::MagicDns(md) =
+                        &root.remote_client.ui.pair.as_ref().unwrap().mode
+                    else {
+                        panic!("expected MagicDns dialog");
+                    };
+                    assert!(
+                        md.error_open_focus.is_focused(window),
+                        "Tab must reach HostDeclined Open computer settings action"
+                    );
+                })
+                .unwrap();
             let use_link = visual.debug_bounds("COMPUTER_PAIR_USE_LINK").unwrap();
             visual.simulate_click(use_link.center(), Default::default());
             cx.run_until_parked();
@@ -25585,6 +25653,10 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
             let back_to_md = visual.debug_bounds("COMPUTER_PAIR_SECONDARY").unwrap();
             visual.simulate_click(back_to_md.center(), Default::default());
             cx.run_until_parked();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_ERROR").is_some(),
+                "Back from Link must restore HostDeclined error screen"
+            );
             window
                 .read_with(&cx, |root, cx| {
                     assert_eq!(
@@ -25602,11 +25674,11 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 })
                 .unwrap();
 
-            // 4. AccessRevoked shows dedicated revoked screen!
+            // 4. AccessRevoked shows dedicated revoked screen; Use a pairing link -> Back restores Revoked!
             fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
                 MagicDnsPreviewResult::Failed {
                     error: MagicDnsErrorKind::AccessRevoked,
-                    message: "Access was revoked.".into(),
+                    message: "RAW_ENGLISH_ACCESS_REVOKED".into(),
                     attempted_port: None,
                     matching_computer_id: None,
                     matching_computer_name: None,
@@ -25626,8 +25698,21 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 visual.run_until_parked();
                 std::thread::yield_now();
             }
+            let revoked_use_link = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+            visual.simulate_click(revoked_use_link.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+            let back_to_rev = visual.debug_bounds("COMPUTER_PAIR_SECONDARY").unwrap();
+            visual.simulate_click(back_to_rev.center(), Default::default());
+            cx.run_until_parked();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_REVOKED").is_some(),
+                "Back from Link must restore Revoked recovery screen"
+            );
 
-            // 5. Review -> Confirm Interrupted shows exact attempted fingerprint + revoke command copy!
+            // 5. Review stacks Destination and Fingerprint vertically (full width, no half-width
+            //    truncation), Confirm Interrupted shows exact attempted fingerprint + keyboard-reachable
+            //    copy actions, and Use a pairing link -> Back restores Interrupted with fingerprint!
             window
                 .update(&mut cx, |root, window, cx| {
                     root.remote_client.magic_dns_back(window, cx);
@@ -25638,7 +25723,7 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 MagicDnsPreviewResult::Review {
                     review_handle: Secret("handle-interrupted".into()),
                     host_name: "Mac Studio".into(),
-                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    destination_host: "mac-studio-workstation.tail1a2b3c4d.ts.net".into(),
                     port: 42920,
                     fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
                     platform: "macos".into(),
@@ -25647,10 +25732,10 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
             ));
             fake.magicdns_confirm_results.lock().unwrap().push_back(Ok(
                 MagicDnsConfirmResult::Interrupted {
-                    message: "Reply lost after proof was sent.".into(),
+                    message: "RAW_ENGLISH_INTERRUPTED".into(),
                     attempted_fingerprint: "9999 8888 7777 6666 5555".into(),
                     host_name: "Mac Studio".into(),
-                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    destination_host: "mac-studio-workstation.tail1a2b3c4d.ts.net".into(),
                     port: 42920,
                     local_save_failed: true,
                 },
@@ -25669,6 +25754,16 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 visual.run_until_parked();
                 std::thread::yield_now();
             }
+            let dest_bounds = visual
+                .debug_bounds("COMPUTER_PAIR_REVIEW_DESTINATION")
+                .expect("review destination must render");
+            let fp_bounds = visual
+                .debug_bounds("COMPUTER_PAIR_REVIEW_FINGERPRINT")
+                .expect("review fingerprint must render");
+            assert!(
+                fp_bounds.origin.y >= dest_bounds.bottom(),
+                "Review destination and fingerprint must stack vertically for full readability"
+            );
             let confirm_btn = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
             visual.simulate_click(confirm_btn.center(), Default::default());
             let int_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -25700,24 +25795,574 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                     "UI confirm must pass the exact matching attempt_id from its preview"
                 );
             }
-            let copy_fp = visual
-                .debug_bounds("COMPUTER_PAIR_COPY_ATTEMPTED_FP")
+            // Keyboard Tab traversal on Interrupted: Done -> Use a pairing link -> Copy fp -> Copy cmd!
+            // Focus starts on Done (secondary); Tab twice reaches Copy fp (copy_fp_focus), Enter activates it
+            // without switching to Link!
+            visual.simulate_keystrokes("tab");
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |root, window, _| {
+                    let pairing::PairMode::MagicDns(md) =
+                        &root.remote_client.ui.pair.as_ref().unwrap().mode
+                    else {
+                        panic!("expected MagicDns Interrupted dialog");
+                    };
+                    assert!(
+                        md.copy_fp_focus.is_focused(window),
+                        "Tab must reach Copy attempted fingerprint button on Interrupted screen"
+                    );
+                })
                 .unwrap();
-            visual.simulate_click(copy_fp.center(), Default::default());
-            cx.run_until_parked();
+            visual.simulate_keystrokes("enter");
+            visual.run_until_parked();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_INTERRUPTED").is_some(),
+                "Enter on focused Copy fingerprint must not trigger primary Use a pairing link"
+            );
             assert_eq!(
                 cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
                 Some("9999 8888 7777 6666 5555")
             );
-            let copy_cmd = visual
-                .debug_bounds("COMPUTER_PAIR_COPY_REVOKE_CMD")
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |root, window, _| {
+                    let pairing::PairMode::MagicDns(md) =
+                        &root.remote_client.ui.pair.as_ref().unwrap().mode
+                    else {
+                        panic!("expected MagicDns Interrupted dialog");
+                    };
+                    assert!(
+                        md.copy_cmd_focus.is_focused(window),
+                        "Tab must reach Copy revoke command button on Interrupted screen"
+                    );
+                })
                 .unwrap();
-            visual.simulate_click(copy_cmd.center(), Default::default());
-            cx.run_until_parked();
+            visual.simulate_keystrokes("enter");
+            visual.run_until_parked();
             assert_eq!(
                 cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
                 Some("runner remote revoke \"9999 8888 7777 6666 5555\"")
             );
+
+            // Interrupted -> Use a pairing link -> type link text -> Back restores Interrupted with exact fingerprint!
+            let int_use_link = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+            visual.simulate_click(int_use_link.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .link_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| f.set_text("runner://pair/partial-link", cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let back_from_link = visual.debug_bounds("COMPUTER_PAIR_SECONDARY").unwrap();
+            visual.simulate_click(back_from_link.center(), Default::default());
+            cx.run_until_parked();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_INTERRUPTED").is_some(),
+                "Back from Link must restore Interrupted screen"
+            );
+            assert!(
+                visual
+                    .debug_bounds("COMPUTER_PAIR_INTERRUPTED_FINGERPRINT")
+                    .is_some(),
+                "Back from Link must preserve exact attempted fingerprint"
+            );
+            window
+                .read_with(&cx, |root, cx| {
+                    let pairing::PairMode::MagicDns(md) =
+                        &root.remote_client.ui.pair.as_ref().unwrap().mode
+                    else {
+                        panic!("expected MagicDns dialog");
+                    };
+                    assert_eq!(md.field.read(cx).text(), "mac-studio:42920");
+                    match &md.step {
+                        pairing::MagicDnsStep::Interrupted {
+                            attempted_fingerprint,
+                            host_name,
+                            local_save_failed,
+                        } => {
+                            assert_eq!(
+                                attempted_fingerprint.as_deref(),
+                                Some("9999 8888 7777 6666 5555")
+                            );
+                            assert_eq!(host_name, "Mac Studio");
+                            assert!(*local_save_failed);
+                        }
+                        _ => panic!("expected restored Interrupted step"),
+                    }
+                })
+                .unwrap();
+
+            // 5b. Confirm Failed { safe_to_retry: false } AND Confirm IPC Err both go to Interrupted
+            //     (no blind retry), while Confirm Failed { NoResponse, safe_to_retry: true } retains
+            //     attempted port 42920 on Entry!
+            for confirm_outcome in [
+                Ok(MagicDnsConfirmResult::Failed {
+                    error: MagicDnsErrorKind::Transport,
+                    message: "RAW_UNSAFE_CONFIRM_FAIL".into(),
+                    safe_to_retry: false,
+                }),
+                Err(ClientError::msg("RAW_IPC_DROPPED")),
+            ] {
+                window
+                    .update(&mut cx, |root, window, cx| {
+                        root.remote_client.open_add_computer_magic_dns(
+                            pairing::Purpose::PairOnly,
+                            Some("mac-studio:42920".into()),
+                            window,
+                            cx,
+                        );
+                    })
+                    .unwrap();
+                fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                    MagicDnsPreviewResult::Review {
+                        review_handle: Secret("handle-unknown-confirm".into()),
+                        host_name: "Mac Studio".into(),
+                        destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                        port: 42920,
+                        fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
+                        platform: "macos".into(),
+                        runner_version: "0.23.1".into(),
+                    },
+                ));
+                fake.magicdns_confirm_results
+                    .lock()
+                    .unwrap()
+                    .push_back(confirm_outcome);
+                window
+                    .update(&mut cx, |root, window, cx| {
+                        root.remote_client.submit_magic_dns_preview(window, cx);
+                    })
+                    .unwrap();
+                let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none() {
+                    assert!(std::time::Instant::now() < dl);
+                    visual.run_until_parked();
+                    std::thread::yield_now();
+                }
+                let confirm_btn = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+                visual.simulate_click(confirm_btn.center(), Default::default());
+                let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while visual.debug_bounds("COMPUTER_PAIR_INTERRUPTED").is_none() {
+                    assert!(
+                        std::time::Instant::now() < dl,
+                        "unsafe/unknown confirm failure must enter Interrupted recovery instead of Entry blind retry"
+                    );
+                    visual.run_until_parked();
+                    std::thread::yield_now();
+                }
+                assert!(
+                    visual
+                        .debug_bounds("COMPUTER_PAIR_INTERRUPTED_FINGERPRINT")
+                        .is_none(),
+                    "unknown confirm outcome without fingerprint must not fabricate a fingerprint"
+                );
+            }
+
+            // Confirm Failed { NoResponse, safe_to_retry: true } returns to Entry with attempted_port = Some(42920)!
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_add_computer_magic_dns(
+                        pairing::Purpose::PairOnly,
+                        Some("mac-studio:42920".into()),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Review {
+                    review_handle: Secret("handle-noresp".into()),
+                    host_name: "Mac Studio".into(),
+                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 42920,
+                    fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
+                    platform: "macos".into(),
+                    runner_version: "0.23.1".into(),
+                },
+            ));
+            fake.magicdns_confirm_results.lock().unwrap().push_back(Ok(
+                MagicDnsConfirmResult::Failed {
+                    error: MagicDnsErrorKind::NoResponse,
+                    message: "RAW_ENGLISH_NO_RESPONSE".into(),
+                    safe_to_retry: true,
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none() {
+                assert!(std::time::Instant::now() < dl);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            let confirm_btn = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+            visual.simulate_click(confirm_btn.center(), Default::default());
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_ERROR").is_none() {
+                assert!(std::time::Instant::now() < dl);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            window
+                .read_with(&cx, |root, _| {
+                    let pairing::PairMode::MagicDns(md) =
+                        &root.remote_client.ui.pair.as_ref().unwrap().mode
+                    else {
+                        panic!("expected MagicDns Entry");
+                    };
+                    let err = md.error.as_ref().unwrap();
+                    assert_eq!(err.kind, MagicDnsErrorKind::NoResponse);
+                    assert_eq!(
+                        err.attempted_port,
+                        Some(42920),
+                        "confirm NoResponse must preserve attempted port"
+                    );
+                })
+                .unwrap();
+
+            // 5c. Gated confirm + Back after dispatch -> late Interrupted preserves exact-key recovery
+            //     banner independently of the active Entry dialog without overwriting typed text!
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Review {
+                    review_handle: Secret("handle-late-int".into()),
+                    host_name: "Mac Studio".into(),
+                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 42920,
+                    fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
+                    platform: "macos".into(),
+                    runner_version: "0.23.1".into(),
+                },
+            ));
+            let (c_enter_tx, c_enter_rx) = mpsc::channel();
+            let (c_rel_tx, c_rel_rx) = mpsc::channel();
+            let (c_done_tx, c_done_rx) = mpsc::channel();
+            fake.magicdns_confirm_gates
+                .lock()
+                .unwrap()
+                .push_back((c_enter_tx, c_rel_rx, c_done_tx));
+            fake.magicdns_confirm_results.lock().unwrap().push_back(Ok(
+                MagicDnsConfirmResult::Interrupted {
+                    message: "RAW_LATE_INTERRUPTED".into(),
+                    attempted_fingerprint: "7777 6666 5555 4444 3333".into(),
+                    host_name: "Mac Studio".into(),
+                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 42920,
+                    local_save_failed: false,
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none() {
+                assert!(std::time::Instant::now() < dl);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            let confirm_btn = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+            visual.simulate_click(confirm_btn.center(), Default::default());
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while c_enter_rx.try_recv().is_err() {
+                assert!(std::time::Instant::now() < dl);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            let confirm_attempt_id = fake
+                .magicdns_confirm_calls
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .1;
+            // Cancel immediately via Back while confirm is in-flight, and type a different name!
+            let back_during_confirm = visual.debug_bounds("COMPUTER_PAIR_SECONDARY").unwrap();
+            visual.simulate_click(back_during_confirm.center(), Default::default());
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !fake
+                .magicdns_cancel_calls
+                .lock()
+                .unwrap()
+                .contains(&confirm_attempt_id)
+            {
+                assert!(
+                    std::time::Instant::now() < dl,
+                    "cancel must fire immediately while confirm is blocked"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .magic_dns_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| f.set_text("other-host", cx));
+                })
+                .unwrap();
+            visual.run_until_parked();
+            // Deliver late Interrupted reply and synchronize the UI callback!
+            let before_cb =
+                pairing::MAGIC_DNS_CALLBACKS_PROCESSED.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = c_rel_tx.send(());
+            c_done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("late confirm Interrupted should complete");
+            let late_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pairing::MAGIC_DNS_CALLBACKS_PROCESSED.load(std::sync::atomic::Ordering::SeqCst)
+                == before_cb
+            {
+                assert!(
+                    std::time::Instant::now() < late_dl,
+                    "late Interrupted UI callback should execute"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
+            assert!(
+                visual
+                    .debug_bounds("COMPUTER_PAIR_INTERRUPTED_NOTICE")
+                    .is_some(),
+                "stale Interrupted must persist an exact-key recovery banner"
+            );
+            assert!(
+                visual
+                    .debug_bounds("COMPUTER_PAIR_MAGIC_DNS_INPUT")
+                    .is_some(),
+                "stale Interrupted must NOT overwrite the current dialog"
+            );
+            window
+                .read_with(&cx, |root, cx| {
+                    assert_eq!(
+                        root.remote_client
+                            .ui
+                            .pair
+                            .as_ref()
+                            .unwrap()
+                            .magic_dns_field()
+                            .unwrap()
+                            .read(cx)
+                            .text(),
+                        "other-host"
+                    );
+                    let notice = root
+                        .remote_client
+                        .ui
+                        .interrupted_magicdns_notice
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(
+                        notice.attempted_fingerprint.as_deref(),
+                        Some("7777 6666 5555 4444 3333")
+                    );
+                    let toast = root.toasts.active().unwrap();
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Warning);
+                    assert!(toast.message.contains("7777 6666 5555 4444 3333"));
+                })
+                .unwrap();
+            let notice_copy_fp = visual.debug_bounds("COMPUTER_PAIR_NOTICE_COPY_FP").unwrap();
+            visual.simulate_click(notice_copy_fp.center(), Default::default());
+            visual.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("7777 6666 5555 4444 3333")
+            );
+            let notice_dismiss = visual.debug_bounds("COMPUTER_PAIR_NOTICE_DISMISS").unwrap();
+            visual.simulate_click(notice_dismiss.center(), Default::default());
+            visual.run_until_parked();
+            assert!(visual
+                .debug_bounds("COMPUTER_PAIR_INTERRUPTED_NOTICE")
+                .is_none());
+
+            // 5d. Gated confirm + Escape after dispatch -> newer local Revoked row -> late Paired
+            //     must NOT overwrite Connection::Revoked / paired=false directly, only refresh!
+            let revoked_peer = Computer {
+                id: "5555 4444 3333 2222 1111".into(),
+                fingerprint: "5555 4444 3333 2222 1111".into(),
+                name: "Revoked Box".into(),
+                online: true,
+                paired: false,
+                available_routes: vec![RouteKind::Tailscale],
+                tailscale_endpoint: Some(DirectEndpoint {
+                    address: "revoked-box.tail1a2b.ts.net".into(),
+                    port: 41920,
+                }),
+                ..Default::default()
+            };
+            let mut paired_version = revoked_peer.clone();
+            paired_version.paired = true;
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Review {
+                    review_handle: Secret("handle-stale-paired".into()),
+                    host_name: "Revoked Box".into(),
+                    destination_host: "revoked-box.tail1a2b.ts.net".into(),
+                    port: 41920,
+                    fingerprint: revoked_peer.fingerprint.clone(),
+                    platform: "macos".into(),
+                    runner_version: "0.23.1".into(),
+                },
+            ));
+            let (sp_enter_tx, sp_enter_rx) = mpsc::channel();
+            let (sp_rel_tx, sp_rel_rx) = mpsc::channel();
+            let (sp_done_tx, sp_done_rx) = mpsc::channel();
+            fake.magicdns_confirm_gates.lock().unwrap().push_back((
+                sp_enter_tx,
+                sp_rel_rx,
+                sp_done_tx,
+            ));
+            fake.magicdns_confirm_skip_upsert
+                .store(true, Ordering::SeqCst);
+            fake.magicdns_confirm_results.lock().unwrap().push_back(Ok(
+                MagicDnsConfirmResult::Paired {
+                    computer: Box::new(paired_version),
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_add_computer_magic_dns(
+                        pairing::Purpose::PairOnly,
+                        Some("revoked-box".into()),
+                        window,
+                        cx,
+                    );
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none() {
+                assert!(std::time::Instant::now() < dl);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            let confirm_btn = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+            visual.simulate_click(confirm_btn.center(), Default::default());
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while sp_enter_rx.try_recv().is_err() {
+                assert!(std::time::Instant::now() < dl);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            // Cancel via Escape while confirm is blocked, then install newer authoritative Revoked state!
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+            fake.computers.lock().unwrap().push(revoked_peer.clone());
+            clients.update(&mut cx, |c, cx| {
+                c.computers.push(revoked_peer.clone());
+                c.connections
+                    .insert(revoked_peer.id.clone(), model::Connection::Revoked);
+                cx.notify();
+            });
+            let before_dir_calls = fake.directory_calls.load(Ordering::SeqCst);
+            let before_cb =
+                pairing::MAGIC_DNS_CALLBACKS_PROCESSED.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = sp_rel_tx.send(());
+            sp_done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("stale Paired confirm should finish");
+            let late_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pairing::MAGIC_DNS_CALLBACKS_PROCESSED.load(std::sync::atomic::Ordering::SeqCst)
+                == before_cb
+            {
+                assert!(
+                    std::time::Instant::now() < late_dl,
+                    "stale Paired UI callback should execute"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
+            fake.magicdns_confirm_skip_upsert
+                .store(false, Ordering::SeqCst);
+            clients.read_with(&cx, |c, _| {
+                let row = c
+                    .computers
+                    .iter()
+                    .find(|row| row.id == revoked_peer.id)
+                    .unwrap();
+                assert!(
+                    !row.paired,
+                    "stale Paired must NOT directly overwrite newer unpaired/revoked row"
+                );
+                assert_eq!(
+                    c.connection(&revoked_peer.id),
+                    model::Connection::Revoked,
+                    "stale Paired must NOT clear Connection::Revoked"
+                );
+            });
+            assert!(
+                fake.directory_calls.load(Ordering::SeqCst) > before_dir_calls,
+                "stale Paired must trigger authoritative refresh instead of mutating local state"
+            );
+
+            // 5e. Locally revoked saved host receiving AlreadyPaired opens targeted explicit link
+            //     re-pairing (again == true, computer == Some(revoked_peer)), NOT unrenderable route settings!
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::AlreadyPaired {
+                    computer_id: revoked_peer.id.clone(),
+                    computer_name: revoked_peer.name.clone(),
+                    fingerprint: revoked_peer.fingerprint.clone(),
+                    tailscale_address: "revoked-box.tail1a2b.ts.net".into(),
+                    port: 41920,
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_add_computer_magic_dns(
+                        pairing::Purpose::PairOnly,
+                        Some("revoked-box".into()),
+                        window,
+                        cx,
+                    );
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_none() {
+                assert!(
+                    std::time::Instant::now() < dl,
+                    "locally revoked host receiving AlreadyPaired must open targeted explicit link re-pairing"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            window
+                .read_with(&cx, |root, _| {
+                    assert!(
+                        root.remote_client.ui.computer_page.is_none(),
+                        "locally revoked host must not open unrenderable route settings page"
+                    );
+                    let dlg = root.remote_client.ui.pair.as_ref().unwrap();
+                    assert!(dlg.again, "targeted re-pair must set again=true");
+                    assert_eq!(
+                        dlg.computer.as_ref().map(|c| c.id.as_str()),
+                        Some(revoked_peer.id.as_str())
+                    );
+                })
+                .unwrap();
 
             // 6. Full Review -> Confirm Paired adds one saved computer and closes dialog!
             window
@@ -25876,9 +26521,9 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 })
                 .unwrap();
 
-            // Pasting `name:port` splits host and port; name-only leaves port unchanged; bare IPv6 works!
+            // Real clipboard Paste of `name:port` splits host and port cleanly!
             window
-                .update(&mut cx, |root, _, cx| {
+                .update(&mut cx, |root, window, cx| {
                     let editor = root
                         .remote_client
                         .ui
@@ -25889,10 +26534,15 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                         .as_ref()
                         .unwrap();
                     let addr_field = editor.address_field.clone();
-                    addr_field.update(cx, |f, cx| f.set_text("studio2.tail1a2b.ts.net:45555", cx));
+                    addr_field.read(cx).focus_handle().focus(window, cx);
+                    addr_field.update(cx, |f, cx| f.select_all(cx));
                 })
                 .unwrap();
-            cx.run_until_parked();
+            visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "studio2.tail1a2b.ts.net:45555".into(),
+            ));
+            visual.dispatch_action(crate::Paste);
+            visual.run_until_parked();
             window
                 .read_with(&cx, |root, cx| {
                     let editor = root
@@ -25912,9 +26562,63 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 })
                 .unwrap();
 
-            // Name-only input leaves port 45555 unchanged; bare IPv6 stays intact without splitting!
+            // Pasting same host with a DIFFERENT port after a Verified probe MUST clear Verified!
             window
-                .update(&mut cx, |root, _, cx| {
+                .update(&mut cx, |root, window, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_mut()
+                        .unwrap()
+                        .editor
+                        .as_mut()
+                        .unwrap();
+                    editor.probe = route_controls::InlineProbeState::Verified {
+                        rtt_ms: 9,
+                        saved: true,
+                        previous_route: None,
+                        upgraded_from: None,
+                    };
+                    let addr_field = editor.address_field.clone();
+                    addr_field.read(cx).focus_handle().focus(window, cx);
+                    addr_field.update(cx, |f, cx| f.select_all(cx));
+                    cx.notify();
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "studio2.tail1a2b.ts.net:46666".into(),
+            ));
+            visual.dispatch_action(crate::Paste);
+            visual.run_until_parked();
+            window
+                .read_with(&cx, |root, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(
+                        editor.address_field.read(cx).text(),
+                        "studio2.tail1a2b.ts.net"
+                    );
+                    assert_eq!(editor.port_field.read(cx).text(), "46666");
+                    assert!(
+                        matches!(editor.probe, route_controls::InlineProbeState::Idle),
+                        "pasting same host with different port must clear previous Verified state"
+                    );
+                })
+                .unwrap();
+
+            // Character-by-character typing of IPv6 `fd7a:115c:a1e0::1` must NEVER split at `fd7a:1`
+            // and must keep port 46666 intact!
+            window
+                .update(&mut cx, |root, window, cx| {
                     let editor = root
                         .remote_client
                         .ui
@@ -25925,10 +26629,33 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                         .as_ref()
                         .unwrap();
                     let addr_field = editor.address_field.clone();
-                    addr_field.update(cx, |f, cx| f.set_text("fd7a:115c:a1e0::1", cx));
+                    addr_field.update(cx, |f, cx| f.set_text("", cx));
+                    addr_field.read(cx).focus_handle().focus(window, cx);
                 })
                 .unwrap();
-            cx.run_until_parked();
+            visual.run_until_parked();
+            for (idx, ch) in "fd7a:115c:a1e0::1".chars().enumerate() {
+                visual.simulate_keystrokes(&ch.to_string());
+                visual.run_until_parked();
+                if idx == 5 {
+                    // Right after typing "fd7a:1", port must NOT be overwritten with "1"!
+                    window
+                        .read_with(&cx, |root, cx| {
+                            let editor = root
+                                .remote_client
+                                .ui
+                                .computer_page
+                                .as_ref()
+                                .unwrap()
+                                .editor
+                                .as_ref()
+                                .unwrap();
+                            assert_eq!(editor.address_field.read(cx).text(), "fd7a:1");
+                            assert_eq!(editor.port_field.read(cx).text(), "46666");
+                        })
+                        .unwrap();
+                }
+            }
             window
                 .read_with(&cx, |root, cx| {
                     let editor = root
@@ -25941,9 +26668,157 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                         .as_ref()
                         .unwrap();
                     assert_eq!(editor.address_field.read(cx).text(), "fd7a:115c:a1e0::1");
-                    assert_eq!(editor.port_field.read(cx).text(), "45555");
+                    assert_eq!(editor.port_field.read(cx).text(), "46666");
                 })
                 .unwrap();
         });
     }
+}
+
+#[test]
+fn magicdns_two_windows_distinct_attempt_ids_and_window_close_cancels_only_closed_window() {
+    use runner_core::remote::{MagicDnsPreviewResult, Secret};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _clients) = fixture(&mut cx, temp.path());
+    let win_a = add_window(&mut cx, &store, temp.path(), "magicdns-win-a");
+    let win_b = add_window(&mut cx, &store, temp.path(), "magicdns-win-b");
+
+    let (a_enter_tx, a_enter_rx) = mpsc::channel();
+    let (a_rel_tx, a_rel_rx) = mpsc::channel();
+    let (a_done_tx, a_done_rx) = mpsc::channel();
+    let (b_enter_tx, b_enter_rx) = mpsc::channel();
+    let (b_rel_tx, b_rel_rx) = mpsc::channel();
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    {
+        let mut gates = fake.magicdns_preview_gates.lock().unwrap();
+        gates.push_back((a_enter_tx, a_rel_rx, a_done_tx));
+        gates.push_back((b_enter_tx, b_rel_rx, b_done_tx));
+    }
+    {
+        let mut results = fake.magicdns_preview_results.lock().unwrap();
+        results.push_back(Ok(MagicDnsPreviewResult::Review {
+            review_handle: Secret("handle-a".into()),
+            host_name: "Host A".into(),
+            destination_host: "host-a.tail1a2b.ts.net".into(),
+            port: 41920,
+            fingerprint: "1111 1111 1111 1111 1111".into(),
+            platform: "macos".into(),
+            runner_version: "0.23.1".into(),
+        }));
+        results.push_back(Ok(MagicDnsPreviewResult::Review {
+            review_handle: Secret("handle-b".into()),
+            host_name: "Host B".into(),
+            destination_host: "host-b.tail1a2b.ts.net".into(),
+            port: 41920,
+            fingerprint: "2222 2222 2222 2222 2222".into(),
+            platform: "macos".into(),
+            runner_version: "0.23.1".into(),
+        }));
+    }
+
+    win_a
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_add_computer_magic_dns(
+                pairing::Purpose::PairOnly,
+                Some("host-a".into()),
+                window,
+                cx,
+            );
+            root.remote_client.submit_magic_dns_preview(window, cx);
+        })
+        .unwrap();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while a_enter_rx.try_recv().is_err() {
+        assert!(std::time::Instant::now() < dl, "win_a preview should start");
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    win_b
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_add_computer_magic_dns(
+                pairing::Purpose::PairOnly,
+                Some("host-b".into()),
+                window,
+                cx,
+            );
+            root.remote_client.submit_magic_dns_preview(window, cx);
+        })
+        .unwrap();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while b_enter_rx.try_recv().is_err() {
+        assert!(std::time::Instant::now() < dl, "win_b preview should start");
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+
+    let (id_a, id_b) = {
+        let calls = fake.magicdns_preview_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        (calls[0].1, calls[1].1)
+    };
+    assert_ne!(
+        id_a, id_b,
+        "two windows sharing AppStore.client must never collide on MagicDNS attempt_id"
+    );
+
+    // Close Window A via the real prepare_window_close path while both previews are blocked!
+    win_a
+        .update(&mut cx, |root, window, cx| {
+            root.prepare_window_close(window, cx);
+            window.remove_window();
+        })
+        .unwrap();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !fake.magicdns_cancel_calls.lock().unwrap().contains(&id_a) {
+        assert!(
+            std::time::Instant::now() < dl,
+            "window close must cancel Window A's active MagicDNS preview"
+        );
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(
+        !fake.magicdns_cancel_calls.lock().unwrap().contains(&id_b),
+        "closing Window A must NOT cancel Window B's active preview"
+    );
+
+    // Release both workers and verify Window B completes cleanly to Review!
+    let _ = a_rel_tx.send(());
+    let _ = b_rel_tx.send(());
+    a_done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("win_a worker should exit");
+    b_done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("win_b worker should exit");
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let win_b_in_review = win_b
+            .read_with(&cx, |root, _| {
+                matches!(
+                    root.remote_client.ui.pair.as_ref().map(|d| &d.mode),
+                    Some(pairing::PairMode::MagicDns(md))
+                        if matches!(md.step, pairing::MagicDnsStep::Review { .. })
+                )
+            })
+            .unwrap();
+        if win_b_in_review {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < dl,
+            "Window B must still advance to Review after Window A closed"
+        );
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    win_b
+        .update(&mut cx, |root, window, cx| {
+            root.prepare_window_close(window, cx);
+            window.remove_window();
+        })
+        .unwrap();
 }

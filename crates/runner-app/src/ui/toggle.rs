@@ -2,7 +2,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rems, App, BoxShadow, CursorStyle, ElementId, KeyDownEvent, RenderOnce, Window,
+    div, px, rems, App, BoxShadow, CursorStyle, ElementId, FocusHandle, KeyDownEvent, RenderOnce,
+    Window,
 };
 
 use crate::theme;
@@ -14,6 +15,7 @@ pub struct Toggle {
     id: ElementId,
     on: bool,
     disabled: bool,
+    focus_handle: Option<FocusHandle>,
     on_change: Option<ToggleHandler>,
 }
 
@@ -23,12 +25,18 @@ impl Toggle {
             id: id.into(),
             on,
             disabled: false,
+            focus_handle: None,
             on_change: None,
         }
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn focus_handle(mut self, focus_handle: FocusHandle) -> Self {
+        self.focus_handle = Some(focus_handle);
         self
     }
 
@@ -47,6 +55,9 @@ impl RenderOnce for Toggle {
             .id(self.id)
             .tab_index(0)
             .tab_stop(!disabled)
+            .when_some(self.focus_handle, |el, focus| {
+                el.track_focus(&focus.tab_stop(!disabled))
+            })
             .flex()
             .items_center()
             .justify_start()

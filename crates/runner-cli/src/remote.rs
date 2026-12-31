@@ -109,11 +109,30 @@ fn interactive_command(command: &RemoteCommand) -> Option<&'static str> {
 pub fn login_allowed(stdin_tty: bool, stdout_tty: bool, agent: bool) -> bool {
     stdin_tty && stdout_tty && !agent
 }
+fn interactive_prompt_allowed(
+    command: &RemoteCommand,
+    json: bool,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+    agent: bool,
+) -> bool {
+    match command {
+        RemoteCommand::Tailscale {
+            allow_my_devices: true,
+            ..
+        } if json => stdin_tty && stderr_tty && !agent,
+        _ => login_allowed(stdin_tty, stdout_tty, agent),
+    }
+}
 pub fn run(command: &RemoteCommand, json: bool) -> i32 {
     if interactive_command(command).is_some()
-        && !login_allowed(
+        && !interactive_prompt_allowed(
+            command,
+            json,
             std::io::stdin().is_terminal(),
             std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
             std::env::var_os("RUNNER_HANDLE").is_some(),
         )
     {
@@ -291,28 +310,8 @@ async fn execute_connected(
             Ok(0)
         }
         RemoteCommand::Devices => {
-            let trust = typed(client, |c| c.remote_trust()).await?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&trust.devices).map_err(|_| ClientError::Protocol(
-                        "Could not encode paired devices".into()
-                    ))?
-                );
-            } else if trust.devices.is_empty() {
-                println!("No devices paired.");
-            } else {
-                for device in trust.devices {
-                    println!(
-                        "{}\n  Fingerprint  {}\n  Paired       {}\n  Last seen    {}\n  Connected    {}",
-                        device.name, device.fingerprint, device.paired_at, device.last_seen_at, device.connected
-                    );
-                    if let Some(route) = device.connected_route {
-                        println!("  Route        {}", short_route_label(route));
-                    }
-                }
-            }
-            Ok(0)
+            let mut stdout = std::io::stdout().lock();
+            run_devices(client, json, &mut stdout).await
         }
         RemoteCommand::Revoke { fingerprint } => {
             let fingerprint = fingerprint.clone();
@@ -935,7 +934,7 @@ async fn run_tailscale_allow(
     };
     writeln!(
         prompt_output,
-        "Verified Tailscale owner: {owner_label}\n{listener_line}\nDevices owned by {owner_label} on Tailscale will be able to pair by MagicDNS name without a link or PIN and run commands on this computer. Access lasts until you revoke it in Runner, even if a device leaves Tailscale."
+        "Verified Tailscale owner: {owner_label}\n{listener_line}\nCurrent and future devices owned by {owner_label} on Tailscale will be able to pair by MagicDNS name without a link or PIN and run commands on this computer. Access lasts until you revoke it in Runner, even if a device leaves Tailscale."
     )
     .and_then(|_| write!(prompt_output, "Allow your Tailscale devices to pair without a link? [y/N] "))
     .and_then(|_| prompt_output.flush())
@@ -979,6 +978,41 @@ async fn run_tailscale_allow(
         if let Some(name) = result.copyable_name {
             writeln!(output, "MagicDNS     {name}")
                 .map_err(|_| ClientError::Protocol("Could not write output".into()))?;
+        }
+    }
+    Ok(0)
+}
+
+async fn run_devices(
+    client: DaemonClient,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<i32, ClientError> {
+    let trust = typed(client, |c| c.remote_trust()).await?;
+    if json {
+        let encoded = serde_json::to_string(&trust.devices)
+            .map_err(|_| ClientError::Protocol("Could not encode paired devices".into()))?;
+        writeln!(output, "{encoded}")
+            .map_err(|_| ClientError::Protocol("Could not write paired devices".into()))?;
+    } else if trust.devices.is_empty() {
+        writeln!(output, "No devices paired.")
+            .map_err(|_| ClientError::Protocol("Could not write paired devices".into()))?;
+    } else {
+        for device in trust.devices {
+            writeln!(
+                output,
+                "{}\n  Fingerprint  {}\n  Paired       {}\n  Last seen    {}\n  Connected    {}",
+                device.name,
+                device.fingerprint,
+                device.paired_at,
+                device.last_seen_at,
+                device.connected
+            )
+            .map_err(|_| ClientError::Protocol("Could not write paired devices".into()))?;
+            if let Some(route) = device.connected_route {
+                writeln!(output, "  Route        {}", short_route_label(route))
+                    .map_err(|_| ClientError::Protocol("Could not write paired devices".into()))?;
+            }
         }
     }
     Ok(0)
@@ -2036,6 +2070,7 @@ mod computer_tests {
             assert_eq!(code, 0);
             let prompt_text = String::from_utf8(prompt_out).unwrap();
             assert!(prompt_text.contains("Alex (alex@example.com)"));
+            assert!(prompt_text.contains("Current and future devices"));
             assert!(prompt_text.contains("port 42920"));
             assert!(prompt_text.contains("even if a device leaves Tailscale"));
             assert!(!prompt_text.contains("probe-opaque-token"));
@@ -2113,11 +2148,44 @@ mod computer_tests {
             .unwrap()
             .contains("Tailscale name pairing disabled"));
 
-        // 5. Agent/non-TTY refusal applies to `--allow-my-devices` but NOT `--disallow-my-devices`.
+        // 5. Agent/non-TTY refusal applies to `--allow-my-devices` (including checking stderr
+        //    when `--json` writes the disclosure prompt to stderr) but NOT `--disallow-my-devices`.
         assert!(!login_allowed(false, true, false));
         assert!(!login_allowed(true, false, false));
         assert!(!login_allowed(true, true, true));
         assert!(login_allowed(true, true, false));
+        assert!(!interactive_prompt_allowed(
+            &allow_cmd.cmd,
+            true,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(interactive_prompt_allowed(
+            &allow_cmd.cmd,
+            true,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(!interactive_prompt_allowed(
+            &allow_cmd.cmd,
+            true,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(interactive_prompt_allowed(
+            &allow_cmd.cmd,
+            false,
+            true,
+            true,
+            false,
+            false
+        ));
         assert!(interactive_command(&allow_cmd.cmd).is_some());
         assert!(interactive_command(&disallow_cmd.cmd).is_none());
     }
@@ -2245,40 +2313,70 @@ mod computer_tests {
             fail_devices: true,
             revoked_targets: Vec::new(),
         })));
-        let list_err = execute_connected(
-            &RemoteCommand::Devices,
-            true,
-            DaemonClient::new(mock.clone()),
-            Box::new(NoEvents),
-        )
-        .await
-        .unwrap_err();
+        let mut failed_out = Vec::new();
+        let list_err = run_devices(DaemonClient::new(mock.clone()), true, &mut failed_out)
+            .await
+            .unwrap_err();
         assert!(list_err.to_string().contains("daemon trust unavailable"));
+        assert!(failed_out.is_empty());
 
-        // 2. Confirmed absence (only same-name sibling present, NOT `attempted_fp`): exact
-        //    fingerprint lookup distinguishes sibling from attempted key so retry is safe.
+        // 2. Confirmed absence via REAL CLI `runner remote devices` output (both text and JSON):
+        //    only same-name sibling is listed, `attempted_fp` is confirmed absent, and the reverse
+        //    computer fingerprint is excluded from incoming devices.
         {
             let mut st = mock.0.lock().unwrap();
             st.fail_devices = false;
             st.devices = vec![sibling_device.clone()];
         }
-        let trust_absent = DaemonClient::new(mock.clone()).remote_trust().unwrap();
-        assert!(
-            !trust_absent
-                .devices
-                .iter()
-                .any(|d| d.fingerprint == attempted_fp),
-            "confirmed absence must check exact attempted_fingerprint, not device name"
+        let mut absent_json_buf = Vec::new();
+        assert_eq!(
+            run_devices(DaemonClient::new(mock.clone()), true, &mut absent_json_buf)
+                .await
+                .unwrap(),
+            0
         );
-        assert!(trust_absent
-            .devices
-            .iter()
-            .any(|d| d.fingerprint == sibling_fp && d.name == "MacBook Pro"));
+        let absent_json_text = String::from_utf8(absent_json_buf).unwrap();
+        let absent_rows: Vec<serde_json::Value> = serde_json::from_str(&absent_json_text).unwrap();
+        assert_eq!(absent_rows.len(), 1);
+        assert_eq!(absent_rows[0]["fingerprint"], sibling_fp);
+        assert_eq!(absent_rows[0]["name"], "MacBook Pro");
+        assert!(!absent_json_text.contains(attempted_fp));
+        assert!(!absent_json_text.contains(reverse_computer_fp));
+
+        let mut absent_text_buf = Vec::new();
+        assert_eq!(
+            run_devices(DaemonClient::new(mock.clone()), false, &mut absent_text_buf)
+                .await
+                .unwrap(),
+            0
+        );
+        let absent_text = String::from_utf8(absent_text_buf).unwrap();
+        assert!(absent_text.contains(sibling_fp));
+        assert!(!absent_text.contains(attempted_fp));
+        assert!(!absent_text.contains(reverse_computer_fp));
 
         // 3. Committed orphan present alongside same-name sibling AND reverse pairing:
-        //    targeted `runner remote revoke "<attempted_fp>"` removes ONLY `attempted_fp`,
-        //    preserving both the same-name sibling AND the reverse computer pairing!
+        //    REAL CLI `runner remote devices` output exposes BOTH exact incoming fingerprints
+        //    (excluding the reverse computer fingerprint), then targeted
+        //    `runner remote revoke "<attempted_fp>"` removes ONLY `attempted_fp`, preserving both
+        //    the same-name sibling AND the reverse computer pairing!
         mock.0.lock().unwrap().devices = vec![sibling_device.clone(), attempted_device];
+        let mut present_text_buf = Vec::new();
+        assert_eq!(
+            run_devices(
+                DaemonClient::new(mock.clone()),
+                false,
+                &mut present_text_buf
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let present_text = String::from_utf8(present_text_buf).unwrap();
+        assert!(present_text.contains(sibling_fp));
+        assert!(present_text.contains(attempted_fp));
+        assert!(!present_text.contains(reverse_computer_fp));
+
         let code = execute_connected(
             &RemoteCommand::Revoke {
                 fingerprint: attempted_fp.into(),
@@ -2290,6 +2388,17 @@ mod computer_tests {
         .await
         .unwrap();
         assert_eq!(code, 0);
+        let mut post_revoke_json = Vec::new();
+        assert_eq!(
+            run_devices(DaemonClient::new(mock.clone()), true, &mut post_revoke_json)
+                .await
+                .unwrap(),
+            0
+        );
+        let post_rows: Vec<serde_json::Value> =
+            serde_json::from_str(std::str::from_utf8(&post_revoke_json).unwrap()).unwrap();
+        assert_eq!(post_rows.len(), 1);
+        assert_eq!(post_rows[0]["fingerprint"], sibling_fp);
         let st = mock.0.lock().unwrap();
         assert_eq!(st.revoked_targets, vec![attempted_fp.to_owned()]);
         assert_eq!(st.devices.len(), 1);
