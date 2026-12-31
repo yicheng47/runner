@@ -26562,7 +26562,58 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 })
                 .unwrap();
 
-            // Real clipboard Paste of `name:port` splits host and port cleanly!
+            // Native keyboard Cmd+A / Cmd+V (Ctrl+A / Ctrl+V on Win/Linux) paste of `name:port`
+            // must split host and port immediately via TextField::on_key_down!
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    editor
+                        .address_field
+                        .read(cx)
+                        .focus_handle()
+                        .focus(window, cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            visual.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "qa-route.invalid:42869".into(),
+            ));
+            visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-a"));
+            visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-v"));
+            visual.run_until_parked();
+            window
+                .read_with(&cx, |root, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(
+                        editor.address_field.read(cx).text(),
+                        "qa-route.invalid",
+                        "native Cmd+V / Ctrl+V paste must immediately split host"
+                    );
+                    assert_eq!(
+                        editor.port_field.read(cx).text(),
+                        "42869",
+                        "native Cmd+V / Ctrl+V paste must immediately split port"
+                    );
+                })
+                .unwrap();
+
+            // Action-dispatched Paste (`crate::Paste`, e.g. Edit -> Paste menu) also splits host and port!
             window
                 .update(&mut cx, |root, window, cx| {
                     let editor = root
@@ -26603,7 +26654,8 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                 })
                 .unwrap();
 
-            // Pasting same host with a DIFFERENT port after a Verified probe MUST clear Verified!
+            // Native Cmd+V / Ctrl+V paste of same host with a DIFFERENT port after a Verified probe
+            // MUST clear Verified!
             window
                 .update(&mut cx, |root, window, cx| {
                     let editor = root
@@ -26621,9 +26673,11 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                         previous_route: None,
                         upgraded_from: None,
                     };
-                    let addr_field = editor.address_field.clone();
-                    addr_field.read(cx).focus_handle().focus(window, cx);
-                    addr_field.update(cx, |f, cx| f.select_all(cx));
+                    editor
+                        .address_field
+                        .read(cx)
+                        .focus_handle()
+                        .focus(window, cx);
                     cx.notify();
                 })
                 .unwrap();
@@ -26631,7 +26685,8 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
             visual.write_to_clipboard(gpui::ClipboardItem::new_string(
                 "studio2.tail1a2b.ts.net:46666".into(),
             ));
-            visual.dispatch_action(crate::Paste);
+            visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-a"));
+            visual.simulate_keystrokes(&crate::keymap::platform_default("cmd-v"));
             visual.run_until_parked();
             window
                 .read_with(&cx, |root, cx| {

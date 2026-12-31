@@ -61,8 +61,18 @@ impl TextField {
             )
         };
         let before = state(&self.buffer);
-        let handled = handle_key_down(&mut self.buffer, event, cx);
+        let (handled, pasted) = handle_key_down_with_paste(
+            &mut self.buffer,
+            event,
+            cx,
+            cfg!(any(windows, target_os = "linux")),
+        );
         if handled {
+            if pasted {
+                self.last_edit_was_paste = true;
+            } else if state(&self.buffer) != before {
+                self.last_edit_was_paste = false;
+            }
             if state(&self.buffer) != before {
                 self.reveal_caret();
             }
@@ -85,6 +95,7 @@ impl TextField {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.buffer.delete_left(Boundary::Grapheme);
             self.vertical_goal = None;
+            self.last_edit_was_paste = false;
             self.reveal_caret();
             cx.notify();
         }
@@ -112,6 +123,7 @@ impl TextField {
     pub(super) fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if !self.disabled && self.buffer.undo() {
             self.vertical_goal = None;
+            self.last_edit_was_paste = false;
             self.reveal_caret();
             cx.notify();
         }
@@ -120,6 +132,7 @@ impl TextField {
     pub(super) fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         if !self.disabled && self.buffer.redo() {
             self.vertical_goal = None;
+            self.last_edit_was_paste = false;
             self.reveal_caret();
             cx.notify();
         }
@@ -224,16 +237,22 @@ impl EntityInputHandler for TextField {
     }
 }
 
-fn handle_key_down<T>(input: &mut TextBuffer, event: &KeyDownEvent, cx: &mut Context<T>) -> bool {
-    handle_key_down_for_platform(input, event, cx, cfg!(any(windows, target_os = "linux")))
-}
-
+#[cfg(test)]
 pub(super) fn handle_key_down_for_platform<T>(
     input: &mut TextBuffer,
     event: &KeyDownEvent,
     cx: &mut Context<T>,
     windows: bool,
 ) -> bool {
+    handle_key_down_with_paste(input, event, cx, windows).0
+}
+
+fn handle_key_down_with_paste<T>(
+    input: &mut TextBuffer,
+    event: &KeyDownEvent,
+    cx: &mut Context<T>,
+    windows: bool,
+) -> (bool, bool) {
     let key = event.keystroke.key.as_str();
     let modifiers = event.keystroke.modifiers;
     let command = if windows {
@@ -245,26 +264,30 @@ pub(super) fn handle_key_down_for_platform<T>(
         return match key {
             "a" => {
                 input.select_all();
-                true
+                (true, false)
             }
             "c" => {
                 if let Some(text) = input.selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                 }
-                true
+                (true, false)
             }
             "x" => {
                 if let Some(text) = input.selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                     input.delete_left(Boundary::Grapheme);
                 }
-                true
+                (true, false)
             }
             "v" => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    input.replace_selection(&text);
-                }
-                true
+                let pasted =
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        input.replace_selection(&text);
+                        true
+                    } else {
+                        false
+                    };
+                (true, pasted)
             }
             "z" => {
                 if modifiers.shift {
@@ -272,29 +295,29 @@ pub(super) fn handle_key_down_for_platform<T>(
                 } else {
                     input.undo();
                 }
-                true
+                (true, false)
             }
             "y" if windows => {
                 input.redo();
-                true
+                (true, false)
             }
             "left" => {
                 input.move_left(Boundary::Line, modifiers.shift);
-                true
+                (true, false)
             }
             "right" => {
                 input.move_right(Boundary::Line, modifiers.shift);
-                true
+                (true, false)
             }
             "backspace" => {
                 input.delete_left(Boundary::Line);
-                true
+                (true, false)
             }
             "delete" => {
                 input.delete_right(Boundary::Line);
-                true
+                (true, false)
             }
-            _ => false,
+            _ => (false, false),
         };
     }
     let word = if windows {
@@ -303,7 +326,7 @@ pub(super) fn handle_key_down_for_platform<T>(
         modifiers.alt
     };
     if word {
-        return match key {
+        let handled = match key {
             "left" => {
                 input.move_left(Boundary::Word, modifiers.shift);
                 true
@@ -322,12 +345,13 @@ pub(super) fn handle_key_down_for_platform<T>(
             }
             _ => false,
         };
+        return (handled, false);
     }
     if modifiers.control {
-        return false;
+        return (false, false);
     }
     if modifiers.function {
-        return match key {
+        let handled = match key {
             "left" => {
                 input.move_left(Boundary::Line, modifiers.shift);
                 true
@@ -342,8 +366,9 @@ pub(super) fn handle_key_down_for_platform<T>(
             }
             _ => false,
         };
+        return (handled, false);
     }
-    match key {
+    let handled = match key {
         "left" => {
             input.move_left(Boundary::Grapheme, modifiers.shift);
             true
@@ -369,7 +394,8 @@ pub(super) fn handle_key_down_for_platform<T>(
             true
         }
         _ => false,
-    }
+    };
+    (handled, false)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
