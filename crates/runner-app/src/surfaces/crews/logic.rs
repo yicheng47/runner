@@ -66,15 +66,23 @@ pub(super) fn add_slot_runtime_options(
             )
         })
         .unwrap_or_else(|| crate::i18n::message("ui.role_default"));
-    let mut options = vec![
-        SelectOption::new("", default).description(crate::i18n::message(
-            "ui.use_the_runtime_configured_on_the_role",
-        )),
-    ];
+    let mut default_option = SelectOption::new("", default).description(crate::i18n::message(
+        "ui.use_the_runtime_configured_on_the_role",
+    ));
+    if let Some(role) = selected
+        .filter(|role| runner_core::protocol::model::Runtime::parse(&role.role.runtime).is_some())
+    {
+        default_option =
+            default_option.leading(runner_app::ui::runtime_leading(&role.role.runtime));
+    }
+    let mut options = vec![default_option];
     options.extend(runtimes.iter().map(|runtime| {
-        SelectOption::new(runtime.name.to_string(), runtime.display_name.clone()).description(
-            runner_app::ui::select::runtime_description(runtime.name, &runtime.description),
-        )
+        SelectOption::new(runtime.name.to_string(), runtime.display_name.clone())
+            .description(runner_app::ui::select::runtime_description(
+                runtime.name,
+                &runtime.description,
+            ))
+            .leading(runner_app::ui::runtime_leading(runtime.name.key()))
     }));
     options
 }
@@ -470,7 +478,11 @@ pub(super) fn slot_runtime_options(
             (crate::surfaces::roles::logic::runtime_display_name(role_runtime)).to_string(),
         )],
     );
-    std::iter::once(SelectOption::new("", role_default))
+    let mut default_option = SelectOption::new("", role_default);
+    if runner_core::protocol::model::Runtime::parse(role_runtime).is_some() {
+        default_option = default_option.leading(runner_app::ui::runtime_leading(role_runtime));
+    }
+    std::iter::once(default_option)
         .chain(
             runtimes
                 .iter()
@@ -481,6 +493,7 @@ pub(super) fn slot_runtime_options(
                 })
                 .map(|runtime| {
                     SelectOption::new(runtime.name.to_string(), runtime.display_name.clone())
+                        .leading(runner_app::ui::runtime_leading(runtime.name.key()))
                 }),
         )
         .collect()

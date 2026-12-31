@@ -1004,4 +1004,61 @@ pub(super) mod tests {
             assert!(effort_disabled(&modal), "{model}");
         }
     }
+
+    #[test]
+    fn start_chat_filters_models_syncs_efforts_and_keeps_single_runtime_marks() {
+        let mut antigravity =
+            runner_core::protocol::runtime::RuntimeCatalogEntry::for_runtime(Runtime::Antigravity)
+                .unwrap();
+        antigravity.available = true;
+        let mut claude =
+            runner_core::protocol::runtime::RuntimeCatalogEntry::for_runtime(Runtime::ClaudeCode)
+                .unwrap();
+        claude.available = true;
+        let mut modal = modal_harness(
+            1200.,
+            1000.,
+            vec![test_role("plain-agy", "antigravity")],
+            vec![antigravity, claude],
+            ChatMode::Role,
+        );
+
+        // Already-branded role runtime selector keeps one mark per runtime and override dots.
+        modal.read(|modal, cx| {
+            let options = modal.role_runtime_select.read(cx).options();
+            assert_eq!(
+                options
+                    .iter()
+                    .map(|option| (
+                        option.value.as_str(),
+                        option.leading.as_ref().map(SelectLeading::key),
+                        option.marked,
+                    ))
+                    .collect::<Vec<_>>(),
+                [
+                    ("antigravity", Some("runtime:antigravity"), false),
+                    ("claude-code", Some("runtime:claude-code"), true),
+                ]
+            );
+        });
+
+        // Focusing the shared ModelField, filtering by substring and picking with Enter applies
+        // the original Antigravity model ID and enables its supported efforts.
+        let model_focus = modal.read(|modal, cx| modal.model.read(cx).focus_handle());
+        modal
+            .visual
+            .update(|window, cx| model_focus.focus(window, cx));
+        modal.visual.run_until_parked();
+        modal.visual.simulate_input("hydro");
+        modal.visual.run_until_parked();
+        assert!(modal.read(|modal, cx| modal.model_field.read(cx).is_open()));
+        modal.visual.simulate_keystrokes("enter");
+        modal.visual.run_until_parked();
+        modal.read(|modal, cx| {
+            assert_eq!(modal.model.read(cx).text(), "gemini-4-hydrogen");
+            assert!(!modal.model_field.read(cx).is_open());
+            assert!(!modal.effort_select.read(cx).is_disabled());
+        });
+        assert!(modal.bounds("MODEL_FIELD_MARK").is_some());
+    }
 }

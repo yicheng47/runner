@@ -31,10 +31,7 @@ pub(super) fn role_leading(handle: &str) -> SelectLeading {
 }
 
 pub(super) fn runtime_leading(runtime: &str) -> SelectLeading {
-    let name = runtime.to_owned();
-    SelectLeading::new(format!("runtime:{runtime}"), move |size| {
-        runtime_mark(&name, size)
-    })
+    runner_app::ui::runtime_leading(runtime)
 }
 
 /// The agents a picker offers: the name, the command in monospace under it,

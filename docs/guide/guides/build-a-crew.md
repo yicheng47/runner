@@ -17,7 +17,7 @@ Keep task-specific details out of role prompts so each role stays reusable acros
 
 1. Open **Crews** from the left sidebar switcher under **TEAM**, click **+** → **New crew**, and give it a name.
 2. Add slots for each role and give every slot a distinct handle (such as `coder` and `reviewer`). One role can fill multiple slots under different handles.
-3. Leave each slot's runtime, model, and effort inherited from its role unless this crew needs a specific override.
+3. Leave each slot's runtime, model, and effort inherited from its role unless this crew needs a specific override. When overriding a model, type part of its name or ID to filter the runtime's suggestions, or enter a custom model ID.
 4. Write shared **Team conventions** that define how members hand work off and what actions require approval, for example:
 
    ```text
