@@ -1706,6 +1706,7 @@ fn spawn_with_signal_and_fresh_profile(
             } else {
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
             };
+            let verified_for_check = verified_flag.clone();
             direct_listener::spawn_with_providers_and_binder(
                 direct_listener::ListenerTarget {
                     lan_enabled: false,
@@ -1742,6 +1743,9 @@ fn spawn_with_signal_and_fresh_profile(
                         verified_flag.load(std::sync::atomic::Ordering::Acquire),
                     ))
                 }),
+                Some(Arc::new(move |_ip, _iface| {
+                    verified_for_check.load(std::sync::atomic::Ordering::Acquire)
+                })),
                 Some((
                     std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 10)),
                     std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 20)),
@@ -2287,9 +2291,14 @@ fn map_tailscale_unavailable(
             "Runner could not verify the active Tailscale owner and control authority for this user. Pairing by name is unavailable; use a pairing link (runner remote pair) instead."
                 .into(),
         ),
+        Err::IpForwardingEnabled => (
+            Reason::IpForwardingEnabled,
+            "IP forwarding is enabled on this computer, so macOS cannot verify exclusive Tailscale tunnel binding for pairing by name. Enable the Tailscale listener and use a fresh pairing link (runner remote pair) instead."
+                .into(),
+        ),
         Err::TunnelProofUnavailable => (
             Reason::TunnelVerificationUnavailable,
-            "Runner could not verify exclusive Tailscale tunnel binding on this computer. Use a pairing link instead."
+            "Runner could not verify exclusive Tailscale tunnel binding on this computer. Enable the Tailscale listener and use a fresh pairing link (runner remote pair) instead."
                 .into(),
         ),
         Err::VerificationUnavailable => (
@@ -2314,24 +2323,26 @@ enum HostTailscaleOwnerState {
     },
 }
 
+type HostTailscaleProbeResult = Result<
+    (
+        tailscale::VerifiedLocalTailscale,
+        Result<(), tailscale::TailscaleIdentityUnavailable>,
+    ),
+    tailscale::TailscaleIdentityUnavailable,
+>;
+
 enum HostTailscaleProbeDone {
     Background {
         probe_epoch: u64,
         probe_seq: u64,
         expected_policy_gen: u64,
-        result: Result<
-            (tailscale::VerifiedLocalTailscale, bool),
-            tailscale::TailscaleIdentityUnavailable,
-        >,
+        result: HostTailscaleProbeResult,
     },
     ProbeCommand {
         probe_epoch: u64,
         probe_seq: u64,
         expected_policy_gen: u64,
-        result: Result<
-            (tailscale::VerifiedLocalTailscale, bool),
-            tailscale::TailscaleIdentityUnavailable,
-        >,
+        result: HostTailscaleProbeResult,
         reply: Option<oneshot::Sender<Result<Reply, String>>>,
     },
     SetAdmissionVerify {
@@ -2341,10 +2352,7 @@ enum HostTailscaleProbeDone {
         enable_listener: bool,
         port: Option<u16>,
         expected_scope: tailscale::TailscaleOwnerScope,
-        result: Result<
-            (tailscale::VerifiedLocalTailscale, bool),
-            tailscale::TailscaleIdentityUnavailable,
-        >,
+        result: HostTailscaleProbeResult,
         reply: Option<oneshot::Sender<Result<Reply, String>>>,
     },
 }
@@ -2364,10 +2372,7 @@ fn is_out_of_order_stale_probe(
     probe_seq: u64,
     latest_ts_state_seq: u64,
     host_owner_state: &HostTailscaleOwnerState,
-    result: &Result<
-        (tailscale::VerifiedLocalTailscale, bool),
-        tailscale::TailscaleIdentityUnavailable,
-    >,
+    result: &HostTailscaleProbeResult,
 ) -> bool {
     if probe_seq >= latest_ts_state_seq {
         return false;
@@ -2376,7 +2381,7 @@ fn is_out_of_order_stale_probe(
         (host_owner_state, result),
         (
             HostTailscaleOwnerState::Verified { scope, .. },
-            Ok((verified, true))
+            Ok((verified, Ok(())))
         ) if verified.scope.compare_to_grant(scope) == tailscale::ScopeComparison::Matches
     )
 }
@@ -2404,14 +2409,7 @@ fn spawn_host_tailscale_probe<F>(
     tx: mpsc::UnboundedSender<HostTailscaleProbeDone>,
     wrap: F,
 ) where
-    F: FnOnce(
-            Result<
-                (tailscale::VerifiedLocalTailscale, bool),
-                tailscale::TailscaleIdentityUnavailable,
-            >,
-        ) -> HostTailscaleProbeDone
-        + Send
-        + 'static,
+    F: FnOnce(HostTailscaleProbeResult) -> HostTailscaleProbeDone + Send + 'static,
 {
     tokio::spawn(async move {
         let probe_cancel = cancel.child_token();
@@ -2436,13 +2434,18 @@ fn spawn_host_tailscale_probe<F>(
             Ok(verified) => {
                 let ips = verified.tailscale_ips.clone();
                 let check_provider = provider.clone();
-                let has_verified_tunnel = tokio::task::spawn_blocking(move || {
-                    ips.iter()
-                        .any(|ip| check_provider.verify_tunnel_for_ip(*ip).is_ok())
+                let tunnel_check = tokio::task::spawn_blocking(move || {
+                    let results: Vec<_> = ips
+                        .iter()
+                        .map(|ip| check_provider.verify_tunnel_for_ip(*ip))
+                        .collect();
+                    tailscale::classify_host_tunnel_checks(&results)
                 })
                 .await
-                .unwrap_or(false);
-                Ok((verified, has_verified_tunnel))
+                .unwrap_or(Err(
+                    tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
+                ));
+                Ok((verified, tunnel_check))
             }
             Err(err) => Err(err),
         };
@@ -2499,11 +2502,17 @@ fn compute_tailscale_admission_status(
         .then(|| trust_writes.tailscale_grant())
         .flatten();
     if let Some(err) = identity_state.unavailable_error() {
+        let unavailable_reason = Some(if identity_state.is_reset_pending() {
+            remote::TailscaleOwnerUnavailableReason::ResetPending
+        } else {
+            remote::TailscaleOwnerUnavailableReason::Unavailable
+        });
         return remote::TailscaleAdmissionStatus {
             first_use_suggestion: false,
             saved_allowed: false,
             state: remote::TailscaleAdmissionState::Unavailable,
             reason: Some(err.to_owned()),
+            unavailable_reason,
             can_disable: false,
         };
     }
@@ -2518,6 +2527,9 @@ fn compute_tailscale_admission_status(
                 "Tailscale name-pairing history could not be verified. Use a pairing link or reset remote identity to recover."
                     .into(),
             ),
+            unavailable_reason: Some(
+                remote::TailscaleOwnerUnavailableReason::TrustHistoryUnavailable,
+            ),
             can_disable: false,
         };
     }
@@ -2530,6 +2542,7 @@ fn compute_tailscale_admission_status(
                 "Could not save disabling Tailscale pairing by name. Pairing by name is stopped while Runner stays running; retry turning it off."
                     .into(),
             ),
+            unavailable_reason: None,
             can_disable: true,
         };
     }
@@ -2539,62 +2552,64 @@ fn compute_tailscale_admission_status(
             saved_allowed: false,
             state: remote::TailscaleAdmissionState::Off,
             reason: None,
+            unavailable_reason: None,
             can_disable: false,
         };
     };
-    let (state, reason) = match &machine.status.tailscale {
+    let (state, reason, unavailable_reason) = match &machine.status.tailscale {
         remote::TailscaleListenerStatus::Listening { .. } if direct_config.tailscale_enabled => {
-            if !tunnel_verified {
-                (
+            match owner_state {
+                HostTailscaleOwnerState::Unavailable { reason, message } => {
+                    let effective_state = match reason {
+                        remote::TailscaleOwnerUnavailableReason::ProfileAccessDenied
+                        | remote::TailscaleOwnerUnavailableReason::TaggedDevice
+                        | remote::TailscaleOwnerUnavailableReason::UserspaceNetworking
+                        | remote::TailscaleOwnerUnavailableReason::MagicDnsDisabled
+                        | remote::TailscaleOwnerUnavailableReason::NoPersonalOwner
+                        | remote::TailscaleOwnerUnavailableReason::UnverifiedControlAuthority
+                        | remote::TailscaleOwnerUnavailableReason::IpForwardingEnabled
+                        | remote::TailscaleOwnerUnavailableReason::TunnelVerificationUnavailable
+                        | remote::TailscaleOwnerUnavailableReason::TrustHistoryUnavailable => {
+                            remote::TailscaleAdmissionState::Unavailable
+                        }
+                        _ if !tunnel_verified => remote::TailscaleAdmissionState::Unavailable,
+                        _ => remote::TailscaleAdmissionState::Suspended,
+                    };
+                    (effective_state, Some(message.clone()), Some(*reason))
+                }
+                _ if !tunnel_verified => (
                     remote::TailscaleAdmissionState::Unavailable,
                     Some(
-                        "Runner could not verify exclusive Tailscale tunnel binding on this host. Use a pairing link instead."
+                        "Runner could not verify exclusive Tailscale tunnel binding on this computer. Enable the Tailscale listener and use a fresh pairing link (runner remote pair) instead."
                             .into(),
                     ),
-                )
-            } else {
-                match owner_state {
-                    HostTailscaleOwnerState::Verified { scope, .. }
-                        if scope.compare_to_grant(&grant.scope())
-                            == tailscale::ScopeComparison::Matches =>
-                    {
-                        (remote::TailscaleAdmissionState::Active, None)
-                    }
-                    HostTailscaleOwnerState::Verified { .. } | HostTailscaleOwnerState::Pending => {
-                        (
-                            remote::TailscaleAdmissionState::Suspended,
-                            Some(
-                                "Checking your Tailscale account before allowing pairing by name."
-                                    .into(),
-                            ),
-                        )
-                    }
-                    HostTailscaleOwnerState::Unavailable { reason, message } => {
-                        let effective_state = match reason {
-                            remote::TailscaleOwnerUnavailableReason::ProfileAccessDenied
-                            | remote::TailscaleOwnerUnavailableReason::TaggedDevice
-                            | remote::TailscaleOwnerUnavailableReason::UserspaceNetworking
-                            | remote::TailscaleOwnerUnavailableReason::MagicDnsDisabled
-                            | remote::TailscaleOwnerUnavailableReason::NoPersonalOwner
-                            | remote::TailscaleOwnerUnavailableReason::UnverifiedControlAuthority
-                            | remote::TailscaleOwnerUnavailableReason::TunnelVerificationUnavailable
-                            | remote::TailscaleOwnerUnavailableReason::TrustHistoryUnavailable => {
-                                remote::TailscaleAdmissionState::Unavailable
-                            }
-                            _ => remote::TailscaleAdmissionState::Suspended,
-                        };
-                        (effective_state, Some(message.clone()))
-                    }
+                    Some(remote::TailscaleOwnerUnavailableReason::TunnelVerificationUnavailable),
+                ),
+                HostTailscaleOwnerState::Verified { scope, .. }
+                    if scope.compare_to_grant(&grant.scope())
+                        == tailscale::ScopeComparison::Matches =>
+                {
+                    (remote::TailscaleAdmissionState::Active, None, None)
                 }
+                HostTailscaleOwnerState::Verified { .. } | HostTailscaleOwnerState::Pending => (
+                    remote::TailscaleAdmissionState::Suspended,
+                    Some(
+                        "Checking your Tailscale account before allowing pairing by name."
+                            .into(),
+                    ),
+                    None,
+                ),
             }
         }
         remote::TailscaleListenerStatus::Off => (
             remote::TailscaleAdmissionState::Suspended,
             Some("Turn on Tailscale to let your devices pair by name.".into()),
+            None,
         ),
         _ => (
             remote::TailscaleAdmissionState::Suspended,
             Some("Tailscale is not ready to accept name pairings right now.".into()),
+            None,
         ),
     };
     remote::TailscaleAdmissionStatus {
@@ -2602,6 +2617,7 @@ fn compute_tailscale_admission_status(
         saved_allowed: true,
         state,
         reason,
+        unavailable_reason,
         can_disable: true,
     }
 }
@@ -2653,6 +2669,7 @@ async fn apply_tailscale_admission_commit(
     last_raw_direct_tailscale: &mut remote::TailscaleListenerStatus,
     last_ts_binding_gen: &mut u64,
     last_ts_probe_gen: &mut u64,
+    last_ts_tunnel_verified: &mut bool,
     host_owner_state: &mut HostTailscaleOwnerState,
     ts_owner_probe_epoch: &mut u64,
     probe_cache: &mut std::collections::HashMap<String, CachedHostProbe>,
@@ -2742,6 +2759,7 @@ async fn apply_tailscale_admission_commit(
             .tailscale_binding_generation
             .max(trust_writes.current_tailscale_binding_generation());
         *last_ts_probe_gen = latest_direct.tailscale_probe_generation;
+        *last_ts_tunnel_verified = latest_direct.tailscale_tunnel_verified;
         apply_verified_tailscale_dns(machine, last_raw_direct_tailscale, host_owner_state);
         if let Err(error) = reconcile_pairing_window(
             machine,
@@ -2759,6 +2777,33 @@ async fn apply_tailscale_admission_commit(
         } else if machine.saved.is_none() {
             machine.status.fingerprint = None;
         }
+    } else if allow_my_devices
+        && matches!(*identity_state, IdentityState::Ready)
+        && direct_config.tailscale_enabled
+    {
+        // Reconcile the already-enabled Tailscale listener before committing a grant so a
+        // conventional socket upgrades to exclusive tunnel binding if forwarding was turned
+        // off (or downgrades if forwarding was turned on) without churning unchanged sockets.
+        let _ = inbox
+            .direct_listener
+            .configure_scoped(
+                direct_listener::ListenerTarget {
+                    lan_enabled: direct_config.lan_enabled,
+                    tailscale_enabled: direct_config.tailscale_enabled,
+                    port: direct_config.direct_port,
+                },
+                direct_listener::ReconcileScope::Tailscale,
+            )
+            .await;
+        let latest_direct = direct_status_rx.borrow_and_update().clone();
+        machine.status.lan = latest_direct.lan;
+        *last_raw_direct_tailscale = latest_direct.tailscale;
+        *last_ts_binding_gen = latest_direct
+            .tailscale_binding_generation
+            .max(trust_writes.current_tailscale_binding_generation());
+        *last_ts_probe_gen = latest_direct.tailscale_probe_generation;
+        *last_ts_tunnel_verified = latest_direct.tailscale_tunnel_verified;
+        apply_verified_tailscale_dns(machine, last_raw_direct_tailscale, host_owner_state);
     }
 
     // Step 2: Save consent SECOND. Always invalidate earlier probes, cached probe tokens, and
@@ -2784,10 +2829,34 @@ async fn apply_tailscale_admission_commit(
             remote::TailscaleListenerStatus::Listening { .. }
         ) && !inbox.direct_listener.tailscale_tunnel_verified();
         if listener_unverified {
-            consent_error = Some(
-                "Runner could not verify exclusive Tailscale tunnel binding on this host. Tailscale is listening for explicit links, and pairing by name remains off."
-                    .into(),
-            );
+            let ips = live.tailscale_ips.clone();
+            let check_provider = inbox.tailscale_provider.clone();
+            let tunnel_err = tokio::task::spawn_blocking(move || {
+                let results: Vec<_> = ips
+                    .iter()
+                    .map(|ip| check_provider.verify_tunnel_for_ip(*ip))
+                    .collect();
+                tailscale::classify_host_tunnel_checks(&results).err()
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable);
+            let (reason, message) = map_tailscale_unavailable(tunnel_err);
+            *host_owner_state = HostTailscaleOwnerState::Unavailable {
+                reason,
+                message: message.clone(),
+            };
+            consent_error = Some(match reason {
+                remote::TailscaleOwnerUnavailableReason::IpForwardingEnabled => {
+                    "IP forwarding is enabled on this computer, so macOS cannot verify exclusive Tailscale tunnel binding. Tailscale is listening for explicit links (runner remote pair), and pairing by name remains off."
+                        .into()
+                }
+                _ => {
+                    "Runner could not verify exclusive Tailscale tunnel binding on this computer. Tailscale is listening for explicit links (runner remote pair), and pairing by name remains off."
+                        .into()
+                }
+            });
         } else if let Some(host_pub) = machine.host_public_key() {
             let grant = trust::TailscaleOwnerGrant::from_scope(&live.scope, clock.now());
             #[cfg(test)]
@@ -3926,6 +3995,7 @@ async fn run(
         .tailscale_binding_generation
         .max(trust_writes.current_tailscale_binding_generation());
     let mut last_ts_probe_gen = initial_direct_status.tailscale_probe_generation;
+    let mut last_ts_tunnel_verified = initial_direct_status.tailscale_tunnel_verified;
     let mut host_owner_state = HostTailscaleOwnerState::Pending;
     let mut ts_owner_probe_epoch: u64 = 1;
     let mut next_ts_probe_seq: u64 = 0;
@@ -4324,13 +4394,16 @@ async fn run(
                     .tailscale_binding_generation
                     .max(trust_writes.current_tailscale_binding_generation());
                 let probe_gen_changed = next_direct.tailscale_probe_generation != last_ts_probe_gen;
+                let tunnel_verified_changed =
+                    next_direct.tailscale_tunnel_verified != last_ts_tunnel_verified;
                 if direct_changed {
                     machine.status.lan = next_direct.lan;
                     last_raw_direct_tailscale = next_direct.tailscale;
                 }
                 let mut should_reprobe = false;
-                if ts_changed || current_ts_gen != last_ts_binding_gen {
+                if ts_changed || current_ts_gen != last_ts_binding_gen || tunnel_verified_changed {
                     last_ts_binding_gen = current_ts_gen;
+                    last_ts_tunnel_verified = next_direct.tailscale_tunnel_verified;
                     ts_owner_probe_epoch = ts_owner_probe_epoch.saturating_add(1);
                     probe_cache.clear();
                     let next_policy = machine.advance_tailscale_policy_generation();
@@ -4427,7 +4500,7 @@ async fn run(
                         }
                         latest_ts_state_seq = latest_ts_state_seq.max(probe_seq);
                         match result {
-                            Ok((verified, has_verified_tunnel)) => {
+                            Ok((verified, tunnel_check)) => {
                                 let grant_changed =
                                     trust_writes.tailscale_grant().is_some_and(|grant| {
                                         verified.scope.compare_to_grant(&grant.scope())
@@ -4454,7 +4527,7 @@ async fn run(
                                         &mut probe_cache,
                                     );
                                 }
-                                if !has_verified_tunnel {
+                                if let Err(tunnel_err) = tunnel_check {
                                     invalidate_tailscale_probe_and_policy(
                                         &mut machine,
                                         trust_writes,
@@ -4462,9 +4535,7 @@ async fn run(
                                         &mut ts_owner_probe_epoch,
                                         &mut probe_cache,
                                     );
-                                    let (reason, message) = map_tailscale_unavailable(
-                                        tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
-                                    );
+                                    let (reason, message) = map_tailscale_unavailable(tunnel_err);
                                     host_owner_state =
                                         HostTailscaleOwnerState::Unavailable { reason, message };
                                 } else {
@@ -4606,7 +4677,7 @@ async fn run(
                             } else {
                                 latest_ts_state_seq = latest_ts_state_seq.max(probe_seq);
                                 match result {
-                                    Ok((verified, has_verified_tunnel)) => {
+                                    Ok((verified, tunnel_check)) => {
                                         let grant_changed =
                                             trust_writes.tailscale_grant().is_some_and(|grant| {
                                                 verified.scope.compare_to_grant(&grant.scope())
@@ -4633,7 +4704,7 @@ async fn run(
                                                 &mut probe_cache,
                                             );
                                         }
-                                        if !has_verified_tunnel {
+                                        if let Err(tunnel_err) = tunnel_check {
                                             invalidate_tailscale_probe_and_policy(
                                                 &mut machine,
                                                 trust_writes,
@@ -4641,9 +4712,8 @@ async fn run(
                                                 &mut ts_owner_probe_epoch,
                                                 &mut probe_cache,
                                             );
-                                            let (reason, msg) = map_tailscale_unavailable(
-                                                tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
-                                            );
+                                            let (reason, msg) =
+                                                map_tailscale_unavailable(tunnel_err);
                                             host_owner_state =
                                                 HostTailscaleOwnerState::Unavailable {
                                                     reason,
@@ -4801,7 +4871,7 @@ async fn run(
                             continue;
                         }
                         latest_ts_state_seq = latest_ts_state_seq.max(probe_seq);
-                        let (live, has_verified_tunnel) = match result {
+                        let (live, tunnel_check) = match result {
                             Ok(pair) => pair,
                             Err(err) => {
                                 invalidate_tailscale_probe_and_policy(
@@ -4869,17 +4939,16 @@ async fn run(
                                 &mut ts_owner_probe_epoch,
                                 &mut probe_cache,
                             );
-                            host_owner_state = if has_verified_tunnel {
-                                HostTailscaleOwnerState::Verified {
+                            host_owner_state = match tunnel_check {
+                                Ok(()) => HostTailscaleOwnerState::Verified {
                                     scope: live.scope,
                                     magic_dns_name: (!live.magic_dns_name.is_empty())
                                         .then_some(live.magic_dns_name),
+                                },
+                                Err(tunnel_err) => {
+                                    let (reason, message) = map_tailscale_unavailable(tunnel_err);
+                                    HostTailscaleOwnerState::Unavailable { reason, message }
                                 }
-                            } else {
-                                let (reason, message) = map_tailscale_unavailable(
-                                    tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
-                                );
-                                HostTailscaleOwnerState::Unavailable { reason, message }
                             };
                             apply_verified_tailscale_dns(
                                 &mut machine,
@@ -4903,7 +4972,7 @@ async fn run(
                             }
                             continue;
                         }
-                        if !has_verified_tunnel {
+                        if let Err(tunnel_err) = tunnel_check {
                             invalidate_tailscale_probe_and_policy(
                                 &mut machine,
                                 trust_writes,
@@ -4911,9 +4980,7 @@ async fn run(
                                 &mut ts_owner_probe_epoch,
                                 &mut probe_cache,
                             );
-                            let (reason, msg) = map_tailscale_unavailable(
-                                tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
-                            );
+                            let (reason, msg) = map_tailscale_unavailable(tunnel_err);
                             host_owner_state = HostTailscaleOwnerState::Unavailable {
                                 reason,
                                 message: msg.clone(),
@@ -4947,6 +5014,7 @@ async fn run(
                             &mut last_raw_direct_tailscale,
                             &mut last_ts_binding_gen,
                             &mut last_ts_probe_gen,
+                            &mut last_ts_tunnel_verified,
                             &mut host_owner_state,
                             &mut ts_owner_probe_epoch,
                             &mut probe_cache,
@@ -5110,7 +5178,16 @@ async fn run(
                                 &mut probe_cache,
                             );
                         }
-                        if inbox.direct_listener.tailscale_tunnel_verified() {
+                        if inbox.direct_listener.tailscale_tunnel_verified()
+                            && !matches!(
+                                host_owner_state,
+                                HostTailscaleOwnerState::Unavailable {
+                                    reason: remote::TailscaleOwnerUnavailableReason::IpForwardingEnabled
+                                        | remote::TailscaleOwnerUnavailableReason::TunnelVerificationUnavailable,
+                                    ..
+                                }
+                            )
+                        {
                             host_owner_state = HostTailscaleOwnerState::Verified {
                                 scope: local.scope,
                                 magic_dns_name: (!local.magic_dns_name.is_empty())
@@ -6138,6 +6215,7 @@ async fn run(
                 &mut last_raw_direct_tailscale,
                 &mut last_ts_binding_gen,
                 &mut last_ts_probe_gen,
+                &mut last_ts_tunnel_verified,
                 &mut host_owner_state,
                 &mut ts_owner_probe_epoch,
                 &mut probe_cache,

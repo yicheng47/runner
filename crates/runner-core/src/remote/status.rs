@@ -64,6 +64,8 @@ pub struct TailscaleAdmissionStatus {
     pub state: TailscaleAdmissionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<TailscaleOwnerUnavailableReason>,
     #[serde(default)]
     pub can_disable: bool,
 }
@@ -79,6 +81,7 @@ pub enum TailscaleOwnerUnavailableReason {
     ProfileAccessDenied,
     UnverifiedControlAuthority,
     NoPersonalOwner,
+    IpForwardingEnabled,
     TunnelVerificationUnavailable,
     TrustHistoryUnavailable,
     ResetPending,
@@ -378,6 +381,21 @@ mod tests {
         );
         assert_eq!(status.direct_port, DEFAULT_DIRECT_PORT);
         assert_eq!(status.route_priority, RouteKind::default_priority());
+        assert_eq!(status.tailscale_admission.unavailable_reason, None);
+
+        let with_forwarding: TailscaleAdmissionStatus = serde_json::from_str(
+            r#"{"saved_allowed":true,"state":"unavailable","reason":"forwarding","unavailable_reason":"ip_forwarding_enabled","can_disable":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_forwarding.unavailable_reason,
+            Some(TailscaleOwnerUnavailableReason::IpForwardingEnabled)
+        );
+        let legacy_status: TailscaleAdmissionStatus = serde_json::from_str(
+            r#"{"saved_allowed":true,"state":"unavailable","reason":"legacy","can_disable":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_status.unavailable_reason, None);
     }
 
     #[test]

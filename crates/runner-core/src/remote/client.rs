@@ -739,6 +739,8 @@ mod tests {
 pub enum MagicDnsErrorKind {
     InvalidInput,
     TailscaleUnavailable,
+    IpForwardingEnabled,
+    TunnelVerificationUnavailable,
     MagicDnsDisabled,
     ResolutionFailed,
     SelfConnection,

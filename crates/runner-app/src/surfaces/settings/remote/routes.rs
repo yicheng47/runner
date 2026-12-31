@@ -109,6 +109,7 @@ fn localized_tailscale_owner_unavailable(
         Some(Reason::ProfileAccessDenied) => "remote.ts_unavail_profile_access_denied",
         Some(Reason::UnverifiedControlAuthority) => "remote.ts_unavail_unverified_control",
         Some(Reason::NoPersonalOwner) => "remote.ts_unavail_no_personal_owner",
+        Some(Reason::IpForwardingEnabled) => "remote.ts_unavail_ip_forwarding",
         Some(Reason::TunnelVerificationUnavailable) => "remote.ts_unavail_tunnel_verification",
         Some(Reason::TrustHistoryUnavailable) => "remote.ts_unavail_trust_history",
         Some(Reason::ResetPending) => "remote.ts_unavail_reset_pending",
@@ -118,7 +119,26 @@ fn localized_tailscale_owner_unavailable(
 }
 
 fn localized_tailscale_admission_reason(status: &RemoteStatus) -> &'static str {
+    use runner_core::remote::TailscaleOwnerUnavailableReason as Reason;
     let admission = &status.tailscale_admission;
+    if let Some(reason) = admission.unavailable_reason {
+        let key = match reason {
+            Reason::NotInstalled => "remote.ts_unavail_not_installed",
+            Reason::NotRunning => "remote.ts_unavail_not_running",
+            Reason::MagicDnsDisabled => "remote.ts_unavail_magic_dns_disabled",
+            Reason::TaggedDevice => "remote.ts_unavail_tagged_device",
+            Reason::UserspaceNetworking => "remote.ts_unavail_userspace",
+            Reason::ProfileAccessDenied => "remote.ts_unavail_profile_access_denied",
+            Reason::UnverifiedControlAuthority => "remote.ts_unavail_unverified_control",
+            Reason::NoPersonalOwner => "remote.ts_unavail_no_personal_owner",
+            Reason::IpForwardingEnabled => "remote.ts_unavail_ip_forwarding_status",
+            Reason::TunnelVerificationUnavailable => "remote.ts_unavail_tunnel_verification_status",
+            Reason::TrustHistoryUnavailable => "remote.ts_unavail_trust_history",
+            Reason::ResetPending => "remote.ts_unavail_reset_pending",
+            Reason::Unavailable => "remote.ts_unavail_generic",
+        };
+        return crate::i18n::text(key);
+    }
     if let Some(raw) = admission.reason.as_deref() {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("retry turning it off") || lower.contains("could not save disabling") {
@@ -142,8 +162,11 @@ fn localized_tailscale_admission_reason(status: &RemoteStatus) -> &'static str {
         if lower.contains("magicdns") {
             return crate::i18n::text("remote.ts_unavail_magic_dns_disabled");
         }
+        if lower.contains("ip forwarding") {
+            return crate::i18n::text("remote.ts_unavail_ip_forwarding_status");
+        }
         if lower.contains("tunnel") {
-            return crate::i18n::text("remote.ts_unavail_tunnel_verification");
+            return crate::i18n::text("remote.ts_unavail_tunnel_verification_status");
         }
         if lower.contains("control authority") {
             return crate::i18n::text("remote.ts_unavail_unverified_control");
@@ -2575,10 +2598,12 @@ impl NativeRoot {
             let reason = localized_tailscale_owner_unavailable(
                 dialog.probe.as_ref().and_then(|p| p.unavailable_reason),
             );
-            tr(
-                "remote.tailscale_allow_my_devices_unavailable",
-                &[("reason", reason)],
-            )
+            let key = if first_enable {
+                "remote.tailscale_allow_my_devices_unavailable"
+            } else {
+                "remote.tailscale_allow_my_devices_unavailable_listening"
+            };
+            tr(key, &[("reason", reason)])
         };
 
         let cancel_root = cx.weak_entity();
@@ -2828,6 +2853,81 @@ mod tests {
             assert_eq!(ListenerState::Off.color(), theme::muted());
             assert_eq!(ListenerState::Reconnecting.color(), theme::warning());
             assert_eq!(ListenerState::Error.color(), theme::danger());
+        }
+    }
+
+    #[test]
+    fn tailscale_forwarding_copy_is_distinct_from_owner_and_generic_failures_in_both_locales() {
+        use runner_core::remote::{
+            TailscaleAdmissionStatus, TailscaleOwnerUnavailableReason as Reason,
+        };
+        for locale in [
+            crate::i18n::Locale::English,
+            crate::i18n::Locale::SimplifiedChinese,
+        ] {
+            crate::i18n::testing::with_locale(locale, || {
+                let fwd_dialog =
+                    localized_tailscale_owner_unavailable(Some(Reason::IpForwardingEnabled));
+                let owner_dialog =
+                    localized_tailscale_owner_unavailable(Some(Reason::ProfileAccessDenied));
+                let generic_tunnel_dialog = localized_tailscale_owner_unavailable(Some(
+                    Reason::TunnelVerificationUnavailable,
+                ));
+                let generic_owner_dialog = localized_tailscale_owner_unavailable(None);
+                assert_ne!(fwd_dialog, owner_dialog);
+                assert_ne!(fwd_dialog, generic_tunnel_dialog);
+                assert_ne!(fwd_dialog, generic_owner_dialog);
+
+                let status_with = |reason: Option<Reason>, raw: Option<&str>| RemoteStatus {
+                    tailscale: TailscaleListenerStatus::Listening {
+                        interface: "utun4".into(),
+                        magic_dns: Some("macbook.tail1a2b.ts.net".into()),
+                        ipv4: "100.64.0.10".into(),
+                        port: 41920,
+                    },
+                    tailscale_admission: TailscaleAdmissionStatus {
+                        saved_allowed: true,
+                        state: TailscaleAdmissionState::Unavailable,
+                        reason: raw.map(str::to_owned),
+                        unavailable_reason: reason,
+                        can_disable: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+
+                let fwd_status = localized_tailscale_admission_reason(&status_with(
+                    Some(Reason::IpForwardingEnabled),
+                    Some("unrelated raw text"),
+                ));
+                let fwd_legacy = localized_tailscale_admission_reason(&status_with(
+                    None,
+                    Some("IP forwarding is enabled on this computer"),
+                ));
+                let owner_status = localized_tailscale_admission_reason(&status_with(
+                    Some(Reason::ProfileAccessDenied),
+                    Some("tunnel text should not mask typed owner failure"),
+                ));
+                let generic_tunnel_status = localized_tailscale_admission_reason(&status_with(
+                    Some(Reason::TunnelVerificationUnavailable),
+                    None,
+                ));
+
+                assert_eq!(fwd_status, fwd_legacy);
+                assert_ne!(fwd_status, owner_status);
+                assert_ne!(fwd_status, generic_tunnel_status);
+                if locale == crate::i18n::Locale::English {
+                    assert!(fwd_dialog.contains("IP forwarding"));
+                    assert!(fwd_status.contains("IP forwarding"));
+                    assert!(fwd_status.contains("Pair a device"));
+                    assert!(!fwd_dialog.to_ascii_lowercase().contains("disable"));
+                    assert!(!fwd_status.to_ascii_lowercase().contains("disable"));
+                } else {
+                    assert!(fwd_dialog.contains("IP 转发"));
+                    assert!(fwd_status.contains("IP 转发"));
+                    assert!(fwd_status.contains("配对设备"));
+                }
+            });
         }
     }
 }

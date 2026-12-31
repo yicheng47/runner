@@ -121,6 +121,7 @@ pub(crate) enum TailscaleIdentityUnavailable {
     TaggedDevice,
     ProfileAccessDenied,
     UnverifiedControlAuthority,
+    IpForwardingEnabled,
     TunnelProofUnavailable,
     VerificationUnavailable,
 }
@@ -325,10 +326,91 @@ pub(crate) enum TunnelProofError {
     AmbiguousInterface,
     NotTunnelInterface,
     #[allow(dead_code)]
+    IpForwardingEnabled,
+    #[allow(dead_code)]
     WeakHostIngress,
     SocketBindFailed,
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     UnsupportedPlatform,
+}
+
+/// Classifies macOS per-family `forwarding` and `check_interface` sysctls on an
+/// otherwise matched `utun` tunnel.
+///
+/// XNU (`ip_input.c` / `ip6_input.c`) enforces `utun` Hybrid/Strong ES drops only when
+/// `forwarding == 0 && check_interface >= 1`. Forwarding is attributed only on positive
+/// local evidence (`forwarding > 0 && check_interface >= 1`); unreadable or unknown
+/// values fail closed as generic `WeakHostIngress`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn classify_macos_tunnel_sysctls(
+    forwarding: Option<i32>,
+    check_interface: Option<i32>,
+) -> Result<(), TunnelProofError> {
+    match (forwarding, check_interface) {
+        (Some(0), Some(v)) if v >= 1 => Ok(()),
+        (Some(fwd), Some(v)) if fwd > 0 && v >= 1 => Err(TunnelProofError::IpForwardingEnabled),
+        _ => Err(TunnelProofError::WeakHostIngress),
+    }
+}
+
+/// Aggregates per-IP host tunnel checks across all `Self.TailscaleIPs`.
+///
+/// Matches `direct_listener`'s requirement that every OS-present Tailscale address bound
+/// by the host verifies exclusive tunnel enforcement (order-independent across families).
+/// Addresses absent from OS interfaces (`NoMatchingInterface`) are not bound by the host
+/// listener, while any failing OS-present address blocks name pairing. Forwarding is
+/// reported only when every failing OS-present address failed specifically with
+/// `IpForwardingEnabled`.
+pub(crate) fn classify_host_tunnel_checks(
+    results: &[Result<TunnelBinding, TunnelProofError>],
+) -> Result<(), TailscaleIdentityUnavailable> {
+    let mut verified_count = 0usize;
+    let mut present_failures = Vec::new();
+    for res in results {
+        match res {
+            Ok(_) => verified_count += 1,
+            Err(TunnelProofError::NoMatchingInterface) => {}
+            Err(err) => present_failures.push(*err),
+        }
+    }
+    if present_failures.is_empty() && verified_count > 0 {
+        return Ok(());
+    }
+    if !present_failures.is_empty()
+        && present_failures
+            .iter()
+            .all(|err| *err == TunnelProofError::IpForwardingEnabled)
+    {
+        return Err(TailscaleIdentityUnavailable::IpForwardingEnabled);
+    }
+    Err(TailscaleIdentityUnavailable::TunnelProofUnavailable)
+}
+
+/// Classifies local client tunnel-proof errors when no resolved family could be dialed.
+///
+/// Forwarding is reported only when no connected socket failed verification and every
+/// OS-present family failed specifically with `IpForwardingEnabled`.
+pub(crate) fn classify_client_tunnel_proof_errors(
+    errors: &[TunnelProofError],
+    unverified_connected: bool,
+) -> TailscaleIdentityUnavailable {
+    if unverified_connected {
+        return TailscaleIdentityUnavailable::TunnelProofUnavailable;
+    }
+    let present_failures: Vec<TunnelProofError> = errors
+        .iter()
+        .copied()
+        .filter(|err| *err != TunnelProofError::NoMatchingInterface)
+        .collect();
+    if !present_failures.is_empty()
+        && present_failures
+            .iter()
+            .all(|err| *err == TunnelProofError::IpForwardingEnabled)
+    {
+        TailscaleIdentityUnavailable::IpForwardingEnabled
+    } else {
+        TailscaleIdentityUnavailable::TunnelProofUnavailable
+    }
 }
 
 type BlockingDnsLookupFn = Arc<dyn Fn(String, u16) -> std::io::Result<Vec<IpAddr>> + Send + Sync>;
@@ -1525,16 +1607,19 @@ fn read_macos_sysctl_int(name: &str) -> Option<i32> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_strong_es_utun_enabled(is_ipv6: bool) -> bool {
-    if is_ipv6 {
-        let forwarding = read_macos_sysctl_int("net.inet6.ip6.forwarding");
-        let check_if = read_macos_sysctl_int("net.inet6.ip6.check_interface");
-        matches!(forwarding, Some(0)) && matches!(check_if, Some(v) if v >= 1)
+fn macos_verify_strong_es_utun(is_ipv6: bool) -> Result<(), TunnelProofError> {
+    let (forwarding, check_if) = if is_ipv6 {
+        (
+            read_macos_sysctl_int("net.inet6.ip6.forwarding"),
+            read_macos_sysctl_int("net.inet6.ip6.check_interface"),
+        )
     } else {
-        let forwarding = read_macos_sysctl_int("net.inet.ip.forwarding");
-        let check_if = read_macos_sysctl_int("net.inet.ip.check_interface");
-        matches!(forwarding, Some(0)) && matches!(check_if, Some(v) if v >= 1)
-    }
+        (
+            read_macos_sysctl_int("net.inet.ip.forwarding"),
+            read_macos_sysctl_int("net.inet.ip.check_interface"),
+        )
+    };
+    classify_macos_tunnel_sysctls(forwarding, check_if)
 }
 
 #[cfg(unix)]
@@ -1841,11 +1926,9 @@ pub(crate) fn verify_os_tunnel_for_ip(local_ip: IpAddr) -> Result<TunnelBinding,
         if !interface.to_ascii_lowercase().starts_with("utun") {
             return Err(TunnelProofError::NotTunnelInterface);
         }
-        if !macos_strong_es_utun_enabled(local_ip.is_ipv6()) {
-            return Err(TunnelProofError::WeakHostIngress);
-        }
         let if_index =
             unix_if_nametoindex(&interface).ok_or(TunnelProofError::NoMatchingInterface)?;
+        macos_verify_strong_es_utun(local_ip.is_ipv6())?;
         Ok(TunnelBinding {
             interface,
             if_index,
@@ -2092,6 +2175,21 @@ pub(crate) async fn connect_tcp_bound(
                 "connected socket lost Tailscale device binding",
             ));
         }
+    }
+
+    // Re-verify the OS tunnel binding after connect so a same-IP interface replacement or
+    // forwarding toggle during handshake cannot slip through.
+    let reverified = verify_os_tunnel_for_ip(binding.local_ip).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Tailscale tunnel verification no longer holds after connect",
+        )
+    })?;
+    if reverified.interface != binding.interface || reverified.if_index != binding.if_index {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Tailscale tunnel interface changed during connect",
+        ));
     }
 
     Ok((tcp, local_addr, peer_addr))
@@ -3217,5 +3315,166 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn macos_sysctl_and_mixed_family_tunnel_classification() {
+        // 1. Per-family macOS sysctl evidence: supported vs positive forwarding vs unknown/unsupported.
+        assert_eq!(classify_macos_tunnel_sysctls(Some(0), Some(1)), Ok(()));
+        assert_eq!(classify_macos_tunnel_sysctls(Some(0), Some(2)), Ok(()));
+        assert_eq!(
+            classify_macos_tunnel_sysctls(Some(1), Some(1)),
+            Err(TunnelProofError::IpForwardingEnabled)
+        );
+        assert_eq!(
+            classify_macos_tunnel_sysctls(Some(1), Some(2)),
+            Err(TunnelProofError::IpForwardingEnabled)
+        );
+        for (fwd, check_if) in [
+            (None, Some(1)),
+            (Some(0), None),
+            (None, None),
+            (Some(0), Some(0)),
+            (Some(0), Some(-1)),
+            (Some(1), Some(0)),
+            (Some(1), None),
+            (Some(-1), Some(1)),
+        ] {
+            assert_eq!(
+                classify_macos_tunnel_sysctls(fwd, check_if),
+                Err(TunnelProofError::WeakHostIngress),
+                "unexpected classification for forwarding={fwd:?}, check_interface={check_if:?}"
+            );
+        }
+
+        let v4_ok = Ok(TunnelBinding {
+            interface: "utun4".into(),
+            if_index: 4,
+            local_ip: "100.64.0.10".parse().unwrap(),
+        });
+        let v6_ok = Ok(TunnelBinding {
+            interface: "utun4".into(),
+            if_index: 4,
+            local_ip: "fd7a:115c:a1e0::10".parse().unwrap(),
+        });
+
+        // 2. Host tunnel aggregation across single-stack, dual-stack, and mixed families (both orders).
+        assert_eq!(
+            classify_host_tunnel_checks(std::slice::from_ref(&v4_ok)),
+            Ok(())
+        );
+        assert_eq!(
+            classify_host_tunnel_checks(&[v4_ok.clone(), v6_ok.clone()]),
+            Ok(())
+        );
+        assert_eq!(
+            classify_host_tunnel_checks(&[
+                v4_ok.clone(),
+                Err(TunnelProofError::NoMatchingInterface)
+            ]),
+            Ok(())
+        );
+        assert_eq!(
+            classify_host_tunnel_checks(&[
+                Err(TunnelProofError::NoMatchingInterface),
+                v6_ok.clone()
+            ]),
+            Ok(())
+        );
+        for case in [
+            vec![Err(TunnelProofError::IpForwardingEnabled)],
+            vec![
+                Err(TunnelProofError::IpForwardingEnabled),
+                Err(TunnelProofError::IpForwardingEnabled),
+            ],
+            vec![Err(TunnelProofError::IpForwardingEnabled), v6_ok.clone()],
+            vec![v4_ok.clone(), Err(TunnelProofError::IpForwardingEnabled)],
+            vec![
+                Err(TunnelProofError::IpForwardingEnabled),
+                Err(TunnelProofError::NoMatchingInterface),
+            ],
+            vec![
+                Err(TunnelProofError::NoMatchingInterface),
+                Err(TunnelProofError::IpForwardingEnabled),
+            ],
+        ] {
+            assert_eq!(
+                classify_host_tunnel_checks(&case),
+                Err(TailscaleIdentityUnavailable::IpForwardingEnabled),
+                "expected IpForwardingEnabled for host case {case:?}"
+            );
+        }
+        for case in [
+            vec![],
+            vec![Err(TunnelProofError::NoMatchingInterface)],
+            vec![Err(TunnelProofError::WeakHostIngress)],
+            vec![
+                Err(TunnelProofError::IpForwardingEnabled),
+                Err(TunnelProofError::WeakHostIngress),
+            ],
+            vec![
+                Err(TunnelProofError::WeakHostIngress),
+                Err(TunnelProofError::IpForwardingEnabled),
+            ],
+            vec![
+                Err(TunnelProofError::IpForwardingEnabled),
+                Err(TunnelProofError::AmbiguousInterface),
+            ],
+            vec![v4_ok.clone(), Err(TunnelProofError::WeakHostIngress)],
+            vec![Err(TunnelProofError::WeakHostIngress), v6_ok.clone()],
+        ] {
+            assert_eq!(
+                classify_host_tunnel_checks(&case),
+                Err(TailscaleIdentityUnavailable::TunnelProofUnavailable),
+                "expected generic TunnelProofUnavailable for host case {case:?}"
+            );
+        }
+
+        // 3. Client local tunnel-proof classification when no family could be dialed.
+        for errs in [
+            vec![TunnelProofError::IpForwardingEnabled],
+            vec![
+                TunnelProofError::IpForwardingEnabled,
+                TunnelProofError::IpForwardingEnabled,
+            ],
+            vec![
+                TunnelProofError::IpForwardingEnabled,
+                TunnelProofError::NoMatchingInterface,
+            ],
+            vec![
+                TunnelProofError::NoMatchingInterface,
+                TunnelProofError::IpForwardingEnabled,
+            ],
+        ] {
+            assert_eq!(
+                classify_client_tunnel_proof_errors(&errs, false),
+                TailscaleIdentityUnavailable::IpForwardingEnabled
+            );
+        }
+        assert_eq!(
+            classify_client_tunnel_proof_errors(&[TunnelProofError::IpForwardingEnabled], true),
+            TailscaleIdentityUnavailable::TunnelProofUnavailable
+        );
+        for errs in [
+            vec![TunnelProofError::WeakHostIngress],
+            vec![TunnelProofError::NoMatchingInterface],
+            vec![
+                TunnelProofError::IpForwardingEnabled,
+                TunnelProofError::WeakHostIngress,
+            ],
+            vec![
+                TunnelProofError::WeakHostIngress,
+                TunnelProofError::IpForwardingEnabled,
+            ],
+            vec![
+                TunnelProofError::IpForwardingEnabled,
+                TunnelProofError::NotTunnelInterface,
+            ],
+        ] {
+            assert_eq!(
+                classify_client_tunnel_proof_errors(&errs, false),
+                TailscaleIdentityUnavailable::TunnelProofUnavailable
+            );
+        }
     }
 }

@@ -9122,6 +9122,7 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                     saved_allowed: false,
                     state: TailscaleAdmissionState::Off,
                     reason: None,
+                    unavailable_reason: None,
                     can_disable: false,
                 },
                 ..Default::default()
@@ -9310,6 +9311,7 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                     saved_allowed: false,
                     state: TailscaleAdmissionState::Off,
                     reason: None,
+                    unavailable_reason: None,
                     can_disable: false,
                 },
                 ..Default::default()
@@ -9412,6 +9414,7 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                     saved_allowed: true,
                     state: TailscaleAdmissionState::Active,
                     reason: None,
+                    unavailable_reason: None,
                     can_disable: true,
                 },
                 ..Default::default()
@@ -9500,6 +9503,7 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                         saved_allowed: true,
                         state: TailscaleAdmissionState::Suspended,
                         reason: Some("Tailscale unavailable".into()),
+                        unavailable_reason: None,
                         can_disable: true,
                     },
                     ..Default::default()

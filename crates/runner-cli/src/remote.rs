@@ -908,17 +908,31 @@ async fn run_tailscale_allow(
 ) -> Result<i32, ClientError> {
     let probe = typed(client.clone(), |c| c.remote_tailscale_probe()).await?;
     let Some(owner) = probe.verified_owner else {
-        let reason = probe
-            .unavailable_message
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(runner_core::remote::redact)
-            .unwrap_or_else(|| {
-                "Runner could not verify a personal Tailscale owner on this computer.".into()
-            });
-        return Err(ClientError::Refused(format!(
-            "{reason} Pairing by MagicDNS name is unavailable on this computer. Use `runner remote pair` to pair explicitly with a one-time link or QR code."
-        )));
+        let is_ip_forwarding = probe.unavailable_reason
+            == Some(runner_core::remote::TailscaleOwnerUnavailableReason::IpForwardingEnabled);
+        let recovery_hint = if probe.listener_enabled {
+            "Tailscale is already listening; run `runner remote pair` to create a fresh one-time pairing link or QR code."
+        } else {
+            "Enable the Tailscale listener (for example in Runner → Settings → Remote access), then run `runner remote pair` to create a fresh one-time pairing link or QR code."
+        };
+        let message = if is_ip_forwarding {
+            format!(
+                "IP forwarding is enabled on this computer, so macOS cannot verify exclusive Tailscale tunnel binding (your Tailscale owner check did not fail). Pairing by MagicDNS name is unavailable on this computer. {recovery_hint}"
+            )
+        } else {
+            let reason = probe
+                .unavailable_message
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(runner_core::remote::redact)
+                .unwrap_or_else(|| {
+                    "Runner could not verify a personal Tailscale owner on this computer.".into()
+                });
+            format!(
+                "{reason} Pairing by MagicDNS name is unavailable on this computer. {recovery_hint}"
+            )
+        };
+        return Err(ClientError::Refused(message));
     };
     let owner_label = format_verified_owner_label(&owner);
     let listener_line = if probe.listener_enabled {
@@ -2405,5 +2419,108 @@ mod computer_tests {
         assert_eq!(st.devices[0].fingerprint, sibling_fp);
         assert_eq!(st.computers.len(), 1);
         assert_eq!(st.computers[0].fingerprint, reverse_computer_fp);
+    }
+
+    #[tokio::test]
+    async fn tailscale_cli_distinguishes_ip_forwarding_from_owner_failure_and_guides_explicit_link()
+    {
+        use runner_core::remote::{
+            TailscaleAdmissionProbe, TailscaleAdmissionStatus, TailscaleOwnerUnavailableReason,
+        };
+
+        struct ForwardingMock(std::sync::Mutex<TailscaleAdmissionProbe>);
+        impl Transport for ForwardingMock {
+            fn call(&self, request: Request) -> Result<Response, ProtocolError> {
+                match request {
+                    Request::remote_tailscale_probe {} => {
+                        Ok(Response::remote_tailscale_probe(Ok(self
+                            .0
+                            .lock()
+                            .unwrap()
+                            .clone())))
+                    }
+                    other => panic!("unexpected request when forwarding blocks pairing: {other:?}"),
+                }
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(NoEvents)
+            }
+        }
+
+        // 1. Forwarding with listener OFF: distinguishes forwarding from owner verification failure,
+        //    never suggests sudo or disabling forwarding, and tells user to enable the listener
+        //    and run `runner remote pair`.
+        let mock = std::sync::Arc::new(ForwardingMock(std::sync::Mutex::new(
+            TailscaleAdmissionProbe {
+                listener_enabled: false,
+                direct_port: 41920,
+                first_use_suggestion: false,
+                saved_allowed: false,
+                effective: TailscaleAdmissionStatus::default(),
+                verified_owner: None,
+                unavailable_reason: Some(TailscaleOwnerUnavailableReason::IpForwardingEnabled),
+                unavailable_message: Some("IP forwarding is enabled on this computer.".into()),
+            },
+        )));
+        let client = DaemonClient::new(mock.clone());
+        let mut prompt = Vec::new();
+        let mut out = Vec::new();
+        let err_off = run_tailscale_allow(
+            client.clone(),
+            false,
+            &mut std::io::Cursor::new("y\n"),
+            &mut prompt,
+            &mut out,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_off.contains("IP forwarding"));
+        assert!(err_off.contains("owner check did not fail"));
+        assert!(err_off.contains("Enable the Tailscale listener"));
+        assert!(err_off.contains("runner remote pair"));
+        assert!(!err_off.to_ascii_lowercase().contains("sudo"));
+        assert!(!err_off.to_ascii_lowercase().contains("disable"));
+
+        // 2. Forwarding with listener ALREADY ON: tells user Tailscale is already listening and
+        //    to run `runner remote pair` for a fresh link.
+        mock.0.lock().unwrap().listener_enabled = true;
+        let err_on = run_tailscale_allow(
+            client,
+            false,
+            &mut std::io::Cursor::new("y\n"),
+            &mut prompt,
+            &mut out,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_on.contains("IP forwarding"));
+        assert!(err_on.contains("Tailscale is already listening"));
+        assert!(err_on.contains("runner remote pair"));
+        assert!(!err_on.to_ascii_lowercase().contains("disable"));
+
+        // 3. `runner remote status` (text & JSON) preserves the forwarding reason and typed enum.
+        let fwd_status = RemoteStatus {
+            tailscale_admission: TailscaleAdmissionStatus {
+                saved_allowed: true,
+                state: TailscaleAdmissionState::Unavailable,
+                reason: Some(
+                    "IP forwarding is enabled on this computer, so macOS cannot verify exclusive Tailscale tunnel binding."
+                        .into(),
+                ),
+                unavailable_reason: Some(TailscaleOwnerUnavailableReason::IpForwardingEnabled),
+                can_disable: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let text = format_status(&fwd_status, &RemoteTrust::default());
+        assert!(text.contains("Name pairing unavailable — IP forwarding is enabled"));
+        let json_val = status_with_trust(&fwd_status, &RemoteTrust::default());
+        assert_eq!(
+            json_val["tailscale_admission"]["unavailable_reason"],
+            "ip_forwarding_enabled"
+        );
     }
 }

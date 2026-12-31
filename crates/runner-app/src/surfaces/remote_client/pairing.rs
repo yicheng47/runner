@@ -469,6 +469,12 @@ fn localized_magic_dns_error(kind: MagicDnsErrorKind, attempted_port: Option<u16
         MagicDnsErrorKind::TailscaleUnavailable => {
             crate::i18n::text("client.magic_dns_err_tailscale_unavailable").to_owned()
         }
+        MagicDnsErrorKind::IpForwardingEnabled => {
+            crate::i18n::text("client.magic_dns_err_ip_forwarding").to_owned()
+        }
+        MagicDnsErrorKind::TunnelVerificationUnavailable => {
+            crate::i18n::text("client.magic_dns_err_tunnel_verification").to_owned()
+        }
         MagicDnsErrorKind::MagicDnsDisabled => {
             crate::i18n::text("client.magic_dns_err_magic_dns_disabled").to_owned()
         }
@@ -3020,6 +3026,8 @@ impl RemoteClient {
                 err.kind,
                 MagicDnsErrorKind::HostDeclined
                     | MagicDnsErrorKind::TailscaleUnavailable
+                    | MagicDnsErrorKind::IpForwardingEnabled
+                    | MagicDnsErrorKind::TunnelVerificationUnavailable
                     | MagicDnsErrorKind::MagicDnsDisabled
                     | MagicDnsErrorKind::OwnerMismatch
                     | MagicDnsErrorKind::HostKeyChanged
@@ -4463,5 +4471,46 @@ impl RemoteClient {
             )
             .map(crate::platform_ui::window_scrim)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magic_dns_forwarding_copy_is_distinct_from_owner_and_generic_refusal_in_both_locales() {
+        for locale in [
+            crate::i18n::Locale::English,
+            crate::i18n::Locale::SimplifiedChinese,
+        ] {
+            crate::i18n::testing::with_locale(locale, || {
+                let fwd = localized_magic_dns_error(MagicDnsErrorKind::IpForwardingEnabled, None);
+                let owner =
+                    localized_magic_dns_error(MagicDnsErrorKind::TailscaleUnavailable, None);
+                let tunnel = localized_magic_dns_error(
+                    MagicDnsErrorKind::TunnelVerificationUnavailable,
+                    None,
+                );
+                let refused = localized_magic_dns_error(MagicDnsErrorKind::NoResponse, Some(42967));
+
+                assert_ne!(fwd, owner);
+                assert_ne!(fwd, tunnel);
+                assert_ne!(fwd, refused);
+                assert_ne!(tunnel, owner);
+                if locale == crate::i18n::Locale::English {
+                    assert!(fwd.contains("IP forwarding"));
+                    assert!(fwd.contains("fresh pairing link"));
+                    assert!(!fwd.to_ascii_lowercase().contains("disable"));
+                    assert!(refused.contains("42967"));
+                    assert!(!refused.to_ascii_lowercase().contains("forwarding"));
+                } else {
+                    assert!(fwd.contains("IP 转发"));
+                    assert!(fwd.contains("配对链接"));
+                    assert!(refused.contains("42967"));
+                    assert!(!refused.contains("转发"));
+                }
+            });
+        }
     }
 }

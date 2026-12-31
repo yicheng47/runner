@@ -26076,6 +26076,53 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
                     );
                 })
                 .unwrap();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_USE_LINK").is_none(),
+                "generic NoResponse must not claim local forwarding or alter its generic error layout"
+            );
+
+            // Local forwarding & generic tunnel verification failures show the Use a pairing link
+            // recovery action directly on the MagicDNS entry error card.
+            for local_err_kind in [
+                MagicDnsErrorKind::IpForwardingEnabled,
+                MagicDnsErrorKind::TunnelVerificationUnavailable,
+            ] {
+                fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                    MagicDnsPreviewResult::Failed {
+                        error: local_err_kind,
+                        message: "RAW_DAEMON_TEXT".into(),
+                        attempted_port: Some(42920),
+                        matching_computer_id: None,
+                        matching_computer_name: None,
+                    },
+                ));
+                window
+                    .update(&mut cx, |root, window, cx| {
+                        root.remote_client.submit_magic_dns_preview(window, cx);
+                    })
+                    .unwrap();
+                let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let matched = window
+                        .read_with(&cx, |root, _| {
+                            matches!(
+                                &root.remote_client.ui.pair.as_ref().unwrap().mode,
+                                pairing::PairMode::MagicDns(md)
+                                    if md.error.as_ref().is_some_and(|e| e.kind == local_err_kind)
+                            )
+                        })
+                        .unwrap();
+                    if matched && visual.debug_bounds("COMPUTER_PAIR_USE_LINK").is_some() {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < dl,
+                        "expected Use a pairing link action for {local_err_kind:?}"
+                    );
+                    visual.run_until_parked();
+                    std::thread::yield_now();
+                }
+            }
 
             // 5c. Gated confirm + Back after dispatch -> late Interrupted preserves exact-key recovery
             //     banner independently of the active Entry dialog without overwriting typed text!

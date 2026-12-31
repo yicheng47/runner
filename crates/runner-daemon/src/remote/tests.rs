@@ -11407,6 +11407,8 @@ struct LoopbackTailscaleTestProvider {
     peer: std::sync::Mutex<Result<tailscale::VerifiedPeerNode, tailscale::PeerVerificationError>>,
     dns_ips: std::sync::Mutex<Vec<std::net::IpAddr>>,
     tunnel_ok: AtomicBool,
+    tunnel_errors_by_ip:
+        std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, tailscale::TunnelProofError>>,
 }
 
 impl LoopbackTailscaleTestProvider {
@@ -11445,6 +11447,7 @@ impl LoopbackTailscaleTestProvider {
             })),
             dns_ips: std::sync::Mutex::new(vec![peer_ip.parse().unwrap()]),
             tunnel_ok: AtomicBool::new(true),
+            tunnel_errors_by_ip: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -11538,6 +11541,9 @@ impl tailscale::TailscaleProvider for LoopbackTailscaleTestProvider {
         &self,
         local_ip: std::net::IpAddr,
     ) -> Result<tailscale::TunnelBinding, tailscale::TunnelProofError> {
+        if let Some(err) = self.tunnel_errors_by_ip.lock().unwrap().get(&local_ip) {
+            return Err(*err);
+        }
         if !self.tunnel_ok.load(Ordering::Acquire) {
             return Err(tailscale::TunnelProofError::WeakHostIngress);
         }
@@ -14898,4 +14904,578 @@ async fn magicdns_stale_probe_invalidation_idempotent_disable_failed_clear_and_p
         drop(blocker);
         host.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn magicdns_forwarding_mixed_family_saved_grant_and_explicit_link_recovery() {
+    let pick_free_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let host_v4: std::net::IpAddr = "100.64.0.10".parse().unwrap();
+    let host_v6: std::net::IpAddr = "fd7a:115c:a1e0::10".parse().unwrap();
+    let port = pick_free_port();
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let provider = Arc::new(LoopbackTailscaleTestProvider::new(
+        "nFwdHost",
+        "fwdhost.tail1a2b.ts.net",
+        "100.64.0.10",
+        "nFwdCli",
+        "fwdcli.tail1a2b.ts.net",
+        "100.64.0.20",
+    ));
+    if let Ok(local) = provider.local.lock().unwrap().as_mut() {
+        local.tailscale_ips = vec![host_v4, host_v6];
+    }
+    let listener_verified = Arc::new(AtomicBool::new(false));
+    let host = spawn_with_signal_and_options(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("Forwarding Host".into()),
+        None,
+        TestHooks {
+            tailscale_provider: Some(provider.clone()),
+            loopback_tailscale: Some(("fwdhost.tail1a2b.ts.net".into(), listener_verified.clone())),
+            ..Default::default()
+        },
+    );
+    host.wait_ready().await;
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+
+    // 1. Mixed-family host in BOTH orders (`[v4_fwd, v6_ok]` and `[v4_ok, v6_fwd]`):
+    //    preflight must fail closed with `IpForwardingEnabled` (not `verified_owner = Some(...)`),
+    //    distinguished from owner verification failure and generic unknown tunnel errors.
+    for blocked_ip in [host_v4, host_v6] {
+        {
+            let mut errs = provider.tunnel_errors_by_ip.lock().unwrap();
+            errs.clear();
+            errs.insert(blocked_ip, tailscale::TunnelProofError::IpForwardingEnabled);
+        }
+
+        let probe = host.tailscale_probe().await.unwrap();
+        assert!(probe.verified_owner.is_none());
+        assert_eq!(
+            probe.unavailable_reason,
+            Some(remote::TailscaleOwnerUnavailableReason::IpForwardingEnabled)
+        );
+        let msg = probe.unavailable_message.as_deref().unwrap_or_default();
+        assert!(msg.contains("IP forwarding"));
+        assert!(msg.contains("runner remote pair"));
+    }
+
+    // Mixed forwarding + unreadable/weak-host must stay generic `TunnelVerificationUnavailable`
+    // in both orders!
+    for (fwd_ip, weak_ip) in [(host_v4, host_v6), (host_v6, host_v4)] {
+        {
+            let mut errs = provider.tunnel_errors_by_ip.lock().unwrap();
+            errs.clear();
+            errs.insert(fwd_ip, tailscale::TunnelProofError::IpForwardingEnabled);
+            errs.insert(weak_ip, tailscale::TunnelProofError::WeakHostIngress);
+        }
+
+        let probe = host.tailscale_probe().await.unwrap();
+        assert!(probe.verified_owner.is_none());
+        assert_eq!(
+            probe.unavailable_reason,
+            Some(remote::TailscaleOwnerUnavailableReason::TunnelVerificationUnavailable)
+        );
+    }
+
+    // 2. Listener-only setup with forwarding active succeeds (no grant created) and allows
+    //    explicit pairing with a fresh `runner://pair` link over the Tailscale listener!
+    {
+        let mut errs = provider.tunnel_errors_by_ip.lock().unwrap();
+        errs.clear();
+        errs.insert(host_v4, tailscale::TunnelProofError::IpForwardingEnabled);
+        errs.insert(host_v6, tailscale::TunnelProofError::IpForwardingEnabled);
+    }
+    let listener_only = host
+        .set_tailscale_admission(true, false, Some(port), None)
+        .await
+        .unwrap();
+    assert!(!listener_only.status.tailscale_admission.saved_allowed);
+    assert_eq!(
+        listener_only.status.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Off
+    );
+    assert!(matches!(
+        listener_only.status.tailscale,
+        remote::TailscaleListenerStatus::Listening { port: p, .. } if p == port
+    ));
+
+    // Open a fresh pairing window and pair explicitly from a client over the Tailscale route.
+    let opened = host.open_pairing_window().await.unwrap();
+    assert!(opened.routes.contains(&remote::RouteKind::Tailscale));
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    let client = spawn_with_signal_and_options(
+        client_root.path().into(),
+        client_store,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("Forwarding Client".into()),
+        None,
+        TestHooks::default(),
+    );
+    client.wait_ready().await;
+    client
+        .client()
+        .unwrap()
+        .inject_service_for_test(Arc::new(LoopbackBoundTailscaleService));
+    let paired = client
+        .pair_link(opened.link)
+        .await
+        .expect("explicit pairing link must succeed while forwarding disables name pairing");
+    assert!(paired.paired);
+    assert!(paired
+        .available_routes
+        .contains(&remote::RouteKind::Tailscale));
+
+    // 3. Once forwarding turns off at the SAME IP/interface, listener-only setup can be
+    //    upgraded via `set_tailscale_admission(false, true, ...)` (without toggling listener off),
+    //    which refreshes the conventional listener into a verified binding and saves the grant!
+    provider.tunnel_errors_by_ip.lock().unwrap().clear();
+    listener_verified.store(true, Ordering::Release);
+    let verified_probe = host.tailscale_probe().await.unwrap();
+    let probe_ref = verified_probe.verified_owner.unwrap().probe_ref;
+    let enabled = host
+        .set_tailscale_admission(false, true, None, Some(probe_ref))
+        .await
+        .unwrap();
+    assert!(enabled.consent_error.is_none());
+    assert!(enabled.status.tailscale_admission.saved_allowed);
+    assert_eq!(
+        enabled.status.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Active
+    );
+
+    // 4. Stale `probe_ref` obtained while supported must NEVER grant after forwarding turns on!
+    let stale_probe = host.tailscale_probe().await.unwrap();
+    let stale_ref = stale_probe.verified_owner.unwrap().probe_ref;
+    {
+        let mut errs = provider.tunnel_errors_by_ip.lock().unwrap();
+        errs.insert(host_v4, tailscale::TunnelProofError::IpForwardingEnabled);
+    }
+    listener_verified.store(false, Ordering::Release);
+    let stale_err = host
+        .set_tailscale_admission(false, true, None, Some(stale_ref))
+        .await
+        .unwrap_err();
+    assert!(stale_err.contains("IP forwarding"));
+
+    // 5. Saved grant must NOT be erased merely because forwarding turned on, AND saved status
+    //    must report `IpForwardingEnabled` (NOT masked by `!tunnel_verified` as generic tunnel!).
+    let fwd_status = host.set_tailscale(true, Some(port)).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let observed_fwd = loop {
+        let s = host.status();
+        if s.tailscale_admission.unavailable_reason
+            == Some(remote::TailscaleOwnerUnavailableReason::IpForwardingEnabled)
+        {
+            break s;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected saved status to surface IpForwardingEnabled without masking, last={:?}",
+            s.tailscale_admission
+        );
+        tokio::task::yield_now().await;
+    };
+    assert!(fwd_status.tailscale_admission.saved_allowed);
+    assert!(observed_fwd.tailscale_admission.saved_allowed);
+    assert_eq!(
+        observed_fwd.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Unavailable
+    );
+    assert_eq!(
+        observed_fwd.tailscale_admission.unavailable_reason,
+        Some(remote::TailscaleOwnerUnavailableReason::IpForwardingEnabled)
+    );
+    assert!(observed_fwd.tailscale_admission.can_disable);
+
+    // 6. Owner verification failure (`ProfileAccessDenied`) while the listener is conventional
+    //    must surface `ProfileAccessDenied` instead of being masked as a tunnel error!
+    let saved_local = provider.local.lock().unwrap().clone();
+    *provider.local.lock().unwrap() =
+        Err(tailscale::TailscaleIdentityUnavailable::ProfileAccessDenied);
+    let _ = host.tailscale_probe().await.unwrap();
+    let owner_status = host.status();
+    assert!(owner_status.tailscale_admission.saved_allowed);
+    assert_eq!(
+        owner_status.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Unavailable
+    );
+    assert_eq!(
+        owner_status.tailscale_admission.unavailable_reason,
+        Some(remote::TailscaleOwnerUnavailableReason::ProfileAccessDenied)
+    );
+
+    // 7. Existing paired key still authenticates while forwarding is on, and restoring
+    //    owner + tunnel verification reactivates the preserved saved grant!
+    let overview = client.overview(paired.id.clone(), None).await;
+    assert!(
+        overview.is_ok(),
+        "existing paired device must remain usable while forwarding blocks name pairing: {overview:?}"
+    );
+    *provider.local.lock().unwrap() = saved_local;
+    provider.tunnel_errors_by_ip.lock().unwrap().clear();
+    listener_verified.store(true, Ordering::Release);
+    let _ = host.set_tailscale(true, Some(port)).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let s = host.status();
+        if s.tailscale_admission.state == remote::TailscaleAdmissionState::Active {
+            assert!(s.tailscale_admission.saved_allowed);
+            assert_eq!(s.tailscale_admission.unavailable_reason, None);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "preserved saved grant should reactivate once forwarding clears, last={:?}",
+            s.tailscale_admission
+        );
+        tokio::task::yield_now().await;
+    }
+
+    client.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn magicdns_client_mixed_family_and_forwarding_diagnostics() {
+    struct FamilyAwareBoundService {
+        v4_port: Option<u16>,
+        v6_port: Option<u16>,
+        dialed: std::sync::Mutex<Vec<std::net::SocketAddr>>,
+    }
+
+    impl client::Service for FamilyAwareBoundService {
+        fn list<'a>(
+            &'a self,
+            _context: &'a client::Context,
+        ) -> futures_util::future::BoxFuture<'a, Result<Vec<remote::Computer>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn open<'a>(
+            &'a self,
+            _context: &'a client::Context,
+            _host_id: &'a str,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<(transport::Socket, Option<u64>), transport::Failure>,
+        > {
+            Box::pin(async { Err(transport::Failure::protocol()) })
+        }
+
+        fn open_direct_bound<'a>(
+            &'a self,
+            target: std::net::SocketAddr,
+            tunnel_binding: &'a tailscale::TunnelBinding,
+            _host_header: &'a str,
+            timeout: Duration,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<transport::BoundDirectConnection, transport::Failure>,
+        > {
+            self.dialed.lock().unwrap().push(target);
+            let chosen_port = if target.is_ipv6() {
+                self.v6_port
+            } else {
+                self.v4_port
+            };
+            let local_ip = tunnel_binding.local_ip;
+            Box::pin(async move {
+                let Some(port) = chosen_port else {
+                    return Err(transport::Failure::direct_refused());
+                };
+                let stream = transport::connect_direct("127.0.0.1", port, timeout).await?;
+                Ok(transport::BoundDirectConnection {
+                    stream,
+                    local_addr: std::net::SocketAddr::new(local_ip, 51000),
+                    peer_addr: target,
+                    tunnel_verified: true,
+                })
+            })
+        }
+    }
+
+    let pick_free_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let host_v4: std::net::IpAddr = "100.64.0.10".parse().unwrap();
+    let host_v6: std::net::IpAddr = "fd7a:115c:a1e0::10".parse().unwrap();
+    let cli_v4: std::net::IpAddr = "100.64.0.20".parse().unwrap();
+    let cli_v6: std::net::IpAddr = "fd7a:115c:a1e0::20".parse().unwrap();
+
+    // Start a real verified host on loopback (we simulate IPv6 dial reaching it via FamilyAwareBoundService).
+    let host_port = pick_free_port();
+    let host_root = tempfile::tempdir().unwrap();
+    let host_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+        "nDualHost",
+        "dualhost.tail1a2b.ts.net",
+        "100.64.0.10",
+        "nDualCli",
+        "dualcli.tail1a2b.ts.net",
+        "100.64.0.20",
+    ));
+    if let Ok(local) = host_provider.local.lock().unwrap().as_mut() {
+        local.tailscale_ips = vec![host_v4, host_v6];
+    }
+    if let Ok(peer) = host_provider.peer.lock().unwrap().as_mut() {
+        peer.node_ips = vec![cli_v4, cli_v6];
+    }
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("Dual Host".into()),
+        None,
+        TestHooks {
+            tailscale_provider: Some(host_provider),
+            loopback_tailscale: Some((
+                "dualhost.tail1a2b.ts.net".into(),
+                Arc::new(AtomicBool::new(true)),
+            )),
+            ..Default::default()
+        },
+    );
+    host.wait_ready().await;
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    let probe = host.tailscale_probe().await.unwrap();
+    let probe_ref = probe.verified_owner.unwrap().probe_ref;
+    let set_res = host
+        .set_tailscale_admission(true, true, Some(host_port), Some(probe_ref))
+        .await
+        .unwrap();
+    assert_eq!(
+        set_res.status.tailscale_admission.state,
+        remote::TailscaleAdmissionState::Active
+    );
+
+    let cli_provider = Arc::new(LoopbackTailscaleTestProvider::new(
+        "nDualCli",
+        "dualcli.tail1a2b.ts.net",
+        "100.64.0.20",
+        "nDualHost",
+        "dualhost.tail1a2b.ts.net",
+        "100.64.0.10",
+    ));
+    if let Ok(local) = cli_provider.local.lock().unwrap().as_mut() {
+        local.tailscale_ips = vec![cli_v4, cli_v6];
+    }
+    if let Ok(peer) = cli_provider.peer.lock().unwrap().as_mut() {
+        peer.node_ips = vec![host_v4, host_v6];
+    }
+    *cli_provider.dns_ips.lock().unwrap() = vec![host_v4, host_v6];
+
+    let service = Arc::new(FamilyAwareBoundService {
+        v4_port: None,
+        v6_port: Some(host_port),
+        dialed: std::sync::Mutex::new(Vec::new()),
+    });
+    let cli_root = tempfile::tempdir().unwrap();
+    let client = spawn_with_signal_and_options(
+        cli_root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("Dual Client".into()),
+        None,
+        TestHooks {
+            tailscale_provider: Some(cli_provider.clone()),
+            ..Default::default()
+        },
+    );
+    client.wait_ready().await;
+    client
+        .client()
+        .unwrap()
+        .inject_service_for_test(service.clone());
+
+    // 1. Client with BOTH families blocked by IP forwarding -> `IpForwardingEnabled` (zero dials).
+    {
+        let mut errs = cli_provider.tunnel_errors_by_ip.lock().unwrap();
+        errs.insert(cli_v4, tailscale::TunnelProofError::IpForwardingEnabled);
+        errs.insert(cli_v6, tailscale::TunnelProofError::IpForwardingEnabled);
+    }
+    let res = client
+        .tailscale_preview(
+            remote::Secret(format!("dualhost.tail1a2b.ts.net:{host_port}")),
+            101,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res,
+        remote::MagicDnsPreviewResult::Failed {
+            error: remote::MagicDnsErrorKind::IpForwardingEnabled,
+            ..
+        }
+    ));
+    assert!(service.dialed.lock().unwrap().is_empty());
+
+    // 2. Client with mixed forwarding + unreadable/weak-host -> stays generic
+    //    `TunnelVerificationUnavailable` (never over-attributes forwarding).
+    {
+        let mut errs = cli_provider.tunnel_errors_by_ip.lock().unwrap();
+        errs.clear();
+        errs.insert(cli_v4, tailscale::TunnelProofError::IpForwardingEnabled);
+        errs.insert(cli_v6, tailscale::TunnelProofError::WeakHostIngress);
+    }
+    let res = client
+        .tailscale_preview(
+            remote::Secret(format!("dualhost.tail1a2b.ts.net:{host_port}")),
+            102,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res,
+        remote::MagicDnsPreviewResult::Failed {
+            error: remote::MagicDnsErrorKind::TunnelVerificationUnavailable,
+            ..
+        }
+    ));
+
+    // 3. Mixed-family client (`[v4_fwd, v6_ok]`): IPv4 is skipped, supported IPv6 stays eligible
+    //    and succeeds preview!
+    {
+        let mut errs = cli_provider.tunnel_errors_by_ip.lock().unwrap();
+        errs.clear();
+        errs.insert(cli_v4, tailscale::TunnelProofError::IpForwardingEnabled);
+    }
+    let res = client
+        .tailscale_preview(
+            remote::Secret(format!("dualhost.tail1a2b.ts.net:{host_port}")),
+            103,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(res, remote::MagicDnsPreviewResult::Review { .. }),
+        "supported IPv6 family must remain eligible when only IPv4 has forwarding enabled, got {res:?}"
+    );
+    assert_eq!(
+        *service.dialed.lock().unwrap(),
+        vec![std::net::SocketAddr::new(host_v6, host_port)]
+    );
+
+    // 4. Mixed-family client in BOTH orders (`[v4_fwd, v6_ok]` and `[v4_ok, v6_fwd]`) when the
+    //    eligible family gets TCP refusal: real refusal takes precedence -> `NoResponse`!
+    let refusing_service = Arc::new(FamilyAwareBoundService {
+        v4_port: None,
+        v6_port: None,
+        dialed: std::sync::Mutex::new(Vec::new()),
+    });
+    let cli2_root = tempfile::tempdir().unwrap();
+    let client2 = spawn_with_signal_and_options(
+        cli2_root.path().into(),
+        Arc::new(store::MemoryStore::default()),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        false,
+        Some("Dual Client Refused".into()),
+        None,
+        TestHooks {
+            tailscale_provider: Some(cli_provider.clone()),
+            ..Default::default()
+        },
+    );
+    client2.wait_ready().await;
+    client2
+        .client()
+        .unwrap()
+        .inject_service_for_test(refusing_service.clone());
+    for (idx, (blocked_ip, expected_dial_ip)) in [(cli_v4, host_v6), (cli_v6, host_v4)]
+        .into_iter()
+        .enumerate()
+    {
+        refusing_service.dialed.lock().unwrap().clear();
+        {
+            let mut errs = cli_provider.tunnel_errors_by_ip.lock().unwrap();
+            errs.clear();
+            errs.insert(blocked_ip, tailscale::TunnelProofError::IpForwardingEnabled);
+        }
+
+        let res = client2
+            .tailscale_preview(
+                remote::Secret(format!("dualhost.tail1a2b.ts.net:{host_port}")),
+                200 + idx as u64,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                res,
+                remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    ..
+                }
+            ),
+            "real refusal on eligible family must take precedence over skipped {blocked_ip}, got {res:?}"
+        );
+        assert_eq!(
+            *refusing_service.dialed.lock().unwrap(),
+            vec![std::net::SocketAddr::new(expected_dial_ip, host_port)]
+        );
+    }
+
+    // 5. Both client families verified against a closed remote port (Studio -> locked MacBook):
+    //    must stay generic `NoResponse` and never infer remote forwarding!
+    cli_provider.tunnel_errors_by_ip.lock().unwrap().clear();
+    let res = client2
+        .tailscale_preview(
+            remote::Secret(format!("dualhost.tail1a2b.ts.net:{host_port}")),
+            300,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res,
+        remote::MagicDnsPreviewResult::Failed {
+            error: remote::MagicDnsErrorKind::NoResponse,
+            ..
+        }
+    ));
+
+    client2.shutdown().await;
+    client.shutdown().await;
+    host.shutdown().await;
 }

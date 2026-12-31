@@ -22,7 +22,7 @@ After one host setup, another desktop signed in to the same personal Tailscale a
 
 The client pins the host key and saves only the verified full MagicDNS name and port—no pairing window is opened or consumed, and existing devices keep working across upgrades without pairing again. You can add **Local network** or **Runner relay** later from the paired computer's page (pasting a copied `name:port` into the **Tailscale** route editor splits the address and port automatically while keeping bare IPv6 addresses and name-only port values intact).
 
-Turning off **Let my devices pair without a link**—from **Tailscale → Listening** (or from the Tailscale status details even while disconnected or unavailable)—stops new and pending name pairings immediately while keeping the Tailscale listener, existing pairings, and link/QR pairing working. Tagged or shared Tailscale devices, different owners, and hosts where Tailscale denies profile verification continue using explicit links, QR codes, or Relay PINs.
+Turning off **Let my devices pair without a link**—from **Tailscale → Listening** (or from the Tailscale status details even while disconnected or unavailable)—stops new and pending name pairings immediately while keeping the Tailscale listener, existing pairings, and link/QR pairing working. Tagged or shared Tailscale devices, different owners, macOS hosts or clients where IP forwarding prevents exclusive tunnel verification, and hosts where Tailscale denies profile verification continue using an enabled listener with explicit links, QR codes, or Relay PINs.
 
 ## Pair over LAN or Tailscale (no account required)
 
@@ -68,7 +68,7 @@ runner remote tailscale --allow-my-devices
 runner remote tailscale --disallow-my-devices
 ```
 
-If Tailscale denies current-profile access to an ordinary headless service user (for example on Linux without Tailscale operator read access to profiles), Runner explains that pairing by name is unavailable and directs you to `runner remote pair` rather than asking for elevated privileges.
+If Tailscale denies current-profile access to an ordinary headless service user (for example on Linux without Tailscale operator read access to profiles), or if IP forwarding is enabled on macOS and prevents exclusive Tailscale tunnel verification, Runner explains the specific reason and directs you to enable a listener and run `runner remote pair` for a fresh one-time link rather than asking for elevated privileges or disabling IP forwarding.
 
 To enroll a headless host on Runner Relay and set its 6-digit relay PIN:
 

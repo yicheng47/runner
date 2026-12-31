@@ -6925,7 +6925,8 @@ impl Client {
 
         let host_header = format!("{}:{}", resolved.canonical_dns_name, resolved.port);
         let mut power_rx = self.subscribe_power();
-        let mut tunnel_proof_failed = false;
+        let mut tunnel_proof_errors: Vec<super::tailscale::TunnelProofError> = Vec::new();
+        let mut unverified_connected = false;
         let mut last_dial_error: Option<String> = None;
 
         for target_addr in &resolved.addresses {
@@ -6944,8 +6945,8 @@ impl Client {
             };
             let binding = match provider.verify_tunnel_for_ip(local_ip) {
                 Ok(binding) => binding,
-                Err(_) => {
-                    tunnel_proof_failed = true;
+                Err(err) => {
+                    tunnel_proof_errors.push(err);
                     continue;
                 }
             };
@@ -7005,7 +7006,7 @@ impl Client {
                             Instant::now() + Duration::from_millis(200),
                         )
                         .await;
-                        tunnel_proof_failed = true;
+                        unverified_connected = true;
                         continue;
                     }
                     return Ok((conn.stream, conn.local_addr, conn.peer_addr, pair_guard));
@@ -7016,11 +7017,20 @@ impl Client {
             }
         }
 
-        if tunnel_proof_failed && last_dial_error.is_none() {
-            return Err((
-                remote::MagicDnsErrorKind::TailscaleUnavailable,
-                "Runner could not verify the local Tailscale tunnel for outbound pairing. Use a pairing link instead.".into(),
-            ));
+        if last_dial_error.is_none() && (!tunnel_proof_errors.is_empty() || unverified_connected) {
+            return match super::tailscale::classify_client_tunnel_proof_errors(
+                &tunnel_proof_errors,
+                unverified_connected,
+            ) {
+                super::tailscale::TailscaleIdentityUnavailable::IpForwardingEnabled => Err((
+                    remote::MagicDnsErrorKind::IpForwardingEnabled,
+                    "IP forwarding is enabled on this computer, so macOS cannot verify exclusive Tailscale tunnel binding for pairing by name. Make sure the other computer has Tailscale enabled and use a fresh pairing link instead.".into(),
+                )),
+                _ => Err((
+                    remote::MagicDnsErrorKind::TunnelVerificationUnavailable,
+                    "Runner could not verify exclusive Tailscale tunnel binding on this computer. Make sure the other computer has Tailscale enabled and use a fresh pairing link instead.".into(),
+                )),
+            };
         }
         Err((
             remote::MagicDnsErrorKind::NoResponse,
@@ -7435,9 +7445,13 @@ fn map_magicdns_local_unavailable(
             remote::MagicDnsErrorKind::TailscaleUnavailable,
             "Runner couldn't verify this Tailscale control server. Use a pairing link instead.".into(),
         ),
+        U::IpForwardingEnabled => (
+            remote::MagicDnsErrorKind::IpForwardingEnabled,
+            "IP forwarding is enabled on this computer, so macOS cannot verify exclusive Tailscale tunnel binding for pairing by name. Make sure the other computer has Tailscale enabled and use a fresh pairing link instead.".into(),
+        ),
         U::TunnelProofUnavailable => (
-            remote::MagicDnsErrorKind::TailscaleUnavailable,
-            "Runner couldn't verify the local Tailscale tunnel interface. Use a pairing link instead.".into(),
+            remote::MagicDnsErrorKind::TunnelVerificationUnavailable,
+            "Runner could not verify exclusive Tailscale tunnel binding on this computer. Make sure the other computer has Tailscale enabled and use a fresh pairing link instead.".into(),
         ),
         U::VerificationUnavailable => (
             remote::MagicDnsErrorKind::TailscaleUnavailable,
