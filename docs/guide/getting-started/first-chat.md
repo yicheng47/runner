@@ -14,7 +14,7 @@ Start a chat to work with one agent in its own native terminal, or split a tab t
 
 - **Stop:** Click the **Stop chat** icon in the pane header or press **⇧⌘X** / **Ctrl+Shift+X**. The stopped chat stays in Runner so you can read its output or continue later.
 - **Resume:** Click **Resume** on the stopped card (or press **⇧⌘R** / **Ctrl+Shift+R**) to continue the saved conversation when the runtime supports it.
-- **Archive:** Click **×** (or choose **Archive** from the chat menu) to move the chat out of the sidebar into **Settings → Archived**. Archiving preserves the saved conversation for later restore.
+- **Archive:** Click **×** (or choose **Archive** from the chat menu) to move the chat out of the sidebar into **Settings → Archived**. Archiving preserves the saved conversation; clicking **Restore** in **Settings → Archived** unarchives the chat and resumes it automatically so it returns to **Active** under your current sidebar filters.
 
 See [Sessions](../concepts/sessions.md) for the full lifecycle of chats and shells.
 
