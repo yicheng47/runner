@@ -161,6 +161,7 @@ pub(crate) struct LocalApiResponse {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalApiError {
+    #[allow(dead_code)]
     NotInstalled,
     Disconnected,
     PermissionDenied,
@@ -323,6 +324,7 @@ pub(crate) enum TunnelProofError {
     NoMatchingInterface,
     AmbiguousInterface,
     NotTunnelInterface,
+    #[allow(dead_code)]
     WeakHostIngress,
     SocketBindFailed,
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
