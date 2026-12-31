@@ -1009,7 +1009,11 @@ impl NativeRoot {
         } else {
             breakdown(&links)
         };
-        let fingerprint = account::fingerprint(status, trust);
+        let fingerprint = if runner_core::remote::shows_hosting_fingerprint(status, trust) {
+            account::fingerprint(status, trust)
+        } else {
+            String::new()
+        };
         let remote = &self.settings_page.remote;
         remote.fingerprint_copy.update(cx, |button, cx| {
             button.set_value((!fingerprint.is_empty()).then(|| fingerprint.clone()), cx)

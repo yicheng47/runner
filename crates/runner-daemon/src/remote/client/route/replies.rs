@@ -22,7 +22,11 @@ impl PendingCommit {
 impl Session {
     fn remove_outgoing(&mut self, id: u64) -> bool {
         let Some(pos) = self.outgoing.iter().position(|frame| match &frame.guard {
-            Some(OutgoingGuard::Request(key, _) | OutgoingGuard::Overview(key)) => *key == id,
+            Some(
+                OutgoingGuard::Request(key, _)
+                | OutgoingGuard::Overview(key)
+                | OutgoingGuard::InstallationProof(key),
+            ) => *key == id,
             Some(OutgoingGuard::UploadRequest(guard)) => guard.request_id == id,
             Some(OutgoingGuard::Commit(guard)) => guard.request_id == id,
             Some(OutgoingGuard::StreamPriority(_)) | None => false,
@@ -138,7 +142,68 @@ impl Session {
                 let _ = reply.send(Err(error.clone().into()));
             }
         }
+        self.pending_proof = None;
         self.shareable_overview = None;
+    }
+    pub(super) fn queue_installation_proof(
+        &mut self,
+        id: u64,
+        message: c::ClientMessage,
+        initiator: channel::InstallationProofInitiator,
+        identity_generation: u64,
+        deadline: Instant,
+    ) -> bool {
+        if self
+            .queue_guarded(message, Some(OutgoingGuard::InstallationProof(id)))
+            .is_err()
+        {
+            return false;
+        }
+        self.pending_proof = Some(PendingInstallationProof {
+            id,
+            initiator,
+            identity_generation,
+            deadline,
+        });
+        true
+    }
+    pub(super) fn take_proof_result(
+        &mut self,
+        id: u64,
+        value: &serde_json::Value,
+    ) -> Option<std::result::Result<(), String>> {
+        if self
+            .pending_proof
+            .as_ref()
+            .is_none_or(|proof| proof.id != id)
+        {
+            return None;
+        }
+        let pending = self.pending_proof.take().unwrap();
+        if let Some(err) = self.reply_error(id, pending.deadline, Instant::now()) {
+            return Some(Err(err.into()));
+        }
+        let reply = match c::InstallationProofResult::decode_value(value) {
+            Ok(reply) => reply,
+            Err(_) => return Some(Err("invalid installation proof reply".into())),
+        };
+        match pending.initiator.finish(&reply.reply.0) {
+            Ok(()) => Some(Ok(())),
+            Err(err) => Some(Err(format!("{err:?}"))),
+        }
+    }
+    pub(super) fn take_proof_error(&mut self, id: u64) -> bool {
+        if self
+            .pending_proof
+            .as_ref()
+            .is_some_and(|proof| proof.id == id)
+        {
+            self.pending_proof = None;
+            self.remove_outgoing(id);
+            true
+        } else {
+            false
+        }
     }
     pub(super) fn deadline(&self) -> Instant {
         self.pending
@@ -147,6 +212,7 @@ impl Session {
             .chain(self.pending_commits.values().map(|c| c.deadline))
             .chain(self.attachments.values().copied())
             .chain(self.overviews.values().map(|o| o.deadline))
+            .chain(self.pending_proof.as_ref().map(|p| p.deadline))
             .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
     }
@@ -155,8 +221,18 @@ impl Session {
         terminals: &mut terminal::Terminals,
         handle: &Handle,
         now: Instant,
-    ) {
+    ) -> bool {
         self.purge_cancelled_outgoing();
+        let mut proof_expired = false;
+        if self
+            .pending_proof
+            .as_ref()
+            .is_some_and(|proof| proof.deadline <= now)
+        {
+            let proof = self.pending_proof.take().unwrap();
+            self.remove_outgoing(proof.id);
+            proof_expired = true;
+        }
         let expired: Vec<_> = self
             .pending
             .iter()
@@ -197,6 +273,7 @@ impl Session {
         for id in expired {
             self.take_overview(id, now);
         }
+        proof_expired
     }
 
     fn take_reply(&mut self, id: u64, now: Instant) -> Option<Pending> {

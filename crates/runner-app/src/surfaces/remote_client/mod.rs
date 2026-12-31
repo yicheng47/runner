@@ -44,6 +44,7 @@ pub(crate) struct RemoteClient {
     workspace: Option<RemoteWindow>,
     next_archive_token: u64,
     pending_archives: Vec<PendingRemoteArchive>,
+    observed_reset_epoch: u64,
     app_store: Entity<AppStore>,
     root_focus: FocusHandle,
     usage_popover: Option<usage::UsageWatch>,
@@ -58,7 +59,22 @@ impl RemoteClient {
         cx: &mut Context<NativeRoot>,
     ) -> Self {
         let clients = app_store.read(cx).remote_clients.clone();
+        let observed_reset_epoch = clients.read(cx).reset_epoch();
         let subscription = cx.observe_in(&clients, window, |root, clients, window, cx| {
+            let reset_epoch = clients.read(cx).reset_epoch();
+            if reset_epoch != root.remote_client.observed_reset_epoch {
+                root.remote_client.observed_reset_epoch = reset_epoch;
+                root.remote_client
+                    .close_computer_route_page(Some(window), cx);
+                if root.remote_client.ui.pair.take().is_some() {
+                    root.remote_client.ui.pair_generation += 1;
+                }
+                root.remote_client.ui.picker_open = false;
+                root.remote_client.ui.picker_signed_in = false;
+                if root.remote_client.is_active() {
+                    root.return_to_this_computer(window, cx);
+                }
+            }
             let forgotten = root.remote_client.workspace.as_ref().is_some_and(|remote| {
                 clients.read(cx).connection(&remote.computer.id) == Connection::Forgotten
             });
@@ -125,6 +141,7 @@ impl RemoteClient {
             workspace: None,
             next_archive_token: 0,
             pending_archives: Vec::new(),
+            observed_reset_epoch,
             usage_popover: None,
             app_store,
             root_focus,
@@ -775,11 +792,12 @@ impl SettingsPeer<'_> {
 pub(crate) fn settings_peers<'a>(
     computers: &'a [Computer],
     trust: &'a RemoteTrust,
+    device_matches: &std::collections::HashMap<String, String>,
     status: &RemoteStatus,
     clients: &model::ClientState,
     scroll: &gpui::ScrollHandle,
 ) -> Vec<SettingsPeer<'a>> {
-    computer_rows(computers, trust)
+    computer_rows(computers, trust, device_matches)
         .into_iter()
         .filter(|row| row.access != Access::This)
         .map(|row| SettingsPeer {
@@ -788,6 +806,161 @@ pub(crate) fn settings_peers<'a>(
             anchor: gpui::ScrollAnchor::for_handle(scroll.clone()),
         })
         .collect()
+}
+
+pub(super) fn revoke_error_toast(
+    error: &runner_core::protocol::ClientError,
+    trust_refreshed: bool,
+) -> String {
+    if error.message.to_ascii_lowercase().contains("timed out") {
+        if trust_refreshed {
+            crate::i18n::text("remote.revoke_timeout_refreshed").to_string()
+        } else {
+            crate::i18n::text("remote.revoke_timeout_refresh_failed").to_string()
+        }
+    } else if !error.message.trim().is_empty() {
+        error.message.clone()
+    } else {
+        crate::i18n::text("client.action_failed").to_string()
+    }
+}
+
+pub(super) fn spawn_guarded_trust_and_matches_refresh(
+    store: Entity<crate::app_store::AppStore>,
+    client: DaemonClient,
+    cx: &mut Context<NativeRoot>,
+) {
+    let token = store.read(cx).begin_remote_matches_fetch();
+    let task = cx.background_spawn(async move {
+        (
+            client.remote_trust().ok(),
+            client.remote_device_matches().ok(),
+        )
+    });
+    cx.spawn(async move |weak, cx| {
+        let (trust, matches) = task.await;
+        let _ = weak.update(cx, |_root, cx| {
+            store.update(cx, |store, cx| {
+                store.apply_guarded_remote_refresh(token, trust, matches);
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+pub(crate) fn spawn_revoke_incoming_device(
+    store: Entity<crate::app_store::AppStore>,
+    client: DaemonClient,
+    computer_id: Option<&str>,
+    target_fp: String,
+    page_gen: Option<u64>,
+    cx: &mut Context<NativeRoot>,
+) -> bool {
+    if !verify_revoke_target(store.read(cx), computer_id, &target_fp) {
+        spawn_guarded_trust_and_matches_refresh(store, client, cx);
+        return false;
+    }
+    #[cfg(test)]
+    let revoke_reply_gate = store.update(cx, |store, _| store.revoke_reply_gate.take());
+    store.update(cx, |store, cx| {
+        store.clear_remote_device_match_for_device(&target_fp);
+        cx.notify();
+    });
+    let token = store.read(cx).begin_remote_matches_fetch();
+    let task = cx.background_spawn(async move {
+        match client.remote_revoke_device_with_coverage(target_fp) {
+            Ok(result) => {
+                let matches = client.remote_device_matches().ok();
+                Ok((result, matches))
+            }
+            Err(error) => {
+                let trust = client.remote_trust().ok();
+                let matches = client.remote_device_matches().ok();
+                Err((error, trust, matches))
+            }
+        }
+    });
+    cx.spawn(async move |weak, cx| {
+        let result = task.await;
+        #[cfg(test)]
+        let _gate_ack = if let Some(gate) = revoke_reply_gate {
+            Some(gate.wait().await)
+        } else {
+            None
+        };
+        let _ = weak.update(cx, |root, cx| {
+            if let Some(page_gen) = page_gen {
+                if let Some(page) = root
+                    .remote_client
+                    .ui
+                    .computer_page
+                    .as_mut()
+                    .filter(|p| p.generation == page_gen)
+                {
+                    page.revoking_incoming = false;
+                }
+            }
+            match result {
+                Ok((revoked, matches)) => {
+                    let installation_blocked = revoked.installation_blocked;
+                    store.update(cx, |store, cx| {
+                        store.apply_guarded_remote_refresh(token, Some(revoked.trust), matches);
+                        cx.notify();
+                    });
+                    if !installation_blocked {
+                        root.show_toast(
+                            crate::i18n::text("remote.revoke_key_only_notice"),
+                            crate::toast::ToastTone::Info,
+                            cx,
+                        );
+                    }
+                }
+                Err((error, trust, matches)) => {
+                    let trust_refreshed = trust.is_some();
+                    store.update(cx, |store, cx| {
+                        store.apply_guarded_remote_refresh(token, trust, matches);
+                        cx.notify();
+                    });
+                    root.show_toast(
+                        revoke_error_toast(&error, trust_refreshed),
+                        crate::toast::ToastTone::Error,
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+    true
+}
+
+pub(super) fn verify_revoke_target(
+    store: &crate::app_store::AppStore,
+    computer_id: Option<&str>,
+    fingerprint: &str,
+) -> bool {
+    let trust_unique = store.remote_trust.as_ref().is_some_and(|trust| {
+        trust
+            .devices
+            .iter()
+            .filter(|device| device.fingerprint == fingerprint)
+            .count()
+            == 1
+    });
+    if !trust_unique {
+        return false;
+    }
+    if let Some(computer_id) = computer_id {
+        store
+            .remote_device_matches
+            .get(computer_id)
+            .map(String::as_str)
+            == Some(fingerprint)
+    } else {
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -809,10 +982,7 @@ impl RemoteClient {
         in_settings: bool,
         cx: &mut Context<NativeRoot>,
     ) -> Option<Entity<PopoverMenu>> {
-        let incoming = devices
-            .iter()
-            .map(|device| device.fingerprint.clone())
-            .collect::<Vec<_>>();
+        let incoming_target = (devices.len() == 1).then(|| devices[0].fingerprint.clone());
         let outgoing = computer.filter(|c| c.paired).cloned();
         let signed_in = self.app_store.read(cx).remote_signed_in();
         let unpaired_relay = if in_settings && signed_in {
@@ -822,12 +992,13 @@ impl RemoteClient {
         } else {
             None
         };
-        if incoming.is_empty() && outgoing.is_none() && unpaired_relay.is_none() {
+        if incoming_target.is_none() && outgoing.is_none() && unpaired_relay.is_none() {
             return None;
         }
         let key = computer
             .map(|c| c.id.clone())
-            .unwrap_or_else(|| incoming.join("-"));
+            .or_else(|| incoming_target.clone())
+            .unwrap_or_default();
         let menu_key = format!(
             "computer-menu-{}-{key}",
             if in_settings { "settings" } else { "picker" }
@@ -836,7 +1007,7 @@ impl RemoteClient {
         let fingerprint = computer
             .map(|c| c.fingerprint.clone())
             .filter(|fp| !fp.is_empty())
-            .or_else(|| incoming.first().cloned())
+            .or_else(|| incoming_target.clone())
             .filter(|_| in_settings || computer.is_none());
         let is_custom_routes = outgoing
             .as_ref()
@@ -865,7 +1036,7 @@ impl RemoteClient {
         }
         let mut had_section = false;
         if unpaired_relay.is_some() {
-            if !incoming.is_empty() {
+            if incoming_target.is_some() {
                 items.push(
                     UiMenuItem::new(crate::i18n::message("client.pair_with_pin"))
                         .icon("key-round.svg")
@@ -887,7 +1058,7 @@ impl RemoteClient {
             }
             had_section = true;
         }
-        if !incoming.is_empty() {
+        if incoming_target.is_some() {
             items.push(
                 UiMenuItem::new(crate::i18n::message(if in_settings {
                     "remote.revoke_incoming"
@@ -908,13 +1079,13 @@ impl RemoteClient {
                 }))
                 .icon("unplug.svg")
                 .destructive(in_settings)
-                .separator_before(had_section && incoming.is_empty()),
+                .separator_before(had_section && incoming_target.is_none()),
             );
             actions.push(Some(ComputerMenuAction::Forget));
         }
         let cache_key = format!(
             "{menu_key}-{}-{}-{}-{}-{}-{}-{}",
-            incoming.join("-"),
+            incoming_target.as_deref().unwrap_or(""),
             outgoing.is_some(),
             unpaired_relay.is_some(),
             is_custom_routes,
@@ -922,6 +1093,7 @@ impl RemoteClient {
             ts_ep_key,
             fingerprint.as_deref().unwrap_or("")
         );
+        let target_computer_id = outgoing.as_ref().map(|c| c.id.clone());
         Some(
             self.ui
                 .menus
@@ -959,33 +1131,28 @@ impl RemoteClient {
                                         }
                                     }
                                     ComputerMenuAction::Revoke => {
-                                        let client = root.core(cx).clone();
-                                        let fingerprints = incoming.clone();
+                                        let Some(target_fp) = incoming_target.clone() else {
+                                            return;
+                                        };
                                         let store = root.app_store.clone();
-                                        let task = cx.background_spawn(async move {
-                                            for fingerprint in fingerprints {
-                                                client.remote_revoke_device(fingerprint)?;
-                                            }
-                                            client.remote_trust()
-                                        });
-                                        cx.spawn(async move |weak, cx| {
-                                            let result = task.await;
-                                            let _ = weak.update(cx, |root, cx| match result {
-                                                Ok(trust) => store.update(cx, |store, cx| {
-                                                    store.remote_trust = Some(trust);
-                                                    cx.notify();
-                                                }),
-                                                Err(_) => root.show_toast(
-                                                    crate::i18n::text("client.action_failed"),
-                                                    crate::toast::ToastTone::Error,
-                                                    cx,
-                                                ),
-                                            });
-                                        })
-                                        .detach();
+                                        let client = root.core(cx).clone();
+                                        let _ = spawn_revoke_incoming_device(
+                                            store,
+                                            client,
+                                            target_computer_id.as_deref(),
+                                            target_fp,
+                                            None,
+                                            cx,
+                                        );
                                     }
                                     ComputerMenuAction::Forget => {
                                         if let Some(computer) = &outgoing {
+                                            root.app_store.update(cx, |store, cx| {
+                                                store.clear_remote_device_match_for_computer(
+                                                    &computer.id,
+                                                );
+                                                cx.notify();
+                                            });
                                             state(&root.app_store, cx)
                                                 .read(cx)
                                                 .send(Command::Forget(computer.id.clone()));

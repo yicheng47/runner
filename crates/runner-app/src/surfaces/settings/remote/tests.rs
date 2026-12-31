@@ -283,6 +283,15 @@ struct RemoteRequests {
     retry_route_requests: std::sync::Mutex<Vec<RetryRouteRequest>>,
     import_routes_requests: std::sync::Mutex<Vec<ImportRoutesRequest>>,
     revoked_devices: std::sync::Mutex<Vec<String>>,
+    device_matches: std::sync::Mutex<runner_core::remote::RemoteDeviceMatches>,
+    revoke_error: std::sync::Mutex<Option<String>>,
+    revoke_installation_blocked: std::sync::atomic::AtomicBool,
+    fail_trust: std::sync::atomic::AtomicBool,
+    fail_status: std::sync::atomic::AtomicBool,
+    fail_computers: std::sync::atomic::AtomicBool,
+    fail_device_matches: std::sync::atomic::AtomicBool,
+    fail_reset: std::sync::atomic::AtomicBool,
+    next_reset_fingerprint: std::sync::Mutex<Option<String>>,
     next_test_result: std::sync::Mutex<Option<runner_core::remote::DirectEndpointTestResult>>,
     test_results_by_address: std::sync::Mutex<
         std::collections::HashMap<String, runner_core::remote::DirectEndpointTestResult>,
@@ -299,6 +308,22 @@ impl runner_core::protocol::Transport for RemoteRequests {
         request: runner_core::protocol::Request,
     ) -> Result<runner_core::protocol::Response, runner_core::protocol::ClientError> {
         use runner_core::protocol::{Request, Response};
+        if let Request::remote_device_matches {} = request {
+            self.calls.lock().unwrap().push("device matches");
+            if self
+                .fail_device_matches
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(Response::remote_device_matches(Err(
+                    runner_core::protocol::ClientError::msg("device matches unavailable"),
+                )));
+            }
+            return Ok(Response::remote_device_matches(Ok(self
+                .device_matches
+                .lock()
+                .unwrap()
+                .clone())));
+        }
         if let Request::remote_test_computer_endpoint {
             computer,
             route,
@@ -461,11 +486,26 @@ impl runner_core::protocol::Transport for RemoteRequests {
         let mut status = self.status.lock().unwrap();
         let mut calls = self.calls.lock().unwrap();
         Ok(match request {
-            Request::remote_status {} => Response::remote_status(Ok(status.clone())),
+            Request::remote_status {} => {
+                if self.fail_status.load(std::sync::atomic::Ordering::Acquire) {
+                    Response::remote_status(Err(runner_core::protocol::ClientError::msg(
+                        "status refresh unavailable",
+                    )))
+                } else {
+                    Response::remote_status(Ok(status.clone()))
+                }
+            }
             Request::remote_trust {} => {
                 calls.push("trust");
-                Response::remote_trust(Ok(self.trust.lock().unwrap().clone()))
+                if self.fail_trust.load(std::sync::atomic::Ordering::Acquire) {
+                    Response::remote_trust(Err(runner_core::protocol::ClientError::msg(
+                        "trust refresh unavailable",
+                    )))
+                } else {
+                    Response::remote_trust(Ok(self.trust.lock().unwrap().clone()))
+                }
             }
+            Request::remote_device_matches {} => unreachable!("handled before locking status"),
             Request::remote_set_pin { pin } => {
                 calls.push("set pin");
                 assert_eq!(pin.0.len(), 6);
@@ -605,11 +645,33 @@ impl runner_core::protocol::Transport for RemoteRequests {
             }
             Request::remote_reset_identity {} => {
                 calls.push("reset");
+                if self.fail_reset.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(Response::remote_reset_identity(Err(
+                        runner_core::protocol::ClientError::msg("reset save failed"),
+                    )));
+                }
                 *status = RemoteStatus::default();
-                Response::remote_reset_identity(Ok(RemoteTrust::default()))
+                self.computers.lock().unwrap().clear();
+                let mut trust = self.trust.lock().unwrap();
+                trust.devices.clear();
+                trust.pin_set = false;
+                trust.pin_locked = false;
+                if let Some(fp) = self.next_reset_fingerprint.lock().unwrap().take() {
+                    trust.fingerprint = Some(fp);
+                }
+                Response::remote_reset_identity(Ok(trust.clone()))
             }
             Request::remote_computers {} => {
-                Response::remote_computers(Ok(self.computers.lock().unwrap().clone()))
+                if self
+                    .fail_computers
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    Response::remote_computers(Err(runner_core::protocol::ClientError::msg(
+                        "Remote access reset did not finish; retry reset to clear old credentials.",
+                    )))
+                } else {
+                    Response::remote_computers(Ok(self.computers.lock().unwrap().clone()))
+                }
             }
             Request::remote_set_lan { enabled, port } => {
                 calls.push("set lan");
@@ -686,13 +748,51 @@ impl runner_core::protocol::Transport for RemoteRequests {
             }
             Request::remote_revoke_device { fingerprint } => {
                 calls.push("revoke device");
+                if let Some(err) = self.revoke_error.lock().unwrap().clone() {
+                    return Ok(Response::remote_revoke_device(Err(
+                        runner_core::protocol::ClientError::msg(err),
+                    )));
+                }
                 self.revoked_devices
                     .lock()
                     .unwrap()
                     .push(fingerprint.clone());
                 let mut trust = self.trust.lock().unwrap();
                 trust.devices.retain(|d| d.fingerprint != fingerprint);
+                self.device_matches
+                    .lock()
+                    .unwrap()
+                    .matches
+                    .retain(|m| m.device_fingerprint != fingerprint);
                 Response::remote_revoke_device(Ok(trust.clone()))
+            }
+            Request::remote_revoke_device_with_coverage { fingerprint } => {
+                calls.push("revoke device");
+                if let Some(err) = self.revoke_error.lock().unwrap().clone() {
+                    return Ok(Response::remote_revoke_device_with_coverage(Err(
+                        runner_core::protocol::ClientError::msg(err),
+                    )));
+                }
+                self.revoked_devices
+                    .lock()
+                    .unwrap()
+                    .push(fingerprint.clone());
+                let mut trust = self.trust.lock().unwrap();
+                trust.devices.retain(|d| d.fingerprint != fingerprint);
+                self.device_matches
+                    .lock()
+                    .unwrap()
+                    .matches
+                    .retain(|m| m.device_fingerprint != fingerprint);
+                Response::remote_revoke_device_with_coverage(Ok(
+                    runner_core::remote::RemoteRevokeResult {
+                        trust: trust.clone(),
+                        installation_blocked: self
+                            .revoke_installation_blocked
+                            .load(std::sync::atomic::Ordering::Acquire),
+                        tailscale_node_blocked: false,
+                    },
+                ))
             }
             Request::remote_import_computer_routes {
                 computer,
@@ -5252,12 +5352,21 @@ fn computer_route_settings_page_drag_reorder_turned_off_relay_test_and_link_impo
             ..Default::default()
         };
         *requests.trust.lock().unwrap() = initial_trust.clone();
+        *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+            revision: 1,
+            matches: vec![runner_core::remote::RemoteDeviceMatch {
+                computer_id: studio.id.clone(),
+                device_fingerprint: incoming_device_fp.clone(),
+            }],
+        };
         let window = switch_window(&mut cx, &store, temp.path(), "computer-route-page-full");
         cx.run_until_parked();
         store.update(&mut cx, |store, cx| {
             store.client = DaemonClient::new(requests.clone());
             store.remote_status = Some(status.clone());
             store.remote_trust = Some(initial_trust.clone());
+            store.remote_device_matches =
+                std::collections::HashMap::from([(studio.id.clone(), incoming_device_fp.clone())]);
             store.remote_clients.update(cx, |clients, cx| {
                 clients.computers = vec![studio.clone()];
                 cx.notify();
@@ -6003,6 +6112,10 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         store.client = DaemonClient::new(requests.clone());
         store.remote_status = Some(status.clone());
         store.remote_trust = Some(active_incoming_trust.clone());
+        store.remote_device_matches = std::collections::HashMap::from([(
+            studio.id.clone(),
+            "dddd cccc bbbb aaaa 0001".to_owned(),
+        )]);
         store.remote_clients.update(cx, |clients, cx| {
             clients.computers = vec![studio.clone()];
             cx.notify();
@@ -6027,6 +6140,7 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         let rows = crate::surfaces::remote_client::model::computer_rows(
             &clients.computers,
             &active_incoming_trust,
+            &store.remote_device_matches,
         );
         let links: Vec<_> = rows
             .iter()
@@ -6054,12 +6168,35 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
     assert_eq!(link.outgoing, None);
     assert_eq!(link.graph_rtt(), None);
 
-    // 2. Ambiguous computer names: neither computer shows Revoke incoming access.
+    // 2. Duplicate computer names: unrelated same-name computer must NOT expose Revoke incoming
+    //    access; only a verified match exposes it, and clearing an ambiguous/unverified match hides it.
     store.update(&mut cx, |store, cx| {
         store.remote_clients.update(cx, |clients, cx| {
             clients.computers = vec![studio.clone(), duplicate_name_studio.clone()];
             cx.notify();
         });
+    });
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.remote_client.open_computer_route_page(
+                &duplicate_name_studio,
+                &status,
+                None,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_none(),
+        "unrelated same-name computer must not expose Revoke incoming access"
+    );
+    store.update(&mut cx, |store, cx| {
+        store.clear_remote_device_matches(false);
+        cx.notify();
     });
     window
         .update(&mut cx, |root, window, cx| {
@@ -6072,7 +6209,7 @@ fn review_regressions_ambiguous_incoming_active_incoming_turned_off_and_import_c
         visual
             .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
             .is_none(),
-        "ambiguous computer names must not expose Revoke incoming access"
+        "unverified/ambiguous match must not expose Revoke incoming access"
     );
 
     // 3. Importing a changed endpoint clears stale Verified probe state on an open editor
@@ -6970,7 +7107,11 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                             && hint.bottom() <= card.bottom(),
                         "hint must stay inside card at {width}: {hint:?} vs {card:?}"
                     );
-                    assert!(visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some());
+                    assert!(
+                        visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_none(),
+                        "hosting fingerprint copy must stay hidden when client-only (all routes off, no enrollment, window or incoming devices)"
+                    );
+                    assert!(visual.debug_bounds("REMOTE_FINGERPRINT_CHIP").is_none());
                     if width >= 1032. {
                         assert!(visual
                             .debug_bounds("REMOTE_TOPOLOGY_PAIR_SLOT_SUBTITLE")
@@ -7013,7 +7154,10 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER").is_some());
                 assert!(visual.debug_bounds("REMOTE_TOPOLOGY_HOST").is_some());
-                assert!(visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some());
+                assert!(
+                    visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_none(),
+                    "outbound-only peer must not reveal unused hosting fingerprint"
+                );
                 let hint = visual.debug_bounds("REMOTE_PAIR_GUIDANCE").unwrap();
                 let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
                 assert!(hint.top() >= pair_btn.bottom());
@@ -7059,6 +7203,10 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                         visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some(),
                         expect_hint,
                         "relay hint mismatch in {locale:?} {variant:?}"
+                    );
+                    assert!(
+                        visual.debug_bounds("REMOTE_FINGERPRINT_COPY").is_some(),
+                        "enrolled host must show hosting fingerprint copy"
                     );
                     let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
                     visual.simulate_click(pair_btn.center(), Default::default());
@@ -7230,7 +7378,7 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
 
 #[test]
 fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboard() {
-    use gpui::{Focusable, KeyUpEvent, Keystroke};
+    use gpui::{KeyUpEvent, Keystroke};
 
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for locale in [Locale::English, Locale::SimplifiedChinese] {
@@ -7349,7 +7497,8 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 "hint stays hidden while Tailscale is still listening"
             );
 
-            // Disable Tailscale (last route): hint returns and Pair a device is disabled again.
+            // Disable Tailscale (last route): hint returns, Pair a device is disabled again,
+            // and hosting fingerprint chip hides because all routes are off with no enrollment or incoming pairings.
             let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
             visual.simulate_click(ts_toggle.center(), Default::default());
             cx.run_until_parked();
@@ -7358,6 +7507,7 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 &[(true, None), (false, None)]
             );
             assert!(visual.debug_bounds("REMOTE_PAIR_GUIDANCE").is_some());
+            assert!(visual.debug_bounds("REMOTE_FINGERPRINT_CHIP").is_none());
             let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
             visual.simulate_click(pair_btn.center(), Default::default());
             cx.run_until_parked();
@@ -7372,8 +7522,36 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 });
                 visual.run_until_parked();
             };
+            // Focus a visible focus stop right before the route switches by seeding a paired
+            // device (so hosting Fingerprint copy is shown), then tabbing through disabled
+            // Pair a device -> Add a computer -> LAN switch.
+            let mut status_with_device_trust = RemoteTrust {
+                fingerprint: Some("2f4b 1111 2222 3333 931f".into()),
+                devices: vec![runner_core::remote::PairedDevice {
+                    fingerprint: "9999 8888 7777 6666 5555".into(),
+                    name: "Paired Phone".into(),
+                    public_key: "pub".into(),
+                    paired_at: chrono::Utc::now(),
+                    last_seen_at: chrono::Utc::now(),
+                    connected: false,
+                    connected_route: None,
+                    kind: runner_core::remote::DeviceKind::Phone,
+                }],
+                ..Default::default()
+            };
+            *requests.trust.lock().unwrap() = status_with_device_trust.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_trust = Some(status_with_device_trust.clone());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(
+                visual.debug_bounds("REMOTE_FINGERPRINT_CHIP").is_some(),
+                "having an incoming paired device must show hosting fingerprint chip"
+            );
             window
                 .update(&mut cx, |root, window, cx| {
+                    use gpui::Focusable as _;
                     root.settings_page
                         .remote
                         .fingerprint_copy
@@ -7383,9 +7561,7 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 })
                 .unwrap();
             cx.run_until_parked();
-            // Tab from Fingerprint copy skips disabled Pair a device -> Add a computer -> LAN switch.
-            visual.simulate_keystrokes("tab");
-            visual.run_until_parked();
+            // Tab from Fingerprint copy in AllOffline mode skips disabled Pair a device -> LAN switch.
             visual.simulate_keystrokes("tab");
             visual.run_until_parked();
             press_key(&mut visual, "space");
@@ -7394,6 +7570,13 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 &[(true, None), (false, None), (true, None)],
                 "Tab + Space must turn LAN on"
             );
+            status_with_device_trust.devices.clear();
+            *requests.trust.lock().unwrap() = status_with_device_trust.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_trust = Some(status_with_device_trust);
+                cx.notify();
+            });
+            cx.run_until_parked();
             assert_eq!(
                 requests.tailscale_requests.lock().unwrap().len(),
                 2,
@@ -7441,4 +7624,1348 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
             assert_eq!(requests.calls.lock().unwrap().last(), Some(&"sign in"));
         });
     }
+}
+
+#[test]
+fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let requests = std::sync::Arc::new(RemoteRequests::default());
+    requests
+        .revoke_installation_blocked
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let studio = runner_core::remote::Computer {
+        id: "aaaa bbbb cccc dddd 0001".into(),
+        fingerprint: "aaaa bbbb cccc dddd 0001".into(),
+        name: "Mac Studio".into(),
+        online: true,
+        paired: true,
+        available_routes: vec![RouteKind::Lan],
+        lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+            address: "192.168.1.50".into(),
+            port: 41920,
+        }),
+        ..Default::default()
+    };
+    let k1_fp = "1111 2222 3333 4444 0001".to_owned();
+    let k2_fp = "1111 2222 3333 4444 0002".to_owned();
+    let dev_k1 = runner_core::remote::PairedDevice {
+        fingerprint: k1_fp.clone(),
+        name: "Mac Studio (old)".into(),
+        public_key: "pub-k1".into(),
+        paired_at: chrono::Utc::now(),
+        last_seen_at: chrono::Utc::now(),
+        connected: false,
+        connected_route: None,
+        kind: runner_core::remote::DeviceKind::Computer,
+    };
+    let dev_k2 = runner_core::remote::PairedDevice {
+        fingerprint: k2_fp.clone(),
+        name: "Mac Studio (new)".into(),
+        public_key: "pub-k2".into(),
+        paired_at: chrono::Utc::now(),
+        last_seen_at: chrono::Utc::now(),
+        connected: true,
+        connected_route: Some(RouteKind::Lan),
+        kind: runner_core::remote::DeviceKind::Computer,
+    };
+    let status = RemoteStatus {
+        lan: runner_core::remote::LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.10".into(),
+            port: 41920,
+        },
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        route_priority: RouteKind::default_priority(),
+        ..Default::default()
+    };
+    let trust_two = RemoteTrust {
+        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+        devices: vec![dev_k1.clone(), dev_k2.clone()],
+        ..Default::default()
+    };
+    *requests.status.lock().unwrap() = status.clone();
+    *requests.trust.lock().unwrap() = trust_two.clone();
+    *requests.computers.lock().unwrap() = vec![studio.clone()];
+    // Two incoming keys for the same installation => omitted from device_matches => 3 rows!
+    *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+        revision: 1,
+        matches: Vec::new(),
+    };
+
+    let window = switch_window(&mut cx, &store, temp.path(), "three-row-revoke");
+    cx.run_until_parked();
+    store.update(&mut cx, |store, cx| {
+        store.client = DaemonClient::new(requests.clone());
+        store.remote_status = Some(status.clone());
+        store.remote_trust = Some(trust_two.clone());
+        store.remote_device_matches.clear();
+        store.remote_clients.update(cx, |clients, cx| {
+            clients.computers = vec![studio.clone()];
+            cx.notify();
+        });
+        cx.notify();
+    });
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.route = crate::AppRoute::Settings;
+            root.settings_page.pane = SettingsPane::Remote;
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Step 1: With outgoing pin + 2 matching incoming keys -> expect 3 rows (Outgoing, Incoming K1, Incoming K2).
+    let row_accesses = store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let trust = store.remote_trust.as_ref().unwrap();
+        crate::surfaces::remote_client::model::computer_rows(
+            &clients.computers,
+            trust,
+            &store.remote_device_matches,
+        )
+        .into_iter()
+        .map(|row| row.access)
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        row_accesses,
+        vec![
+            crate::surfaces::remote_client::model::Access::Outgoing,
+            crate::surfaces::remote_client::model::Access::Incoming,
+            crate::surfaces::remote_client::model::Access::Incoming,
+        ],
+        "outgoing pin + two incoming keys for the same installation must render three separate rows"
+    );
+
+    // Step 2: Revoke K1 via menu action when disk save fails -> surfaces actionable restart warning toast
+    // instead of generic client.action_failed, refreshes trust & keeps K1 visible for retry!
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    let restart_warning = "Could not save revocation (disk busy). Access is restricted while Runner stays running, but a full daemon restart can lose this unsaved restriction. Retry revoking this device.";
+    *requests.revoke_error.lock().unwrap() = Some(restart_warning.into());
+    // Incoming row 1 (K1) is the first REMOTE_DEVICE_ROW; click its POPOVER_TRIGGER then Revoke.
+    let device_row = visual.debug_bounds("REMOTE_DEVICE_ROW").unwrap();
+    let trigger = visual.debug_bounds("POPOVER_TRIGGER").unwrap();
+    // Click the trigger that sits inside the first REMOTE_DEVICE_ROW's vertical band (or use
+    // POPOVER_TRIGGER directly on a single-device check after scrolling / inspecting triggers).
+    let _ = (device_row, trigger);
+    // Open K1's menu cleanly by clicking the menu trigger on the first incoming device row.
+    // Find K1's menu via its PopoverMenu trigger inside REMOTE_DEVICE_ROW's right edge.
+    let click_menu_trigger_in =
+        |visual: &mut VisualTestContext, row_bounds: gpui::Bounds<gpui::Pixels>| {
+            // Trigger icon sits near the right side, vertically centered in the row.
+            let pt = gpui::point(
+                row_bounds.right() - px(24.),
+                row_bounds.top() + row_bounds.size.height / 2.,
+            );
+            visual.simulate_click(pt, gpui::Modifiers::default());
+            visual.run_until_parked();
+        };
+    click_menu_trigger_in(&mut visual, device_row);
+    let revoke_item = visual
+        .debug_bounds("POPOVER_LABEL_1")
+        .expect("incoming device menu must show Revoke incoming item");
+    visual.simulate_click(revoke_item.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root
+                .toasts
+                .active()
+                .expect("failed menu revoke must show actionable error toast");
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(
+                toast.message.contains("full daemon restart")
+                    && toast.message.contains("Retry revoking"),
+                "toast must surface daemon restart warning instead of generic action_failed, got: {}",
+                toast.message
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_trust.as_ref().unwrap().devices.len()),
+        2,
+        "failed revoke must keep both rows visible for retry"
+    );
+
+    // Step 3: Retry revoking the selected incoming row (K2, the last REMOTE_DEVICE_ROW) when save
+    // succeeds -> K2 removed, match refreshes to K1 -> Both ways!
+    *requests.revoke_error.lock().unwrap() = None;
+    *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+        revision: 2,
+        matches: vec![runner_core::remote::RemoteDeviceMatch {
+            computer_id: studio.id.clone(),
+            device_fingerprint: k1_fp.clone(),
+        }],
+    };
+    let device_row = visual.debug_bounds("REMOTE_DEVICE_ROW").unwrap();
+    click_menu_trigger_in(&mut visual, device_row);
+    let revoke_item = visual.debug_bounds("POPOVER_LABEL_1").unwrap();
+    visual.simulate_click(revoke_item.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        requests.revoked_devices.lock().unwrap().as_slice(),
+        std::slice::from_ref(&k2_fp),
+        "menu revoke must revoke only the single selected incoming key K2"
+    );
+    let after_first = store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let trust = store.remote_trust.as_ref().unwrap();
+        crate::surfaces::remote_client::model::computer_rows(
+            &clients.computers,
+            trust,
+            &store.remote_device_matches,
+        )
+        .into_iter()
+        .map(|row| row.access)
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        after_first,
+        vec![crate::surfaces::remote_client::model::Access::Both],
+        "revoking K2 must leave K1 as a unique 1:1 match showing Both ways"
+    );
+
+    // Step 4: Open computer detail page for Studio; test failed-save & timeout feedback in
+    // `revoke_computer_incoming`, then succeed revoking K1 -> yields Outgoing (Can open)!
+    let comp_row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+    visual.simulate_click(comp_row.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_some(),
+        "Both ways computer detail page must show Revoke incoming"
+    );
+
+    // 4a. Failed save in detail handler surfaces daemon error and refreshes trust & matches!
+    *requests.revoke_error.lock().unwrap() = Some(restart_warning.into());
+    let detail_revoke = visual
+        .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+        .unwrap();
+    visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root.toasts.active().unwrap();
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(
+                toast.message.contains("full daemon restart")
+                    && toast.message.contains("Retry revoking"),
+                "detail revoke must surface daemon restart warning, got: {}",
+                toast.message
+            );
+        })
+        .unwrap();
+    // Match was refreshed back from daemon so K1 can be retried!
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&studio.id).cloned()),
+        Some(k1_fp.clone())
+    );
+
+    // 4b. Timeout in detail handler reports unknown outcome and refreshes trust!
+    *requests.revoke_error.lock().unwrap() =
+        Some("request remote_revoke_device_with_coverage timed out after 45000 ms".into());
+    let detail_revoke = visual
+        .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+        .unwrap();
+    visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    window
+        .read_with(&cx, |root, _| {
+            let toast = root.toasts.active().unwrap();
+            assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+            assert!(
+                toast.message.contains("timed out") && toast.message.contains("unknown"),
+                "timeout toast must explain unknown outcome, got: {}",
+                toast.message
+            );
+        })
+        .unwrap();
+
+    // 4c. Target recheck rejects stale fingerprint without calling daemon revoke!
+    let revokes_before_stale = requests.revoked_devices.lock().unwrap().len();
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.remote_client
+                .revoke_computer_incoming("stale-fp-not-matched".into(), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        requests.revoked_devices.lock().unwrap().len(),
+        revokes_before_stale,
+        "stale revoke target must be rejected before dispatch"
+    );
+
+    // 4d. Retry detail revoke cleanly -> K1 revoked, row becomes Outgoing (Can open)!
+    *requests.revoke_error.lock().unwrap() = None;
+    let detail_revoke = visual
+        .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+        .unwrap();
+    visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        requests.revoked_devices.lock().unwrap().as_slice(),
+        &[k2_fp, k1_fp],
+        "detail revoke must revoke only the single selected incoming key K1"
+    );
+    assert!(
+        visual
+            .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+            .is_none(),
+        "revoking the last incoming key must remove Revoke incoming from detail page"
+    );
+    let after_last = store.read_with(&cx, |store, cx| {
+        let clients = store.remote_clients.read(cx);
+        let trust = store.remote_trust.as_ref().unwrap();
+        crate::surfaces::remote_client::model::computer_rows(
+            &clients.computers,
+            trust,
+            &store.remote_device_matches,
+        )
+        .into_iter()
+        .map(|row| row.access)
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        after_last,
+        vec![crate::surfaces::remote_client::model::Access::Outgoing],
+        "revoking the last incoming key must leave Outgoing (Can open)"
+    );
+}
+
+#[test]
+fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_truthful_timeout_refresh(
+) {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+
+    // 1. Unverified-key coverage feedback (installation_blocked == false) & timeout with failed
+    //    trust refresh in BOTH menu and detail handlers, across English and Chinese!
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let requests = std::sync::Arc::new(RemoteRequests::default());
+            requests
+                .revoke_installation_blocked
+                .store(false, std::sync::atomic::Ordering::Release);
+
+            let studio_id = "aaaa bbbb cccc dddd 0001".to_owned();
+            let k_menu = "1111 2222 3333 4444 0001".to_owned();
+            let k_detail = "1111 2222 3333 4444 0002".to_owned();
+            let status = RemoteStatus {
+                state: RemoteState::Off,
+                lan: LanListenerStatus::Listening {
+                    interface: "en0".into(),
+                    ipv4: "192.168.1.42".into(),
+                    port: 41920,
+                },
+                host_name: Some("Mac Studio".into()),
+                fingerprint: Some("2f4b 1111 2222 3333 931f".into()),
+                ..Default::default()
+            };
+            let trust = RemoteTrust {
+                fingerprint: status.fingerprint.clone(),
+                devices: vec![
+                    runner_core::remote::PairedDevice {
+                        fingerprint: k_menu.clone(),
+                        name: "Old Unverified Client".into(),
+                        public_key: "pub-old-menu".into(),
+                        paired_at: chrono::Utc::now(),
+                        last_seen_at: chrono::Utc::now(),
+                        connected: false,
+                        connected_route: None,
+                        kind: runner_core::remote::DeviceKind::Computer,
+                    },
+                    runner_core::remote::PairedDevice {
+                        fingerprint: k_detail.clone(),
+                        name: "Matched Peer".into(),
+                        public_key: "pub-detail".into(),
+                        paired_at: chrono::Utc::now(),
+                        last_seen_at: chrono::Utc::now(),
+                        connected: false,
+                        connected_route: None,
+                        kind: runner_core::remote::DeviceKind::Computer,
+                    },
+                ],
+                ..Default::default()
+            };
+            let studio = runner_core::remote::Computer {
+                id: studio_id.clone(),
+                fingerprint: studio_id.clone(),
+                name: "Matched Peer".into(),
+                paired: true,
+                online: true,
+                lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                    address: "192.168.1.99".into(),
+                    port: 41920,
+                }),
+                available_routes: vec![RouteKind::Lan],
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = status.clone();
+            *requests.trust.lock().unwrap() = trust.clone();
+            *requests.computers.lock().unwrap() = vec![studio.clone()];
+            *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+                revision: 1,
+                matches: vec![runner_core::remote::RemoteDeviceMatch {
+                    computer_id: studio_id.clone(),
+                    device_fingerprint: k_detail.clone(),
+                }],
+            };
+
+            let window = switch_window(&mut cx, &store, temp.path(), "coverage-and-timeout");
+            cx.simulate_window_resize(window.into(), size(px(1440.), px(1100.)));
+            cx.run_until_parked();
+            store.update(&mut cx, |store, cx| {
+                store.client = DaemonClient::new(requests.clone());
+                store.remote_status = Some(status.clone());
+                store.remote_trust = Some(trust.clone());
+                store
+                    .remote_device_matches
+                    .insert(studio_id.clone(), k_detail.clone());
+                store.remote_clients.update(cx, |clients, cx| {
+                    clients.computers = vec![studio.clone()];
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, _, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = SettingsPane::Remote;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            let click_menu_trigger_in =
+                |visual: &mut VisualTestContext, row_bounds: gpui::Bounds<gpui::Pixels>| {
+                    let pt = gpui::point(
+                        row_bounds.right() - px(24.),
+                        row_bounds.top() + row_bounds.size.height / 2.,
+                    );
+                    visual.simulate_click(pt, gpui::Modifiers::default());
+                    visual.run_until_parked();
+                };
+
+            // 1a. Menu handler: timeout + FAILED trust refresh must NOT claim list refreshed!
+            *requests.revoke_error.lock().unwrap() =
+                Some("request remote_revoke_device_with_coverage timed out after 45000 ms".into());
+            requests
+                .fail_trust
+                .store(true, std::sync::atomic::Ordering::Release);
+            let device_row = visual.debug_bounds("REMOTE_DEVICE_ROW").unwrap();
+            click_menu_trigger_in(&mut visual, device_row);
+            let revoke_item = visual.debug_bounds("POPOVER_LABEL_1").unwrap();
+            visual.simulate_click(revoke_item.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    let toast = root.toasts.active().unwrap();
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+                    assert_eq!(
+                        toast.message,
+                        crate::i18n::text("remote.revoke_timeout_refresh_failed")
+                    );
+                })
+                .unwrap();
+
+            // 1b. Menu handler: revoke succeeds with installation_blocked == false -> localized
+            //     Info toast with no raw identifiers or #1867 automatic-admission text!
+            requests
+                .fail_trust
+                .store(false, std::sync::atomic::Ordering::Release);
+            *requests.revoke_error.lock().unwrap() = None;
+            let device_row = visual.debug_bounds("REMOTE_DEVICE_ROW").unwrap();
+            click_menu_trigger_in(&mut visual, device_row);
+            let revoke_item = visual.debug_bounds("POPOVER_LABEL_1").unwrap();
+            visual.simulate_click(revoke_item.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    let toast = root
+                        .toasts
+                        .active()
+                        .expect("unverified-key revoke must surface local Info toast");
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Info);
+                    assert_eq!(
+                        toast.message,
+                        crate::i18n::text("remote.revoke_key_only_notice")
+                    );
+                    assert!(!toast.message.contains(&k_menu));
+                    assert!(!toast.message.contains("pub-old-menu"));
+                    assert!(!toast.message.to_ascii_lowercase().contains("magicdns"));
+                })
+                .unwrap();
+
+            // 1c. Detail handler: timeout + FAILED trust refresh -> truthful refresh-failed toast!
+            let comp_row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
+            visual.simulate_click(comp_row.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            *requests.revoke_error.lock().unwrap() =
+                Some("request remote_revoke_device_with_coverage timed out after 45000 ms".into());
+            requests
+                .fail_trust
+                .store(true, std::sync::atomic::Ordering::Release);
+            let detail_revoke = visual
+                .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+                .unwrap();
+            visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    let toast = root.toasts.active().unwrap();
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+                    assert_eq!(
+                        toast.message,
+                        crate::i18n::text("remote.revoke_timeout_refresh_failed")
+                    );
+                })
+                .unwrap();
+
+            // 1d. Detail handler: revoke succeeds with installation_blocked == false -> Info toast!
+            requests
+                .fail_trust
+                .store(false, std::sync::atomic::Ordering::Release);
+            *requests.revoke_error.lock().unwrap() = None;
+            let detail_revoke = visual
+                .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+                .unwrap();
+            visual.simulate_click(detail_revoke.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    let toast = root.toasts.active().unwrap();
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Info);
+                    assert_eq!(
+                        toast.message,
+                        crate::i18n::text("remote.revoke_key_only_notice")
+                    );
+                    assert!(!toast.message.contains(&k_detail));
+                })
+                .unwrap();
+        });
+    }
+
+    // 2. Delayed Revoke A callback after Revoke B & after Reset cannot restore stale trust or
+    //    wipe newer matches on failed map fetch, AND failed Settings reset recovers matches!
+    with_locale(Locale::English, || {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let requests = std::sync::Arc::new(RemoteRequests::default());
+        requests
+            .revoke_installation_blocked
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let comp_b = "cccc dddd eeee ffff 0002".to_owned();
+        let fp_a = "1111 2222 3333 4444 000a".to_owned();
+        let fp_b = "1111 2222 3333 4444 000b".to_owned();
+        let status = RemoteStatus {
+            state: RemoteState::Off,
+            lan: LanListenerStatus::Listening {
+                interface: "en0".into(),
+                ipv4: "192.168.1.42".into(),
+                port: 41920,
+            },
+            host_name: Some("Mac Studio".into()),
+            fingerprint: Some("2f4b 1111 2222 3333 931f".into()),
+            ..Default::default()
+        };
+        let trust_both = RemoteTrust {
+            fingerprint: status.fingerprint.clone(),
+            devices: vec![
+                runner_core::remote::PairedDevice {
+                    fingerprint: fp_a.clone(),
+                    name: "Device A".into(),
+                    public_key: "pub-a".into(),
+                    paired_at: chrono::Utc::now(),
+                    last_seen_at: chrono::Utc::now(),
+                    connected: false,
+                    connected_route: None,
+                    kind: runner_core::remote::DeviceKind::Computer,
+                },
+                runner_core::remote::PairedDevice {
+                    fingerprint: fp_b.clone(),
+                    name: "Device B".into(),
+                    public_key: "pub-b".into(),
+                    paired_at: chrono::Utc::now(),
+                    last_seen_at: chrono::Utc::now(),
+                    connected: false,
+                    connected_route: None,
+                    kind: runner_core::remote::DeviceKind::Computer,
+                },
+            ],
+            ..Default::default()
+        };
+        *requests.status.lock().unwrap() = status.clone();
+        *requests.trust.lock().unwrap() = trust_both.clone();
+        *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+            revision: 1,
+            matches: vec![runner_core::remote::RemoteDeviceMatch {
+                computer_id: comp_b.clone(),
+                device_fingerprint: fp_b.clone(),
+            }],
+        };
+
+        let store_weak = store.downgrade();
+        let requests_client = DaemonClient::new(requests.clone());
+        store.update(&mut cx, |store, cx| {
+            store.client = requests_client.clone();
+            store.remote_clients = cx.new(|cx| {
+                crate::surfaces::remote_client::model::ClientState::new(
+                    requests_client.clone(),
+                    store_weak,
+                    cx,
+                )
+            });
+            cx.notify();
+        });
+        let window = switch_window(&mut cx, &store, temp.path(), "delayed-revoke-and-reset");
+        cx.run_until_parked();
+        store.update(&mut cx, |store, cx| {
+            store.remote_status = Some(status.clone());
+            store.remote_trust = Some(trust_both.clone());
+            store
+                .remote_device_matches
+                .insert(comp_b.clone(), fp_b.clone());
+            cx.notify();
+        });
+
+        // Stage Revoke A's foreground callback right after its RPC + failed device_matches return!
+        let (gate_a, handle_a) = crate::test_support::StagedReplyGate::pair();
+        store.update(&mut cx, |store, _| {
+            store.revoke_reply_gate = Some(gate_a);
+        });
+        requests
+            .fail_device_matches
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let started_a = window
+            .update(&mut cx, |root, _, cx| {
+                crate::surfaces::remote_client::spawn_revoke_incoming_device(
+                    root.app_store.clone(),
+                    root.core(cx).clone(),
+                    None,
+                    fp_a.clone(),
+                    None,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(started_a);
+        cx.run_until_parked();
+        assert!(
+            handle_a.is_entered(),
+            "Revoke A must reach staged foreground callback gate"
+        );
+
+        // While Revoke A is parked (carrying trust snapshot that STILL contains Device B!),
+        // Revoke B runs and succeeds, removing Device B too!
+        requests
+            .fail_device_matches
+            .store(false, std::sync::atomic::Ordering::Release);
+        *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+            revision: 2,
+            matches: Vec::new(),
+        };
+        let started_b = window
+            .update(&mut cx, |root, _, cx| {
+                crate::surfaces::remote_client::spawn_revoke_incoming_device(
+                    root.app_store.clone(),
+                    root.core(cx).clone(),
+                    Some(&comp_b),
+                    fp_b.clone(),
+                    None,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(started_b);
+        cx.run_until_parked();
+        assert!(
+            store.read_with(&cx, |s, _| s
+                .remote_trust
+                .as_ref()
+                .unwrap()
+                .devices
+                .is_empty()),
+            "Revoke B must leave zero devices"
+        );
+
+        // Release delayed Revoke A (holding old trust WITH Device B + failed matches!) ->
+        // must NOT restore Device B!
+        let ack_a = handle_a.release();
+        cx.run_until_parked();
+        assert!(ack_a.is_applied());
+        assert!(
+            store.read_with(&cx, |s, _| s
+                .remote_trust
+                .as_ref()
+                .unwrap()
+                .devices
+                .is_empty()),
+            "delayed Revoke A callback must NEVER restore Device B after Revoke B completed"
+        );
+
+        // Also verify delayed failed-matches callback after a newer valid match / Forget / Reset
+        // cannot wipe the newer match or restore pre-reset devices!
+        let fp_survive = "7777 8888 9999 0000 1111".to_owned();
+        let comp_survive = "bbbb cccc dddd eeee 0003".to_owned();
+        let trust_pair = RemoteTrust {
+            fingerprint: status.fingerprint.clone(),
+            devices: vec![
+                runner_core::remote::PairedDevice {
+                    fingerprint: fp_a.clone(),
+                    name: "Device A2".into(),
+                    public_key: "pub-a2".into(),
+                    paired_at: chrono::Utc::now(),
+                    last_seen_at: chrono::Utc::now(),
+                    connected: false,
+                    connected_route: None,
+                    kind: runner_core::remote::DeviceKind::Computer,
+                },
+                runner_core::remote::PairedDevice {
+                    fingerprint: fp_survive.clone(),
+                    name: "Surviving".into(),
+                    public_key: "pub-survive".into(),
+                    paired_at: chrono::Utc::now(),
+                    last_seen_at: chrono::Utc::now(),
+                    connected: false,
+                    connected_route: None,
+                    kind: runner_core::remote::DeviceKind::Computer,
+                },
+            ],
+            ..Default::default()
+        };
+        *requests.trust.lock().unwrap() = trust_pair.clone();
+        let (gate_fail, handle_fail) = crate::test_support::StagedReplyGate::pair();
+        store.update(&mut cx, |store, _| {
+            store.remote_trust = Some(trust_pair);
+            store.revoke_reply_gate = Some(gate_fail);
+        });
+        requests
+            .fail_device_matches
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(window
+            .update(&mut cx, |root, _, cx| {
+                crate::surfaces::remote_client::spawn_revoke_incoming_device(
+                    root.app_store.clone(),
+                    root.core(cx).clone(),
+                    None,
+                    fp_a.clone(),
+                    None,
+                    cx,
+                )
+            })
+            .unwrap());
+        cx.run_until_parked();
+        assert!(handle_fail.is_entered());
+        // A newer verified match arrives while delayed revoke callback is parked!
+        store.update(&mut cx, |store, _| {
+            let tok = store.begin_remote_matches_fetch();
+            store.apply_remote_device_matches(
+                tok.connection_epoch,
+                tok.clear_seq,
+                runner_core::remote::RemoteDeviceMatches {
+                    revision: 10,
+                    matches: vec![runner_core::remote::RemoteDeviceMatch {
+                        computer_id: comp_survive.clone(),
+                        device_fingerprint: fp_survive.clone(),
+                    }],
+                },
+            );
+        });
+        let ack_fail = handle_fail.release();
+        cx.run_until_parked();
+        assert!(ack_fail.is_applied());
+        assert_eq!(
+            store.read_with(&cx, |s, _| s
+                .remote_device_matches
+                .get(&comp_survive)
+                .cloned()),
+            Some(fp_survive),
+            "delayed failed-matches revoke callback must not wipe newer verified matches"
+        );
+        requests
+            .fail_device_matches
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // 3C: Settings failed reset_identity rollback recovers optimistically cleared matches!
+        let fp_keep = "5555 6666 7777 8888 9999".to_owned();
+        let comp_keep = "eeee ffff 0000 1111 2222".to_owned();
+        let trust_keep = RemoteTrust {
+            fingerprint: status.fingerprint.clone(),
+            devices: vec![runner_core::remote::PairedDevice {
+                fingerprint: fp_keep.clone(),
+                name: "Surviving Peer".into(),
+                public_key: "pub-keep".into(),
+                paired_at: chrono::Utc::now(),
+                last_seen_at: chrono::Utc::now(),
+                connected: false,
+                connected_route: None,
+                kind: runner_core::remote::DeviceKind::Computer,
+            }],
+            ..Default::default()
+        };
+        *requests.trust.lock().unwrap() = trust_keep.clone();
+        *requests.computers.lock().unwrap() = vec![runner_core::remote::Computer {
+            id: comp_keep.clone(),
+            fingerprint: comp_keep.clone(),
+            name: "Surviving Peer".into(),
+            paired: true,
+            online: true,
+            ..Default::default()
+        }];
+        *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
+            revision: 3,
+            matches: vec![runner_core::remote::RemoteDeviceMatch {
+                computer_id: comp_keep.clone(),
+                device_fingerprint: fp_keep.clone(),
+            }],
+        };
+        requests
+            .fail_reset
+            .store(true, std::sync::atomic::Ordering::Release);
+        store.update(&mut cx, |store, cx| {
+            store.remote_trust = Some(trust_keep);
+            store
+                .remote_device_matches
+                .insert(comp_keep.clone(), fp_keep.clone());
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.settings_page.remote.confirm = true;
+                root.settings_page.remote.reset_identity = true;
+                root.confirm_remote_action(cx);
+            })
+            .unwrap();
+        // Immediately cleared optimistically while reset is in flight.
+        assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+        cx.run_until_parked();
+        // Reset failed -> guarded refresh restored the surviving verified match!
+        assert_eq!(
+            store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_keep).cloned()),
+            Some(fp_keep),
+            "failed Settings reset must recover optimistically cleared verified matches"
+        );
+
+        // 3D: Successful Settings Reset immediately clears outgoing paired rows and closes any
+        // open paired-computer detail page WITHOUT manual Refresh!
+        requests
+            .fail_reset
+            .store(false, std::sync::atomic::Ordering::Release);
+        let paired_peer = runner_core::remote::Computer {
+            id: comp_keep.clone(),
+            fingerprint: comp_keep.clone(),
+            name: "LAN Peer".into(),
+            paired: true,
+            online: true,
+            lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                address: "192.168.1.50".into(),
+                port: 41920,
+            }),
+            ..Default::default()
+        };
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &paired_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                assert!(
+                    root.remote_client.ui.computer_page.is_some(),
+                    "precondition: paired detail page is open before reset"
+                );
+                root.settings_page.remote.confirm = true;
+                root.settings_page.remote.reset_identity = true;
+                root.confirm_remote_action(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "successful Settings reset must immediately clear outgoing paired rows without manual Refresh"
+        );
+        assert!(
+            store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()),
+            "successful Settings reset must keep verified matches empty"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.remote_client.ui.computer_page.is_none(),
+                    "successful Settings reset must close any open paired-computer detail page"
+                );
+            })
+            .unwrap();
+
+        // Stale pre-reset `Update::Computers` reply must NEVER restore cleared rows!
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, _| {
+                let applied = clients.apply_computers_for_test(0, Ok(vec![paired_peer.clone()]));
+                assert!(!applied);
+                assert!(
+                    clients.computers.is_empty(),
+                    "stale pre-reset computers reply must not restore cleared rows"
+                );
+            });
+        });
+
+        // 3E: External CLI reset on a client-only profile (`None -> Some` via
+        // `remote/identity_reset`) clears outgoing rows and closes an open detail page, while
+        // ordinary first-use identity creation (`None -> Some` via `remote/trust` only) retains
+        // the paired row, open detail page, and healthy workspace!
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_trust = Some(RemoteTrust {
+                fingerprint: None,
+                ..Default::default()
+            });
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.visit_computer(paired_peer.clone(), window, cx);
+                root.remote_client.open_computer_route_page(
+                    &paired_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                assert!(root.remote_client.ui.computer_page.is_some());
+                assert!(
+                    root.remote_client.is_active(),
+                    "precondition: remote workspace is active before first-use identity creation"
+                );
+            })
+            .unwrap();
+        let first_use_trust = RemoteTrust {
+            fingerprint: Some("aaaa bbbb cccc dddd eeee".into()),
+            ..Default::default()
+        };
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit("remote/trust", &first_use_trust);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.len()),
+            1,
+            "normal first-use None -> Some trust update must NOT clear outgoing pairings"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.remote_client.ui.computer_page.is_some(),
+                    "normal first-use None -> Some trust update must keep detail page open"
+                );
+                assert!(
+                    root.remote_client.is_active(),
+                    "normal first-use None -> Some trust update must retain an active remote workspace"
+                );
+            })
+            .unwrap();
+
+        // Now reset that client-only profile from `None` fingerprint via `remote/identity_reset`:
+        *requests.computers.lock().unwrap() = vec![];
+        store.update(&mut cx, |store, cx| {
+            store.remote_trust = Some(RemoteTrust {
+                fingerprint: None,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        let client_only_reset_trust = RemoteTrust {
+            fingerprint: Some("1111 2222 3333 4444 5555".into()),
+            ..Default::default()
+        };
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &client_only_reset_trust,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "external CLI reset on a client-only profile (None -> Some) must clear outgoing rows"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.remote_client.ui.computer_page.is_none(),
+                    "external CLI reset must close any open detail page"
+                );
+                assert!(
+                    !root.remote_client.is_active(),
+                    "external CLI reset must return an active remote workspace to this computer"
+                );
+            })
+            .unwrap();
+
+        // 3F: Successful Settings Reset followed by a FAILED `remote_status()` read must NOT
+        // report a failed reset and MUST still clear outgoing rows and close detail page!
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        *requests.next_reset_fingerprint.lock().unwrap() = Some("2222 3333 4444 5555 6666".into());
+        requests
+            .fail_status
+            .store(true, std::sync::atomic::Ordering::Release);
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &paired_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                root.settings_page.remote.confirm = true;
+                root.settings_page.remote.reset_identity = true;
+                root.confirm_remote_action(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        requests
+            .fail_status
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "successful reset followed by failed status read must still clear outgoing rows"
+        );
+        window
+            .read_with(&cx, |root, _| {
+                assert!(
+                    root.settings_page.remote.error.is_none(),
+                    "successful reset followed by failed status read must not report reset failure"
+                );
+                assert!(root.remote_client.ui.computer_page.is_none());
+            })
+            .unwrap();
+
+        // 3G: Event-before-reply race: when `remote/identity_reset` already cleared clients and a
+        // new computer was paired afterward, a delayed `confirm_remote_action` RPC reply must NOT
+        // clear the new pairing or bump `reset_epoch` a second time!
+        let new_peer_id = "9999 8888 7777 6666 5555".to_owned();
+        let new_peer = runner_core::remote::Computer {
+            id: new_peer_id.clone(),
+            fingerprint: new_peer_id.clone(),
+            name: "Fresh Post-Reset Peer".into(),
+            paired: true,
+            online: true,
+            lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                address: "192.168.1.99".into(),
+                port: 41920,
+            }),
+            ..Default::default()
+        };
+        let fp_event_first = "3333 4444 5555 6666 7777".to_owned();
+        *requests.computers.lock().unwrap() = vec![paired_peer.clone()];
+        *requests.next_reset_fingerprint.lock().unwrap() = Some(fp_event_first.clone());
+        let (reset_gate, reset_handle) = crate::test_support::StagedReplyGate::pair();
+        store.update(&mut cx, |store, cx| {
+            store.reset_reply_gate = Some(reset_gate);
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![paired_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.settings_page.remote.confirm = true;
+                root.settings_page.remote.reset_identity = true;
+                root.confirm_remote_action(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(reset_handle.is_entered());
+        // Live event arrives BEFORE the staged RPC reply and processes the reset once!
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some(fp_event_first.clone()),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert!(store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()));
+        let epoch_after_event =
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).reset_epoch());
+        // Simulate a fresh pairing added after the live reset completed!
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                cx.notify();
+            });
+        });
+        let reset_ack = reset_handle.release();
+        cx.run_until_parked();
+        assert!(reset_ack.is_applied());
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).reset_epoch()),
+            epoch_after_event,
+            "delayed Settings reset reply must not re-run reset cleanup after live event"
+        );
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.len()),
+            1,
+            "delayed Settings reset reply must not wipe a new pairing created after the live reset"
+        );
+
+        // 3H: Delayed pre-reset route-policy save returning AFTER reset must NOT reinsert the
+        // deleted paired row, while ordinary page close without reset still updates ClientState!
+        let (route_gate, route_handle) = crate::test_support::StagedReplyGate::pair();
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.route_policy_reply_gate = Some(route_gate);
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &new_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                root.remote_client.save_computer_routes_policy(
+                    runner_core::remote::ComputerRoutePolicy {
+                        turned_off: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(route_handle.is_entered());
+        // Now trigger reset while the route-policy save callback is still in flight!
+        *requests.computers.lock().unwrap() = vec![];
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some("4444 5555 6666 7777 8888".into()),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert!(store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()));
+        // Release the delayed pre-reset route-policy reply: must NOT reinsert `new_peer`!
+        let route_ack = route_handle.release();
+        cx.run_until_parked();
+        assert!(route_ack.is_applied());
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()),
+            "delayed pre-reset route save must not reinsert a deleted paired row after reset"
+        );
+
+        // Ordinary page-close without reset still preserves the route update in ClientState!
+        let (route_gate_ok, route_handle_ok) = crate::test_support::StagedReplyGate::pair();
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.route_policy_reply_gate = Some(route_gate_ok);
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                clients.computers_loaded = true;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        window
+            .update(&mut cx, |root, window, cx| {
+                let current_status = root
+                    .app_store
+                    .read(cx)
+                    .remote_status
+                    .clone()
+                    .unwrap_or_default();
+                root.remote_client.open_computer_route_page(
+                    &new_peer,
+                    &current_status,
+                    None,
+                    window,
+                    cx,
+                );
+                root.remote_client.save_computer_routes_policy(
+                    runner_core::remote::ComputerRoutePolicy {
+                        turned_off: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                root.remote_client
+                    .close_computer_route_page(Some(window), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(route_handle_ok.is_entered());
+        let route_ok_ack = route_handle_ok.release();
+        cx.run_until_parked();
+        assert!(route_ok_ack.is_applied());
+        assert!(
+            store.read_with(&cx, |s, cx| s
+                .remote_clients
+                .read(cx)
+                .computers
+                .iter()
+                .find(|c| c.id == new_peer_id)
+                .is_some_and(|c| c.is_turned_off())),
+            "ordinary page close without reset must still apply completed route update"
+        );
+
+        // 3I: Pending reset cleanup publishes `remote/trust` with the replacement fingerprint and
+        // empty devices while `remote_computers` still fails (`directory_error == true`). That
+        // non-completion trust event must NOT consume completion deduplication: when the retry
+        // succeeds with the SAME replacement fingerprint, `remote/identity_reset` clears
+        // `directory_error` and stale rows without manual Refresh, and a subsequent duplicate
+        // `remote/identity_reset` with that same fingerprint leaves a newly paired computer alone!
+        let fp_pending_retry = "5555 6666 7777 8888 0000".to_owned();
+        requests
+            .fail_computers
+            .store(true, std::sync::atomic::Ordering::Release);
+        let reset_seq_before_pending = store.read_with(&cx, |s, _| s.remote_reset_seq());
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                "remote/trust",
+                &RemoteTrust {
+                    fingerprint: Some(fp_pending_retry.clone()),
+                    ..Default::default()
+                },
+            );
+        });
+        window
+            .update(&mut cx, |root, _, cx| {
+                root.remote_client.refresh_computers(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, _| s.remote_reset_seq()),
+            reset_seq_before_pending,
+            "changed remote/trust while reset is pending must not mark reset completion applied"
+        );
+        assert!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).directory_error),
+            "precondition: directory_error is active while reset cleanup is still pending"
+        );
+        // Retry succeeds reusing the EXACT same `fp_pending_retry` and empty directory!
+        requests
+            .fail_computers
+            .store(false, std::sync::atomic::Ordering::Release);
+        *requests.computers.lock().unwrap() = vec![];
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some(fp_pending_retry.clone()),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, _| s.remote_reset_seq()),
+            reset_seq_before_pending + 1,
+            "same-fingerprint retry completion must process reset cleanup"
+        );
+        assert!(
+            store.read_with(&cx, |s, cx| !s.remote_clients.read(cx).directory_error),
+            "completed retry must clear directory_error without manual Refresh"
+        );
+        assert!(store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.is_empty()));
+
+        // A subsequent duplicate completion for the SAME fingerprint must leave a new pairing alone!
+        *requests.computers.lock().unwrap() = vec![new_peer.clone()];
+        store.update(&mut cx, |store, cx| {
+            store.remote_clients.update(cx, |clients, cx| {
+                clients.computers = vec![new_peer.clone()];
+                cx.notify();
+            });
+        });
+        store.read_with(&cx, |s, _| {
+            s.test_core.events.emit(
+                runner_core::remote::REMOTE_IDENTITY_RESET_EVENT,
+                &RemoteTrust {
+                    fingerprint: Some(fp_pending_retry),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(&cx, |s, cx| s.remote_clients.read(cx).computers.len()),
+            1,
+            "duplicate reset completion with the same fingerprint must leave a new pairing intact"
+        );
+    });
 }

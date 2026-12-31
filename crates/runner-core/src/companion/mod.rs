@@ -26,6 +26,7 @@ pub const TERMINAL_PASTE_UPLOADS_FEATURE: &str = "terminalPasteUploads";
 pub const POST_ATTACHMENTS_FEATURE: &str = "postAttachments";
 pub const TERMINAL_PRIORITY_FEATURE: &str = "terminalPriority";
 pub const TERMINAL_GRAPHICS_FEATURE: &str = "terminalGraphics";
+pub const INSTALLATION_PROOF_FEATURE: &str = "installationProofV1";
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 pub const TERMINAL_CHUNK_SIZE: usize = 32 * 1024;
 pub const STREAM_PRIORITY_MAX_SESSIONS: usize = 256;
@@ -65,6 +66,41 @@ impl<'de> Deserialize<'de> for TerminalBytes {
             .decode(String::deserialize(deserializer)?)
             .map(Self)
             .map_err(D::Error::custom)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProofBytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> std::fmt::Debug for ProofBytes<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl<const N: usize> Serialize for ProofBytes<N> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(self.0))
+    }
+}
+
+impl<'de, const N: usize> Deserialize<'de> for ProofBytes<N> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        let expected_len = N.div_ceil(3) * 4;
+        if encoded.len() != expected_len {
+            return Err(D::Error::custom("invalid proof length"));
+        }
+        let decoded = STANDARD
+            .decode(&encoded)
+            .map_err(|_| D::Error::custom("invalid proof base64"))?;
+        let bytes: [u8; N] = decoded
+            .try_into()
+            .map_err(|_| D::Error::custom("invalid proof length"))?;
+        if STANDARD.encode(bytes) != encoded {
+            return Err(D::Error::custom("non-canonical proof base64"));
+        }
+        Ok(Self(bytes))
     }
 }
 

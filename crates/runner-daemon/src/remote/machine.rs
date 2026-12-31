@@ -13,9 +13,14 @@ pub(super) const PROBE_TIMEOUT_SECS: i64 = 3;
 
 // Trust-save completions outlive the remote task, so its generation cannot restart at zero.
 static PAIRING_GENERATION: AtomicU64 = AtomicU64::new(1);
+static IDENTITY_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_pairing_generation() -> u64 {
     PAIRING_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn next_identity_generation() -> u64 {
+    IDENTITY_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Debug)]
@@ -113,9 +118,12 @@ pub struct Machine {
     pub identity: Option<Identity>,
     pub trust: super::trust::Trust,
     fingerprint: std::sync::OnceLock<Option<String>>,
+    pub(super) identity_generation: u64,
     pub(super) pairing_generation: u64,
     pub(super) pin_generation: u64,
     pub(super) link_generation: u64,
+    pub(super) trust_reconciled_revision: u64,
+    pub(super) in_recovery: bool,
     pub status: RemoteStatus,
     pub saved: Option<Saved>,
     pub secrets: Option<Secrets>,
@@ -144,6 +152,36 @@ impl Machine {
     pub fn set_identity(&mut self, identity: Option<Identity>) {
         self.identity = identity;
         self.fingerprint.take();
+    }
+
+    pub fn host_public_key(&self) -> Option<String> {
+        self.identity
+            .as_ref()
+            .and_then(|identity| identity.host_key().ok())
+            .map(|key| encode_key(&key.public))
+    }
+
+    pub fn advance_identity_generation(&mut self) -> u64 {
+        self.identity_generation = next_identity_generation();
+        self.pairing_generation = next_pairing_generation();
+        self.pin_generation = next_pairing_generation();
+        self.link_generation = next_pairing_generation();
+        self.trust_reconciled_revision = 0;
+        self.identity_generation
+    }
+
+    pub fn has_pending_enrollment(&self) -> bool {
+        self.enrollment.is_some() || self.deadline.is_some()
+    }
+
+    pub fn clear_for_reset(&mut self) {
+        self.off();
+        self.in_recovery = false;
+        self.trust = super::trust::Trust::default();
+        self.status.state = RemoteState::Off;
+        self.status.account = None;
+        self.status.host_id = None;
+        self.status.fingerprint = None;
     }
 
     pub fn trust(&self) -> RemoteTrust {
@@ -190,6 +228,38 @@ impl Machine {
         Self::restore_with_sleep(saved, secrets, now, false)
     }
 
+    pub fn restore_recovery(
+        saved: Option<Saved>,
+        secrets: Option<Secrets>,
+        error: String,
+        sleeping: bool,
+    ) -> Self {
+        let mut m = Self {
+            saved,
+            secrets,
+            identity_generation: next_identity_generation(),
+            pairing_generation: next_pairing_generation(),
+            pin_generation: next_pairing_generation(),
+            link_generation: next_pairing_generation(),
+            trust_reconciled_revision: 0,
+            in_recovery: true,
+            sleeping,
+            ..Self::default()
+        };
+        if let Some(s) = &m.saved {
+            m.status.origin = s.origin.clone();
+            m.status.account = Some(s.account.clone());
+            m.status.host_name = Some(s.host_name.clone());
+            m.status.fingerprint = Some(s.fingerprint.clone());
+            if s.activated && s.stopped.is_none() && m.secrets.is_some() {
+                m.status.host_id = Some(s.host_id.clone());
+            }
+        }
+        m.status.state = RemoteState::Off;
+        m.status.last_error = Some(error);
+        m
+    }
+
     pub fn restore_with_sleep(
         saved: Option<Saved>,
         secrets: Option<Secrets>,
@@ -199,6 +269,7 @@ impl Machine {
         let mut m = Self {
             saved,
             secrets,
+            identity_generation: next_identity_generation(),
             pairing_generation: next_pairing_generation(),
             pin_generation: next_pairing_generation(),
             link_generation: next_pairing_generation(),
@@ -269,10 +340,11 @@ impl Machine {
             self.timeout_start();
             return Ok((effects, self.deadline));
         }
-        if self
-            .saved
-            .as_ref()
-            .is_some_and(|s| !s.activated && now >= s.claim_expires_at)
+        if !self.in_recovery
+            && self
+                .saved
+                .as_ref()
+                .is_some_and(|s| !s.activated && now >= s.claim_expires_at)
             && !matches!(
                 input,
                 Input::Command(
@@ -461,6 +533,7 @@ impl Machine {
                 }
                 Command::ResetIdentity(identity) => {
                     self.logout(&mut effects);
+                    self.advance_identity_generation();
                     let next_fingerprint = identity.host_key().ok().map(|k| fingerprint(&k.public));
                     self.set_identity(Some(identity));
                     if !matches!(self.status.lan, LanListenerStatus::Off)
@@ -533,13 +606,24 @@ impl Machine {
                     self.invalidate_link_pairing();
                 }
                 Command::RevokeDevice(fingerprint) => {
-                    if !self.trust.revoke(&fingerprint) {
+                    let pairing_key = self.trust.resolve_unique_device_key(&fingerprint)?;
+                    if let Some(host_pub) = self.host_public_key() {
+                        self.trust
+                            .apply_revoke_key(&host_pub, &pairing_key, None)
+                            .map_err(str::to_owned)?;
+                    } else if !self.trust.revoke(&fingerprint) {
                         return Err(format!("No paired device has fingerprint {fingerprint}."));
                     }
                     effects.push(Effect::SaveTrust);
                 }
                 Command::RecordPaired { public_key, name } => {
-                    self.trust.record_paired(&public_key, name, now)?;
+                    let host_pub = self.host_public_key();
+                    self.trust.record_paired_for_host(
+                        host_pub.as_deref(),
+                        &public_key,
+                        name,
+                        now,
+                    )?;
                     effects.push(Effect::SaveTrust);
                 }
                 Command::Shutdown => {
@@ -1090,6 +1174,7 @@ impl Machine {
         self.secrets = None;
         self.deadline = None;
         self.attempt = 0;
+        self.poll_attempt = 0;
         self.welcome_at = None;
         self.last_frame = None;
         self.awaiting_pong = false;
@@ -1125,6 +1210,9 @@ impl Machine {
                 });
                 None
             }
+        } else if let Some(saved) = &self.saved {
+            effects.push(Effect::Delete(saved.origin.clone()));
+            None
         } else {
             None
         };

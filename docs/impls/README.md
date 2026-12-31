@@ -6,6 +6,8 @@ A plan is written on its feature's branch and lands in the pull request with the
 
 ## Active
 
+[Persistent Runner device identity](1924-persistent-device-identity.md) ([#1924](https://github.com/yicheng47/runner/issues/1924)) covers upgrades without re-pairing, verified installation identity, revocation and the interface needed by MagicDNS pairing.
+
 [Remote control's 0.22 program](remote-control/README.md) ([#1611](https://github.com/yicheng47/runner/issues/1611)): terminal resume, direct connections over Tailscale, instant typing, remote polish and SSH hosts, in that order. Its [plan](remote-control/plan.md) has each step's detail.
 
 Remote node and mission CLI ([#1537](https://github.com/yicheng47/runner/issues/1537)) and non-blocking terminal round trips ([#818](https://github.com/yicheng47/runner/issues/818)) shipped in 0.22.3 ([#1809](https://github.com/yicheng47/runner/pull/1809), [#1795](https://github.com/yicheng47/runner/pull/1795), [#1812](https://github.com/yicheng47/runner/pull/1812)); their canonical specs are archived at [1537-remote-cli.md](../features/archive/1537-remote-cli.md) and [818-terminal-round-trips.md](../features/archive/818-terminal-round-trips.md), and their tactical plans were deleted in the 0.22.3 sweep (available at [v0.22.3](https://github.com/yicheng47/runner/blob/v0.22.3/docs/impls/1537-remote-cli.md) and [v0.22.3](https://github.com/yicheng47/runner/blob/v0.22.3/docs/impls/818-terminal-round-trips.md)).

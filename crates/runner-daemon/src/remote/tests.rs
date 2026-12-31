@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::protocol::Role;
 
+struct ReleaseGateOnDrop(Arc<TestGate>);
+impl Drop for ReleaseGateOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 struct Service {
     origin: String,
     task: tokio::task::JoinHandle<()>,
@@ -1594,8 +1601,13 @@ async fn trust_commands_persist_without_exposing_secrets_and_reset_signs_out() {
         .unwrap();
     assert!(revoked.devices.is_empty());
     assert!(trust::Trust::load(root.path()).unwrap().devices.is_empty());
-    handle
+    // Re-pairing the exact revoked key is rejected; a fresh key succeeds.
+    assert!(handle
         .record_paired(vec![3; 32], "Browser".into())
+        .await
+        .is_err());
+    handle
+        .record_paired(vec![4; 32], "Browser".into())
         .await
         .unwrap();
     handle
@@ -1686,6 +1698,47 @@ async fn failed_reset_identity_save_preserves_trust_after_signout() {
     trust.save(root.path()).unwrap();
     let trust_path = root.path().join("remote-trust.json");
     let original_trust = std::fs::read(&trust_path).unwrap();
+    // Populate outgoing ClientKeys and LocalDirectory to verify failed identity save keeps them intact.
+    let remote_host_key = remote::HostKey::generate().unwrap();
+    let remote_host_fp = remote::fingerprint(&remote_host_key.public);
+    let client_pair_key = remote::HostKey::generate().unwrap();
+    let paired_at = chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut client_keys = store::ClientKeys::default();
+    client_keys.0.insert(
+        remote_host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&client_pair_key.private)),
+            public: remote_host_key.public.to_vec(),
+            name: "Mac Studio".into(),
+            paired_at,
+        },
+    );
+    client_keys.save(&store.0).unwrap();
+    let original_client_keys = store.get(store::CLIENT_KEYS_NAME).unwrap();
+    let computers_path = root.path().join("remote-computers.json");
+    let computers_json = serde_json::json!({
+        "version": 1,
+        "computers": {
+            &remote_host_fp: {
+                "name": "Mac Studio",
+                "info": remote::HostInfo::default(),
+                "paired_at": "2026-11-01T10:00:00Z",
+                "last_seen_at": "2026-11-02T10:00:00Z",
+                "relay": null,
+                "lan": { "endpoint": { "address": "192.168.1.50", "port": 41920 }, "auto_learned": false },
+                "tailscale": null,
+                "route_override": null
+            }
+        }
+    });
+    std::fs::write(
+        &computers_path,
+        serde_json::to_vec(&computers_json).unwrap(),
+    )
+    .unwrap();
+    let original_computers = std::fs::read(&computers_path).unwrap();
     let handle = spawn_with_store(
         root.path().into(),
         store.clone(),
@@ -1700,6 +1753,14 @@ async fn failed_reset_identity_save_preserves_trust_after_signout() {
     })
     .await;
     assert!(handle.reset_identity().await.is_err());
+    // Outgoing credentials remain usable even while Relay sign-out stayed in effect.
+    let listed = handle.computers().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].fingerprint, remote_host_fp);
+    assert!(listed[0].paired);
+    assert_eq!(handle.trust().devices, trust.devices);
+    assert!(handle.trust().pin_set);
+    assert!(handle.trust().pin_locked);
     handle.shutdown().await;
 
     assert_eq!(service.signouts.load(Ordering::SeqCst), 1);
@@ -1708,6 +1769,11 @@ async fn failed_reset_identity_save_preserves_trust_after_signout() {
     assert!(!root.path().join("remote.json").exists());
     assert!(store.get(store::IDENTITY_NAME).unwrap() == original_identity);
     assert_eq!(std::fs::read(&trust_path).unwrap(), original_trust);
+    assert_eq!(
+        store.get(store::CLIENT_KEYS_NAME).unwrap(),
+        original_client_keys
+    );
+    assert_eq!(std::fs::read(&computers_path).unwrap(), original_computers);
     let restored = trust::Trust::load(root.path()).unwrap();
     assert_eq!(restored.devices, trust.devices);
     assert!(restored.pin_locked);
@@ -6158,6 +6224,8 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
     //    `trigger_rebind()` must report `Off` even though `DirectConfig` has `lan_enabled = true`;
     //    once restore finishes, the listener activates and leaves `Off`.
     let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    Identity::generate().unwrap().save(store.as_ref()).unwrap();
     let mut cfg = direct_config::DirectConfig::default();
     cfg.set_lan(true, None).unwrap();
     cfg.save(root.path()).unwrap();
@@ -6167,7 +6235,7 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
     *hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
     let handle = spawn_with_signal(
         root.path().into(),
-        Arc::new(store::MemoryStore::default()),
+        store,
         crate::events::EventChannel::new(),
         Clock {
             wall: None,
@@ -6254,7 +6322,7 @@ async fn lan_listener_stays_inactive_until_identity_and_trust_restore_succeeds()
 async fn pairing_window_reconciles_routes_and_closes_when_last_route_drops() {
     let root = tempfile::tempdir().unwrap();
     let pairing_window = pairing_window::PairingWindow::new();
-    let writes = std::sync::OnceLock::new();
+    let writes = Arc::new(channels::TrustWrites::default());
     let mut machine = Machine::default();
     machine.set_identity(Some(store::Identity::generate().unwrap()));
     let mut direct_config = direct_config::DirectConfig::default();
@@ -6625,4 +6693,4699 @@ async fn pausing_relay_with_enabled_but_unavailable_tailscale_sends_paused_and_c
         "pairing secret must be invalidated when pausing the last ready route"
     );
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin_and_offline_peer()
+{
+    // 1. Two-way + v1 Relay enrollment + locked PIN + offline peer + custom/disabled routes.
+    let service = Service::new(vec!["approved"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+
+    let host_key = remote::HostKey::generate().unwrap();
+    let host_fp = remote::fingerprint(&host_key.public);
+    let peer_incoming = remote::HostKey::generate().unwrap();
+    let peer_incoming_fp = remote::fingerprint(&peer_incoming.public);
+    let peer_outgoing_host = remote::HostKey::generate().unwrap();
+    let peer_outgoing_fp = remote::fingerprint(&peer_outgoing_host.public);
+    let peer_outgoing_client_key = remote::HostKey::generate().unwrap();
+    let offline_host = remote::HostKey::generate().unwrap();
+    let offline_fp = remote::fingerprint(&offline_host.public);
+    let offline_client_key = remote::HostKey::generate().unwrap();
+
+    // Seed pre-feature v1 Relay enrollment secret (no host-identity yet) + remote.json + locked trust
+    // + DirectConfig + ClientKeys + remote-computers.json.
+    let credential = format!("rhc_{}", "u".repeat(43));
+    store
+        .put(
+            &service.origin,
+            &serde_json::to_vec(&Secrets {
+                v: 1,
+                key: Some(remote::Secret(remote::encode_key(&host_key.private))),
+                credential: remote::Secret(credential.clone()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: service.origin.clone(),
+        host_id: "7383920468475904".into(),
+        relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Mac Studio".into(),
+        fingerprint: host_fp.clone(),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: true,
+        stopped: None,
+    }
+    .save(root.path())
+    .unwrap();
+    let trust_json = serde_json::json!({
+        "version": 1,
+        "devices": [{
+            "fingerprint": &peer_incoming_fp,
+            "name": "MacBook Pro",
+            "public_key": remote::encode_key(&peer_incoming.public),
+            "paired_at": "2026-10-22T00:00:00Z",
+            "last_seen_at": "2026-10-23T00:00:00Z",
+            "connected": false,
+            "kind": "computer"
+        }],
+        "failed_pins": 5,
+        "pin_locked": true
+    });
+    std::fs::write(
+        root.path().join("remote-trust.json"),
+        serde_json::to_vec(&trust_json).unwrap(),
+    )
+    .unwrap();
+    let mut dcfg = direct_config::DirectConfig::default();
+    dcfg.set_route_priority(vec![
+        remote::RouteKind::Tailscale,
+        remote::RouteKind::Lan,
+        remote::RouteKind::Relay,
+    ])
+    .unwrap();
+    dcfg.save(root.path()).unwrap();
+
+    let paired_at_1 = chrono::DateTime::parse_from_rfc3339("2026-10-20T08:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let paired_at_2 = chrono::DateTime::parse_from_rfc3339("2026-10-21T09:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        peer_outgoing_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&peer_outgoing_client_key.private)),
+            public: peer_outgoing_host.public.to_vec(),
+            name: "MacBook Pro".into(),
+            paired_at: paired_at_1,
+        },
+    );
+    ckeys.0.insert(
+        offline_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&offline_client_key.private)),
+            public: offline_host.public.to_vec(),
+            name: "Offline Box".into(),
+            paired_at: paired_at_2,
+        },
+    );
+    ckeys.save(store.as_ref()).unwrap();
+    let computers_json = serde_json::json!({
+        "version": 1,
+        "computers": {
+            &peer_outgoing_fp: {
+                "name": "MacBook Pro",
+                "info": remote::HostInfo::default(),
+                "paired_at": "2026-10-20T08:00:00Z",
+                "last_seen_at": "2026-10-25T12:00:00Z",
+                "relay": { "host_id": "42", "origin": &service.origin },
+                "lan": { "endpoint": { "address": "192.168.1.42", "port": 41920 }, "auto_learned": false },
+                "tailscale": { "endpoint": { "address": "100.64.0.42", "port": 41920 }, "auto_learned": false },
+                "route_override": {
+                    "use_default": false,
+                    "order": ["lan", "relay", "tailscale"],
+                    "disabled": ["tailscale"],
+                    "turned_off": false
+                }
+            },
+            &offline_fp: {
+                "name": "Offline Box",
+                "info": remote::HostInfo::default(),
+                "paired_at": "2026-10-21T09:30:00Z",
+                "last_seen_at": "2026-10-21T09:30:00Z",
+                "relay": null,
+                "lan": { "endpoint": { "address": "192.168.1.99", "port": 41921 }, "auto_learned": false },
+                "tailscale": null,
+                "route_override": null
+            }
+        }
+    });
+    std::fs::write(
+        root.path().join("remote-computers.json"),
+        serde_json::to_vec(&computers_json).unwrap(),
+    )
+    .unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    assert!(matches!(handle.status().state, RemoteState::Paused));
+    assert_eq!(
+        handle.status().fingerprint.as_deref(),
+        Some(host_fp.as_str())
+    );
+
+    // Verify full host key, adopted identity, rewritten v2 secret, trust, locked PIN,
+    // route priority, and both outgoing peers (including disabled route & offline peer).
+    let restored_id = Identity::load(store.as_ref()).unwrap().unwrap();
+    assert_eq!(restored_id.host_key().unwrap().public, host_key.public);
+    let enrolled: serde_json::Value =
+        serde_json::from_slice(&store.get(&service.origin).unwrap().unwrap()).unwrap();
+    assert_eq!(enrolled["v"], 2);
+    assert!(enrolled.get("key").is_none());
+    assert_eq!(enrolled["credential"], credential);
+
+    let trust = handle.trust();
+    assert_eq!(trust.fingerprint.as_deref(), Some(host_fp.as_str()));
+    assert!(trust.pin_locked);
+    assert_eq!(trust.devices.len(), 1);
+    assert_eq!(trust.devices[0].fingerprint, peer_incoming_fp);
+    assert_eq!(
+        trust.devices[0].public_key,
+        remote::encode_key(&peer_incoming.public)
+    );
+    assert_eq!(
+        trust.devices[0].paired_at.to_rfc3339(),
+        "2026-10-22T00:00:00+00:00"
+    );
+    assert_eq!(handle.status().route_priority, dcfg.route_priority);
+
+    let loaded_keys = store::ClientKeys::load(store.as_ref()).unwrap();
+    assert_eq!(
+        loaded_keys.0[&peer_outgoing_fp].public,
+        peer_outgoing_host.public
+    );
+    assert_eq!(loaded_keys.0[&peer_outgoing_fp].paired_at, paired_at_1);
+    assert_eq!(loaded_keys.0[&offline_fp].public, offline_host.public);
+    assert_eq!(loaded_keys.0[&offline_fp].paired_at, paired_at_2);
+
+    let listed = handle.computers().await.unwrap();
+    let mbp = listed
+        .iter()
+        .find(|c| c.fingerprint == peer_outgoing_fp)
+        .unwrap();
+    assert!(mbp.paired);
+    assert_eq!(mbp.lan_endpoint.as_ref().unwrap().address, "192.168.1.42");
+    assert_eq!(
+        mbp.route_override.as_ref().unwrap().disabled,
+        vec![remote::RouteKind::Tailscale]
+    );
+    let offline = listed.iter().find(|c| c.fingerprint == offline_fp).unwrap();
+    assert!(offline.paired);
+    assert_eq!(offline.lan_endpoint.as_ref().unwrap().port, 41921);
+    handle.shutdown().await;
+
+    // 2. Never-hosted client: only outgoing keys, directory, and route-order-only DirectConfig.
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    ckeys.save(client_store.as_ref()).unwrap();
+    std::fs::write(
+        client_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&computers_json).unwrap(),
+    )
+    .unwrap();
+    dcfg.save(client_root.path()).unwrap();
+
+    let client_handle = spawn_with_clock(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    // Wait until actor is ready; startup must NOT create host-identity.
+    client_handle.wait_ready().await;
+    assert!(Identity::load(client_store.as_ref()).unwrap().is_none());
+    assert!(client_handle.status().last_error.is_none());
+    assert_eq!(client_handle.computers().await.unwrap().len(), 2);
+    // Eligible for lazy first-use client identity creation without creating host files.
+    let (created_key, _gen) = client_handle
+        .request_client_identity(Duration::from_secs(5))
+        .await
+        .expect("never-hosted client must be eligible for lazy first-use identity");
+    assert_eq!(
+        Identity::load(client_store.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+        created_key.public
+    );
+    assert!(!client_root.path().join("remote.json").exists());
+    assert!(!client_root.path().join("remote-trust.json").exists());
+    assert_eq!(
+        direct_config::DirectConfig::load(client_root.path()).unwrap(),
+        dcfg
+    );
+    assert!(client_handle.status().fingerprint.is_none());
+    client_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn conflicting_identity_and_fingerprint_mismatch_enter_recovery_without_deleting_state() {
+    use std::sync::atomic::AtomicUsize;
+    struct CountingStore {
+        memory: store::MemoryStore,
+        puts: AtomicUsize,
+        deletes: AtomicUsize,
+    }
+    impl CountingStore {
+        fn new() -> Self {
+            Self {
+                memory: store::MemoryStore::default(),
+                puts: AtomicUsize::new(0),
+                deletes: AtomicUsize::new(0),
+            }
+        }
+        fn writes(&self) -> usize {
+            self.puts.load(Ordering::SeqCst) + self.deletes.load(Ordering::SeqCst)
+        }
+    }
+    impl SecretStore for CountingStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            self.memory.delete(name)
+        }
+    }
+
+    let service = Service::new(vec![]).await;
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(CountingStore::new());
+    let id_a = Identity::generate().unwrap();
+    let id_b = Identity::generate().unwrap();
+    let fp_b = remote::fingerprint(&id_b.host_key().unwrap().public);
+
+    // Only the v1 key matches Saved.fingerprint, while host-identity holds a different key.
+    let id_bytes = serde_json::to_vec(&id_a).unwrap();
+    let v1_bytes = serde_json::to_vec(&Secrets {
+        v: 1,
+        key: Some(id_b.key.clone()),
+        credential: remote::Secret(format!("rhc_{}", "z".repeat(43))),
+    })
+    .unwrap();
+    store.memory.put(store::IDENTITY_NAME, &id_bytes).unwrap();
+    store.memory.put(&service.origin, &v1_bytes).unwrap();
+
+    Saved {
+        version: 1,
+        origin: service.origin.clone(),
+        host_id: "7383920468475904".into(),
+        relay_url: format!("{}/relay/host", service.origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Mac Studio".into(),
+        fingerprint: fp_b.clone(),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root.path())
+    .unwrap();
+    let saved_bytes = std::fs::read(root.path().join("remote.json")).unwrap();
+
+    let mut trust = trust::Trust::default();
+    trust
+        .record_paired(&[7; 32], "Paired Device".into(), Utc::now())
+        .unwrap();
+    trust.save(root.path()).unwrap();
+    let trust_bytes = std::fs::read(root.path().join("remote-trust.json")).unwrap();
+
+    // Populate working outbound credential to verify outbound remains usable in recovery.
+    let out_host = remote::HostKey::generate().unwrap();
+    let out_fp = remote::fingerprint(&out_host.public);
+    let out_client = remote::HostKey::generate().unwrap();
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        out_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&out_client.private)),
+            public: out_host.public.to_vec(),
+            name: "Outbound Target".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(&store.memory).unwrap();
+    std::fs::write(
+        root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &out_fp: {
+                    "name": "Outbound Target",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-20T08:00:00Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "192.168.1.77", "port": 41920 }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Two consecutive boots must both enter recovery with zero writes/deletes and intact files.
+    for _ in 0..2 {
+        let handle = spawn_with_clock(
+            root.path().into(),
+            store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        let status = until(&handle, |s| s.last_error.is_some()).await;
+        assert!(matches!(status.state, RemoteState::Off));
+        assert!(status.last_error.as_deref().unwrap().contains("conflicts"));
+        assert!(handle.set_tailscale(true, None).await.is_err());
+        assert!(handle
+            .start(Some(service.origin.clone()), false)
+            .await
+            .is_err());
+        assert!(handle
+            .request_client_identity(Duration::from_secs(2))
+            .await
+            .is_none());
+        // Outbound credentials stay usable in recovery (both local LAN and Relay account listing).
+        let computers = handle.computers().await.unwrap();
+        assert!(
+            computers.iter().any(|c| c.fingerprint == out_fp),
+            "expected preserved local outbound target {out_fp} in {computers:?}"
+        );
+        assert_eq!(store.writes(), 0);
+        assert_eq!(
+            store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(),
+            id_bytes
+        );
+        assert_eq!(
+            store.memory.get(&service.origin).unwrap().unwrap(),
+            v1_bytes
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("remote.json")).unwrap(),
+            saved_bytes
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("remote-trust.json")).unwrap(),
+            trust_bytes
+        );
+        handle.shutdown().await;
+    }
+
+    // Explicit sign-out and confirmed reset retain their semantics from recovery.
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    until(&handle, |s| s.last_error.is_some()).await;
+    handle.logout().await.unwrap();
+    assert_eq!(service.signouts.load(Ordering::SeqCst), 1);
+    assert!(!root.path().join("remote.json").exists());
+    assert!(store.memory.get(&service.origin).unwrap().is_none());
+    assert_eq!(
+        store.memory.get(store::IDENTITY_NAME).unwrap().unwrap(),
+        id_bytes
+    );
+    let reset = handle.reset_identity().await.unwrap();
+    assert!(reset.fingerprint.is_some());
+    assert!(reset.devices.is_empty());
+    assert!(handle.computers().await.unwrap().is_empty());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn absent_identity_with_prior_host_history_enters_recovery_across_restarts() {
+    type HistorySeed = (&'static str, fn(&std::path::Path, &store::MemoryStore));
+    let cases: Vec<HistorySeed> = vec![
+        ("enabled_lan_listener", |root, _| {
+            let mut cfg = direct_config::DirectConfig::default();
+            cfg.set_lan(true, None).unwrap();
+            cfg.save(root).unwrap();
+        }),
+        ("enabled_tailscale_listener", |root, _| {
+            let mut cfg = direct_config::DirectConfig::default();
+            cfg.set_tailscale(true, None).unwrap();
+            cfg.save(root).unwrap();
+        }),
+        ("incoming_trust_device", |root, _| {
+            let mut trust = trust::Trust::default();
+            trust
+                .record_paired(&[9; 32], "Device".into(), Utc::now())
+                .unwrap();
+            trust.save(root).unwrap();
+        }),
+        ("pin_failure_history", |root, _| {
+            let mut trust = trust::Trust::default();
+            trust.record_failed_pin();
+            trust.save(root).unwrap();
+        }),
+        ("saved_enrollment_without_secret", |root, _| {
+            Saved {
+                version: 1,
+                origin: "https://relay.invalid".into(),
+                host_id: "1".into(),
+                relay_url: "wss://relay.invalid/relay/host".into(),
+                account: remote::RemoteAccount::default(),
+                host_name: "Studio".into(),
+                fingerprint: "1111 2222 3333 4444 5555".into(),
+                activated: true,
+                claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+                paused: false,
+                stopped: None,
+            }
+            .save(root)
+            .unwrap();
+        }),
+        ("leftover_default_origin_credential", |_, store| {
+            store
+                .put(
+                    remote::DEFAULT_ORIGIN,
+                    &serde_json::to_vec(&Secrets {
+                        v: 2,
+                        key: None,
+                        credential: remote::Secret(format!("rhc_{}", "a".repeat(43))),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }),
+        ("existing_bad_trust_file", |root, _| {
+            std::fs::write(root.join("remote-trust.json.bad"), "{").unwrap();
+        }),
+        ("newly_corrupt_remote_json_renamed_to_bad", |root, _| {
+            std::fs::write(root.join("remote.json"), "{").unwrap();
+        }),
+        ("newly_corrupt_direct_config_renamed_to_bad", |root, _| {
+            std::fs::write(root.join("remote-direct.json"), "{").unwrap();
+        }),
+        ("newly_corrupt_trust_renamed_to_bad", |root, _| {
+            std::fs::write(root.join("remote-trust.json"), "{").unwrap();
+        }),
+    ];
+
+    for (name, setup) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(store::MemoryStore::default());
+        setup(root.path(), store.as_ref());
+
+        // Check both first boot and restart (proving `.bad` evidence persists after restart).
+        for boot in 0..2 {
+            let handle = spawn_with_clock(
+                root.path().into(),
+                store.clone(),
+                crate::events::EventChannel::new(),
+                Clock {
+                    wall: None,
+                    disable_native_watch: true,
+                },
+            );
+            let status = until(&handle, |s| s.last_error.is_some()).await;
+            assert!(
+                status.last_error.is_some(),
+                "case {name} boot {boot}: expected visible recovery error"
+            );
+            assert!(
+                handle.set_tailscale(true, None).await.is_err(),
+                "case {name} boot {boot}: must refuse to create identity"
+            );
+            assert!(
+                handle
+                    .request_client_identity(Duration::from_secs(2))
+                    .await
+                    .is_none(),
+                "case {name} boot {boot}: optional client identity must stay unavailable"
+            );
+            assert!(
+                Identity::load(store.as_ref()).unwrap().is_none(),
+                "case {name} boot {boot}: must never create host-identity"
+            );
+            if name == "saved_enrollment_without_secret" {
+                assert!(
+                    root.path().join("remote.json").exists(),
+                    "case {name} boot {boot}: must not delete remote.json on missing identity"
+                );
+            }
+            handle.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_identity_creation_serializes_with_host_enablement_and_handles_dropped_requester() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let hooks = TestHooks::default();
+    let gate = TestGate::new();
+    *hooks.identity_save_gate.lock().unwrap() = Some(gate.clone());
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    handle.wait_ready().await;
+
+    // Start a client identity request that pauses at `identity_save_gate`, then drop its receiver
+    // (short timeout) while concurrently issuing `set_tailscale(true)`.
+    let client_req_handle = handle.clone();
+    let short_client_req = tokio::spawn(async move {
+        client_req_handle
+            .request_client_identity(Duration::from_millis(50))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered())
+        .await
+        .expect("client identity creation must reach identity_save_gate");
+    // Wait for the client request timeout to drop its oneshot receiver while store work is paused.
+    assert!(short_client_req.await.unwrap().is_none());
+
+    // Queue host enablement while the first creation is still paused.
+    let enable_handle = handle.clone();
+    let enable_task = tokio::spawn(async move { enable_handle.set_tailscale(true, None).await });
+    gate.release();
+
+    let status = tokio::time::timeout(Duration::from_secs(5), enable_task)
+        .await
+        .expect("set_tailscale must complete after in-flight creation finishes")
+        .unwrap()
+        .unwrap();
+    let stored = Identity::load(store.as_ref()).unwrap().unwrap();
+    let stored_fp = remote::fingerprint(&stored.host_key().unwrap().public);
+    assert_eq!(status.fingerprint.as_deref(), Some(stored_fp.as_str()));
+    assert_eq!(
+        handle.trust().fingerprint.as_deref(),
+        Some(stored_fp.as_str())
+    );
+    let (client_key, _) = handle
+        .request_client_identity(Duration::from_secs(5))
+        .await
+        .expect("subsequent client identity request must reuse the same identity");
+    assert_eq!(client_key.public, stored.host_key().unwrap().public);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_reset_blocks_old_routes_across_restart_and_completes_idempotently() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+
+    let seed_state = |root: &std::path::Path, store: &store::MemoryStore| -> (String, String) {
+        let host_id = Identity::generate().unwrap();
+        let host_fp = remote::fingerprint(&host_id.host_key().unwrap().public);
+        host_id.save(store).unwrap();
+        let mut trust = trust::Trust::default();
+        trust
+            .record_paired(&[4; 32], "Incoming Laptop".into(), Utc::now())
+            .unwrap();
+        trust.save(root).unwrap();
+
+        let peer_host = remote::HostKey::generate().unwrap();
+        let peer_fp = remote::fingerprint(&peer_host.public);
+        let peer_client = remote::HostKey::generate().unwrap();
+        let mut keys = store::ClientKeys::default();
+        keys.0.insert(
+            peer_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&peer_client.private)),
+                public: peer_host.public.to_vec(),
+                name: "Old Peer".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        keys.save(store).unwrap();
+        std::fs::write(
+            root.join("remote-computers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "computers": {
+                    &peer_fp: {
+                        "name": "Old Peer",
+                        "info": remote::HostInfo::default(),
+                        "paired_at": "2026-10-20T08:00:00Z",
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": { "endpoint": { "address": "127.0.0.1", "port": 41920 }, "auto_learned": false },
+                        "tailscale": null,
+                        "route_override": null
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        (host_fp, peer_fp)
+    };
+
+    // Stage 1: Fail after replacement identity save (during trust clear), restart with delayed
+    // cleanup, verify early client request CANNOT open old route, then finish idempotently.
+    let (old_fp, peer_fp) = seed_state(root.path(), store.as_ref());
+    let hooks = TestHooks::default();
+    hooks.fail_reset_trust_save.store(true, Ordering::Release);
+    let handle = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    handle.wait_ready().await;
+    assert_eq!(handle.trust().fingerprint.as_deref(), Some(old_fp.as_str()));
+    let err = handle.reset_identity().await.unwrap_err();
+    assert!(err.contains("Retry reset"));
+    let pending_id = Identity::load(store.as_ref()).unwrap().unwrap();
+    assert!(pending_id.reset_cleanup_pending);
+    let replacement_fp = remote::fingerprint(&pending_id.host_key().unwrap().public);
+    assert_ne!(replacement_fp, old_fp);
+    // Both directions are blocked while cleanup is pending.
+    assert!(handle.computers().await.is_err());
+    assert!(handle.overview(peer_fp.clone(), None).await.is_err());
+    assert!(handle.set_tailscale(true, None).await.is_err());
+    assert!(handle.trust().devices.is_empty());
+    handle.shutdown().await;
+
+    // Restart with cleanup delayed by `reset_cleanup_gate`: an early client request MUST be rejected.
+    let restart_events = crate::events::EventChannel::new();
+    let mut restart_events_rx = restart_events.subscribe();
+    let restart_hooks = TestHooks::default();
+    let cleanup_gate = TestGate::new();
+    *restart_hooks.reset_cleanup_gate.lock().unwrap() = Some(cleanup_gate.clone());
+    let restarted = spawn_with_signal(
+        root.path().into(),
+        store.clone(),
+        restart_events,
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        restart_hooks,
+    );
+    tokio::time::timeout(Duration::from_secs(5), cleanup_gate.entered())
+        .await
+        .expect("restarted actor must pause before pending reset cleanup");
+    assert!(
+        restarted.computers().await.is_err(),
+        "early client request must not open saved state while reset cleanup is pending"
+    );
+    assert!(
+        restarted.overview(peer_fp.clone(), None).await.is_err(),
+        "early route open must be rejected while reset cleanup is pending"
+    );
+    cleanup_gate.release();
+    restarted.wait_ready().await;
+    let reset_event_fp = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = restart_events_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_IDENTITY_RESET_EVENT {
+                let trust: RemoteTrust = serde_json::from_value(ev.payload).unwrap();
+                break trust.fingerprint;
+            }
+        }
+    })
+    .await
+    .expect("completed reset must emit remote/identity_reset");
+    assert_eq!(reset_event_fp.as_deref(), Some(replacement_fp.as_str()));
+    assert!(restarted.status().last_error.is_none());
+    let finished_id = Identity::load(store.as_ref()).unwrap().unwrap();
+    assert!(!finished_id.reset_cleanup_pending);
+    assert_eq!(
+        remote::fingerprint(&finished_id.host_key().unwrap().public),
+        replacement_fp,
+        "resumed reset cleanup must keep the same replacement identity"
+    );
+    assert!(trust::Trust::load(root.path()).unwrap().devices.is_empty());
+    assert!(store::ClientKeys::load(store.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(restarted.computers().await.unwrap().is_empty());
+    restarted.shutdown().await;
+
+    // Stage 2: Fail after trust save (during directory persistence in client cleanup), then retry
+    // reset live and confirm the SAME replacement identity is reused without generating a third key.
+    let root2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(store::MemoryStore::default());
+    let (old_fp2, _) = seed_state(root2.path(), store2.as_ref());
+    let handle2 = spawn_with_clock(
+        root2.path().into(),
+        store2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle2.wait_ready().await;
+    assert_eq!(
+        handle2.trust().fingerprint.as_deref(),
+        Some(old_fp2.as_str())
+    );
+    handle2.set_fail_directory_save(true);
+    let err2 = handle2.reset_identity().await.unwrap_err();
+    assert!(err2.contains("Retry reset"));
+    let pending_id2 = Identity::load(store2.as_ref()).unwrap().unwrap();
+    assert!(pending_id2.reset_cleanup_pending);
+    let replacement_fp2 = remote::fingerprint(&pending_id2.host_key().unwrap().public);
+    assert_ne!(replacement_fp2, old_fp2);
+    assert!(handle2.computers().await.is_err());
+
+    // Clear directory failure and retry reset live: must reuse replacement_fp2!
+    handle2.set_fail_directory_save(false);
+    let retried = handle2.reset_identity().await.unwrap();
+    assert_eq!(
+        retried.fingerprint.as_deref(),
+        Some(replacement_fp2.as_str())
+    );
+    assert!(retried.devices.is_empty());
+    assert!(
+        !Identity::load(store2.as_ref())
+            .unwrap()
+            .unwrap()
+            .reset_cleanup_pending
+    );
+    assert!(handle2.computers().await.unwrap().is_empty());
+    handle2.shutdown().await;
+
+    // Stage 3: Fail when clearing the pending flag last, then retry without generating a new key.
+    let root3 = tempfile::tempdir().unwrap();
+    let store3 = Arc::new(store::MemoryStore::default());
+    let (old_fp3, _) = seed_state(root3.path(), store3.as_ref());
+    let hooks3 = TestHooks::default();
+    let fail_clear = hooks3.fail_reset_flag_clear.clone();
+    fail_clear.store(true, Ordering::Release);
+    let handle3 = spawn_with_signal(
+        root3.path().into(),
+        store3.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks3,
+    );
+    handle3.wait_ready().await;
+    assert_eq!(
+        handle3.trust().fingerprint.as_deref(),
+        Some(old_fp3.as_str())
+    );
+    assert!(handle3.reset_identity().await.is_err());
+    let pending_id3 = Identity::load(store3.as_ref()).unwrap().unwrap();
+    assert!(pending_id3.reset_cleanup_pending);
+    let replacement_fp3 = remote::fingerprint(&pending_id3.host_key().unwrap().public);
+    fail_clear.store(false, Ordering::Release);
+    let retried3 = handle3.reset_identity().await.unwrap();
+    assert_eq!(
+        retried3.fingerprint.as_deref(),
+        Some(replacement_fp3.as_str())
+    );
+    assert!(
+        !Identity::load(store3.as_ref())
+            .unwrap()
+            .unwrap()
+            .reset_cleanup_pending
+    );
+    handle3.shutdown().await;
+
+    // Stage 4: Interrupted reset with present `remote-reset-pending.json` and missing
+    // replacement `host-identity`: old credentials MUST stay blocked across restart (marker
+    // must NOT be deleted) and retry reset finishes cleanup without manual file repair!
+    let root4 = tempfile::tempdir().unwrap();
+    let store4 = Arc::new(store::MemoryStore::default());
+    let (old_fp4, peer_fp4) = seed_state(root4.path(), store4.as_ref());
+    let hooks4 = TestHooks::default();
+    hooks4.fail_reset_trust_save.store(true, Ordering::Release);
+    let handle4 = spawn_with_signal(
+        root4.path().into(),
+        store4.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks4,
+    );
+    handle4.wait_ready().await;
+    assert_eq!(
+        handle4.trust().fingerprint.as_deref(),
+        Some(old_fp4.as_str())
+    );
+    assert!(handle4.reset_identity().await.is_err());
+    assert!(store::ResetPendingFile::load_checked(root4.path())
+        .unwrap()
+        .is_some());
+    handle4.shutdown().await;
+
+    // Remove the replacement `host-identity` while `remote-reset-pending.json` and old keys stay.
+    store4.delete(store::IDENTITY_NAME).unwrap();
+    let restarted4 = spawn_with_clock(
+        root4.path().into(),
+        store4.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    restarted4.wait_ready().await;
+    assert!(
+        store::ResetPendingFile::load_checked(root4.path())
+            .unwrap()
+            .is_some(),
+        "missing replacement identity must NOT delete remote-reset-pending.json"
+    );
+    assert!(
+        restarted4.computers().await.is_err(),
+        "present reset marker with missing identity must block old ClientKeys"
+    );
+    assert!(
+        restarted4.overview(peer_fp4.clone(), None).await.is_err(),
+        "present reset marker with missing identity must block old outbound routes"
+    );
+    let retried4 = restarted4.reset_identity().await.unwrap();
+    assert!(retried4.devices.is_empty());
+    assert!(store::ResetPendingFile::load_checked(root4.path())
+        .unwrap()
+        .is_none());
+    assert!(trust::Trust::load(root4.path()).unwrap().devices.is_empty());
+    assert!(store::ClientKeys::load(store4.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(restarted4.computers().await.unwrap().is_empty());
+    let final_id4 = Identity::load(store4.as_ref()).unwrap().unwrap();
+    assert!(!final_id4.reset_cleanup_pending);
+    restarted4.shutdown().await;
+
+    // Stage 5: Interrupted reset with a damaged `remote-reset-pending.json` AND an intact
+    // pending replacement in `host-identity`: pre-startup client stays blocked, startup
+    // automatically finishes idempotent cleanup with the SAME replacement identity, and
+    // deletes the damaged marker last without any manual file repair!
+    let root5 = tempfile::tempdir().unwrap();
+    let store5 = Arc::new(store::MemoryStore::default());
+    let (_old_fp5, peer_fp5) = seed_state(root5.path(), store5.as_ref());
+    let hooks5 = TestHooks::default();
+    hooks5.fail_reset_trust_save.store(true, Ordering::Release);
+    let handle5 = spawn_with_signal(
+        root5.path().into(),
+        store5.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks5,
+    );
+    handle5.wait_ready().await;
+    assert!(handle5.reset_identity().await.is_err());
+    let pending_id5 = Identity::load(store5.as_ref()).unwrap().unwrap();
+    assert!(pending_id5.reset_cleanup_pending);
+    let replacement_fp5 = remote::fingerprint(&pending_id5.host_key().unwrap().public);
+    handle5.shutdown().await;
+
+    // Corrupt `remote-reset-pending.json` on disk while leaving the valid pending replacement intact.
+    std::fs::write(store::ResetPendingFile::path(root5.path()), b"{corrupt").unwrap();
+    let cleanup_gate5 = TestGate::new();
+    let _cleanup_gate5_guard = ReleaseGateOnDrop(cleanup_gate5.clone());
+    let hooks5_re = TestHooks::default();
+    *hooks5_re.reset_cleanup_gate.lock().unwrap() = Some(cleanup_gate5.clone());
+    let restarted5 = spawn_with_signal(
+        root5.path().into(),
+        store5.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks5_re,
+    );
+    tokio::time::timeout(Duration::from_secs(5), cleanup_gate5.entered())
+        .await
+        .expect("damaged local marker with intact pending identity must still resume cleanup");
+    assert!(
+        restarted5.computers().await.is_err(),
+        "damaged reset marker must block old ClientKeys before cleanup completes"
+    );
+    assert!(
+        restarted5.overview(peer_fp5.clone(), None).await.is_err(),
+        "damaged reset marker must block old routes before cleanup completes"
+    );
+    cleanup_gate5.release();
+    restarted5.wait_ready().await;
+    assert!(restarted5.status().last_error.is_none());
+    assert!(
+        store::ResetPendingFile::load_checked(root5.path())
+            .unwrap()
+            .is_none(),
+        "completed cleanup must remove the damaged remote-reset-pending.json automatically"
+    );
+    let final_id5 = Identity::load(store5.as_ref()).unwrap().unwrap();
+    assert!(!final_id5.reset_cleanup_pending);
+    assert_eq!(
+        remote::fingerprint(&final_id5.host_key().unwrap().public),
+        replacement_fp5,
+        "resumed cleanup must preserve the exact pending replacement identity"
+    );
+    assert!(trust::Trust::load(root5.path()).unwrap().devices.is_empty());
+    assert!(store::ClientKeys::load(store5.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(restarted5.computers().await.unwrap().is_empty());
+    restarted5.shutdown().await;
+
+    // Stage 6 (Unix): Real post-rename parent-directory open/sync failure during ResetIdentity.
+    // 6A: On a fresh identity-less client, the error propagates before writing `host-identity`
+    //     and cleans up the just-renamed marker so restarting keeps saved outbound keys working.
+    // 6B: On a pending-reset retry, the error propagates before writing `host-identity` while
+    //     preserving the reset-pending guard on disk.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        // 6A: Fresh attempt on a previously identity-less client with saved outbound ClientKeys.
+        let root6a = tempfile::tempdir().unwrap();
+        let store6a = Arc::new(store::MemoryStore::default());
+        let peer6 = remote::HostKey::generate().unwrap();
+        let peer6_fp = remote::fingerprint(&peer6.public);
+        let client6 = remote::HostKey::generate().unwrap();
+        let mut ckeys6 = store::ClientKeys::default();
+        ckeys6.0.insert(
+            peer6_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&client6.private)),
+                public: peer6.public.to_vec(),
+                name: "Peer 6".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        ckeys6.save(store6a.as_ref()).unwrap();
+        std::fs::write(
+            root6a.path().join("remote-computers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "computers": {
+                    &peer6_fp: {
+                        "name": "Peer 6",
+                        "info": remote::HostInfo::default(),
+                        "paired_at": "2026-10-20T08:00:00Z",
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": { "endpoint": { "address": "127.0.0.1", "port": 41920 }, "auto_learned": false },
+                        "tailscale": null,
+                        "route_override": null
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let handle6a = spawn_with_clock(
+            root6a.path().into(),
+            store6a.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        handle6a.wait_ready().await;
+        let _restore6a = RestoreDirMode(root6a.path().to_path_buf());
+        std::fs::set_permissions(root6a.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err6a = handle6a.reset_identity().await.unwrap_err();
+        assert!(
+            err6a.contains("Could not sync remote reset state directory"),
+            "expected dir sync failure, got: {err6a}"
+        );
+        std::fs::set_permissions(root6a.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            Identity::load(store6a.as_ref()).unwrap().is_none(),
+            "post-rename dir sync failure must prevent writing replacement host-identity"
+        );
+        assert!(
+            store::ResetPendingFile::load_checked(root6a.path())
+                .unwrap()
+                .is_none(),
+            "fresh attempt must remove the just-renamed marker after post-rename dir sync failure"
+        );
+        handle6a.shutdown().await;
+        let restarted6a = spawn_with_clock(
+            root6a.path().into(),
+            store6a.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        restarted6a.wait_ready().await;
+        let listed6a = restarted6a.computers().await.unwrap();
+        assert_eq!(listed6a.len(), 1);
+        assert_eq!(listed6a[0].fingerprint, peer6_fp);
+        restarted6a.shutdown().await;
+
+        // 6B: Pending-reset retry preserves the guard file on post-rename dir sync failure.
+        let root6b = tempfile::tempdir().unwrap();
+        let store6b = Arc::new(store::MemoryStore::default());
+        ckeys6.save(store6b.as_ref()).unwrap();
+        std::fs::copy(
+            root6a.path().join("remote-computers.json"),
+            root6b.path().join("remote-computers.json"),
+        )
+        .unwrap();
+        store::ResetPendingFile {
+            v: 1,
+            replacement_fingerprint: peer6_fp.clone(),
+        }
+        .save(root6b.path())
+        .unwrap();
+        let handle6b = spawn_with_clock(
+            root6b.path().into(),
+            store6b.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+        );
+        handle6b.wait_ready().await;
+        assert!(handle6b.computers().await.is_err());
+        let _restore6b = RestoreDirMode(root6b.path().to_path_buf());
+        std::fs::set_permissions(root6b.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err6b = handle6b.reset_identity().await.unwrap_err();
+        assert!(
+            err6b.contains("Could not sync remote reset state directory"),
+            "expected dir sync failure on retry, got: {err6b}"
+        );
+        std::fs::set_permissions(root6b.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            Identity::load(store6b.as_ref()).unwrap().is_none(),
+            "post-rename dir sync failure on retry must not write host-identity"
+        );
+        assert!(
+            store::ResetPendingFile::load_checked(root6b.path())
+                .unwrap()
+                .is_some(),
+            "pending-reset retry must preserve the reset-pending guard on disk"
+        );
+        assert!(handle6b.computers().await.is_err());
+        handle6b.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn offline_revoke_delayed_save_failed_revoke_and_actor_restart_preserve_restrictions() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let host_id = Identity::generate().unwrap();
+    let host_pub = remote::encode_key(&host_id.host_key().unwrap().public);
+    host_id.save(store.as_ref()).unwrap();
+
+    let inst = remote::HostKey::generate().unwrap();
+    let inst_pub = remote::encode_key(&inst.public);
+    let dev_a = remote::HostKey::generate().unwrap();
+    let dev_b = remote::HostKey::generate().unwrap();
+    let dev_c = remote::HostKey::generate().unwrap();
+    let key_a = remote::encode_key(&dev_a.public);
+    let key_b = remote::encode_key(&dev_b.public);
+    let fp_a = remote::fingerprint(&dev_a.public);
+    let fp_b = remote::fingerprint(&dev_b.public);
+
+    let mut initial = trust::Trust::default();
+    initial
+        .record_paired_for_host(Some(&host_pub), &dev_a.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    initial
+        .record_paired_for_host(Some(&host_pub), &dev_b.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    initial
+        .learn_installation_binding(&host_pub, &key_a, &inst_pub)
+        .unwrap();
+    initial.save(root.path()).unwrap();
+
+    // 1. Offline revoke BEFORE any incoming channel opens uses eager TrustWrites.
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    assert_eq!(handle.trust().devices.len(), 2);
+    assert_eq!(
+        handle
+            .trust_writes
+            .durable_bindings_for_host(&host_pub)
+            .get(&key_a)
+            .map(String::as_str),
+        Some(inst_pub.as_str())
+    );
+
+    // Delay an older background save while a newer revoke fails, then release the older save.
+    let older_gate = TestGate::new();
+    handle
+        .trust_writes
+        .set_test_save_gate(Some(older_gate.clone()));
+    let writes_for_older = handle.trust_writes.clone();
+    let older_trust = trust::Trust::load(root.path()).unwrap();
+    let older_root = root.path().to_path_buf();
+    let older_save =
+        tokio::spawn(async move { writes_for_older.save(older_trust, older_root).await });
+    tokio::time::timeout(Duration::from_secs(5), older_gate.entered())
+        .await
+        .expect("older save must pause at test_save_gate");
+
+    // Fail the newer revoke for dev_a: must restrict immediately, keep row visible, warn restart.
+    handle.trust_writes.set_fail_next_save(true);
+    let err = handle.revoke_device(fp_a.clone()).await.unwrap_err();
+    assert!(err.contains("full daemon restart"));
+    assert!(
+        handle.trust_writes.is_key_restricted(&host_pub, &key_a),
+        "failed revoke must restrict the key immediately"
+    );
+    assert!(
+        handle.trust().devices.iter().any(|d| d.public_key == key_a),
+        "failed revoke must keep row visible for retry"
+    );
+    assert!(
+        !handle
+            .trust_writes
+            .durable_bindings_for_host(&host_pub)
+            .contains_key(&key_a),
+        "pending revoked key must be omitted from durable matches immediately"
+    );
+    assert_eq!(
+        handle.trust_writes.check_installation_admission(
+            &host_pub,
+            &inst_pub,
+            &trust::Trust::load(root.path()).unwrap()
+        ),
+        trust::InstallationAdmissionCheck::Blocked
+    );
+
+    // Release the older save: it MUST be skipped because rev < latest_restrictive_revision.
+    older_gate.release();
+    older_save.await.unwrap().unwrap();
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_a));
+
+    // A later durable save (e.g., pairing dev_c) applies the pending revoke atomically and removes
+    // the row once the receipt reconciles, while keeping dev_a durably restricted!
+    handle
+        .record_paired(dev_c.public.to_vec(), "New Peer".into())
+        .await
+        .unwrap();
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_a));
+    assert!(!handle.trust().devices.iter().any(|d| d.public_key == key_a));
+    let on_disk = trust::Trust::load(root.path()).unwrap();
+    assert!(!on_disk.devices.iter().any(|d| d.public_key == key_a));
+    assert!(on_disk.is_key_revoked(&host_pub, &key_a));
+    assert!(on_disk.devices.iter().any(|d| d.public_key == key_b));
+    assert_eq!(
+        on_disk.check_installation_admission(&host_pub, &inst_pub),
+        trust::InstallationAdmissionCheck::Blocked
+    );
+
+    // 2. Pending revoke with installation known ONLY in memory survives `reconcile_on_startup`
+    //    (simulating actor restart with the same Inbox::trust_writes).
+    let inst2 = remote::HostKey::generate().unwrap();
+    let inst2_pub = remote::encode_key(&inst2.public);
+    handle
+        .trust_writes
+        .record_in_memory_binding(&host_pub, &key_b, &inst2_pub)
+        .unwrap();
+    handle.trust_writes.set_fail_next_save(true);
+    assert!(handle.revoke_device(fp_b.clone()).await.is_err());
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_b));
+    let mut restarted_trust = trust::Trust::load(root.path()).unwrap();
+    handle
+        .trust_writes
+        .reconcile_on_startup(0, &host_pub, &mut restarted_trust);
+    assert!(handle.trust_writes.is_key_restricted(&host_pub, &key_b));
+    assert_eq!(
+        handle
+            .trust_writes
+            .known_binding(&host_pub, &key_b)
+            .as_deref(),
+        Some(inst2_pub.as_str())
+    );
+    // Retry revoke now that disk writes succeed: persists BOTH exact key_b and in-memory inst2!
+    let final_trust = handle.revoke_device(fp_b.clone()).await.unwrap();
+    assert!(!final_trust.devices.iter().any(|d| d.public_key == key_b));
+    let persisted = trust::Trust::load(root.path()).unwrap();
+    assert!(persisted.is_key_revoked(&host_pub, &key_b));
+    assert_eq!(
+        persisted.check_installation_admission(&host_pub, &inst2_pub),
+        trust::InstallationAdmissionCheck::Blocked
+    );
+
+    // 3. After `begin_reset` advances host_generation, a stale prior-generation save is excluded.
+    let new_host = remote::HostKey::generate().unwrap();
+    let new_host_pub = remote::encode_key(&new_host.public);
+    handle.trust_writes.begin_reset(u64::MAX - 1, &new_host_pub);
+    let mut stale_machine = Machine::default();
+    stale_machine.identity_generation = 1;
+    let stale_receipt = handle
+        .trust_writes
+        .save_for_machine(&stale_machine, trust::Trust::default(), root.path().into())
+        .await
+        .unwrap();
+    assert!(!stale_receipt.wrote_disk);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreadable_bindings_and_unreadable_revocations_survive_revoke_and_restart() {
+    use runner_core::companion::channel::{self, BrowserConnect, NoiseKeys};
+
+    // 1. Unreadable bindings + writable revocations: revoke succeeds, preserves raw bindings,
+    //    survives daemon restart, and rejects revoked key on reconnect & explicit pairing.
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let host_id = Identity::generate().unwrap();
+    let host_key = host_id.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    host_id.save(store.as_ref()).unwrap();
+
+    let dev1 = remote::HostKey::generate().unwrap();
+    let dev2 = remote::HostKey::generate().unwrap();
+    let k1 = remote::encode_key(&dev1.public);
+    let fp1 = remote::fingerprint(&dev1.public);
+    let raw_bindings =
+        serde_json::json!({"version": 99, "host_public_key": &host_pub, "future": true});
+    let mut t = trust::Trust::default();
+    t.record_paired_for_host(Some(&host_pub), &dev1.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    t.record_paired_for_host(Some(&host_pub), &dev2.public, "Other".into(), Utc::now())
+        .unwrap();
+    t.installation_bindings = Some(raw_bindings.clone());
+    t.save(root.path()).unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    let updated = handle.revoke_device(fp1.clone()).await.unwrap();
+    assert_eq!(updated.devices.len(), 1);
+    handle.shutdown().await;
+
+    // Restart daemon and confirm raw bindings survived and dev1 is rejected on reconnect & pairing.
+    let restarted = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    restarted.wait_ready().await;
+    let disk = trust::Trust::load(root.path()).unwrap();
+    assert_eq!(disk.installation_bindings.as_ref(), Some(&raw_bindings));
+    assert!(disk.is_key_revoked(&host_pub, &k1));
+    assert!(restarted
+        .record_paired(dev1.public.to_vec(), "Re-pair".into())
+        .await
+        .is_err());
+    // Reconnect attempt with dev1 is rejected, while dev2 is still allowed.
+    let (_, connect1) = BrowserConnect::start(
+        NoiseKeys {
+            private: &dev1.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    assert!(channel::connect(
+        NoiseKeys {
+            private: &host_key.private,
+            fixed_ephemeral: None,
+        },
+        &connect1,
+        |key| {
+            let enc = remote::encode_key(key);
+            !disk.is_key_revoked(&host_pub, &enc)
+                && disk.devices.iter().any(|d| d.public_key == enc)
+        }
+    )
+    .is_err());
+    restarted.shutdown().await;
+
+    // 2. Unreadable revocations: revoke restricts immediately, fails visibly, keeps row visible,
+    //    preserves raw revocations, keeps unrelated dev2 usable; restoring readable state allows
+    //    retry and survives restart.
+    let root2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(store::MemoryStore::default());
+    host_id.save(store2.as_ref()).unwrap();
+    let raw_rev = serde_json::json!({"version": 77, "host_public_key": &host_pub});
+    let mut t2 = trust::Trust::default();
+    t2.record_paired_for_host(Some(&host_pub), &dev1.public, "Target".into(), Utc::now())
+        .unwrap();
+    t2.record_paired_for_host(
+        Some(&host_pub),
+        &dev2.public,
+        "Unrelated".into(),
+        Utc::now(),
+    )
+    .unwrap();
+    t2.revocations = Some(raw_rev.clone());
+    t2.save(root2.path()).unwrap();
+
+    let h2 = spawn_with_clock(
+        root2.path().into(),
+        store2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    h2.wait_ready().await;
+    let err = h2.revoke_device(fp1.clone()).await.unwrap_err();
+    assert!(err.contains("full daemon restart"));
+    // Row remains visible, raw revocations untouched, dev1 restricted, dev2 NOT restricted!
+    assert_eq!(h2.trust().devices.len(), 2);
+    assert!(h2.trust_writes.is_key_restricted(&host_pub, &k1));
+    assert!(!h2
+        .trust_writes
+        .is_key_restricted(&host_pub, &remote::encode_key(&dev2.public)));
+    assert_eq!(
+        trust::Trust::load(root2.path())
+            .unwrap()
+            .revocations
+            .as_ref(),
+        Some(&raw_rev)
+    );
+    assert_eq!(trust::Trust::load(root2.path()).unwrap().devices.len(), 2);
+
+    // Restore readable state on disk, retry revoke, restart, verify dev1 stays revoked & dev2 lives.
+    let mut repaired = trust::Trust::load(root2.path()).unwrap();
+    repaired.revocations = None;
+    repaired.save(root2.path()).unwrap();
+    let after_retry = h2.revoke_device(fp1.clone()).await.unwrap();
+    assert_eq!(after_retry.devices.len(), 1);
+    assert_eq!(
+        after_retry.devices[0].public_key,
+        remote::encode_key(&dev2.public)
+    );
+    h2.shutdown().await;
+
+    let h2_restarted = spawn_with_clock(
+        root2.path().into(),
+        store2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    h2_restarted.wait_ready().await;
+    let disk2 = trust::Trust::load(root2.path()).unwrap();
+    assert!(disk2.is_key_revoked(&host_pub, &k1));
+    assert_eq!(disk2.devices.len(), 1);
+    assert_eq!(
+        disk2.devices[0].public_key,
+        remote::encode_key(&dev2.public)
+    );
+    h2_restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn reset_startup_blocks_old_keys_on_inconclusive_identity_read_and_damaged_pending_reset() {
+    struct IdentityReadFailStore {
+        memory: store::MemoryStore,
+        fail_identity_get: std::sync::atomic::AtomicBool,
+    }
+    impl store::SecretStore for IdentityReadFailStore {
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+            if name == store::IDENTITY_NAME
+                && self
+                    .fail_identity_get
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err("Keychain locked");
+            }
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), &'static str> {
+            self.memory.put(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<(), &'static str> {
+            self.memory.delete(name)
+        }
+    }
+
+    let peer = remote::HostKey::generate().unwrap();
+    let peer_fp = remote::fingerprint(&peer.public);
+    let peer_client = remote::HostKey::generate().unwrap();
+
+    // Part A: With NO pending reset marker, an identity-only read failure (e.g. locked host
+    // identity item or chmod 000 remote-identity.json) MUST keep usable outbound ClientKeys
+    // working instead of breaking saved pairings, while an unreadable/corrupt reset marker file
+    // or a real pending reset marker STILL blocks old routes!
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(IdentityReadFailStore {
+        memory: store::MemoryStore::default(),
+        fail_identity_get: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        peer_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&peer_client.private)),
+            public: peer.public.to_vec(),
+            name: "Old Peer".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(&store_a.memory).unwrap();
+    std::fs::write(
+        root_a.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &peer_fp: {
+                    "name": "Old Peer",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-20T08:00:00Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": 1 }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let prep_gate = TestGate::new();
+    let hooks = TestHooks::default();
+    *hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
+    let handle_a = spawn_with_signal(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks,
+    );
+    let usable_computers = handle_a
+        .computers()
+        .await
+        .expect("identity-only read failure without pending reset must preserve outbound pairings");
+    assert_eq!(usable_computers.len(), 1);
+    assert_eq!(usable_computers[0].fingerprint, peer_fp);
+    prep_gate.release();
+    handle_a.shutdown().await;
+
+    // Part A1: Corrupt/unreadable `remote-reset-pending.json` fails closed before startup AND
+    // enters retryable PendingReset so `reset_identity()` recovers without manual file repair.
+    let root_a1 = tempfile::tempdir().unwrap();
+    let store_a1 = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_a1.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a1.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    std::fs::write(store::ResetPendingFile::path(root_a1.path()), b"{corrupt").unwrap();
+    let prep_gate_a1 = TestGate::new();
+    let _prep_gate_a1_guard = ReleaseGateOnDrop(prep_gate_a1.clone());
+    let hooks_a1 = TestHooks::default();
+    *hooks_a1.preparation_gate.lock().unwrap() = Some(prep_gate_a1.clone());
+    let handle_a1 = spawn_with_signal(
+        root_a1.path().into(),
+        store_a1.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_a1,
+    );
+    let marker_err = handle_a1
+        .computers()
+        .await
+        .expect_err("corrupt reset-pending marker must fail closed before startup");
+    assert!(
+        marker_err.contains("Could not verify whether a remote access reset is pending"),
+        "expected distinct verification error, got: {marker_err}"
+    );
+    assert!(
+        !marker_err.contains("retry reset to clear old credentials"),
+        "inconclusive marker must not claim a confirmed pending reset: {marker_err}"
+    );
+    prep_gate_a1.release();
+    handle_a1.wait_ready().await;
+    assert!(
+        handle_a1.computers().await.is_err(),
+        "corrupt reset-pending marker must keep old ClientKeys blocked after startup"
+    );
+    let recovered_a1_trust = handle_a1.reset_identity().await.unwrap();
+    assert!(recovered_a1_trust.devices.is_empty());
+    assert!(store::ResetPendingFile::load_checked(root_a1.path())
+        .unwrap()
+        .is_none());
+    assert!(handle_a1.computers().await.unwrap().is_empty());
+    handle_a1.shutdown().await;
+
+    // Part A2: Corrupt non-JSON host-identity with NO pending reset marker enters Recovery for
+    // hosting while leaving working outbound ClientKeys usable!
+    let root_a2 = tempfile::tempdir().unwrap();
+    let store_a2 = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_a2.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a2.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store_a2.put(store::IDENTITY_NAME, b"{corrupt").unwrap();
+    let handle_a2 = spawn_with_clock(
+        root_a2.path().into(),
+        store_a2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_a2.wait_ready().await;
+    assert!(
+        handle_a2.status().last_error.is_some(),
+        "corrupt host-identity must surface local recovery error"
+    );
+    assert_eq!(
+        store_a2.get(store::IDENTITY_NAME).unwrap().as_deref(),
+        Some(b"{corrupt".as_slice()),
+        "corrupt host-identity must never be overwritten"
+    );
+    let recovery_computers = handle_a2.computers().await.expect(
+        "corrupt optional host-identity without pending reset must keep outbound pairings usable",
+    );
+    assert_eq!(recovery_computers.len(), 1);
+    assert_eq!(recovery_computers[0].fingerprint, peer_fp);
+    handle_a2.shutdown().await;
+
+    // Part A3: Interrupted reset where `remote-reset-pending.json` exists AND `host-identity`
+    // is unreadable or corrupt MUST stay blocked until reset cleanup completes!
+    let root_a3 = tempfile::tempdir().unwrap();
+    let store_a3 = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_a3.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a3.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store_a3.put(store::IDENTITY_NAME, b"{corrupt").unwrap();
+    let pending_rep = store::Identity::generate().unwrap();
+    let pending_rep_fp = remote::fingerprint(&pending_rep.host_key().unwrap().public);
+    store::ResetPendingFile {
+        v: 1,
+        replacement_fingerprint: pending_rep_fp.clone(),
+    }
+    .save(root_a3.path())
+    .unwrap();
+    let handle_a3 = spawn_with_clock(
+        root_a3.path().into(),
+        store_a3.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_a3.wait_ready().await;
+    assert!(
+        handle_a3.computers().await.is_err(),
+        "pending reset marker with corrupt host-identity must block old outbound routes"
+    );
+    let finished_a3 = handle_a3.reset_identity().await.unwrap();
+    assert!(finished_a3.devices.is_empty());
+    assert!(store::ResetPendingFile::load_checked(root_a3.path())
+        .unwrap()
+        .is_none());
+    assert!(handle_a3.computers().await.unwrap().is_empty());
+    handle_a3.shutdown().await;
+
+    // Part A4: Stale `remote-reset-pending.json` left if Step 2 crashed before replacing
+    // `host-identity` blocks early client before startup, then cleans itself up on startup
+    // while preserving the original identity and working pairings!
+    let root_a4 = tempfile::tempdir().unwrap();
+    let store_a4 = Arc::new(store::MemoryStore::default());
+    let orig_id_a4 = store::Identity::generate().unwrap();
+    let orig_fp_a4 = remote::fingerprint(&orig_id_a4.host_key().unwrap().public);
+    orig_id_a4.save(store_a4.as_ref()).unwrap();
+    ckeys.save(store_a4.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_a4.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store::ResetPendingFile {
+        v: 1,
+        replacement_fingerprint: pending_rep_fp,
+    }
+    .save(root_a4.path())
+    .unwrap();
+    let prep_gate_a4 = TestGate::new();
+    let hooks_a4 = TestHooks::default();
+    *hooks_a4.preparation_gate.lock().unwrap() = Some(prep_gate_a4.clone());
+    let handle_a4 = spawn_with_signal(
+        root_a4.path().into(),
+        store_a4.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_a4,
+    );
+    assert!(
+        handle_a4.computers().await.is_err(),
+        "active reset-pending marker must block early client before startup finishes"
+    );
+    prep_gate_a4.release();
+    handle_a4.wait_ready().await;
+    assert!(store::ResetPendingFile::load_checked(root_a4.path())
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        handle_a4.trust().fingerprint.as_deref(),
+        Some(orig_fp_a4.as_str())
+    );
+    assert_eq!(handle_a4.computers().await.unwrap().len(), 1);
+    handle_a4.shutdown().await;
+
+    // Part A5 (Unix real FileStore): Pair client->host over LAN, chmod 000 ONLY client's
+    // `remote-identity.json`, restart client -> saved outbound pairing & authenticated overview
+    // keep working without re-pairing, `remote-identity.json` stays untouched, and chmod 0600
+    // restores the exact original installation identity!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let host_root = tempfile::tempdir().unwrap();
+        let host_store = Arc::new(store::OsStore::new(host_root.path(), true));
+        let host = spawn_with_signal_and_options(
+            host_root.path().into(),
+            host_store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            true,
+            Some("LAN Host".into()),
+            None,
+            TestHooks::default(),
+        );
+        host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+        host.wait_ready().await;
+        let lan_port = free_local_port();
+        host.set_lan(true, Some(lan_port)).await.unwrap();
+        let host_fp = host.trust().fingerprint.clone().unwrap();
+        let opened = host.open_pairing_window().await.unwrap();
+
+        let client_root = tempfile::tempdir().unwrap();
+        let client_store = Arc::new(store::OsStore::new(client_root.path(), true));
+        let client = spawn_with_signal_and_options(
+            client_root.path().into(),
+            client_store.clone(),
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            true,
+            Some("Unreadable Identity Client".into()),
+            None,
+            TestHooks::default(),
+        );
+        client.wait_ready().await;
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        *client
+            .client_hooks()
+            .installation_proof_finished
+            .lock()
+            .unwrap() = Some(done_tx);
+        let _ = client.pair_link(opened.link).await.unwrap();
+        let baseline_overview = client.overview(host_fp.clone(), None).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("baseline proof must create remote-identity.json");
+        let orig_client_id = store::Identity::load(client_store.as_ref())
+            .unwrap()
+            .expect("client must have remote-identity.json");
+        let orig_client_pub = orig_client_id.host_key().unwrap().public;
+        client.shutdown().await;
+
+        let id_path = client_root.path().join("remote-identity.json");
+        assert!(id_path.is_file());
+        std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        let _restore_mode = RestoreMode(id_path.clone());
+
+        let restarted_store = Arc::new(store::OsStore::new(client_root.path(), true));
+        let restarted = spawn_with_signal_and_options(
+            client_root.path().into(),
+            restarted_store,
+            crate::events::EventChannel::new(),
+            Clock {
+                wall: None,
+                disable_native_watch: true,
+            },
+            transport::HttpClient::new(),
+            Arc::new(liveness::Signal::default()),
+            true,
+            Some("Unreadable Identity Client".into()),
+            None,
+            TestHooks::default(),
+        );
+        let listed = restarted
+            .computers()
+            .await
+            .expect("saved pairing list must survive unreadable remote-identity.json");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].fingerprint, host_fp);
+        assert_eq!(listed[0].name, "LAN Host");
+        let overview = restarted
+            .overview(host_fp.clone(), None)
+            .await
+            .expect("authenticated overview must survive unreadable remote-identity.json without re-pairing");
+        assert_eq!(overview.projects.len(), baseline_overview.projects.len());
+        assert_eq!(overview.missions.len(), baseline_overview.missions.len());
+        restarted.shutdown().await;
+
+        std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let restored_store = Arc::new(store::OsStore::new(client_root.path(), true));
+        let restored_id = store::Identity::load(restored_store.as_ref())
+            .unwrap()
+            .expect("original remote-identity.json must survive untouched");
+        assert_eq!(restored_id.host_key().unwrap().public, orig_client_pub);
+        host.shutdown().await;
+    }
+
+    // Part B: Replacement with `reset_cleanup_pending: true` + invalid `key` MUST stay blocked
+    // (NOT mark startup verified as ordinary Recovery), and retry reset cleans up and unblocks.
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    ckeys.save(store_b.as_ref()).unwrap();
+    std::fs::copy(
+        root_a.path().join("remote-computers.json"),
+        root_b.path().join("remote-computers.json"),
+    )
+    .unwrap();
+    store_b
+        .put(
+            store::IDENTITY_NAME,
+            br#"{"v":1,"key":"not-a-valid-key","pin":null,"reset_cleanup_pending":true}"#,
+        )
+        .unwrap();
+
+    let handle_b = spawn_with_clock(
+        root_b.path().into(),
+        store_b.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_b.wait_ready().await;
+    assert!(
+        handle_b.computers().await.is_err(),
+        "damaged replacement with reset_cleanup_pending=true must block old outgoing routes"
+    );
+    assert!(
+        handle_b.overview(peer_fp.clone(), None).await.is_err(),
+        "old outgoing route must stay blocked until reset finishes"
+    );
+    // Retrying reset generates a valid replacement, finishes cleanup, and unblocks!
+    let reset_trust = handle_b.reset_identity().await.unwrap();
+    assert!(reset_trust.devices.is_empty());
+    assert!(handle_b.computers().await.unwrap().is_empty());
+    assert!(store::ClientKeys::load(store_b.as_ref())
+        .unwrap()
+        .0
+        .is_empty());
+    let final_id = store::Identity::load(store_b.as_ref()).unwrap().unwrap();
+    assert!(!final_id.reset_cleanup_pending);
+    handle_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn reset_applies_pending_invalidation_and_clears_enrolling_and_start_backoff() {
+    // Part A: Reset during Enrolling (when saved/secrets are absent) must clear Machine.enrollment
+    // and deadline so subsequent deadlines never restart the old enrollment.
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(store::MemoryStore::default());
+    store::Identity::generate()
+        .unwrap()
+        .save(store_a.as_ref())
+        .unwrap();
+    let service_a = Service::new(vec!["pending"]).await;
+    let handle_a = spawn_with_clock(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_a.wait_ready().await;
+    let enrolling = handle_a
+        .start(Some(service_a.origin.clone()), false)
+        .await
+        .unwrap();
+    assert!(matches!(enrolling.state, RemoteState::Enrolling { .. }));
+    let starts_before_reset = service_a.starts.load(Ordering::SeqCst);
+
+    handle_a.reset_identity().await.unwrap();
+    assert!(matches!(handle_a.status().state, RemoteState::Off));
+    // Firing TestDeadline after reset must NOT restart enrollment!
+    handle_a.request(Command::TestDeadline).await.unwrap();
+    assert_eq!(
+        service_a.starts.load(Ordering::SeqCst),
+        starts_before_reset,
+        "reset during Enrolling must clear enrollment and deadline"
+    );
+    handle_a.shutdown().await;
+
+    // Part B: Reset during Start backoff (Start returned HTTP 500 -> enrollment.device empty,
+    // deadline armed, saved/secrets absent) must also clear enrollment and deadline!
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    store::Identity::generate()
+        .unwrap()
+        .save(store_b.as_ref())
+        .unwrap();
+    let service_b = Service::new(vec!["pending"]).await;
+    service_b.start_status.store(500, Ordering::SeqCst);
+    let handle_b = spawn_with_clock(
+        root_b.path().into(),
+        store_b.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_b.wait_ready().await;
+    let start_handle = handle_b.clone();
+    let origin_b = service_b.origin.clone();
+    let start_task = tokio::spawn(async move { start_handle.start(Some(origin_b), false).await });
+    let _ = until(&handle_b, |s| {
+        matches!(s.state, RemoteState::Off)
+            && s.last_error.is_some()
+            && service_b.starts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    // Keep start_status=500 across reset so any randomized backoff tick before reset cannot race
+    // and complete enrollment; then restore 200 and sample starts AFTER reset completes.
+    handle_b.reset_identity().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), start_task)
+        .await
+        .expect("reset during Start backoff must resolve pending start caller");
+    service_b.start_status.store(200, Ordering::SeqCst);
+    let starts_after_reset = service_b.starts.load(Ordering::SeqCst);
+    assert!(matches!(handle_b.status().state, RemoteState::Off));
+    handle_b.request(Command::TestDeadline).await.unwrap();
+    assert_eq!(
+        service_b.starts.load(Ordering::SeqCst),
+        starts_after_reset,
+        "reset during Start backoff must clear pending enrollment and deadline"
+    );
+    handle_b.shutdown().await;
+
+    // Part C: Reset with an unconfirmed pending pairing + failed replacement identity save MUST
+    // apply the pending removal before Logout so Logout cannot write it back and failure reload
+    // does not resurrect the unconfirmed key.
+    struct FailIdentityPutStore {
+        memory: store::MemoryStore,
+        fail_identity_put: std::sync::atomic::AtomicBool,
+    }
+    impl store::SecretStore for FailIdentityPutStore {
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, secret: &[u8]) -> Result<(), &'static str> {
+            if name == store::IDENTITY_NAME
+                && self
+                    .fail_identity_put
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err("Keychain write failed");
+            }
+            self.memory.put(name, secret)
+        }
+        fn delete(&self, name: &str) -> Result<(), &'static str> {
+            self.memory.delete(name)
+        }
+    }
+    let root_c = tempfile::tempdir().unwrap();
+    let store_c = Arc::new(FailIdentityPutStore {
+        memory: store::MemoryStore::default(),
+        fail_identity_put: std::sync::atomic::AtomicBool::new(false),
+    });
+    let host_c = store::Identity::generate().unwrap();
+    let host_c_pub = remote::encode_key(&host_c.host_key().unwrap().public);
+    host_c.save(&store_c.memory).unwrap();
+    let service_c = Service::new(vec!["pending"]).await;
+    let cred_c = format!("rhc_{}", "c".repeat(43));
+    store_c
+        .memory
+        .put(
+            &service_c.origin,
+            &serde_json::to_vec(&Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(cred_c),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: service_c.origin.clone(),
+        host_id: "50".into(),
+        relay_url: format!(
+            "{}/relay/host",
+            service_c.origin.replacen("http:", "ws:", 1)
+        ),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Host C".into(),
+        fingerprint: remote::fingerprint(&host_c.host_key().unwrap().public),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root_c.path())
+    .unwrap();
+    let confirmed_dev = remote::HostKey::generate().unwrap();
+    let unconfirmed_dev = remote::HostKey::generate().unwrap();
+    let unconfirmed_key = remote::encode_key(&unconfirmed_dev.public);
+    let confirmed_key = remote::encode_key(&confirmed_dev.public);
+    let mut trust_c = trust::Trust::default();
+    trust_c
+        .record_paired_for_host(
+            Some(&host_c_pub),
+            &confirmed_dev.public,
+            "Confirmed".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    trust_c
+        .record_paired_for_host(
+            Some(&host_c_pub),
+            &unconfirmed_dev.public,
+            "Pending".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    trust_c.save(root_c.path()).unwrap();
+
+    let handle_c = spawn_with_clock(
+        root_c.path().into(),
+        store_c.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_c.wait_ready().await;
+    handle_c
+        .trust_writes
+        .seed_unconfirmed(unconfirmed_key.clone(), false);
+    store_c
+        .fail_identity_put
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(handle_c.reset_identity().await.is_err());
+
+    // Confirmed device stays preserved after failed replacement save, while unconfirmed pending
+    // device was dropped before Logout and must NOT exist in memory or on disk.
+    assert!(
+        !handle_c
+            .trust()
+            .devices
+            .iter()
+            .any(|d| d.public_key == unconfirmed_key),
+        "unconfirmed pending device must stay removed after failed reset"
+    );
+    assert!(handle_c
+        .trust()
+        .devices
+        .iter()
+        .any(|d| d.public_key == confirmed_key));
+    let disk_c = trust::Trust::load(root_c.path()).unwrap();
+    assert!(!disk_c
+        .devices
+        .iter()
+        .any(|d| d.public_key == unconfirmed_key));
+    assert!(disk_c.devices.iter().any(|d| d.public_key == confirmed_key));
+    handle_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_preserves_outbound_relay_reconnect_provisional_records_and_shutdown_skips_noop_trust_write(
+) {
+    // Part A: Real Relay-only outbound reconnect in Recovery (ZERO direct routes!).
+    let remote_host = remote::HostKey::generate().unwrap();
+    let remote_host_fp = remote::fingerprint(&remote_host.public);
+    let client_pair_key = remote::HostKey::generate().unwrap();
+    let remote_host_priv = remote_host.private.clone();
+    let client_pair_pub = client_pair_key.public.clone();
+    let remote_host_fp_srv = remote_host_fp.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay_origin = format!("http://{addr}");
+    let relay_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let remote_host_priv = remote_host_priv.clone();
+            let client_pair_pub = client_pair_pub.clone();
+            let remote_host_fp_srv = remote_host_fp_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0;
+                loop {
+                    let Ok(n) = stream.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]);
+                if req.starts_with("POST /api/runner_server.v1.HostClientService/ListAccountHosts ")
+                {
+                    let body = serde_json::json!({
+                        "hosts": [{
+                            "id": "901",
+                            "name": "Relay Peer",
+                            "fingerprint": remote_host_fp_srv,
+                            "online": true
+                        }]
+                    })
+                    .to_string();
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    return;
+                }
+                if req.starts_with("GET /relay/client") {
+                    let key = req
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                                .map(|(_, v)| v.trim())
+                        })
+                        .unwrap();
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                        key.as_bytes(),
+                    );
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: runner-client.v1\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        stream,
+                        Role::Server,
+                        None,
+                    )
+                    .await;
+                    let Some(Ok(Message::Binary(first))) = ws.next().await else {
+                        return;
+                    };
+                    let (transport, accept_frame, _, _) =
+                        runner_core::companion::channel::connect_with_context(
+                            runner_core::companion::channel::NoiseKeys {
+                                private: &remote_host_priv,
+                                fixed_ephemeral: None,
+                            },
+                            &first,
+                            |pk| pk == client_pair_pub.as_slice(),
+                        )
+                        .unwrap();
+                    let _ = ws.send(Message::Binary(accept_frame.into())).await;
+                    let mut records = runner_core::companion::channel::Records::new(transport);
+                    while let Some(Ok(Message::Binary(frame))) = ws.next().await {
+                        if let Ok(Some(bytes)) = records.receive(&frame) {
+                            records.handled();
+                            match runner_core::companion::ClientMessage::decode(&bytes) {
+                                Ok(runner_core::companion::ClientMessage::Hello(_)) => {
+                                    let welcome = runner_core::companion::HostMessage::Welcome(
+                                        runner_core::companion::Welcome {
+                                            version: 1,
+                                            name: "Relay Peer".into(),
+                                            runner_version: "0.23.1".into(),
+                                            platform: "macos".into(),
+                                            features: vec!["overview".into()],
+                                            lan: None,
+                                            tailscale: None,
+                                        },
+                                    );
+                                    records
+                                        .queue(serde_json::to_vec(&welcome).unwrap())
+                                        .unwrap();
+                                }
+                                Ok(runner_core::companion::ClientMessage::Overview(o)) => {
+                                    let res = runner_core::companion::HostMessage::Result(
+                                        runner_core::companion::ResultMessage {
+                                            id: o.id,
+                                            result: serde_json::to_value(
+                                                runner_core::companion::Overview {
+                                                    projects: Vec::new(),
+                                                    tabs: Vec::new(),
+                                                    missions: Vec::new(),
+                                                    sessions: std::collections::BTreeMap::new(),
+                                                    sidebar: None,
+                                                    terminal_palette: None,
+                                                },
+                                            )
+                                            .unwrap(),
+                                        },
+                                    );
+                                    records.queue(serde_json::to_vec(&res).unwrap()).unwrap();
+                                }
+                                _ => {}
+                            }
+                            while let Some(out) = records.next_frame().unwrap() {
+                                let _ = ws.send(Message::Binary(out.into())).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    // Seed conflicting v1/v2 host keys -> enters Recovery, while keeping activated Saved + valid
+    // Relay credential + a Relay-only paired peer (NO LAN/Tailscale routes!).
+    let id_a = store::Identity::generate().unwrap();
+    let key_b = remote::HostKey::generate().unwrap();
+    id_a.save(store.as_ref()).unwrap();
+    store
+        .put(
+            &relay_origin,
+            &serde_json::to_vec(&Secrets {
+                v: 1,
+                key: Some(remote::Secret(remote::encode_key(&key_b.private))),
+                credential: remote::Secret(format!("rhc_{}", "z".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: relay_origin.clone(),
+        host_id: "100".into(),
+        relay_url: format!("{}/relay/host", relay_origin.replacen("http:", "ws:", 1)),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Local Mac".into(),
+        fingerprint: remote::fingerprint(&key_b.public),
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root.path())
+    .unwrap();
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        remote_host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&client_pair_key.private)),
+            public: remote_host.public.to_vec(),
+            name: "Relay Peer".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(store.as_ref()).unwrap();
+    std::fs::write(
+        root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &remote_host_fp: {
+                    "name": "Relay Peer",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-20T08:00:00Z",
+                    "last_seen_at": null,
+                    "relay": { "origin": &relay_origin, "host_id": "901" },
+                    "lan": null,
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Noncanonical legacy trust JSON to verify Shutdown never rewrites it in recovery.
+    let legacy_trust_bytes =
+        b"{\n  \"version\": 1,\n  \"devices\": [],\n  \"failed_pins\": 0,\n  \"pin_locked\": false\n}\n"
+            .to_vec();
+    std::fs::write(root.path().join("remote-trust.json"), &legacy_trust_bytes).unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+    assert!(matches!(handle.status().state, RemoteState::Off));
+    assert!(handle.status().last_error.is_some());
+
+    // Actually connect to the Relay-only peer (ZERO direct routes!) and fetch Overview.
+    let overview = handle.overview(remote_host_fp.clone(), None).await.unwrap();
+    assert!(overview.projects.is_empty() && overview.missions.is_empty());
+    handle.shutdown().await;
+    relay_server.abort();
+    assert_eq!(
+        std::fs::read(root.path().join("remote-trust.json")).unwrap(),
+        legacy_trust_bytes,
+        "shutdown in recovery must not rewrite noncanonical legacy remote-trust.json"
+    );
+
+    // Part B: Provisional enrollment past claim_expires_at in Recovery must survive Probe/Sleep.
+    let root_prov = tempfile::tempdir().unwrap();
+    let store_prov = Arc::new(store::MemoryStore::default());
+    id_a.save(store_prov.as_ref()).unwrap();
+    let prov_origin = "https://provisional-recovery.invalid".to_owned();
+    let prov_secret_bytes = serde_json::to_vec(&Secrets {
+        v: 1,
+        key: Some(remote::Secret(remote::encode_key(&key_b.private))),
+        credential: remote::Secret(format!("rhc_{}", "p".repeat(43))),
+    })
+    .unwrap();
+    store_prov.put(&prov_origin, &prov_secret_bytes).unwrap();
+    Saved {
+        version: 1,
+        origin: prov_origin.clone(),
+        host_id: "101".into(),
+        relay_url: "wss://provisional-recovery.invalid/relay/host".into(),
+        account: remote::RemoteAccount::default(),
+        host_name: "Provisional".into(),
+        fingerprint: remote::fingerprint(&key_b.public),
+        activated: false,
+        claim_expires_at: Utc::now() - chrono::Duration::hours(2),
+        paused: false,
+        stopped: None,
+    }
+    .save(root_prov.path())
+    .unwrap();
+    let prov_saved_bytes = std::fs::read(root_prov.path().join("remote.json")).unwrap();
+    let signal = Arc::new(liveness::Signal::default());
+    let handle_prov = spawn_with_signal(
+        root_prov.path().into(),
+        store_prov.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        signal.clone(),
+        TestHooks::default(),
+    );
+    handle_prov.wait_ready().await;
+    signal.fire();
+    signal.enter_sleep(liveness::SleepOrigin::WillSleep, None, None);
+    signal.enter_wake();
+    handle_prov.request(Command::TestDeadline).await.unwrap();
+    assert_eq!(
+        std::fs::read(root_prov.path().join("remote.json")).unwrap(),
+        prov_saved_bytes,
+        "provisional enrollment in recovery must not expire or delete remote.json"
+    );
+    assert_eq!(
+        store_prov.get(&prov_origin).unwrap().unwrap(),
+        prov_secret_bytes
+    );
+    handle_prov.shutdown().await;
+
+    // Part C: Never-hosted client-only profile shutdown must NOT create remote-trust.json.
+    let root_never = tempfile::tempdir().unwrap();
+    let store_never = Arc::new(store::MemoryStore::default());
+    let handle_never = spawn_with_clock(
+        root_never.path().into(),
+        store_never,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle_never.wait_ready().await;
+    handle_never.shutdown().await;
+    assert!(
+        !root_never.path().join("remote-trust.json").exists(),
+        "shutdown on never-hosted profile must not create remote-trust.json"
+    );
+}
+
+#[tokio::test]
+async fn retry_revoke_rejects_missing_or_damaged_trust_file_when_revocations_unreadable() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(store::MemoryStore::default());
+    let host_id = store::Identity::generate().unwrap();
+    let host_pub = remote::encode_key(&host_id.host_key().unwrap().public);
+    host_id.save(store.as_ref()).unwrap();
+
+    let dev = remote::HostKey::generate().unwrap();
+    let fp = remote::fingerprint(&dev.public);
+    let mut t = trust::Trust::default();
+    t.record_paired_for_host(Some(&host_pub), &dev.public, "Laptop".into(), Utc::now())
+        .unwrap();
+    t.revocations = Some(serde_json::json!({"version": 99}));
+    t.save(root.path()).unwrap();
+
+    let handle = spawn_with_clock(
+        root.path().into(),
+        store,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    handle.wait_ready().await;
+
+    // Initial revoke fails cleanly because revocations are unreadable.
+    assert!(handle.revoke_device(fp.clone()).await.is_err());
+
+    // Deleting remote-trust.json must NOT trick retry revoke into treating revocations as empty!
+    std::fs::remove_file(root.path().join("remote-trust.json")).unwrap();
+    assert!(
+        handle.revoke_device(fp.clone()).await.is_err(),
+        "missing remote-trust.json must not be treated as repaired revocations"
+    );
+    assert!(!root.path().join("remote-trust.json").exists());
+
+    // Corrupting remote-trust.json must ALSO fail closed without creating .bad or overwriting.
+    std::fs::write(root.path().join("remote-trust.json"), "{broken").unwrap();
+    assert!(
+        handle.revoke_device(fp.clone()).await.is_err(),
+        "damaged remote-trust.json must not be treated as repaired revocations"
+    );
+    assert!(!root.path().join("remote-trust.json.bad").exists());
+    handle.shutdown().await;
+}
+
+fn free_local_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test]
+async fn installation_proof_learns_on_pairing_and_reconnect_backfill_and_skips_endpoint_tests() {
+    // 1. Explicit link pairing between capable host and never-hosted client.
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host_events = crate::events::EventChannel::new();
+    let mut host_event_rx = host_events.subscribe();
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        host_events,
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Studio Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_status = host.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_port = match lan_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_id = store::Identity::load(host_store.as_ref()).unwrap().unwrap();
+    let host_key = host_id.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+    let opened = host.open_pairing_window().await.unwrap();
+
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    let client = spawn_with_clock(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client.wait_ready().await;
+    assert!(store::Identity::load(client_store.as_ref())
+        .unwrap()
+        .is_none());
+
+    let (proof_done_tx, mut proof_done_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(proof_done_tx);
+
+    let paired_computer = client.pair_link(opened.link).await.unwrap();
+    assert_eq!(paired_computer.fingerprint, host_fp);
+
+    let proof_res = tokio::time::timeout(Duration::from_secs(5), proof_done_rx.recv())
+        .await
+        .expect("proof must complete on winning paired session")
+        .unwrap();
+    assert!(proof_res.is_ok(), "expected Ok proof, got {proof_res:?}");
+
+    // Client created host-identity lazily once without turning on hosting or writing host files.
+    let client_id = store::Identity::load(client_store.as_ref())
+        .unwrap()
+        .expect("client must lazily create installation identity on proof");
+    let client_inst_pub = remote::encode_key(&client_id.host_key().unwrap().public);
+    assert!(!client_root.path().join("remote.json").exists());
+    assert!(!client_root.path().join("remote-trust.json").exists());
+    assert!(client.status().fingerprint.is_none());
+    assert_eq!(client.status().lan, remote::LanListenerStatus::Off);
+
+    // Host persisted the exact binding without duplicating devices or emitting a second pair event.
+    let host_trust = trust::Trust::load(host_root.path()).unwrap();
+    assert_eq!(host_trust.devices.len(), 1);
+    let pairing_pub = host_trust.devices[0].public_key.clone();
+    assert_eq!(
+        host_trust.binding_for_key(&host_pub, &pairing_pub),
+        trust::InstallationBindingLookup::Known(client_inst_pub.clone())
+    );
+    assert_eq!(
+        host.trust_writes.durable_bindings_for_host(&host_pub),
+        std::collections::BTreeMap::from([(pairing_pub.clone(), client_inst_pub.clone())])
+    );
+    let mut paired_event_count = 0usize;
+    while let Ok(ev) = host_event_rx.try_recv() {
+        if ev.name == "remote/paired" {
+            paired_event_count += 1;
+        }
+    }
+    assert_eq!(
+        paired_event_count, 1,
+        "installation proof must not emit an extra remote/paired event"
+    );
+
+    // Overview and terminal attach work seamlessly on the paired connection.
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    let att = client
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-1".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att.snapshot.cols, 80);
+    client.shutdown().await;
+
+    // 2. Reconnect backfill from pre-feature saved credentials + idempotent repeat without rewrite.
+    let client2_root = tempfile::tempdir().unwrap();
+    let client2_store = Arc::new(store::MemoryStore::default());
+    let legacy_pair_key = remote::HostKey::generate().unwrap();
+    let legacy_pair_pub = remote::encode_key(&legacy_pair_key.public);
+    let original_paired_at = chrono::DateTime::parse_from_rfc3339("2026-10-15T12:34:56Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    host.record_paired(legacy_pair_key.public.to_vec(), "Upgraded Laptop".into())
+        .await
+        .unwrap();
+    // Preserve pre-feature absence of binding for this key before client2 connects.
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Unknown
+    );
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&legacy_pair_key.private)),
+            public: host_key.public.clone(),
+            name: "Studio Host".into(),
+            paired_at: original_paired_at,
+        },
+    );
+    ckeys.save(client2_store.as_ref()).unwrap();
+    std::fs::write(
+        client2_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Studio Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": original_paired_at.to_rfc3339(),
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let client2 = spawn_with_clock(
+        client2_root.path().into(),
+        client2_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client2.wait_ready().await;
+    let (done2_tx, mut done2_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client2
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done2_tx);
+
+    // Endpoint test FIRST must NOT create identity or send proof!
+    let test_res = client2
+        .test_computer_endpoint(
+            host_fp.clone(),
+            remote::RouteKind::Lan,
+            "127.0.0.1".into(),
+            lan_port,
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(test_res, remote::DirectEndpointTestResult::Reachable { .. }),
+        "endpoint test must succeed: {test_res:?}"
+    );
+    assert!(
+        store::Identity::load(client2_store.as_ref())
+            .unwrap()
+            .is_none(),
+        "endpoint test must NEVER create installation identity"
+    );
+    assert!(
+        done2_rx.try_recv().is_err(),
+        "endpoint test must NEVER run installation proof"
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Unknown
+    );
+
+    // Now open a real connection (overview): proof backfills the binding in background!
+    let _ = client2.overview(host_fp.clone(), None).await.unwrap();
+    let res2 = tokio::time::timeout(Duration::from_secs(5), done2_rx.recv())
+        .await
+        .expect("backfill proof must finish on reconnect")
+        .unwrap();
+    assert!(res2.is_ok(), "expected Ok backfill proof, got {res2:?}");
+    let client2_inst_pub = remote::encode_key(
+        &store::Identity::load(client2_store.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Known(client2_inst_pub.clone())
+    );
+    // Original ClientKey paired_at and credentials are completely unchanged.
+    let saved_ckeys = store::ClientKeys::load(client2_store.as_ref()).unwrap();
+    assert_eq!(saved_ckeys.0[&host_fp].paired_at, original_paired_at);
+    assert_eq!(
+        saved_ckeys.0[&host_fp].private.0,
+        remote::encode_key(&legacy_pair_key.private)
+    );
+    client2.shutdown().await;
+
+    // 3. Reconnect a second time with the same client2 profile: AlreadyBound succeeds without
+    //    rewriting bindings or breaking anything.
+    let client2_re = spawn_with_clock(
+        client2_root.path().into(),
+        client2_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client2_re.wait_ready().await;
+    let (done3_tx, mut done3_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client2_re
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done3_tx);
+    let _ = client2_re.overview(host_fp.clone(), None).await.unwrap();
+    let res3 = tokio::time::timeout(Duration::from_secs(5), done3_rx.recv())
+        .await
+        .expect("repeat proof must finish on reconnect")
+        .unwrap();
+    assert!(
+        res3.is_ok(),
+        "repeat AlreadyBound proof must succeed: {res3:?}"
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &legacy_pair_pub),
+        trust::InstallationBindingLookup::Known(client2_inst_pub)
+    );
+    client2_re.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn installation_proof_mixed_versions_skips_when_host_does_not_advertise() {
+    let legacy_features: Vec<&'static str> = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != runner_core::companion::INSTALLATION_PROOF_FEATURE)
+        .collect();
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Legacy Host".into()),
+        Some(legacy_features),
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_status = host.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_port = match lan_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_key = store::Identity::load(host_store.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let host_fp = remote::fingerprint(&host_key.public);
+    let pair_key = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_key.public.to_vec(), "New Client".into())
+        .await
+        .unwrap();
+
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_key.private)),
+            public: host_key.public.clone(),
+            name: "Legacy Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(client_store.as_ref()).unwrap();
+    std::fs::write(
+        client_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Legacy Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let client = spawn_with_clock(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client.wait_ready().await;
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_sent
+        .lock()
+        .unwrap() = Some(sent_tx);
+
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    let att = client
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "legacy-term".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att.snapshot.cols, 80);
+    assert!(
+        sent_rx.try_recv().is_err(),
+        "new client must send zero InstallationProof messages to a legacy host"
+    );
+    assert!(
+        store::Identity::load(client_store.as_ref())
+            .unwrap()
+            .is_none(),
+        "connecting to legacy host must not unnecessarily create host-identity"
+    );
+    client.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn installation_proof_delays_saturation_and_optional_failure_never_block_terminal() {
+    // Shared capable host over loopback LAN.
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Resilient Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_status = host.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_port = match lan_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_key = store::Identity::load(host_store.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+
+    let seed_client = |root: &std::path::Path,
+                       store: &store::MemoryStore,
+                       pair_key: &remote::HostKey| {
+        let mut ckeys = store::ClientKeys::default();
+        ckeys.0.insert(
+            host_fp.clone(),
+            store::ClientKey {
+                private: remote::Secret(remote::encode_key(&pair_key.private)),
+                public: host_key.public.clone(),
+                name: "Resilient Host".into(),
+                paired_at: Utc::now(),
+            },
+        );
+        ckeys.save(store).unwrap();
+        std::fs::write(
+            root.join("remote-computers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "computers": {
+                    &host_fp: {
+                        "name": "Resilient Host",
+                        "info": remote::HostInfo::default(),
+                        "paired_at": "2026-10-15T12:34:56Z",
+                        "last_seen_at": null,
+                        "relay": null,
+                        "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                        "tailscale": null,
+                        "route_override": null
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Part A: Delayed startup (preparation_gate held -> actor_ready == false):
+    // terminal and overview work immediately while proof skips cleanly.
+    let pair_a = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_a.public.to_vec(), "Delayed Startup".into())
+        .await
+        .unwrap();
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(store::MemoryStore::default());
+    seed_client(root_a.path(), store_a.as_ref(), &pair_a);
+    let prep_gate = TestGate::new();
+    let hooks_a = TestHooks::default();
+    *hooks_a.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
+    let client_a = spawn_with_signal(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_a,
+    );
+    tokio::time::timeout(Duration::from_secs(5), prep_gate.entered())
+        .await
+        .expect("preparation gate must pause startup");
+    let (done_a_tx, mut done_a_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_a
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_a_tx);
+    let _ = client_a.overview(host_fp.clone(), None).await.unwrap();
+    let att_a = client_a
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-a".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_a.snapshot.cols, 80);
+    let res_a = tokio::time::timeout(Duration::from_secs(5), done_a_rx.recv())
+        .await
+        .expect("proof must skip immediately when actor is not ready")
+        .unwrap();
+    assert!(res_a.is_err());
+    assert!(store::Identity::load(store_a.as_ref()).unwrap().is_none());
+    prep_gate.release();
+    client_a.wait_ready().await;
+    client_a.shutdown().await;
+
+    // Part A2: Stalled `IDENTITY_NAME` read (simulating an OS Keychain prompt on host-identity
+    // while `ClientKeys` remains readable): `computers()`, authenticated `overview()`, and
+    // `attach_remote()` MUST all complete immediately BEFORE releasing the identity-read gate!
+    struct StalledIdentityReadStore {
+        memory: store::MemoryStore,
+        entered_tx: watch::Sender<bool>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl SecretStore for StalledIdentityReadStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            if name == store::IDENTITY_NAME {
+                let _ = self.entered_tx.send(true);
+                let (lock, cvar) = &*self.release;
+                let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*released {
+                    released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.memory.delete(name)
+        }
+    }
+    struct ReleaseStalledIdentity(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseStalledIdentity {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+    let pair_a2 = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_a2.public.to_vec(), "Stalled Identity Read".into())
+        .await
+        .unwrap();
+    let root_a2 = tempfile::tempdir().unwrap();
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release_guard = ReleaseStalledIdentity(release_gate.clone());
+    let store_a2 = Arc::new(StalledIdentityReadStore {
+        memory: store::MemoryStore::default(),
+        entered_tx,
+        release: release_gate.clone(),
+    });
+    seed_client(root_a2.path(), &store_a2.memory, &pair_a2);
+    let client_a2 = spawn_with_clock(
+        root_a2.path().into(),
+        store_a2,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|&v| v))
+        .await
+        .expect("actor startup must reach the stalled IDENTITY_NAME read")
+        .unwrap();
+    let listed_a2 = tokio::time::timeout(Duration::from_secs(5), client_a2.computers())
+        .await
+        .expect("computers() must not wait on a stalled IDENTITY_NAME read")
+        .unwrap();
+    assert_eq!(listed_a2.len(), 1);
+    assert_eq!(listed_a2[0].fingerprint, host_fp);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_a2.overview(host_fp.clone(), None),
+    )
+    .await
+    .expect("authenticated overview() must not wait on a stalled IDENTITY_NAME read")
+    .unwrap();
+    let att_a2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        client_a2.attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-stalled-id".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        }),
+    )
+    .await
+    .expect("terminal attach must not wait on a stalled IDENTITY_NAME read")
+    .unwrap();
+    assert_eq!(att_a2.snapshot.cols, 80);
+    drop(release_guard);
+    client_a2.wait_ready().await;
+    client_a2.shutdown().await;
+
+    // Part B: Delayed secret-store work (identity_save_gate held):
+    // terminal and overview work immediately while proof waits in background, then finishes once released!
+    let pair_b = remote::HostKey::generate().unwrap();
+    let pair_b_pub = remote::encode_key(&pair_b.public);
+    host.record_paired(pair_b.public.to_vec(), "Slow Store".into())
+        .await
+        .unwrap();
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    seed_client(root_b.path(), store_b.as_ref(), &pair_b);
+    let save_gate = TestGate::new();
+    let hooks_b = TestHooks::default();
+    *hooks_b.identity_save_gate.lock().unwrap() = Some(save_gate.clone());
+    let client_b = spawn_with_signal(
+        root_b.path().into(),
+        store_b.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_b,
+    );
+    client_b.wait_ready().await;
+    let (done_b_tx, mut done_b_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_b
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_b_tx);
+
+    // Overview & terminal attach complete immediately while secret-store creation is blocked!
+    let _ = client_b.overview(host_fp.clone(), None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), save_gate.entered())
+        .await
+        .expect("background proof must enter identity_save_gate");
+    let att_b = client_b
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-b".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_b.snapshot.cols, 80);
+    assert!(
+        done_b_rx.try_recv().is_err(),
+        "proof must still be waiting on identity_save_gate"
+    );
+    save_gate.release();
+    let res_b = tokio::time::timeout(Duration::from_secs(5), done_b_rx.recv())
+        .await
+        .expect("proof must complete once secret store unblocks")
+        .unwrap();
+    assert!(
+        res_b.is_ok(),
+        "expected Ok proof after store unblock, got {res_b:?}"
+    );
+    let inst_b_pub = remote::encode_key(
+        &store::Identity::load(store_b.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_b_pub),
+        trust::InstallationBindingLookup::Known(inst_b_pub)
+    );
+    client_b.shutdown().await;
+
+    // Part C: Saturated proof queue (capacity = 8) skips immediately without blocking terminal.
+    let pair_c = remote::HostKey::generate().unwrap();
+    host.record_paired(pair_c.public.to_vec(), "Saturated Queue".into())
+        .await
+        .unwrap();
+    let root_c = tempfile::tempdir().unwrap();
+    let store_c = Arc::new(store::MemoryStore::default());
+    seed_client(root_c.path(), store_c.as_ref(), &pair_c);
+    let sat_gate = TestGate::new();
+    let hooks_c = TestHooks::default();
+    *hooks_c.identity_save_gate.lock().unwrap() = Some(sat_gate.clone());
+    let client_c = spawn_with_signal(
+        root_c.path().into(),
+        store_c.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_c,
+    );
+    client_c.wait_ready().await;
+    // Block remote::run inside Wake::IdentityRequest, then fill all 8 queue slots.
+    let (r0_tx, _r0_rx) = oneshot::channel();
+    client_c
+        .identity_req_tx
+        .try_send(ClientIdentityRequest {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            reply: r0_tx,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sat_gate.entered())
+        .await
+        .expect("holder request must pause at sat_gate");
+    let mut held_receivers = Vec::new();
+    for _ in 0..CLIENT_IDENTITY_QUEUE_CAPACITY {
+        let (tx, rx) = oneshot::channel();
+        client_c
+            .identity_req_tx
+            .try_send(ClientIdentityRequest {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+                reply: tx,
+            })
+            .unwrap();
+        held_receivers.push(rx);
+    }
+    let (done_c_tx, mut done_c_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_c
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_c_tx);
+    let _ = client_c.overview(host_fp.clone(), None).await.unwrap();
+    let res_c = tokio::time::timeout(Duration::from_secs(5), done_c_rx.recv())
+        .await
+        .expect("saturated queue must skip proof immediately")
+        .unwrap();
+    assert!(res_c.is_err());
+    let att_c = client_c
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-c".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_c.snapshot.cols, 80);
+    sat_gate.release();
+    drop(held_receivers);
+    client_c.shutdown().await;
+
+    // Part D: Optional host failure (unreadable installation_bindings on host) returns correlated
+    // HostMessage::Error without closing the session, affecting failed_pins, or losing access.
+    host.shutdown().await;
+    let damaged_bindings = serde_json::json!({"version": 99, "future": true});
+    let mut host_trust = trust::Trust::load(host_root.path()).unwrap();
+    let pair_d = remote::HostKey::generate().unwrap();
+    host_trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pair_d.public,
+            "Failure Isolation".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    host_trust.failed_pins = 2;
+    host_trust.installation_bindings = Some(damaged_bindings.clone());
+    host_trust.save(host_root.path()).unwrap();
+
+    let host_damaged = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Resilient Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_damaged.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_damaged.wait_ready().await;
+    let lan_status2 = host_damaged
+        .set_lan(true, Some(free_local_port()))
+        .await
+        .unwrap();
+    let lan_port2 = match lan_status2.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let root_d = tempfile::tempdir().unwrap();
+    let store_d = Arc::new(store::MemoryStore::default());
+    let mut ckeys_d = store::ClientKeys::default();
+    ckeys_d.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_d.private)),
+            public: host_key.public.clone(),
+            name: "Resilient Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_d.save(store_d.as_ref()).unwrap();
+    std::fs::write(
+        root_d.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Resilient Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port2 }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let client_d = spawn_with_clock(
+        root_d.path().into(),
+        store_d,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client_d.wait_ready().await;
+    let (done_d_tx, mut done_d_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_d
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_d_tx);
+    let _ = client_d.overview(host_fp.clone(), None).await.unwrap();
+    let res_d = tokio::time::timeout(Duration::from_secs(5), done_d_rx.recv())
+        .await
+        .expect("proof must report host Failed error")
+        .unwrap();
+    assert!(
+        matches!(&res_d, Err(msg) if msg.contains("Failed")),
+        "expected correlated host Failed error, got {res_d:?}"
+    );
+    // Session stays open after optional proof failure: subsequent overview and terminal work!
+    let _ = client_d.overview(host_fp.clone(), None).await.unwrap();
+    let att_d = client_d
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "sess-d".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_d.snapshot.cols, 80);
+    let preserved = trust::Trust::load(host_root.path()).unwrap();
+    assert_eq!(preserved.failed_pins, 2);
+    assert_eq!(preserved.installation_bindings, Some(damaged_bindings));
+    client_d.shutdown().await;
+    host_damaged.shutdown().await;
+}
+
+#[tokio::test]
+async fn installation_proof_dropped_during_pause_and_direct_closing_drains() {
+    use runner_core::companion::channel::{self, BrowserConnect, NoiseKeys, Records};
+
+    // 1. Direct closing drain drops Event::InstallationProof without writing bindings.
+    let root = tempfile::tempdir().unwrap();
+    let host_id = store::Identity::generate().unwrap();
+    let host_key = host_id.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let pair_key = remote::HostKey::generate().unwrap();
+    let pair_pub = remote::encode_key(&pair_key.public);
+    let inst_key = remote::HostKey::generate().unwrap();
+    let mut machine = Machine::default();
+    machine.set_identity(Some(host_id));
+    machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pair_key.public,
+            "Client".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    machine.trust.save(root.path()).unwrap();
+
+    let writes = Arc::new(channels::TrustWrites::default());
+    writes.reconcile_on_startup_from_disk(
+        machine.identity_generation,
+        &host_pub,
+        root.path(),
+        &mut machine.trust,
+    );
+    let companion = Arc::new(std::sync::OnceLock::new());
+    let _ = companion
+        .set(Arc::new(crate::companion::tests::Fake::default())
+            as Arc<dyn crate::companion::core::Core>);
+    let linger = crate::companion::LingerStore::new();
+    let mut direct_routes =
+        channels::Channels::new(writes.clone(), companion.clone(), linger.clone());
+    let pairing_window = pairing_window::PairingWindow::new();
+    let events = crate::events::EventChannel::new();
+
+    // Open a direct loopback channel so begin_closing_routes has a real pending channel.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ((server_ws, peer_ip), client_res) = tokio::join!(
+        async {
+            let (tcp, peer_addr) = listener.accept().await.unwrap();
+            let ws = direct_listener::accept_direct_websocket(
+                tcp,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("direct websocket accept");
+            (ws, peer_addr.ip())
+        },
+        transport::connect_direct("127.0.0.1", addr.port(), Duration::from_secs(5)),
+    );
+    let mut peer_ws = client_res.expect("client direct connect");
+    let limiter = Arc::new(direct_listener::IpLimiter::default());
+    let (open_guard, handshake_guard) = limiter.try_acquire(peer_ip).unwrap();
+    direct_routes.open_direct(
+        direct_listener::AcceptedDirect {
+            stream: server_ws,
+            route: remote::RouteKind::Lan,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            binding_cancel: CancellationToken::new(),
+            open_guard,
+            handshake_guard,
+        },
+        &machine,
+    );
+    // Complete Noise IK + Hello on the direct channel.
+    let (bc, first) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_key.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    peer_ws.send(Message::Binary(first.into())).await.unwrap();
+    let accept = loop {
+        tokio::select! {
+            ev = direct_routes.next() => {
+                let _ = direct_routes.handle(ev, &mut machine, &pairing_window, root.path(), &Clock::default(), &events);
+            }
+            msg = peer_ws.next() => {
+                if let Some(Ok(Message::Binary(b))) = msg {
+                    break b;
+                }
+            }
+        }
+    };
+    let (transport, ctx) = bc.accept_with_context(&accept).unwrap();
+    let mut records = Records::new(transport);
+    records
+        .queue(br#"{"type":"hello","versions":[1],"client":"test","build":"test"}"#.to_vec())
+        .unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        peer_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+    loop {
+        tokio::select! {
+            ev = direct_routes.next() => {
+                let _ = direct_routes.handle(ev, &mut machine, &pairing_window, root.path(), &Clock::default(), &events);
+            }
+            msg = peer_ws.next() => {
+                if let Some(Ok(Message::Binary(b))) = msg {
+                    if let Some(plain) = records.receive(&b).unwrap() {
+                        let hm: runner_core::companion::HostMessage = serde_json::from_slice(&plain).unwrap();
+                        records.handled();
+                        if matches!(hm, runner_core::companion::HostMessage::Welcome(_)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Queue InstallationProof from peer right as drain_direct_closing_notices begins!
+    let (_, proof_bytes) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_key.private,
+            fixed_ephemeral: None,
+        },
+        &ctx,
+    )
+    .unwrap();
+    records
+        .queue(
+            serde_json::to_vec(&runner_core::companion::ClientMessage::InstallationProof(
+                runner_core::companion::InstallationProofRequest {
+                    id: 77,
+                    proof: runner_core::companion::ProofBytes(proof_bytes),
+                },
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = records.next_frame().unwrap() {
+        peer_ws.send(Message::Binary(frame.into())).await.unwrap();
+    }
+    let cancel = CancellationToken::new();
+    drain_direct_closing_notices(
+        &mut direct_routes,
+        &[remote::RouteKind::Lan],
+        runner_core::companion::ClosingReason::RouteDisabled,
+        &mut machine,
+        &pairing_window,
+        root.path(),
+        &Clock::default(),
+        &events,
+        &cancel,
+    )
+    .await;
+    assert_eq!(
+        trust::Trust::load(root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_pub),
+        trust::InstallationBindingLookup::Unknown,
+        "drain_direct_closing_notices must drop InstallationProof without persisting bindings"
+    );
+    drop(peer_ws);
+
+    // 2. Relay pause drain drops Event::InstallationProof without persisting bindings.
+    let (host_duplex, peer_duplex) = tokio::io::duplex(1024 * 1024);
+    let host_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        Box::new(host_duplex) as Box<dyn transport::Connection>,
+        Role::Client,
+        None,
+    )
+    .await;
+    let mut relay_peer =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(peer_duplex, Role::Server, None).await;
+    let mut relay = Relay::new(host_ws, None);
+    let mut relay_routes =
+        channels::Channels::new(writes.clone(), companion.clone(), linger.clone());
+    relay_routes.open(1, &machine).unwrap();
+    let (bc_r, first_r) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_key.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    assert!(relay_routes.feed(1, &first_r));
+    let accept_r = loop {
+        let ev = relay_routes.next().await;
+        if let Some(Message::Binary(b)) = relay_routes.handle(
+            ev,
+            &mut machine,
+            &pairing_window,
+            root.path(),
+            &Clock::default(),
+            &events,
+        ) {
+            let (ch, frame) = channel::unwrap(&b).unwrap();
+            assert_eq!(ch, 1);
+            break frame.to_vec();
+        }
+    };
+    let (transport_r, ctx_r) = bc_r.accept_with_context(&accept_r).unwrap();
+    let mut records_r = Records::new(transport_r);
+    records_r
+        .queue(br#"{"type":"hello","versions":[1],"client":"test","build":"test"}"#.to_vec())
+        .unwrap();
+    while let Some(frame) = records_r.next_frame().unwrap() {
+        assert!(relay_routes.feed(1, &frame));
+    }
+    loop {
+        let ev = relay_routes.next().await;
+        if let Some(Message::Binary(b)) = relay_routes.handle(
+            ev,
+            &mut machine,
+            &pairing_window,
+            root.path(),
+            &Clock::default(),
+            &events,
+        ) {
+            let (ch, frame) = channel::unwrap(&b).unwrap();
+            assert_eq!(ch, 1);
+            if let Some(plain) = records_r.receive(frame).unwrap() {
+                let hm: runner_core::companion::HostMessage =
+                    serde_json::from_slice(&plain).unwrap();
+                records_r.handled();
+                if matches!(hm, runner_core::companion::HostMessage::Welcome(_)) {
+                    break;
+                }
+            }
+        }
+    }
+    let (_, proof_bytes_r) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_key.private,
+            fixed_ephemeral: None,
+        },
+        &ctx_r,
+    )
+    .unwrap();
+    records_r
+        .queue(
+            serde_json::to_vec(&runner_core::companion::ClientMessage::InstallationProof(
+                runner_core::companion::InstallationProofRequest {
+                    id: 78,
+                    proof: runner_core::companion::ProofBytes(proof_bytes_r),
+                },
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    while let Some(frame) = records_r.next_frame().unwrap() {
+        relay_peer
+            .send(Message::Binary(channel::wrap(1, &frame).into()))
+            .await
+            .unwrap();
+    }
+    let (_, mut power_rx) = watch::channel(liveness::PowerSnapshot::awake());
+    drain_pause_notices(
+        &mut relay_routes,
+        &mut relay,
+        runner_core::companion::ClosingReason::Paused,
+        &mut machine,
+        &pairing_window,
+        root.path(),
+        &Clock::default(),
+        &events,
+        &cancel,
+        &mut power_rx,
+        0,
+    )
+    .await;
+    assert_eq!(
+        trust::Trust::load(root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_pub),
+        trust::InstallationBindingLookup::Unknown,
+        "drain_pause_notices must drop InstallationProof without persisting bindings"
+    );
+    drop(relay_peer);
+}
+
+#[tokio::test]
+async fn installation_proof_delayed_relay_dial_and_actor_restart_keep_terminal_usable() {
+    use std::sync::atomic::AtomicBool;
+    struct ToggleIdentityStore {
+        memory: store::MemoryStore,
+        fail_identity: AtomicBool,
+    }
+    impl SecretStore for ToggleIdentityStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            if name == store::IDENTITY_NAME && self.fail_identity.load(Ordering::Acquire) {
+                return Err("transient keychain lock");
+            }
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            if name == store::IDENTITY_NAME && self.fail_identity.load(Ordering::Acquire) {
+                return Err("transient keychain lock");
+            }
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.memory.delete(name)
+        }
+    }
+
+    // Capable host listening on loopback LAN.
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Host Target".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_port = match host
+        .set_lan(true, Some(free_local_port()))
+        .await
+        .unwrap()
+        .lan
+    {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening, got {other:?}"),
+    };
+    let host_key = store::Identity::load(host_store.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+
+    // Part 1: Delayed Relay dialing during startup (`hello_gate` held in `initial` -> `Effect::Connect`):
+    // actor_ready stays false until Relay setup finishes, while outbound LAN terminal works immediately!
+    let relay_service = Service::new(vec![]).await;
+    let pair_relay = remote::HostKey::generate().unwrap();
+    let pair_relay_pub = remote::encode_key(&pair_relay.public);
+    host.record_paired(pair_relay.public.to_vec(), "Delayed Relay Client".into())
+        .await
+        .unwrap();
+    let client_id_1 = store::Identity::generate().unwrap();
+    let client_inst_1_pub = remote::encode_key(&client_id_1.host_key().unwrap().public);
+    let client_fp_1 = remote::fingerprint(&client_id_1.host_key().unwrap().public);
+    let root_1 = tempfile::tempdir().unwrap();
+    let store_1 = Arc::new(store::MemoryStore::default());
+    client_id_1.save(store_1.as_ref()).unwrap();
+    store_1
+        .put(
+            &relay_service.origin,
+            &serde_json::to_vec(&Secrets {
+                v: 2,
+                key: None,
+                credential: remote::Secret(format!("rhc_{}", "r".repeat(43))),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    Saved {
+        version: 1,
+        origin: relay_service.origin.clone(),
+        host_id: "7001".into(),
+        relay_url: format!(
+            "{}/relay/host",
+            relay_service.origin.replacen("http:", "ws:", 1)
+        ),
+        account: remote::RemoteAccount {
+            username: "jason".into(),
+            display_name: "Jason".into(),
+        },
+        host_name: "Delayed Relay Client".into(),
+        fingerprint: client_fp_1,
+        activated: true,
+        claim_expires_at: Utc::now() + chrono::Duration::minutes(10),
+        paused: false,
+        stopped: None,
+    }
+    .save(root_1.path())
+    .unwrap();
+    let mut ckeys_1 = store::ClientKeys::default();
+    ckeys_1.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_relay.private)),
+            public: host_key.public.clone(),
+            name: "Host Target".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_1.save(store_1.as_ref()).unwrap();
+    std::fs::write(
+        root_1.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Host Target",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hello_gate = TestGate::new();
+    let hooks_1 = TestHooks::default();
+    *hooks_1.hello_gate.lock().unwrap() = Some(hello_gate.clone());
+    let client_1 = spawn_with_signal(
+        root_1.path().into(),
+        store_1.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        hooks_1,
+    );
+    tokio::time::timeout(Duration::from_secs(5), hello_gate.entered())
+        .await
+        .expect("startup Relay dial must pause at hello_gate");
+    assert!(
+        !client_1.actor_ready.load(Ordering::Acquire),
+        "actor_ready must stay false while initial Relay setup is pending"
+    );
+    let (done1_tx, mut done1_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_1
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done1_tx);
+    // Outbound LAN overview & terminal work immediately without waiting for Relay dial!
+    let _ = client_1.overview(host_fp.clone(), None).await.unwrap();
+    let att_1 = client_1
+        .attach_remote(remote::RemoteTerminal {
+            computer: host_fp.clone(),
+            session: "relay-dial-term".into(),
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+            take_control: true,
+            passive: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(att_1.snapshot.cols, 80);
+    let skip_res = tokio::time::timeout(Duration::from_secs(5), done1_rx.recv())
+        .await
+        .expect("proof must skip immediately while Relay startup is pending")
+        .unwrap();
+    assert!(skip_res.is_err());
+
+    // Release Relay dial, wait for actor_ready, restart client_1 cleanly -> reconnect learns binding!
+    hello_gate.release();
+    client_1.wait_ready().await;
+    client_1.shutdown().await;
+
+    let client_1_re = spawn_with_clock(
+        root_1.path().into(),
+        store_1,
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    client_1_re.wait_ready().await;
+    let (done1b_tx, mut done1b_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_1_re
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done1b_tx);
+    let _ = client_1_re.overview(host_fp.clone(), None).await.unwrap();
+    let learned_1 = tokio::time::timeout(Duration::from_secs(5), done1b_rx.recv())
+        .await
+        .expect("reconnect after Relay setup must learn identity")
+        .unwrap();
+    assert!(learned_1.is_ok(), "expected Ok proof, got {learned_1:?}");
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_relay_pub),
+        trust::InstallationBindingLookup::Known(client_inst_1_pub)
+    );
+    client_1_re.shutdown().await;
+
+    // Part 2: Supervisor actor restart drains queued identity requests with None, then
+    // learns identity once the restarted actor becomes ready.
+    let pair_restart = remote::HostKey::generate().unwrap();
+    let pair_restart_pub = remote::encode_key(&pair_restart.public);
+    host.record_paired(pair_restart.public.to_vec(), "Restarting Client".into())
+        .await
+        .unwrap();
+    let root_2 = tempfile::tempdir().unwrap();
+    let store_2 = Arc::new(ToggleIdentityStore {
+        memory: store::MemoryStore::default(),
+        fail_identity: AtomicBool::new(true),
+    });
+    let mut ckeys_2 = store::ClientKeys::default();
+    ckeys_2.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_restart.private)),
+            public: host_key.public.clone(),
+            name: "Host Target".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_2.save(&store_2.memory).unwrap();
+    std::fs::write(
+        root_2.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Host Target",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let client_2 = spawn_with_clock(
+        root_2.path().into(),
+        store_2.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+    );
+    let mut restarts = client_2.restarts.clone();
+    tokio::time::timeout(Duration::from_secs(5), restarts.wait_for(|&n| n >= 1))
+        .await
+        .expect("transient identity store error must trigger actor restart")
+        .unwrap();
+    // During supervisor backoff, queued identity requests drain with None and terminal stays usable.
+    let (q_tx, q_rx) = oneshot::channel();
+    client_2
+        .identity_req_tx
+        .try_send(ClientIdentityRequest {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            reply: q_tx,
+        })
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), q_rx)
+            .await
+            .expect("backoff loop must drain identity request")
+            .unwrap()
+            .is_none(),
+        "supervisor backoff must answer identity requests with None"
+    );
+    // Clear transient error and let supervisor bring actor back ready.
+    store_2.fail_identity.store(false, Ordering::Release);
+    client_2.wait_ready().await;
+    let (done2_tx, mut done2_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client_2
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done2_tx);
+    let _ = client_2.overview(host_fp.clone(), None).await.unwrap();
+    let learned_2 = tokio::time::timeout(Duration::from_secs(5), done2_rx.recv())
+        .await
+        .expect("connection after actor restart must learn identity")
+        .unwrap();
+    assert!(learned_2.is_ok(), "expected Ok proof, got {learned_2:?}");
+    let inst_2_pub = remote::encode_key(
+        &store::Identity::load(&store_2.memory)
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_restart_pub),
+        trust::InstallationBindingLookup::Known(inst_2_pub)
+    );
+    client_2.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn device_matches_and_revoke_coverage_verify_one_to_one_matching_private_invalidation_and_legacy_compat(
+) {
+    // Two real Runner hosts (Host A "Workstation Alpha" and Host B "Desk Rig") with DIFFERENT names
+    // paired over loopback LAN with ZERO Relay calls.
+    let root_a = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(store::MemoryStore::default());
+    let host_a = spawn_with_signal_and_options(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Workstation Alpha".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_a.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_a.wait_ready().await;
+    let lan_a_status = host_a.set_lan(true, Some(free_local_port())).await.unwrap();
+    let lan_a_port = match lan_a_status.lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening on A, got {other:?}"),
+    };
+    let a_key = store::Identity::load(store_a.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let a_fp = remote::fingerprint(&a_key.public);
+    let a_pub_b64 = remote::encode_key(&a_key.public);
+
+    let root_b = tempfile::tempdir().unwrap();
+    let store_b = Arc::new(store::MemoryStore::default());
+    let events_b = crate::events::EventChannel::new();
+    let mut events_b_rx = events_b.subscribe();
+    let host_b = spawn_with_signal_and_options(
+        root_b.path().into(),
+        store_b.clone(),
+        events_b,
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Desk Rig".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_b.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_b.wait_ready().await;
+    let _lan_b_port = match host_b
+        .set_lan(true, Some(free_local_port()))
+        .await
+        .unwrap()
+        .lan
+    {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening on B, got {other:?}"),
+    };
+
+    // 1. B pairs outgoing -> A (B now has A's host key in ClientKeys, under name "Workstation Alpha").
+    let (done_b_tx, mut done_b_rx) = tokio::sync::mpsc::unbounded_channel();
+    *host_b
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_b_tx);
+    let link_a = host_a.open_pairing_window().await.unwrap().link;
+    let paired_a = host_b.pair_link(link_a).await.unwrap();
+    assert_eq!(paired_a.id, a_fp);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), done_b_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+
+    // 2. Seed an UNVERIFIED incoming key K1 for A on B (as if A paired before #1924, with a
+    //    different display name "Renamed Laptop") + an unrelated same-name device "Workstation Alpha".
+    let key_a_k1 = remote::HostKey::generate().unwrap();
+    let fp_a_k1 = remote::fingerprint(&key_a_k1.public);
+    host_b
+        .record_paired(key_a_k1.public.to_vec(), "Renamed Laptop".into())
+        .await
+        .unwrap();
+    let key_unrelated = remote::HostKey::generate().unwrap();
+    let fp_unrelated = remote::fingerprint(&key_unrelated.public);
+    host_b
+        .record_paired(key_unrelated.public.to_vec(), "Workstation Alpha".into())
+        .await
+        .unwrap();
+    // Before proof runs, device_matches on B MUST be empty even though "Workstation Alpha" matches by name!
+    let before = host_b.device_matches().await.unwrap();
+    assert!(
+        before.matches.is_empty(),
+        "unverified same-name device must not appear in device_matches: {before:?}"
+    );
+
+    // 3. A connects to B using K1 -> proof learns (K1 -> A's installation key) on B.
+    //    Public RemoteTrust on B does NOT change, yet `remote/device_matches_changed` IS emitted!
+    let b_key = store::Identity::load(store_b.as_ref())
+        .unwrap()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let b_fp = remote::fingerprint(&b_key.public);
+    let lan_b_port = match host_b.status().lan {
+        remote::LanListenerStatus::Listening { port, .. } => port,
+        other => panic!("expected LAN Listening on B, got {other:?}"),
+    };
+    let mut ckeys_a = store::ClientKeys::load(store_a.as_ref()).unwrap();
+    ckeys_a.0.insert(
+        b_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&key_a_k1.private)),
+            public: b_key.public.clone(),
+            name: "Desk Rig".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys_a.save(store_a.as_ref()).unwrap();
+    std::fs::write(
+        root_a.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &b_fp: {
+                    "name": "Desk Rig",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_b_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Restart A so Client loads the seeded ClientKey & directory.
+    host_a.shutdown().await;
+    let host_a = spawn_with_signal_and_options(
+        root_a.path().into(),
+        store_a.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Workstation Alpha".into()),
+        None,
+        TestHooks::default(),
+    );
+    host_a.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host_a.wait_ready().await;
+    let _ = host_a.set_lan(true, Some(lan_a_port)).await.unwrap();
+    // Drain old events on B before A reconnects.
+    while events_b_rx.try_recv().is_ok() {}
+    let (done_a1_tx, mut done_a1_rx) = tokio::sync::mpsc::unbounded_channel();
+    *host_a
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_a1_tx);
+    let _ = host_a.overview(b_fp.clone(), None).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), done_a1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+
+    // Wait for `remote/device_matches_changed` on B and verify its payload carries ONLY revision (no keys!).
+    let changed_rev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events_b_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT {
+                let raw = ev.payload.to_string();
+                assert!(
+                    !raw.contains(&a_pub_b64),
+                    "event must not expose raw installation key"
+                );
+                assert!(!raw.contains(&fp_a_k1), "event must be revision-only");
+                return ev.payload["revision"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("binding insert must emit remote/device_matches_changed");
+    assert!(changed_rev > before.revision);
+
+    // B's `device_matches` returns the unique 1:1 match for A despite different display names!
+    let matched_one = host_b.device_matches().await.unwrap();
+    assert_eq!(
+        matched_one.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: a_fp.clone(),
+            device_fingerprint: fp_a_k1.clone(),
+        }]
+    );
+    let serialized = serde_json::to_string(&matched_one).unwrap();
+    assert!(!serialized.contains(&a_pub_b64));
+
+    // 4. A forgets B and pairs again -> creates second incoming key K2 on B for the SAME installation A!
+    host_a.forget(b_fp.clone()).await.unwrap();
+    let link_b = host_b.open_pairing_window().await.unwrap().link;
+    let _ = host_a.pair_link(link_b).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), done_a1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+    // Wait until B's trust receipt reconciles K2's binding.
+    let fp_a_k2 = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dm = host_b.device_matches().await.unwrap();
+            let trust = host_b.trust();
+            if trust.devices.len() == 3 && dm.matches.is_empty() {
+                return trust
+                    .devices
+                    .iter()
+                    .find(|d| d.fingerprint != fp_a_k1 && d.fingerprint != fp_unrelated)
+                    .unwrap()
+                    .fingerprint
+                    .clone();
+            }
+            let _ = events_b_rx.recv().await;
+        }
+    })
+    .await
+    .expect("two verified incoming keys for A must make device_matches omit A");
+
+    // 5. Revoke K1 via `revoke_device_with_coverage` -> installation_blocked = true, tailscale_node_blocked = false;
+    //    K2 stays active and `device_matches` now returns the unique 1:1 match (A -> K2) = Both ways!
+    let rev1 = host_b
+        .revoke_device_with_coverage(fp_a_k1.clone())
+        .await
+        .unwrap();
+    assert!(rev1.installation_blocked);
+    assert!(!rev1.tailscale_node_blocked);
+    assert!(rev1.trust.devices.iter().any(|d| d.fingerprint == fp_a_k2));
+    assert!(!rev1.trust.devices.iter().any(|d| d.fingerprint == fp_a_k1));
+    let after_rev1 = host_b.device_matches().await.unwrap();
+    assert_eq!(
+        after_rev1.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: a_fp.clone(),
+            device_fingerprint: fp_a_k2.clone(),
+        }]
+    );
+
+    // 6. Revoke K2 via legacy compatibility `revoke_device` -> returns RemoteTrust, match clears -> Can open!
+    let rev2_trust = host_b.revoke_device(fp_a_k2.clone()).await.unwrap();
+    assert!(!rev2_trust.devices.iter().any(|d| d.fingerprint == fp_a_k2));
+    assert!(host_b.device_matches().await.unwrap().matches.is_empty());
+
+    // 7. Revoke unverified unrelated key -> installation_blocked = false, tailscale_node_blocked = false.
+    let rev_unverified = host_b
+        .revoke_device_with_coverage(fp_unrelated.clone())
+        .await
+        .unwrap();
+    assert!(!rev_unverified.installation_blocked);
+    assert!(!rev_unverified.tailscale_node_blocked);
+    assert!(rev_unverified.trust.devices.is_empty());
+
+    host_a.shutdown().await;
+    host_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_proof_cancellation_stale_identity_gen_delayed_startup_matches_and_reset_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Client proof cancellation on Forget while identity creation is gated + clean retry on
+    //    reconnect, plus stale identity_generation invalidation on reset!
+    let host_root = tempfile::tempdir().unwrap();
+    let host_store = Arc::new(store::MemoryStore::default());
+    let host = spawn_with_signal_and_options(
+        host_root.path().into(),
+        host_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Proof Cancel Host".into()),
+        None,
+        TestHooks::default(),
+    );
+    host.set_companion_core(Arc::new(crate::companion::tests::Fake::default()));
+    host.wait_ready().await;
+    let lan_port = free_local_port();
+    host.set_lan(true, Some(lan_port)).await.unwrap();
+    let host_identity = store::Identity::load(host_store.as_ref()).unwrap().unwrap();
+    let host_key = host_identity.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let host_fp = remote::fingerprint(&host_key.public);
+
+    let pair_key_1 = remote::HostKey::generate().unwrap();
+    let pair_pub_1 = remote::encode_key(&pair_key_1.public);
+    host.record_paired(pair_key_1.public.to_vec(), "Cancelling Client".into())
+        .await
+        .unwrap();
+
+    let client_root = tempfile::tempdir().unwrap();
+    let client_store = Arc::new(store::MemoryStore::default());
+    let mut ckeys = store::ClientKeys::default();
+    ckeys.0.insert(
+        host_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&pair_key_1.private)),
+            public: host_key.public.clone(),
+            name: "Proof Cancel Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    ckeys.save(client_store.as_ref()).unwrap();
+    std::fs::write(
+        client_root.path().join("remote-computers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "computers": {
+                &host_fp: {
+                    "name": "Proof Cancel Host",
+                    "info": remote::HostInfo::default(),
+                    "paired_at": "2026-10-15T12:34:56Z",
+                    "last_seen_at": null,
+                    "relay": null,
+                    "lan": { "endpoint": { "address": "127.0.0.1", "port": lan_port }, "auto_learned": false },
+                    "tailscale": null,
+                    "route_override": null
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let id_gate = TestGate::new();
+    let _id_gate_guard = ReleaseGateOnDrop(id_gate.clone());
+    let client_hooks = TestHooks::default();
+    *client_hooks.identity_save_gate.lock().unwrap() = Some(id_gate.clone());
+    let client = spawn_with_signal_and_options(
+        client_root.path().into(),
+        client_store.clone(),
+        crate::events::EventChannel::new(),
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Cancelling Client".into()),
+        None,
+        client_hooks,
+    );
+    client.wait_ready().await;
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_sent
+        .lock()
+        .unwrap() = Some(sent_tx);
+
+    // Connect and open overview -> background proof hits id_gate!
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), id_gate.entered())
+        .await
+        .expect("background proof must reach client identity creation gate");
+
+    // Capture the active route's exit watch BEFORE Forget so we can prove the forgotten route
+    // task exited before asserting no wire send or installing the next hook.
+    let forgotten_routes = client
+        .client
+        .as_ref()
+        .expect("client must be enabled")
+        .snapshot_shutdown_routes();
+    assert!(
+        !forgotten_routes.is_empty(),
+        "expected an active client route before Forget"
+    );
+
+    // Forget cancels handle.cancel BEFORE identity creation returns!
+    client.forget(host_fp.clone()).await.unwrap();
+    id_gate.release();
+    // Wait until both the identity write completes and the forgotten route task exits.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store::Identity::load(client_store.as_ref())
+        .unwrap()
+        .is_none()
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    for (_, mut exited) in forgotten_routes {
+        tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+            .await
+            .expect("forgotten client route must exit promptly")
+            .expect("route exit watch must remain open until exit");
+    }
+    assert!(
+        sent_rx.try_recv().is_err(),
+        "Forget must cancel pending installation proof before sending on the wire"
+    );
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_pub_1),
+        trust::InstallationBindingLookup::Unknown,
+        "host must not record a binding for a forgotten/cancelled client route"
+    );
+
+    // Re-pair cleanly -> fresh connection retries proof and succeeds!
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    *client
+        .client_hooks()
+        .installation_proof_finished
+        .lock()
+        .unwrap() = Some(done_tx);
+    let opened = host.open_pairing_window().await.unwrap();
+    let _ = client.pair_link(opened.link).await.unwrap();
+    let _ = client.overview(host_fp.clone(), None).await.unwrap();
+    let learned = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+        .await
+        .expect("reconnected client must complete installation proof")
+        .unwrap();
+    assert!(learned.is_ok(), "expected clean retry Ok, got {learned:?}");
+    let client_inst_pub = remote::encode_key(
+        &store::Identity::load(client_store.as_ref())
+            .unwrap()
+            .unwrap()
+            .host_key()
+            .unwrap()
+            .public,
+    );
+    let new_pair_key = host
+        .trust()
+        .devices
+        .iter()
+        .find(|d| d.public_key != pair_pub_1)
+        .unwrap()
+        .public_key
+        .clone();
+    assert_eq!(
+        trust::Trust::load(host_root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &new_pair_key),
+        trust::InstallationBindingLookup::Known(client_inst_pub)
+    );
+
+    // Verify stale identity_generation becomes non-current immediately on reset_identity!
+    let (_, old_gen) = client
+        .request_client_identity(Duration::from_secs(5))
+        .await
+        .expect("client must have identity");
+    assert!(client
+        .client
+        .as_ref()
+        .unwrap()
+        .is_installation_identity_current(old_gen));
+    let _ = client.reset_identity().await.unwrap();
+    assert!(
+        !client
+            .client
+            .as_ref()
+            .unwrap()
+            .is_installation_identity_current(old_gen),
+        "reset_identity must invalidate previous identity_generation immediately"
+    );
+    client.shutdown().await;
+    host.shutdown().await;
+
+    // 2. Delayed startup with existing verified match (early fetch returns empty -> startup emits
+    //    `remote/device_matches_changed` -> refetch returns verified match) AND failed reset
+    //    rollback emits `remote/device_matches_changed` and restores the verified match!
+    struct FailIdentityPutStore {
+        memory: store::MemoryStore,
+        fail_identity_put: AtomicBool,
+    }
+    impl store::SecretStore for FailIdentityPutStore {
+        fn get(&self, name: &str) -> store::StoreResult<Option<Vec<u8>>> {
+            self.memory.get(name)
+        }
+        fn put(&self, name: &str, value: &[u8]) -> store::StoreResult<()> {
+            if name == store::IDENTITY_NAME && self.fail_identity_put.load(Ordering::Acquire) {
+                return Err("Simulated identity save failure for reset rollback");
+            }
+            self.memory.put(name, value)
+        }
+        fn delete(&self, name: &str) -> store::StoreResult<()> {
+            self.memory.delete(name)
+        }
+    }
+
+    let delayed_root = tempfile::tempdir().unwrap();
+    let local_id = store::Identity::generate().unwrap();
+    let local_host_key = local_id.host_key().unwrap();
+    let local_host_pub = remote::encode_key(&local_host_key.public);
+
+    let peer_inst = remote::HostKey::generate().unwrap();
+    let peer_inst_pub = remote::encode_key(&peer_inst.public);
+    let peer_fp = remote::fingerprint(&peer_inst.public);
+    let peer_incoming_pair = remote::HostKey::generate().unwrap();
+    let peer_incoming_pub = remote::encode_key(&peer_incoming_pair.public);
+    let peer_incoming_fp = remote::fingerprint(&peer_incoming_pair.public);
+    let local_outgoing_pair = remote::HostKey::generate().unwrap();
+
+    let mut persisted_trust = trust::Trust::default();
+    persisted_trust
+        .record_paired_for_host(
+            Some(&local_host_pub),
+            &peer_incoming_pair.public,
+            "Peer Incoming".into(),
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        persisted_trust
+            .learn_installation_binding(&local_host_pub, &peer_incoming_pub, &peer_inst_pub)
+            .unwrap(),
+        trust::LearnOutcome::Inserted
+    );
+    persisted_trust.save(delayed_root.path()).unwrap();
+
+    let delayed_store = Arc::new(FailIdentityPutStore {
+        memory: store::MemoryStore::default(),
+        fail_identity_put: AtomicBool::new(false),
+    });
+    local_id.save(&delayed_store.memory).unwrap();
+    let mut delayed_ckeys = store::ClientKeys::default();
+    delayed_ckeys.0.insert(
+        peer_fp.clone(),
+        store::ClientKey {
+            private: remote::Secret(remote::encode_key(&local_outgoing_pair.private)),
+            public: peer_inst.public.clone(),
+            name: "Peer Host".into(),
+            paired_at: Utc::now(),
+        },
+    );
+    delayed_ckeys.save(&delayed_store.memory).unwrap();
+
+    let prep_gate = TestGate::new();
+    let _prep_gate_guard = ReleaseGateOnDrop(prep_gate.clone());
+    let delayed_hooks = TestHooks::default();
+    *delayed_hooks.preparation_gate.lock().unwrap() = Some(prep_gate.clone());
+    let events = crate::events::EventChannel::new();
+    let mut events_rx = events.subscribe();
+    let delayed_handle = spawn_with_signal_and_options(
+        delayed_root.path().into(),
+        delayed_store.clone(),
+        events,
+        Clock {
+            wall: None,
+            disable_native_watch: true,
+        },
+        transport::HttpClient::new(),
+        Arc::new(liveness::Signal::default()),
+        true,
+        Some("Delayed Startup Host".into()),
+        None,
+        delayed_hooks,
+    );
+    // Wait until startup is paused on the watch-backed preparation gate.
+    tokio::time::timeout(Duration::from_secs(5), prep_gate.entered())
+        .await
+        .expect("startup must pause on preparation_gate");
+    // Early desktop fetch before startup finishes returns empty!
+    let early = delayed_handle.device_matches().await.unwrap();
+    assert!(early.matches.is_empty());
+
+    // Release startup -> daemon reconciles disk trust, publishes, and emits
+    // `remote/device_matches_changed` so desktop refetches the verified 1:1 match!
+    prep_gate.release();
+    delayed_handle.wait_ready().await;
+    let startup_rev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT {
+                break ev.payload["revision"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("startup completion must emit remote/device_matches_changed");
+    assert!(startup_rev > early.revision);
+    let after_startup = delayed_handle.device_matches().await.unwrap();
+    assert_eq!(
+        after_startup.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: peer_fp.clone(),
+            device_fingerprint: peer_incoming_fp.clone(),
+        }]
+    );
+
+    // 3C: Failed reset_identity rollback emits `remote/device_matches_changed` and preserves match!
+    while events_rx.try_recv().is_ok() {}
+    delayed_store
+        .fail_identity_put
+        .store(true, Ordering::Release);
+    let reset_err = delayed_handle
+        .reset_identity()
+        .await
+        .expect_err("failed identity save during reset must return Err");
+    assert!(reset_err.contains("Simulated identity save failure"));
+    let rollback_rev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = events_rx.recv().await.unwrap();
+            if ev.name == remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT {
+                break ev.payload["revision"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .expect("reset rollback must emit remote/device_matches_changed");
+    assert!(rollback_rev > startup_rev);
+    let after_rollback = delayed_handle.device_matches().await.unwrap();
+    assert_eq!(
+        after_rollback.matches,
+        vec![remote::RemoteDeviceMatch {
+            computer_id: peer_fp,
+            device_fingerprint: peer_incoming_fp,
+        }]
+    );
+
+    delayed_handle.shutdown().await;
 }

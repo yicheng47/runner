@@ -1271,14 +1271,27 @@ fn account_rows_keep_self_all_access_directions_and_unmatched_devices() {
         ],
         ..Default::default()
     };
-    let rows = model::computer_rows(&computers, &trust);
+    let matches = HashMap::from([
+        (computers[1].id.clone(), "per-host-key".to_owned()),
+        // An unpaired account computer ("Other") must stay Unpaired even if present in a map.
+        (computers[2].id.clone(), "other-client".to_owned()),
+    ]);
+    let rows = model::computer_rows(&computers, &trust, &matches);
     assert!(rows[0].access == Access::This);
     assert!(rows[1].access == Access::Both);
-    assert!(rows[2].access == Access::Incoming);
+    assert!(rows[2].access == Access::Unpaired);
     assert!(rows[3].computer.is_none());
-    assert_eq!(rows[3].devices[0].fingerprint, "unmatched");
+    assert_eq!(rows[3].devices[0].fingerprint, "other-client");
+    assert!(rows[4].computer.is_none());
+    assert_eq!(rows[4].devices[0].fingerprint, "unmatched");
+    // Without verified matches, identical names stay separate.
+    let empty_matches = HashMap::new();
+    let rows = model::computer_rows(&computers, &trust, &empty_matches);
+    assert!(rows[1].access == Access::Outgoing);
+    assert!(rows[2].access == Access::Unpaired);
+    assert_eq!(rows.len(), 6);
     let trust = RemoteTrust::default();
-    let rows = model::computer_rows(&computers, &trust);
+    let rows = model::computer_rows(&computers, &trust, &empty_matches);
     assert!(rows[1].access == Access::Outgoing);
     assert!(rows[2].access == Access::Unpaired);
     let long = "名".repeat(30);
@@ -1291,7 +1304,10 @@ fn account_rows_keep_self_all_access_directions_and_unmatched_devices() {
         devices: vec![device(model::device_name(&long), "long")],
         ..Default::default()
     };
-    assert!(model::computer_rows(&[long_computer], &trust)[0].access == Access::Incoming);
+    assert!(
+        model::computer_rows(&[long_computer], &trust, &empty_matches)[0].access
+            == Access::Unpaired
+    );
 }
 
 #[test]
@@ -1305,18 +1321,20 @@ fn a_phone_never_matches_an_account_computer_by_name() {
         devices: vec![phone.clone()],
         ..Default::default()
     };
-    let rows = model::computer_rows(&computers, &trust);
+    let empty = HashMap::new();
+    let rows = model::computer_rows(&computers, &trust, &empty);
     assert!(rows[1].access == Access::Outgoing);
     assert!(rows[1].devices.is_empty());
     assert!(rows[2].computer.is_none());
     assert_eq!(rows[2].devices[0].fingerprint, "phone-key");
-    assert!(model::incoming_devices(&computers[1], &computers, &trust).is_empty());
+    assert!(model::incoming_devices(&computers[1], &computers, &trust, &empty).is_empty());
 
     let trust = RemoteTrust {
         devices: vec![phone, device("Studio", "host-client")],
         ..Default::default()
     };
-    let rows = model::computer_rows(&computers, &trust);
+    let matches = HashMap::from([(computers[1].id.clone(), "host-client".to_owned())]);
+    let rows = model::computer_rows(&computers, &trust, &matches);
     assert!(rows[1].access == Access::Both);
     assert_eq!(rows[1].devices[0].fingerprint, "host-client");
     assert_eq!(rows[2].devices[0].fingerprint, "phone-key");
@@ -6142,7 +6160,7 @@ fn duplicate_incoming_keys_keep_separate_device_rows_and_revoke_menus() {
         ],
         ..Default::default()
     };
-    let rows = model::computer_rows(&computers, &trust);
+    let rows = model::computer_rows(&computers, &trust, &HashMap::new());
     assert_eq!(rows.len(), computers.len() + 2);
     assert!(rows[1].devices.is_empty());
     let window = add_window(&mut cx, &store, temp.path(), "duplicate-devices");
@@ -6190,12 +6208,13 @@ fn duplicate_pairing_labels_leave_each_device_unmatched_and_neither_computer_can
             ],
             ..Default::default()
         };
-        let rows = model::computer_rows(&computers, &trust);
+        let empty = HashMap::new();
+        let rows = model::computer_rows(&computers, &trust, &empty);
         assert_eq!(rows.len(), 5);
         assert!(rows[1].access == Access::Outgoing);
         assert!(rows[2].access == Access::Unpaired);
         for computer in &computers[1..] {
-            assert!(model::incoming_devices(computer, &computers, &trust).is_empty());
+            assert!(model::incoming_devices(computer, &computers, &trust, &empty).is_empty());
         }
         assert!(rows[1].devices.is_empty() && rows[2].devices.is_empty());
         for (row, fingerprint) in rows[3..].iter().zip(["first-key", "second-key"]) {
@@ -6205,7 +6224,7 @@ fn duplicate_pairing_labels_leave_each_device_unmatched_and_neither_computer_can
         }
         computers[0].name = names[0].clone();
         computers.pop();
-        assert!(model::incoming_devices(&computers[1], &computers, &trust).is_empty());
+        assert!(model::incoming_devices(&computers[1], &computers, &trust, &empty).is_empty());
     }
 }
 
@@ -6261,11 +6280,11 @@ fn slow_overview_and_directory_do_not_block_other_computers() {
     commands.unbounded_send(Command::Refresh).unwrap();
     assert!(matches!(
         results.recv_timeout(timeout).unwrap(),
-        model::Update::Access(true)
+        model::Update::Access(_, true)
     ));
     assert!(matches!(
         results.recv_timeout(timeout).unwrap(),
-        model::Update::Computers(Ok(_))
+        model::Update::Computers(_, Ok(_))
     ));
     let (release_directory, block_directory) = mpsc::channel();
     let (directory_started, directory_entered) = mpsc::channel();
@@ -21251,11 +21270,13 @@ fn topology_merges_both_directions_and_does_not_borrow_latency_from_another_rout
     trust.devices.push(inbound);
     computers[1].active_route = Some(RouteKind::Relay);
     computers[1].active_rtt_ms = Some(350);
+    let matches = HashMap::from([(computers[1].id.clone(), "inbound".to_owned())]);
     let read_link = |computers: &[Computer], cx: &TestAppContext| {
         clients.read_with(cx, |clients, _| {
             let peers = settings_peers(
                 computers,
                 &trust,
+                &matches,
                 &RemoteStatus::default(),
                 clients,
                 &gpui::ScrollHandle::new(),

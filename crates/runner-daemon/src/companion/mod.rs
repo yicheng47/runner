@@ -144,6 +144,7 @@ pub const FEATURES: &[&str] = &[
     POST_ATTACHMENTS_FEATURE,
     TERMINAL_PRIORITY_FEATURE,
     TERMINAL_GRAPHICS_FEATURE,
+    INSTALLATION_PROOF_FEATURE,
 ];
 
 pub fn classify_input(bytes: &[u8]) -> InputEvent {
@@ -3262,6 +3263,14 @@ impl Adapter {
             | ClientMessage::Unfollow(_)
             | ClientMessage::Overview(_) => unreachable!(),
             ClientMessage::Hello(_) => return Err("unexpected hello"),
+            ClientMessage::InstallationProof(request) => {
+                id = request.id;
+                Err(Failure(
+                    ErrorCode::UnknownRequest,
+                    "The host does not serve that request.",
+                    None,
+                ))
+            }
             ClientMessage::Unknown(request) => {
                 id = request.id;
                 Err(Failure(

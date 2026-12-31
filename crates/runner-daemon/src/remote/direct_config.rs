@@ -36,11 +36,37 @@ impl Default for DirectConfig {
 }
 
 impl DirectConfig {
+    /// Read-only inspection used for initial status snapshots without mutating `.bad` files.
+    pub fn peek(root: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(root.join("remote-direct.json")) else {
+            return Self::default();
+        };
+        match serde_json::from_slice::<Self>(&bytes)
+            .ok()
+            .filter(|cfg| cfg.version == 1 && cfg.direct_port != 0)
+        {
+            Some(mut cfg) => {
+                cfg.route_priority = RouteKind::normalize_priority(&cfg.route_priority);
+                cfg
+            }
+            None => Self::default(),
+        }
+    }
+
+    #[cfg(test)]
     pub fn load(root: &Path) -> Result<Self, &'static str> {
+        Self::load_checked(root).map(|(cfg, _)| cfg)
+    }
+
+    pub fn load_checked(root: &Path) -> Result<(Self, bool), &'static str> {
         let path = root.join("remote-direct.json");
+        let bad_path = root.join("remote-direct.json.bad");
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let has_bad = bad_path.try_exists().unwrap_or(true);
+                return Ok((Self::default(), has_bad));
+            }
             Err(_) => return Err("Could not read remote-direct.json"),
         };
         let value = serde_json::from_slice::<Self>(&bytes)
@@ -49,15 +75,16 @@ impl DirectConfig {
         match value {
             Some(mut cfg) => {
                 cfg.route_priority = RouteKind::normalize_priority(&cfg.route_priority);
-                Ok(cfg)
+                let has_bad = bad_path.try_exists().unwrap_or(true);
+                Ok((cfg, has_bad))
             }
             None => {
                 log::warn!(
                     "remote: invalid remote-direct.json; preserving as remote-direct.json.bad"
                 );
-                std::fs::rename(path, root.join("remote-direct.json.bad"))
+                std::fs::rename(path, &bad_path)
                     .map_err(|_| "Could not preserve invalid remote-direct.json")?;
-                Ok(Self::default())
+                Ok((Self::default(), true))
             }
         }
     }

@@ -597,3 +597,696 @@ fn in_flight_cost_tracks_sent_frames_and_releases_on_cost_credit() {
     assert!(sender.receive(&credit).unwrap().is_none());
     assert_eq!(sender.in_flight_cost(), 0);
 }
+
+fn proof_keys(n: u8) -> NoiseKeys<'static> {
+    match n {
+        // Installation identity static key + dedicated proof ephemeral (client side).
+        8 => NoiseKeys {
+            private: &[8; 32],
+            fixed_ephemeral: Some(&[9; 32]),
+        },
+        // Destination host static key + dedicated proof ephemeral (host side).
+        2 => NoiseKeys {
+            private: &[2; 32],
+            fixed_ephemeral: Some(&[10; 32]),
+        },
+        // Alternative installation identity static key.
+        11 => NoiseKeys {
+            private: &[11; 32],
+            fixed_ephemeral: Some(&[12; 32]),
+        },
+        // Alternative host static key.
+        13 => NoiseKeys {
+            private: &[13; 32],
+            fixed_ephemeral: Some(&[14; 32]),
+        },
+        _ => unreachable!(),
+    }
+}
+
+fn magicdns_outer_handshake() -> (Transport, Transport, HandshakeContext) {
+    let prologue = b"runner-magicdns-test-v1";
+    let params: snow::params::NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256".parse().unwrap();
+    let mut client = snow::Builder::new(params.clone())
+        .local_private_key(&[1; 32])
+        .fixed_ephemeral_key_for_testing_only(&[3; 32])
+        .prologue(prologue)
+        .build_initiator()
+        .unwrap();
+    let mut host = snow::Builder::new(params)
+        .local_private_key(&[2; 32])
+        .fixed_ephemeral_key_for_testing_only(&[4; 32])
+        .prologue(prologue)
+        .build_responder()
+        .unwrap();
+    let mut m1 = [0u8; 64];
+    let n1 = client.write_message(&[], &mut m1).unwrap();
+    let mut buf = [0u8; 128];
+    host.read_message(&m1[..n1], &mut buf).unwrap();
+    let mut m2 = [0u8; 128];
+    let n2 = host.write_message(&[], &mut m2).unwrap();
+    client.read_message(&m2[..n2], &mut buf).unwrap();
+    let mut m3 = [0u8; 128];
+    let n3 = client.write_message(&[], &mut m3).unwrap();
+    host.read_message(&m3[..n3], &mut buf).unwrap();
+
+    let client_hash: [u8; 32] = client.get_handshake_hash().try_into().unwrap();
+    let host_hash: [u8; 32] = host.get_handshake_hash().try_into().unwrap();
+    assert_eq!(client_hash, host_hash);
+    let host_public: [u8; 32] = client.get_remote_static().unwrap().try_into().unwrap();
+    let client_pairing_public: [u8; 32] = host.get_remote_static().unwrap().try_into().unwrap();
+    let ctx = HandshakeContext {
+        operation: HandshakeOperation::MagicDnsConfirm,
+        host_public_key: host_public,
+        client_pairing_public_key: client_pairing_public,
+        handshake_hash: host_hash,
+    };
+    (
+        client.into_transport_mode().unwrap(),
+        host.into_transport_mode().unwrap(),
+        ctx,
+    )
+}
+
+fn installation_proof_vectors() -> Value {
+    let client_pairing = HostKey::from_private(&encode_key(&[1; 32])).unwrap();
+    let host_key = HostKey::from_private(&encode_key(&[2; 32])).unwrap();
+    let client_installation = HostKey::from_private(&encode_key(&[8; 32])).unwrap();
+
+    // 1. PairPin outer handshake (identical inputs to vectors/channel.json).
+    let (b_pin, h_pin, _, reply_pin) = pair("012345");
+    let (_, finish_pin, _, ctx_pin_client) = b_pin
+        .finish_with_context(&reply_pin, "Chrome on Windows")
+        .unwrap();
+    let (_, _, ctx_pin_host) = h_pin.finish_with_context(&finish_pin).unwrap();
+    assert_eq!(ctx_pin_client, ctx_pin_host);
+    let (pin_init, pin_proof) =
+        InstallationProofInitiator::start(proof_keys(8), &ctx_pin_client).unwrap();
+    let pin_verified = verify_installation_proof(proof_keys(2), &ctx_pin_host, &pin_proof).unwrap();
+    assert_eq!(
+        pin_verified.installation_public_key().as_slice(),
+        client_installation.public.as_slice()
+    );
+    pin_init.finish(pin_verified.reply()).unwrap();
+
+    // 2. PairLink outer handshake.
+    let link_secret = "QkJCQkJCQkJCQkJCQkJCQg";
+    let (b_link, first_link) =
+        BrowserPair::start_link(keys(1), link_secret, [5; 16], [6; 32]).unwrap();
+    let (h_link, reply_link) =
+        HostPair::start_link(keys(2), link_secret, &first_link, [7; 32]).unwrap();
+    let (_, finish_link, _, ctx_link_client) = b_link
+        .finish_with_context(&reply_link, "Chrome on Windows")
+        .unwrap();
+    let (_, _, ctx_link_host) = h_link.finish_with_context(&finish_link).unwrap();
+    assert_eq!(ctx_link_client, ctx_link_host);
+    let (link_init, link_proof) =
+        InstallationProofInitiator::start(proof_keys(8), &ctx_link_client).unwrap();
+    let link_verified =
+        verify_installation_proof(proof_keys(2), &ctx_link_host, &link_proof).unwrap();
+    assert_eq!(
+        link_verified.installation_public_key().as_slice(),
+        client_installation.public.as_slice()
+    );
+    link_init.finish(link_verified.reply()).unwrap();
+
+    // 3. Connect outer handshake (identical inputs to vectors/channel.json).
+    let (b_conn, connect_frame) = BrowserConnect::start(keys(1), &host_key.public).unwrap();
+    let (_, accept_frame, _, ctx_conn_host) =
+        connect_with_context(keys(2), &connect_frame, |pk| pk == client_pairing.public).unwrap();
+    let (_, ctx_conn_client) = b_conn.accept_with_context(&accept_frame).unwrap();
+    assert_eq!(ctx_conn_client, ctx_conn_host);
+    let (conn_init, conn_proof) =
+        InstallationProofInitiator::start(proof_keys(8), &ctx_conn_client).unwrap();
+    let conn_verified =
+        verify_installation_proof(proof_keys(2), &ctx_conn_host, &conn_proof).unwrap();
+    assert_eq!(
+        conn_verified.installation_public_key().as_slice(),
+        client_installation.public.as_slice()
+    );
+    conn_init.finish(conn_verified.reply()).unwrap();
+
+    // 4. MagicDnsConfirm (#1867 pre-Hello required record framing).
+    let (mdns_client_t, mdns_host_t, ctx_mdns) = magicdns_outer_handshake();
+    let (mdns_init, mdns_proof) =
+        InstallationProofInitiator::start(proof_keys(8), &ctx_mdns).unwrap();
+    let mut mdns_client = Records::new(mdns_client_t);
+    let mut mdns_host = Records::new(mdns_host_t);
+    let pre_hello_req = encode_pre_hello_proof_request(&mdns_proof);
+    mdns_client.queue(pre_hello_req.to_vec()).unwrap();
+    let pre_hello_req_frame = mdns_client.next_frame().unwrap().unwrap();
+    let received_req = mdns_host.receive(&pre_hello_req_frame).unwrap().unwrap();
+    mdns_host.handled();
+    let decoded_proof = decode_pre_hello_proof_request(&received_req).unwrap();
+    let mdns_verified = verify_installation_proof(proof_keys(2), &ctx_mdns, decoded_proof).unwrap();
+    assert_eq!(
+        mdns_verified.installation_public_key().as_slice(),
+        client_installation.public.as_slice()
+    );
+    let pre_hello_reply = encode_pre_hello_proof_reply(mdns_verified.reply());
+    mdns_host.queue(pre_hello_reply.to_vec()).unwrap();
+    let pre_hello_reply_frame = mdns_host.next_frame().unwrap().unwrap();
+    let received_reply = mdns_client
+        .receive(&pre_hello_reply_frame)
+        .unwrap()
+        .unwrap();
+    mdns_client.handled();
+    let decoded_reply = decode_pre_hello_proof_reply(&received_reply).unwrap();
+    mdns_init.finish(decoded_reply).unwrap();
+
+    // Verify normal Hello/Welcome immediately follows on the same Records channel.
+    let hello = br#"{"type":"hello","versions":[1],"client":"desktop","build":"vector"}"#;
+    mdns_client.queue(hello.to_vec()).unwrap();
+    let hello_frame = mdns_client.next_frame().unwrap().unwrap();
+    assert_eq!(mdns_host.receive(&hello_frame).unwrap().unwrap(), hello);
+    mdns_host.handled();
+
+    let case = |ctx: &HandshakeContext,
+                proof: &[u8; INSTALLATION_PROOF_REQUEST_LEN],
+                reply: &[u8; INSTALLATION_PROOF_REPLY_LEN]| {
+        json!({
+            "operation": std::str::from_utf8(ctx.operation.tag()).unwrap(),
+            "outerHandshakeHash": hex(&ctx.handshake_hash),
+            "prologue": hex(&installation_proof_prologue(ctx)),
+            "proofHex": hex(proof),
+            "proofBase64": encode_key(proof),
+            "replyHex": hex(reply),
+            "replyBase64": encode_key(reply),
+        })
+    };
+
+    let companion_req = crate::companion::ClientMessage::InstallationProof(
+        crate::companion::InstallationProofRequest {
+            id: 79,
+            proof: crate::companion::ProofBytes(conn_proof),
+        },
+    );
+    let companion_res = crate::companion::HostMessage::Result(crate::companion::ResultMessage {
+        id: 79,
+        result: serde_json::to_value(crate::companion::InstallationProofResult {
+            reply: crate::companion::ProofBytes(*conn_verified.reply()),
+        })
+        .unwrap(),
+    });
+
+    // Negative fixture: outer client pairing key ([1; 32]) reused as inner installation key.
+    let mut rogue_pairing_as_install =
+        snow::Builder::new(INSTALLATION_PROOF_PATTERN.parse().unwrap())
+            .local_private_key(&[1; 32])
+            .fixed_ephemeral_key_for_testing_only(&[9; 32])
+            .remote_public_key(&ctx_conn_host.host_public_key)
+            .prologue(&installation_proof_prologue(&ctx_conn_host))
+            .build_initiator()
+            .unwrap();
+    let mut rogue_pairing_proof = [0u8; INSTALLATION_PROOF_REQUEST_LEN];
+    let n = rogue_pairing_as_install
+        .write_message(&[], &mut rogue_pairing_proof)
+        .unwrap();
+    assert_eq!(n, INSTALLATION_PROOF_REQUEST_LEN);
+    assert_eq!(
+        InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &[1; 32],
+                fixed_ephemeral: Some(&[9; 32]),
+            },
+            &ctx_conn_client,
+        )
+        .unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
+    );
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx_conn_host, &rogue_pairing_proof).unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
+    );
+
+    json!({
+        "format": 1,
+        "pattern": INSTALLATION_PROOF_PATTERN,
+        "purpose": std::str::from_utf8(INSTALLATION_PROOF_PURPOSE).unwrap(),
+        "purposeHex": hex(INSTALLATION_PROOF_PURPOSE),
+        "feature": crate::companion::INSTALLATION_PROOF_FEATURE,
+        "requestBytes": INSTALLATION_PROOF_REQUEST_LEN,
+        "replyBytes": INSTALLATION_PROOF_REPLY_LEN,
+        "preHelloRequestMagic": hex(&PRE_HELLO_PROOF_REQUEST_MAGIC),
+        "preHelloReplyMagic": hex(&PRE_HELLO_PROOF_REPLY_MAGIC),
+        "inputs": {
+            "clientPairingStatic": hex(&[1; 32]),
+            "hostStatic": hex(&[2; 32]),
+            "clientInstallationStatic": hex(&[8; 32]),
+            "outerClientEphemeral": hex(&[3; 32]),
+            "outerHostEphemeral": hex(&[4; 32]),
+            "proofClientEphemeral": hex(&[9; 32]),
+            "proofHostEphemeral": hex(&[10; 32]),
+            "sid": hex(&[5; 16]),
+            "clientScalar": hex(&[6; 32]),
+            "hostScalar": hex(&[7; 32]),
+            "pin": "012345",
+            "linkSecret": link_secret,
+            "name": "Chrome on Windows",
+            "magicdnsOuterPrologue": "runner-magicdns-test-v1",
+        },
+        "derivedPublicKeys": {
+            "clientPairingHex": hex(&client_pairing.public),
+            "clientPairingBase64": encode_key(&client_pairing.public),
+            "hostHex": hex(&host_key.public),
+            "hostBase64": encode_key(&host_key.public),
+            "clientInstallationHex": hex(&client_installation.public),
+            "clientInstallationBase64": encode_key(&client_installation.public),
+        },
+        "cases": {
+            "pairPin": case(&ctx_pin_host, &pin_proof, pin_verified.reply()),
+            "pairLink": case(&ctx_link_host, &link_proof, link_verified.reply()),
+            "connect": {
+                "operation": std::str::from_utf8(ctx_conn_host.operation.tag()).unwrap(),
+                "outerHandshakeHash": hex(&ctx_conn_host.handshake_hash),
+                "prologue": hex(&installation_proof_prologue(&ctx_conn_host)),
+                "proofHex": hex(&conn_proof),
+                "proofBase64": encode_key(&conn_proof),
+                "replyHex": hex(conn_verified.reply()),
+                "replyBase64": encode_key(conn_verified.reply()),
+                "companionRequest": serde_json::to_value(companion_req).unwrap(),
+                "companionResult": serde_json::to_value(companion_res).unwrap(),
+            },
+            "magicdnsConfirm": {
+                "operation": std::str::from_utf8(ctx_mdns.operation.tag()).unwrap(),
+                "outerHandshakeHash": hex(&ctx_mdns.handshake_hash),
+                "prologue": hex(&installation_proof_prologue(&ctx_mdns)),
+                "proofHex": hex(&mdns_proof),
+                "proofBase64": encode_key(&mdns_proof),
+                "replyHex": hex(mdns_verified.reply()),
+                "replyBase64": encode_key(mdns_verified.reply()),
+                "preHelloRequestPlaintext": hex(&pre_hello_req),
+                "preHelloRequestFrame": hex(&pre_hello_req_frame),
+                "preHelloReplyPlaintext": hex(&pre_hello_reply),
+                "preHelloReplyFrame": hex(&pre_hello_reply_frame),
+                "helloFrame": hex(&hello_frame),
+            },
+        },
+        "negativeCases": {
+            "pairingKeyUsedAsInstallation": {
+                "operation": std::str::from_utf8(ctx_conn_host.operation.tag()).unwrap(),
+                "outerHandshakeHash": hex(&ctx_conn_host.handshake_hash),
+                "prologue": hex(&installation_proof_prologue(&ctx_conn_host)),
+                "installationStatic": hex(&[1; 32]),
+                "proofHex": hex(&rogue_pairing_proof),
+                "proofBase64": encode_key(&rogue_pairing_proof),
+                "expectedError": "pairingKeyUsedAsInstallation",
+            },
+        },
+    })
+}
+
+#[test]
+fn golden_installation_proof_vectors() {
+    let actual = installation_proof_vectors();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/companion/channel/vectors/installation_proof.json");
+    if std::env::var_os("UPDATE_CHANNEL_VECTORS").is_some() {
+        std::fs::write(&path, serde_json::to_string_pretty(&actual).unwrap() + "\n").unwrap();
+    } else {
+        assert_eq!(
+            actual,
+            serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn installation_proof_binds_session_operation_host_and_pairing_key() {
+    let client_pairing = HostKey::from_private(&encode_key(&[1; 32])).unwrap();
+    let host_key = HostKey::from_private(&encode_key(&[2; 32])).unwrap();
+    let installation_a = HostKey::from_private(&encode_key(&[8; 32])).unwrap();
+    let installation_b = HostKey::from_private(&encode_key(&[11; 32])).unwrap();
+    let other_host = HostKey::from_private(&encode_key(&[13; 32])).unwrap();
+
+    // Establish two distinct Connect sessions with different outer ephemerals.
+    let (b1, conn1) = BrowserConnect::start(keys(1), &host_key.public).unwrap();
+    let (_, acc1, _, ctx1_host) =
+        connect_with_context(keys(2), &conn1, |pk| pk == client_pairing.public).unwrap();
+    let (_, ctx1_client) = b1.accept_with_context(&acc1).unwrap();
+    assert_eq!(ctx1_client, ctx1_host);
+
+    let alt_client_keys = NoiseKeys {
+        private: &[1; 32],
+        fixed_ephemeral: Some(&[21; 32]),
+    };
+    let (b2, conn2) = BrowserConnect::start(alt_client_keys, &host_key.public).unwrap();
+    let (_, acc2, _, ctx2_host) =
+        connect_with_context(keys(2), &conn2, |pk| pk == client_pairing.public).unwrap();
+    let (_, ctx2_client) = b2.accept_with_context(&acc2).unwrap();
+    assert_eq!(ctx2_client, ctx2_host);
+    assert_ne!(ctx1_host.handshake_hash, ctx2_host.handshake_hash);
+
+    // Proof bound to session 1 succeeds on session 1.
+    let (init1, proof1) = InstallationProofInitiator::start(proof_keys(8), &ctx1_client).unwrap();
+    let verified1 = verify_installation_proof(proof_keys(2), &ctx1_host, &proof1).unwrap();
+    assert_eq!(
+        verified1.installation_public_key().as_slice(),
+        installation_a.public.as_slice()
+    );
+    init1.finish(verified1.reply()).unwrap();
+
+    // Replaying session 1's proof onto session 2 (wrong handshake hash) fails.
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx2_host, &proof1).unwrap_err(),
+        ProofError::InvalidProof
+    );
+
+    // Cross-operation replay fails for every distinct operation tag.
+    for other_op in [
+        HandshakeOperation::PairPin,
+        HandshakeOperation::PairLink,
+        HandshakeOperation::MagicDnsConfirm,
+    ] {
+        let mut wrong_op_ctx = ctx1_host.clone();
+        wrong_op_ctx.operation = other_op;
+        assert_eq!(
+            verify_installation_proof(proof_keys(2), &wrong_op_ctx, &proof1).unwrap_err(),
+            ProofError::InvalidProof
+        );
+    }
+
+    // Wrong client pairing key fails.
+    let mut wrong_pairing_ctx = ctx1_host.clone();
+    wrong_pairing_ctx.client_pairing_public_key[0] ^= 0x01;
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &wrong_pairing_ctx, &proof1).unwrap_err(),
+        ProofError::InvalidProof
+    );
+
+    // Wrong host private key for context fails explicitly with HostKeyMismatch.
+    assert_eq!(
+        verify_installation_proof(proof_keys(13), &ctx1_host, &proof1).unwrap_err(),
+        ProofError::HostKeyMismatch
+    );
+
+    // Proof generated for host B replayed on host A's matching context fails.
+    let mut other_host_ctx = ctx1_client.clone();
+    other_host_ctx.host_public_key = other_host.public.clone().try_into().unwrap();
+    let (_, proof_for_other_host) =
+        InstallationProofInitiator::start(proof_keys(8), &other_host_ctx).unwrap();
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx1_host, &proof_for_other_host).unwrap_err(),
+        ProofError::InvalidProof
+    );
+
+    // Conflicting identity: responder always derives the authenticated initiator key (B), never A.
+    let (init_b, proof_b) =
+        InstallationProofInitiator::start(proof_keys(11), &ctx1_client).unwrap();
+    let verified_b = verify_installation_proof(proof_keys(2), &ctx1_host, &proof_b).unwrap();
+    assert_eq!(
+        verified_b.installation_public_key().as_slice(),
+        installation_b.public.as_slice()
+    );
+    assert_ne!(
+        verified_b.installation_public_key().as_slice(),
+        installation_a.public.as_slice()
+    );
+    init_b.finish(verified_b.reply()).unwrap();
+}
+
+#[test]
+fn installation_proof_rejects_self_tampering_invalid_lengths_and_outer_cross_replay() {
+    let client_pairing = HostKey::from_private(&encode_key(&[1; 32])).unwrap();
+    let host_key = HostKey::from_private(&encode_key(&[2; 32])).unwrap();
+    let installation = HostKey::from_private(&encode_key(&[8; 32])).unwrap();
+
+    let (b, connect_frame) = BrowserConnect::start(keys(1), &host_key.public).unwrap();
+    let (_, accept_frame, _, ctx) =
+        connect_with_context(keys(2), &connect_frame, |pk| pk == client_pairing.public).unwrap();
+    let _ = b.accept_with_context(&accept_frame).unwrap();
+
+    // 1. Initiator refuses self-proof before emitting any message.
+    assert_eq!(
+        InstallationProofInitiator::start(proof_keys(2), &ctx).unwrap_err(),
+        ProofError::SelfProof
+    );
+
+    // 2. Responder independently refuses a rogue self-proof built directly with Snow.
+    let prologue = installation_proof_prologue(&ctx);
+    let mut rogue = snow::Builder::new(INSTALLATION_PROOF_PATTERN.parse().unwrap())
+        .local_private_key(&[2; 32])
+        .fixed_ephemeral_key_for_testing_only(&[15; 32])
+        .remote_public_key(&ctx.host_public_key)
+        .prologue(&prologue)
+        .build_initiator()
+        .unwrap();
+    let mut rogue_proof = [0u8; INSTALLATION_PROOF_REQUEST_LEN];
+    let n = rogue.write_message(&[], &mut rogue_proof).unwrap();
+    assert_eq!(n, INSTALLATION_PROOF_REQUEST_LEN);
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx, &rogue_proof).unwrap_err(),
+        ProofError::SelfProof
+    );
+
+    // 2b. Both initiator and responder refuse using the outer pairing key as the installation key.
+    assert_eq!(
+        InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &[1; 32],
+                fixed_ephemeral: Some(&[16; 32]),
+            },
+            &ctx,
+        )
+        .unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
+    );
+    let mut rogue_pairing = snow::Builder::new(INSTALLATION_PROOF_PATTERN.parse().unwrap())
+        .local_private_key(&[1; 32])
+        .fixed_ephemeral_key_for_testing_only(&[16; 32])
+        .remote_public_key(&ctx.host_public_key)
+        .prologue(&prologue)
+        .build_initiator()
+        .unwrap();
+    let mut rogue_pairing_proof = [0u8; INSTALLATION_PROOF_REQUEST_LEN];
+    let n = rogue_pairing
+        .write_message(&[], &mut rogue_pairing_proof)
+        .unwrap();
+    assert_eq!(n, INSTALLATION_PROOF_REQUEST_LEN);
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx, &rogue_pairing_proof).unwrap_err(),
+        ProofError::PairingKeyUsedAsInstallation
+    );
+
+    // 3. Tampered proof & reply bytes, and invalid lengths.
+    let (init, proof) = InstallationProofInitiator::start(proof_keys(8), &ctx).unwrap();
+    let mut tampered_proof = proof;
+    tampered_proof[INSTALLATION_PROOF_REQUEST_LEN - 1] ^= 0x01;
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx, &tampered_proof).unwrap_err(),
+        ProofError::InvalidProof
+    );
+    for bad_len in [0, 1, 48, 95, 97, 128] {
+        assert_eq!(
+            verify_installation_proof(proof_keys(2), &ctx, &vec![0u8; bad_len]).unwrap_err(),
+            ProofError::InvalidLength
+        );
+    }
+
+    let verified = verify_installation_proof(proof_keys(2), &ctx, &proof).unwrap();
+    for bad_len in [0, 1, 32, 47, 49, 96] {
+        let (init_len, _) = InstallationProofInitiator::start(proof_keys(8), &ctx).unwrap();
+        assert_eq!(
+            init_len.finish(&vec![0u8; bad_len]).unwrap_err(),
+            ProofError::InvalidLength
+        );
+    }
+    let mut tampered_reply = *verified.reply();
+    tampered_reply[INSTALLATION_PROOF_REPLY_LEN - 1] ^= 0x01;
+    assert_eq!(
+        init.finish(&tampered_reply).unwrap_err(),
+        ProofError::InvalidProof
+    );
+
+    // 4. All-zero keys are rejected.
+    let mut zero_host_ctx = ctx.clone();
+    zero_host_ctx.host_public_key = [0; 32];
+    assert_eq!(
+        InstallationProofInitiator::start(proof_keys(8), &zero_host_ctx).unwrap_err(),
+        ProofError::InvalidKey
+    );
+
+    // 5. Strict domain separation from outer `runner-connect-v1` Noise IK frames.
+    assert_eq!(connect_frame[1..].len(), INSTALLATION_PROOF_REQUEST_LEN);
+    assert_eq!(
+        verify_installation_proof(proof_keys(2), &ctx, &connect_frame[1..]).unwrap_err(),
+        ProofError::InvalidProof
+    );
+    let proof_as_connect = frame(Kind::Connect, &proof);
+    assert_eq!(
+        connect(keys(2), &proof_as_connect, |_| true).unwrap_err(),
+        Reject::UnknownDevice
+    );
+
+    // 6. Cancellation (dropped initiator) and lost acknowledgement retry cleanly on a later connection.
+    let (dropped_init, lost_proof) =
+        InstallationProofInitiator::start(proof_keys(8), &ctx).unwrap();
+    let host_saved = verify_installation_proof(proof_keys(2), &ctx, &lost_proof).unwrap();
+    assert_eq!(
+        host_saved.installation_public_key().as_slice(),
+        installation.public.as_slice()
+    );
+    drop(dropped_init);
+    let _ = host_saved;
+
+    // Reconnect and prove again after lost reply: same installation authenticated cleanly.
+    let (b_retry, retry_frame) = BrowserConnect::start(
+        NoiseKeys {
+            private: &[1; 32],
+            fixed_ephemeral: Some(&[22; 32]),
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    let (_, retry_accept, _, ctx_retry_host) =
+        connect_with_context(keys(2), &retry_frame, |pk| pk == client_pairing.public).unwrap();
+    let (_, ctx_retry_client) = b_retry.accept_with_context(&retry_accept).unwrap();
+    assert_eq!(ctx_retry_client, ctx_retry_host);
+    let (retry_init, retry_proof) =
+        InstallationProofInitiator::start(proof_keys(8), &ctx_retry_client).unwrap();
+    let retry_verified =
+        verify_installation_proof(proof_keys(2), &ctx_retry_host, &retry_proof).unwrap();
+    assert_eq!(
+        retry_verified.installation_public_key().as_slice(),
+        installation.public.as_slice()
+    );
+    retry_init.finish(retry_verified.reply()).unwrap();
+}
+
+#[test]
+fn pre_hello_magicdns_proof_framing_rejects_early_hello_and_preserves_records_credit() {
+    let (client_t, host_t, ctx) = magicdns_outer_handshake();
+    let mut client = Records::new(client_t);
+    let mut host = Records::new(host_t);
+
+    // Early JSON Hello sent before pre-Hello proof is rejected cleanly.
+    let early_hello = br#"{"type":"hello","versions":[1],"client":"desktop","build":"test"}"#;
+    assert_eq!(
+        decode_pre_hello_proof_request(early_hello).unwrap_err(),
+        ProofError::InvalidLength
+    );
+    let mut padded_hello = vec![b'{'; PRE_HELLO_PROOF_REQUEST_LEN];
+    padded_hello[..early_hello.len()].copy_from_slice(early_hello);
+    assert_eq!(
+        decode_pre_hello_proof_request(&padded_hello).unwrap_err(),
+        ProofError::InvalidProof
+    );
+
+    // Valid pre-Hello proof request & reply succeed without disturbing Records credit/counters.
+    let (init, proof) = InstallationProofInitiator::start(proof_keys(8), &ctx).unwrap();
+    let req_bytes = encode_pre_hello_proof_request(&proof);
+    let mut bad_req_magic = req_bytes;
+    bad_req_magic[1] = 0x02;
+    assert_eq!(
+        decode_pre_hello_proof_request(&bad_req_magic).unwrap_err(),
+        ProofError::InvalidProof
+    );
+
+    client.queue(req_bytes.to_vec()).unwrap();
+    let req_frame = client.next_frame().unwrap().unwrap();
+    let host_got = host.receive(&req_frame).unwrap().unwrap();
+    host.handled();
+    let verified = verify_installation_proof(
+        proof_keys(2),
+        &ctx,
+        decode_pre_hello_proof_request(&host_got).unwrap(),
+    )
+    .unwrap();
+
+    let reply_bytes = encode_pre_hello_proof_reply(verified.reply());
+    let mut bad_reply_magic = reply_bytes;
+    bad_reply_magic[0] = b'X';
+    assert_eq!(
+        decode_pre_hello_proof_reply(&bad_reply_magic).unwrap_err(),
+        ProofError::InvalidProof
+    );
+    assert_eq!(
+        decode_pre_hello_proof_reply(&reply_bytes[..PRE_HELLO_PROOF_REPLY_LEN - 1]).unwrap_err(),
+        ProofError::InvalidLength
+    );
+
+    host.queue(reply_bytes.to_vec()).unwrap();
+    let reply_frame = host.next_frame().unwrap().unwrap();
+    let client_got = client.receive(&reply_frame).unwrap().unwrap();
+    client.handled();
+    init.finish(decode_pre_hello_proof_reply(&client_got).unwrap())
+        .unwrap();
+
+    // Credit decreased only by the exact encrypted payload lengths and Hello/Welcome proceed normally.
+    assert_eq!(
+        client.send_credit(),
+        INITIAL_CREDIT - PRE_HELLO_PROOF_REQUEST_LEN
+    );
+    assert_eq!(
+        host.send_credit(),
+        INITIAL_CREDIT - PRE_HELLO_PROOF_REPLY_LEN
+    );
+
+    client.queue(early_hello.to_vec()).unwrap();
+    let hello_frame = client.next_frame().unwrap().unwrap();
+    assert_eq!(host.receive(&hello_frame).unwrap().unwrap(), early_hello);
+    host.handled();
+    let welcome = br#"{"type":"welcome","version":1,"name":"Studio","runnerVersion":"0.23.1","platform":"macos","features":[]}"#;
+    host.queue(welcome.to_vec()).unwrap();
+    let welcome_frame = host.next_frame().unwrap().unwrap();
+    assert_eq!(client.receive(&welcome_frame).unwrap().unwrap(), welcome);
+    client.handled();
+}
+
+#[test]
+fn installation_proof_debug_and_errors_are_redacted() {
+    let client_pairing = HostKey::from_private(&encode_key(&[1; 32])).unwrap();
+    let host_key = HostKey::from_private(&encode_key(&[2; 32])).unwrap();
+    let installation = HostKey::from_private(&encode_key(&[8; 32])).unwrap();
+    let (b, connect_frame) = BrowserConnect::start(keys(1), &host_key.public).unwrap();
+    let (_, accept_frame, _, ctx) =
+        connect_with_context(keys(2), &connect_frame, |pk| pk == client_pairing.public).unwrap();
+    let _ = b.accept_with_context(&accept_frame).unwrap();
+    let (init, proof) = InstallationProofInitiator::start(proof_keys(8), &ctx).unwrap();
+    let verified = verify_installation_proof(proof_keys(2), &ctx, &proof).unwrap();
+    let req = crate::companion::InstallationProofRequest {
+        id: 79,
+        proof: crate::companion::ProofBytes(proof),
+    };
+    let res = crate::companion::InstallationProofResult {
+        reply: crate::companion::ProofBytes(*verified.reply()),
+    };
+
+    let forbidden = [
+        hex(&ctx.handshake_hash),
+        hex(&ctx.host_public_key),
+        hex(&ctx.client_pairing_public_key),
+        hex(&installation.public),
+        encode_key(&installation.public),
+        encode_key(&proof),
+        encode_key(verified.reply()),
+    ];
+    let outputs = [
+        format!("{ctx:?}"),
+        format!("{init:?}"),
+        format!("{verified:?}"),
+        format!("{req:?}"),
+        format!("{res:?}"),
+        format!("{:?}", req.proof),
+        format!("{:?}", res.reply),
+        format!("{:?}", ProofError::InvalidProof),
+        format!("{}", ProofError::SelfProof),
+    ];
+    assert_eq!(format!("{ctx:?}"), "HandshakeContext([redacted])");
+    assert_eq!(
+        format!("{init:?}"),
+        "InstallationProofInitiator([redacted])"
+    );
+    assert_eq!(
+        format!("{verified:?}"),
+        "VerifiedInstallationProof([redacted])"
+    );
+    for out in &outputs {
+        for secret in &forbidden {
+            assert!(
+                !out.contains(secret),
+                "leaked sensitive value {secret} in {out}"
+            );
+        }
+    }
+}

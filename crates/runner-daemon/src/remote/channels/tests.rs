@@ -40,7 +40,7 @@ impl Relay {
                 | Command::ResetIdentity(_)
                 | Command::Shutdown
         );
-        let writes = std::sync::OnceLock::from(self.writes.clone());
+        let writes = self.writes.clone();
         let clock = Clock::default();
         let effects = super::super::apply_input(
             &mut self.machine,
@@ -69,6 +69,7 @@ impl Relay {
         let tx = super::super::Snapshots {
             status: tokio::sync::watch::channel(self.machine.status.clone()).0,
             trust: tokio::sync::watch::channel(self.machine.trust()).0,
+            match_revision: Arc::new(AtomicU64::new(0)),
         };
         let host_gate = super::super::HostSleepGate::new();
         let (_, mut power_rx) =
@@ -408,7 +409,7 @@ async fn invalidating_commands_remove_pending_trust_before_a_fresh_daemon_load()
             } else {
                 next_cfg.set_tailscale(false, None).unwrap();
             }
-            let writes = std::sync::OnceLock::from(relay.writes.clone());
+            let writes = relay.writes.clone();
             let cancel = tokio_util::sync::CancellationToken::new();
             super::super::shutdown_direct_routes_for_config_change(
                 &prev_cfg,
@@ -502,9 +503,10 @@ fn assert_fresh_load_refuses_pending_pair(
             &Clock::default(),
             &mut None,
             &writes.unconfirmed.lock().unwrap(),
+            &writes,
         );
         if allowed {
-            assert!(matches!(result, Ok((Some(_), _, _))));
+            assert!(matches!(result, Ok(AuthorizedStep::Open { .. })));
         } else {
             assert!(matches!(result, Err(Reject::UnknownDevice)));
         }
@@ -619,6 +621,7 @@ async fn pending_pairing_cannot_finish_after_regenerate_close_pause_or_identity_
             &Clock::default(),
             &mut paired,
             &HashMap::new(),
+            &relay.writes,
         );
         assert!(
             matches!(result, Err(reason) if reason == expected),
@@ -2721,10 +2724,11 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
     assert_eq!(relay.message(4, &mut dev_b_again).await["type"], "snapshot");
     assert_eq!(relay.message(4, &mut dev_b_again).await["type"], "resized");
 
-    // Even if Device A re-pairs with the exact same static key, its pre-revoke lingering stream is gone.
+    // Re-pairing the exact revoked static key &[1; 32] must be rejected; a fresh key &[5; 32]
+    // pairs cleanly and has no pre-revoke lingering stream.
     let re_pair_secret = relay.open_window();
     relay.open(5);
-    let (browser_pair, pair_msg) = BrowserPair::start_link(
+    let (revoked_pair, revoked_msg) = BrowserPair::start_link(
         NoiseKeys {
             private: &[1; 32],
             fixed_ephemeral: None,
@@ -2734,22 +2738,40 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
         [9; 32],
     )
     .unwrap();
-    relay.feed(5, &pair_msg);
-    let pair_reply = relay.frame(5).await;
+    relay.feed(5, &revoked_msg);
+    let revoked_reply = relay.frame(5).await;
+    let (_, revoked_finish, _) = revoked_pair.finish(&revoked_reply, "test browser").unwrap();
+    relay.feed(5, &revoked_finish);
+    assert_eq!(relay.frame(5).await, Reject::BadHandshake.frame());
+    let _ = relay.output().await; // CloseChannel for rejected channel 5
+
+    let fresh_secret = relay.open_window();
+    relay.open(7);
+    let (browser_pair, pair_msg) = BrowserPair::start_link(
+        NoiseKeys {
+            private: &[5; 32],
+            fixed_ephemeral: None,
+        },
+        &fresh_secret,
+        [7; 16],
+        [9; 32],
+    )
+    .unwrap();
+    relay.feed(7, &pair_msg);
+    let pair_reply = relay.frame(7).await;
     let (transport, finish, _) = browser_pair.finish(&pair_reply, "test browser").unwrap();
-    relay.feed(5, &finish);
+    relay.feed(7, &finish);
     let mut dev_a_again = Records::new(transport);
-    assert_eq!(relay.hello(5, &mut dev_a_again).await["type"], "welcome");
-    assert_eq!(
-        relay
-            .routes
-            .as_ref()
-            .unwrap()
-            .entries
-            .get(&5)
-            .and_then(|e| e.fingerprint.as_deref()),
-        Some(fp_a.as_str())
-    );
+    assert_eq!(relay.hello(7, &mut dev_a_again).await["type"], "welcome");
+    let fp_a_new = relay
+        .routes
+        .as_ref()
+        .unwrap()
+        .entries
+        .get(&7)
+        .and_then(|e| e.fingerprint.clone())
+        .unwrap();
+    assert_ne!(fp_a_new, fp_a);
     let resume_req = serde_json::json!({
         "type": "attach", "id": 14, "session": "s1", "cols": 80, "rows": 24,
         "control": "ifFree", "history": null, "resume": seq_a
@@ -2757,22 +2779,22 @@ async fn revoke_reset_identity_and_remote_access_off_drop_lingering_streams_at_o
     dev_a_again
         .queue(serde_json::to_vec(&resume_req).unwrap())
         .unwrap();
-    relay.flush(5, &mut dev_a_again);
+    relay.flush(7, &mut dev_a_again);
     assert_eq!(
-        relay.message(5, &mut dev_a_again).await,
+        relay.message(7, &mut dev_a_again).await,
         serde_json::json!({"type":"result","id":14,"result":null})
     );
-    assert_eq!(relay.message(5, &mut dev_a_again).await["type"], "snapshot");
-    assert_eq!(relay.message(5, &mut dev_a_again).await["type"], "resized");
+    assert_eq!(relay.message(7, &mut dev_a_again).await["type"], "snapshot");
+    assert_eq!(relay.message(7, &mut dev_a_again).await["type"], "resized");
 
     // 2. Revoking an OPEN channel must not let its unwinding Adapter::drop park into LingerStore,
     //    while unrelated live Device C still stays usable and resumable on a later drop.
-    relay.command(Command::RevokeDevice(fp_a.clone()));
+    relay.command(Command::RevokeDevice(fp_a_new.clone()));
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
     assert_eq!(relay.linger.len(), 0);
-    assert!(!relay.linger.contains(&fp_a, "s1"));
+    assert!(!relay.linger.contains(&fp_a_new, "s1"));
 
     relay.routes.as_mut().unwrap().closed(3);
     while !relay.linger.contains(&fp_c, "s1") {
@@ -4307,7 +4329,7 @@ async fn tailscale_direct_refuses_pin_advertises_welcome_tailscale_and_closes_in
     prev_cfg.set_tailscale(true, Some(41920)).unwrap();
     let mut next_cfg = prev_cfg.clone();
     next_cfg.set_tailscale(false, None).unwrap();
-    let writes_cell = std::sync::OnceLock::from(writes.clone());
+    let writes_cell = writes.clone();
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut direct_opt = Some(direct_channels);
     super::super::shutdown_direct_routes_for_config_change(
@@ -4547,7 +4569,7 @@ async fn disabling_tailscale_with_enabled_but_unavailable_lan_sends_paused_and_c
     prev_cfg.set_tailscale(true, Some(41920)).unwrap();
     let mut next_cfg = prev_cfg.clone();
     next_cfg.set_tailscale(false, None).unwrap();
-    let writes_cell = std::sync::OnceLock::from(writes.clone());
+    let writes_cell = writes.clone();
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut direct_opt = Some(direct_channels);
     super::super::shutdown_direct_routes_for_config_change(
@@ -4590,5 +4612,2090 @@ async fn disabling_tailscale_with_enabled_but_unavailable_lan_sends_paused_and_c
             HostMessage::Closing(ref c) if c.reason == ClosingReason::Paused
         ),
         "disabling Tailscale with LAN NoNetwork and Relay Off must send Closing(Paused), got {ts_closing:?}"
+    );
+}
+
+#[tokio::test]
+async fn installation_proof_feature_is_advertised_and_boundaries_reject_raw_requests() {
+    assert!(
+        crate::companion::FEATURES.contains(&companion::INSTALLATION_PROOF_FEATURE),
+        "installationProofV1 must be advertised once channel proof handling is wired"
+    );
+
+    // Companion Adapter must reject ClientMessage::InstallationProof directly with UnknownRequest.
+    let host_key = remote::HostKey::from_private(&remote::encode_key(&[2; 32])).unwrap();
+    let pairing_key = remote::HostKey::from_private(&remote::encode_key(&[1; 32])).unwrap();
+    let install_key = remote::HostKey::from_private(&remote::encode_key(&[8; 32])).unwrap();
+    let (b, conn) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pairing_key.private,
+            fixed_ephemeral: Some(&[3; 32]),
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    let (_, accept, _, ctx) = channel::connect_with_context(
+        NoiseKeys {
+            private: &host_key.private,
+            fixed_ephemeral: Some(&[4; 32]),
+        },
+        &conn,
+        |_| true,
+    )
+    .unwrap();
+    let _ = b.accept_with_context(&accept).unwrap();
+    let (_, proof) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &install_key.private,
+            fixed_ephemeral: Some(&[9; 32]),
+        },
+        &ctx,
+    )
+    .unwrap();
+    let req = companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+        id: 404,
+        proof: companion::ProofBytes(proof),
+    });
+
+    let core: Arc<dyn crate::companion::core::Core> =
+        Arc::new(crate::companion::tests::Fake::default());
+    let mut adapter = crate::companion::Adapter::new(core, 1, "test".into()).unwrap();
+    adapter.initialize().await.unwrap();
+    adapter.request(req.clone()).await.unwrap();
+    let reply_bytes = adapter
+        .next_paced(true, false, 0)
+        .await
+        .unwrap()
+        .expect("adapter must emit UnknownRequest error for raw InstallationProof");
+    let reply: companion::HostMessage = serde_json::from_slice(&reply_bytes).unwrap();
+    match reply {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(404));
+            assert_eq!(err.code, companion::ErrorCode::UnknownRequest);
+        }
+        other => panic!("expected UnknownRequest error, got {other:?}"),
+    }
+
+    // Local Client::request must refuse raw InstallationProof before any dispatch.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let events = crate::events::EventChannel::new();
+    let (_, status_rx) = tokio::sync::watch::channel(remote::RemoteStatus::default());
+    let (_, power_rx) = tokio::sync::watch::channel(super::super::liveness::PowerSnapshot::awake());
+    let (_, wake_released_rx) = tokio::sync::watch::channel(0u64);
+    let client = super::super::client::Client::new(
+        dir.path().to_path_buf(),
+        store,
+        status_rx,
+        events,
+        tokio_util::sync::CancellationToken::new(),
+        super::super::transport::HttpClient::new(),
+        power_rx,
+        wake_released_rx,
+        Clock::default(),
+    );
+    let err = client
+        .request("any-computer".into(), req)
+        .await
+        .expect_err("Client::request must reject raw InstallationProof");
+    assert_eq!(
+        err.remote_dispatch.as_deref(),
+        Some(&runner_core::protocol::RemoteDispatch::Unsent)
+    );
+}
+
+#[tokio::test]
+async fn magicdns_confirm_verifier_and_host_admission_boundary() {
+    let host_key = remote::HostKey::from_private(&remote::encode_key(&[2; 32])).unwrap();
+    let other_host_key = remote::HostKey::from_private(&remote::encode_key(&[13; 32])).unwrap();
+    let pairing_key = remote::HostKey::from_private(&remote::encode_key(&[1; 32])).unwrap();
+    let install_key = remote::HostKey::from_private(&remote::encode_key(&[8; 32])).unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let install_pub = remote::encode_key(&install_key.public);
+    let existing_pairing_pub = remote::encode_key(&pairing_key.public);
+
+    let ctx = channel::HandshakeContext {
+        operation: channel::HandshakeOperation::MagicDnsConfirm,
+        host_public_key: host_key.public.clone().try_into().unwrap(),
+        client_pairing_public_key: pairing_key.public.clone().try_into().unwrap(),
+        handshake_hash: [0x5a; 32],
+    };
+
+    // Valid MagicDNS proof verifies cleanly via the shared verifier.
+    let (init, proof) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &install_key.private,
+            fixed_ephemeral: Some(&[9; 32]),
+        },
+        &ctx,
+    )
+    .unwrap();
+    let verified = channel::verify_installation_proof(
+        NoiseKeys {
+            private: &host_key.private,
+            fixed_ephemeral: Some(&[10; 32]),
+        },
+        &ctx,
+        &proof,
+    )
+    .unwrap();
+    assert_eq!(
+        remote::encode_key(verified.installation_public_key()),
+        install_pub
+    );
+    init.finish(verified.reply()).unwrap();
+
+    // Wrong host key fails before admission check.
+    assert_eq!(
+        channel::verify_installation_proof(
+            NoiseKeys {
+                private: &other_host_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+            &proof,
+        )
+        .unwrap_err(),
+        channel::ProofError::HostKeyMismatch
+    );
+
+    // 1. Clean state -> Allowed, and checking admission alone grants nothing in Trust.
+    let writes = Arc::new(TrustWrites::default());
+    writes.set_host_identity(1, &host_pub);
+    let trust = Trust::default();
+    assert_eq!(
+        writes.check_installation_admission(&host_pub, &install_pub, &trust),
+        InstallationAdmissionCheck::Allowed
+    );
+    assert!(
+        trust.devices.is_empty(),
+        "a clear installation check alone must never grant trust"
+    );
+
+    // 2. Pending in-memory revoke of an installation blocks admission immediately.
+    let mut trust_with_pending = Trust::default();
+    trust_with_pending
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pairing_key.public,
+            "MacBook".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    writes
+        .record_in_memory_binding(&host_pub, &existing_pairing_pub, &install_pub)
+        .unwrap();
+    writes.register_pending_revoke(
+        1,
+        host_pub.clone(),
+        existing_pairing_pub.clone(),
+        remote::fingerprint(&pairing_key.public),
+        Some(install_pub.clone()),
+    );
+    assert_eq!(
+        writes.check_installation_admission(&host_pub, &install_pub, &trust_with_pending),
+        InstallationAdmissionCheck::Blocked
+    );
+
+    // 3. Durable block in revocations blocks admission on a fresh TrustWrites (after restart).
+    let fresh_writes = Arc::new(TrustWrites::default());
+    fresh_writes.set_host_identity(1, &host_pub);
+    let mut durable_blocked = trust_with_pending.clone();
+    durable_blocked
+        .learn_installation_binding(&host_pub, &existing_pairing_pub, &install_pub)
+        .unwrap();
+    let _ = durable_blocked
+        .apply_revoke_key(&host_pub, &existing_pairing_pub, None)
+        .unwrap();
+    assert_eq!(
+        fresh_writes.check_installation_admission(&host_pub, &install_pub, &durable_blocked),
+        InstallationAdmissionCheck::Blocked
+    );
+
+    // 4. Unreadable bindings or unreadable revocations return distinct Unavailable.
+    let bad_bindings = Trust {
+        installation_bindings: Some(serde_json::json!({"version": 99})),
+        ..Trust::default()
+    };
+    assert_eq!(
+        fresh_writes.check_installation_admission(&host_pub, &install_pub, &bad_bindings),
+        InstallationAdmissionCheck::Unavailable
+    );
+
+    let bad_revocations = Trust {
+        revocations: Some(serde_json::json!({"version": 99})),
+        ..Trust::default()
+    };
+    assert_eq!(
+        fresh_writes.check_installation_admission(&host_pub, &install_pub, &bad_revocations),
+        InstallationAdmissionCheck::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn failed_revoke_stays_restricted_across_invalidation_metadata_and_restart() {
+    let mut relay = Relay::new();
+    let store = Arc::new(MemoryStore::default());
+    relay.machine.identity.as_mut().unwrap().pin = Some(remote::Secret("012345".into()));
+    let host_id = relay.machine.identity.clone().unwrap();
+    host_id.save(store.as_ref()).unwrap();
+    let host_key = host_id.host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+
+    let dev_a = remote::HostKey::generate().unwrap();
+    let dev_b = remote::HostKey::generate().unwrap();
+    let key_a = remote::encode_key(&dev_a.public);
+    let fp_a = remote::fingerprint(&dev_a.public);
+    let key_b = remote::encode_key(&dev_b.public);
+    let fp_b = remote::fingerprint(&dev_b.public);
+
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_a.public,
+            "Dev A".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_b.public,
+            "Dev B".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup(
+        relay.machine.identity_generation,
+        &host_pub,
+        &mut relay.machine.trust,
+    );
+
+    // 1. Seed a pending unconfirmed pair BEFORE failing revoke of dev_a so ClosePairingWindow's
+    //    invalidate_pending is the VERY FIRST write that commits dev_a's pending revoke to disk.
+    let _pending_completion = relay.saved_pending_pair(10).await;
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        key_a.clone(),
+        fp_a.clone(),
+        None,
+    );
+    relay.writes.set_fail_next_save(true);
+    assert!(relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            key_a.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .is_err());
+
+    // 2. Restore writes and trigger ClosePairingWindow invalidation -> commits pending revoke
+    //    and reconciles the invalidation receipt immediately into machine.trust.
+    relay
+        .command_persisted(Command::ClosePairingWindow, store.clone())
+        .await
+        .unwrap();
+
+    // Receipt MUST have reconciled into machine.trust (dev_a removed, revocations updated) AND
+    // dev_a must be rejected by actual Noise IK authorization.
+    assert!(
+        !relay
+            .machine
+            .trust
+            .devices
+            .iter()
+            .any(|d| d.public_key == key_a),
+        "invalidation receipt must remove revoked dev_a from machine.trust"
+    );
+    assert!(relay.writes.is_key_restricted(&host_pub, &key_a));
+
+    let (_, connect_a) = BrowserConnect::start(
+        NoiseKeys {
+            private: &dev_a.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    let entry_id = 50;
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .open(entry_id, &relay.machine)
+        .unwrap();
+    let auth_a = authorize(
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .entries
+            .get_mut(&entry_id)
+            .unwrap(),
+        &connect_a,
+        &mut relay.machine,
+        &relay.pairing_window,
+        &Clock::default(),
+        &mut None,
+        &HashMap::new(),
+        &relay.writes,
+    );
+    assert_eq!(auth_a.unwrap_err(), Reject::UnknownDevice);
+
+    // 3. Subsequent metadata save for dev_b must NEVER resurrect dev_a on disk.
+    let stale_with_a = {
+        let mut t = relay.machine.trust.clone();
+        t.devices.push(remote::PairedDevice {
+            name: "Stale Dev A".into(),
+            fingerprint: fp_a.clone(),
+            public_key: key_a.clone(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            kind: remote::DeviceKind::Unknown,
+            connected: false,
+            connected_route: None,
+        });
+        t
+    };
+    let meta_receipt = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            stale_with_a,
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(meta_receipt.wrote_disk);
+    let after_meta = Trust::load(relay.root.path()).unwrap();
+    assert!(!after_meta.devices.iter().any(|d| d.public_key == key_a));
+    assert!(after_meta.is_key_revoked(&host_pub, &key_a));
+    assert!(after_meta.devices.iter().any(|d| d.public_key == key_b));
+
+    // 4. Async save path: fail revoke of dev_b, then run a background metadata save WITHOUT
+    //    manually reconciling receipt first -> dev_b STILL rejected in authorize before receipt
+    //    delivery, and Wake::TrustReceipt delivers the receipt cleanly via unbounded channel.
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        key_b.clone(),
+        fp_b,
+        None,
+    );
+    relay.writes.set_fail_next_save(true);
+    assert!(relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            key_b.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .is_err());
+    // Unrelated save commits dev_b's pending revoke before actor reconciles.
+    let bg_receipt = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(bg_receipt.durable_revoked_keys.contains(&key_b));
+    // Even BEFORE reconciling bg_receipt into machine.trust, authorize MUST still reject dev_b!
+    let (_, connect_b) = BrowserConnect::start(
+        NoiseKeys {
+            private: &dev_b.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .open(51, &relay.machine)
+        .unwrap();
+    let auth_b = authorize(
+        relay.routes.as_mut().unwrap().entries.get_mut(&51).unwrap(),
+        &connect_b,
+        &mut relay.machine,
+        &relay.pairing_window,
+        &Clock::default(),
+        &mut None,
+        &HashMap::new(),
+        &relay.writes,
+    );
+    assert_eq!(auth_b.unwrap_err(), Reject::UnknownDevice);
+
+    // Reconcile queued receipt and verify fresh load after restart rejects both dev_a and dev_b.
+    relay
+        .writes
+        .reconcile_receipt(&bg_receipt, &mut relay.machine);
+    assert!(!relay
+        .machine
+        .trust
+        .devices
+        .iter()
+        .any(|d| d.public_key == key_b));
+    let restarted = Trust::load(relay.root.path()).unwrap();
+    assert!(restarted.is_key_revoked(&host_pub, &key_a));
+    assert!(restarted.is_key_revoked(&host_pub, &key_b));
+    assert!(restarted.devices.is_empty());
+}
+
+#[tokio::test]
+async fn reversed_save_receipts_and_concurrent_binding_or_metadata_saves_preserve_history() {
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+
+    let dev_a = remote::HostKey::generate().unwrap();
+    let dev_b = remote::HostKey::generate().unwrap();
+    let inst_1 = remote::HostKey::generate().unwrap();
+    let inst_2 = remote::HostKey::generate().unwrap();
+    let key_a = remote::encode_key(&dev_a.public);
+    let key_b = remote::encode_key(&dev_b.public);
+    let inst_1_pub = remote::encode_key(&inst_1.public);
+    let inst_2_pub = remote::encode_key(&inst_2.public);
+
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_a.public,
+            "Dev A".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_b.public,
+            "Dev B".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup(
+        relay.machine.identity_generation,
+        &host_pub,
+        &mut relay.machine.trust,
+    );
+
+    // Part A: Two binding saves + one metadata save ALL starting from the exact same initial
+    // snapshot must merge under the save lock without losing either binding.
+    let base_snapshot = relay.machine.trust.clone();
+    let (res1, res2, res_meta) = tokio::join!(
+        relay.writes.learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            key_a.clone(),
+            inst_1_pub.clone(),
+            base_snapshot.clone(),
+            relay.root.path().to_path_buf(),
+        ),
+        relay.writes.learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            key_b.clone(),
+            inst_2_pub.clone(),
+            base_snapshot.clone(),
+            relay.root.path().to_path_buf(),
+        ),
+        relay.writes.save_for_machine(
+            &relay.machine,
+            base_snapshot.clone(),
+            relay.root.path().to_path_buf(),
+        ),
+    );
+    let (out1, rec1) = res1.unwrap();
+    let (out2, rec2) = res2.unwrap();
+    let rec_meta = res_meta.unwrap();
+    assert_eq!(out1, LearnOutcome::Inserted);
+    assert_eq!(out2, LearnOutcome::Inserted);
+    assert!(rec1.is_some() && rec2.is_some());
+
+    // Verify BOTH bindings survived on disk after all three concurrent saves (and restart).
+    let restarted = Trust::load(relay.root.path()).unwrap();
+    assert_eq!(
+        restarted.binding_for_key(&host_pub, &key_a),
+        super::super::trust::InstallationBindingLookup::Known(inst_1_pub.clone())
+    );
+    assert_eq!(
+        restarted.binding_for_key(&host_pub, &key_b),
+        super::super::trust::InstallationBindingLookup::Known(inst_2_pub.clone())
+    );
+
+    // Part B: Deterministic out-of-order receipt delivery: learn a third binding WITHOUT
+    // reconciling its receipt yet, then run a later metadata save carrying the merged binding
+    // and reconcile THAT newer metadata receipt first -> MUST report `private_match_changed == true`
+    // so the actor emits `remote/device_matches_changed` even when the binding's own receipt
+    // arrives later!
+    let dev_c = remote::HostKey::generate().unwrap();
+    let inst_3 = remote::HostKey::generate().unwrap();
+    let key_c = remote::encode_key(&dev_c.public);
+    let inst_3_pub = remote::encode_key(&inst_3.public);
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_c.public,
+            "Dev C".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let pair_c_receipt = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay
+        .writes
+        .reconcile_receipt(&pair_c_receipt, &mut relay.machine);
+    let (out3, rec3) = relay
+        .writes
+        .learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            key_c.clone(),
+            inst_3_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out3, LearnOutcome::Inserted);
+    let bind_c_receipt = rec3.unwrap();
+    let later_meta_receipt = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(later_meta_receipt.revision > bind_c_receipt.revision);
+    let meta_outcome = relay
+        .writes
+        .reconcile_receipt(&later_meta_receipt, &mut relay.machine);
+    assert!(
+        meta_outcome.private_match_changed,
+        "newer metadata receipt adopting an earlier unreconciled binding must report private_match_changed"
+    );
+    let delayed_bind_outcome = relay
+        .writes
+        .reconcile_receipt(&bind_c_receipt, &mut relay.machine);
+    assert!(
+        !delayed_bind_outcome.changed,
+        "older binding receipt arriving after newer metadata receipt must not revert state"
+    );
+    assert!(
+        delayed_bind_outcome.private_match_changed,
+        "older binding receipt with a durable private edit must still request a match refresh even after a newer metadata receipt adopted it silently"
+    );
+    assert_eq!(
+        relay.machine.trust_reconciled_revision,
+        later_meta_receipt.revision
+    );
+    assert_eq!(
+        relay.machine.trust.binding_for_key(&host_pub, &key_c),
+        super::super::trust::InstallationBindingLookup::Known(inst_3_pub)
+    );
+
+    // Part C: Reversed receipt delivery (newer revoke reconciled BEFORE older save receipt)
+    // must NOT overwrite newer revocations or bindings in machine.trust.
+    let older_receipt = rec1.unwrap();
+    relay
+        .writes
+        .reconcile_receipt(&rec_meta, &mut relay.machine);
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        key_a.clone(),
+        remote::fingerprint(&dev_a.public),
+        Some(inst_1_pub.clone()),
+    );
+    let (revoke_receipt, coverage) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            key_a.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(coverage.installation_blocked);
+    relay
+        .writes
+        .reconcile_receipt(&revoke_receipt, &mut relay.machine);
+    assert!(relay.machine.trust.is_key_revoked(&host_pub, &key_a));
+    assert!(revoke_receipt.revision > older_receipt.revision);
+
+    // Deliver older receipt AFTER revoke_receipt was reconciled (including via complete_in_pools):
+    assert!(
+        !relay
+            .writes
+            .reconcile_receipt(&older_receipt, &mut relay.machine)
+            .changed
+    );
+    assert!(
+        relay.machine.trust.is_key_revoked(&host_pub, &key_a),
+        "stale older receipt must never overwrite newer revocations"
+    );
+    assert_eq!(
+        relay.machine.trust.binding_for_key(&host_pub, &key_b),
+        super::super::trust::InstallationBindingLookup::Known(inst_2_pub)
+    );
+    let (tx, _rx) = oneshot::channel();
+    relay.writes.complete_in_pools(
+        Completion {
+            channel: 99,
+            instance: 99,
+            reply: tx,
+            result: Err(Reject::BadHandshake),
+            saved: true,
+            receipt: Some(older_receipt),
+            paired: None,
+            host_generation: relay.machine.identity_generation,
+            pairing_generation: None,
+            pin_generation: None,
+            link_generation: None,
+            window_generation: None,
+            _permit: None,
+        },
+        relay.routes.as_mut(),
+        None,
+        &mut relay.machine,
+        &relay.pairing_window,
+        relay.root.path(),
+        &relay.events,
+    );
+    assert!(
+        relay.machine.trust.is_key_revoked(&host_pub, &key_a),
+        "late Completion with stale receipt must never overwrite newer revocations"
+    );
+}
+
+#[tokio::test]
+async fn recovered_bindings_restore_admission_block_and_writer_debug_is_redacted() {
+    let root = tempfile::tempdir().unwrap();
+    let host = remote::HostKey::generate().unwrap();
+    let pairing = remote::HostKey::generate().unwrap();
+    let inst = remote::HostKey::generate().unwrap();
+    let host_pub = remote::encode_key(&host.public);
+    let pairing_pub = remote::encode_key(&pairing.public);
+    let inst_pub = remote::encode_key(&inst.public);
+    let pairing_fp = remote::fingerprint(&pairing.public);
+
+    // 1. Revoke while installation_bindings is unreadable -> only revoked_keys is saved.
+    let mut trust = Trust::default();
+    trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pairing.public,
+            "Laptop".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    trust.installation_bindings = Some(serde_json::json!({"version": 99}));
+    let mutation = trust
+        .apply_revoke_key(&host_pub, &pairing_pub, None)
+        .unwrap();
+    assert!(!mutation.installation_blocked);
+    trust.save(root.path()).unwrap();
+
+    // 2. Repair installation_bindings on disk to map the already-revoked pairing key -> inst.
+    let mut repaired = Trust::load(root.path()).unwrap();
+    let mut map = BTreeMap::new();
+    map.insert(pairing_pub.clone(), inst_pub.clone());
+    repaired.installation_bindings = Some(
+        serde_json::to_value(super::super::trust::InstallationBindingsRecord {
+            version: 1,
+            host_public_key: host_pub.clone(),
+            bindings: map,
+        })
+        .unwrap(),
+    );
+    repaired.save(root.path()).unwrap();
+
+    // 3. Fresh TrustWrites after restart must report Blocked (NOT Allowed) and never publish
+    //    the revoked key in durable_bindings_for_host.
+    let fresh_writes = Arc::new(TrustWrites::default());
+    let mut loaded = Trust::load(root.path()).unwrap();
+    fresh_writes.reconcile_on_startup(1, &host_pub, &mut loaded);
+    assert_eq!(
+        fresh_writes.check_installation_admission(&host_pub, &inst_pub, &loaded),
+        InstallationAdmissionCheck::Blocked
+    );
+    assert!(fresh_writes.durable_bindings_for_host(&host_pub).is_empty());
+
+    // 4. PendingRevoke and SaveReceipt Debug redacts private keys and raw private JSON.
+    let pending = PendingRevoke {
+        host_public_key: host_pub.clone(),
+        pairing_public_key: pairing_pub.clone(),
+        fingerprint: pairing_fp,
+        installation_public_key: Some(inst_pub.clone()),
+        restrictive_revision: 7,
+    };
+    let mut revoked_set = BTreeSet::new();
+    revoked_set.insert(pairing_pub.clone());
+    let receipt = SaveReceipt {
+        host_generation: 1,
+        revision: 7,
+        wrote_disk: true,
+        private_match_changed: false,
+        durable_revoked_keys: revoked_set,
+        updated_revocations: Some(loaded.revocations.clone()),
+        updated_bindings: Some(loaded.installation_bindings.clone()),
+        updated_extra: Some(BTreeMap::new()),
+    };
+    for dbg in [format!("{pending:?}"), format!("{receipt:?}")] {
+        assert!(!dbg.contains(&host_pub), "leaked host_pub in {dbg}");
+        assert!(!dbg.contains(&pairing_pub), "leaked pairing_pub in {dbg}");
+        assert!(!dbg.contains(&inst_pub), "leaked inst_pub in {dbg}");
+    }
+}
+
+#[tokio::test]
+async fn actor_restart_reconciles_intervening_durable_revoke_and_pre_reset_generation_bump_merges_history(
+) {
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+
+    let dev_a = remote::HostKey::generate().unwrap();
+    let dev_b = remote::HostKey::generate().unwrap();
+    let dev_u = remote::HostKey::generate().unwrap();
+    let inst_b = remote::HostKey::generate().unwrap();
+    let key_a = remote::encode_key(&dev_a.public);
+    let fp_a = remote::fingerprint(&dev_a.public);
+    let key_b = remote::encode_key(&dev_b.public);
+    let key_u = remote::encode_key(&dev_u.public);
+    let inst_b_pub = remote::encode_key(&inst_b.public);
+
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_a.public,
+            "Dev A".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_b.public,
+            "Dev B".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    let gen1 = relay.machine.identity_generation;
+    relay.writes.reconcile_on_startup_from_disk(
+        gen1,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    // Part A: Actor prepares an older trust snapshot BEFORE a surviving gen1 metadata save
+    // commits dev_a's pending revoke and clears `pending_revokes`.
+    let mut stale_prepared = Trust::load(relay.root.path()).unwrap();
+    assert!(stale_prepared.devices.iter().any(|d| d.public_key == key_a));
+    assert!(stale_prepared.revocations.is_none());
+
+    relay
+        .writes
+        .register_pending_revoke(gen1, host_pub.clone(), key_a.clone(), fp_a, None);
+    relay.writes.set_fail_next_save(true);
+    assert!(relay
+        .writes
+        .commit_pending_revoke(
+            gen1,
+            host_pub.clone(),
+            key_a.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .is_err());
+
+    // Surviving gen1 save commits the pending revoke to disk and clears pending_revokes.
+    let intervening = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(intervening.durable_revoked_keys.contains(&key_a));
+
+    // Restarted actor (gen2) reconciles using the stale pre-commit snapshot: must fence older
+    // jobs, reload current trust under writer serialization, and keep dev_a revoked.
+    let gen2 = relay.machine.advance_identity_generation();
+    relay.writes.reconcile_on_startup_from_disk(
+        gen2,
+        &host_pub,
+        relay.root.path(),
+        &mut stale_prepared,
+    );
+    relay.machine.trust = stale_prepared;
+    assert!(
+        !relay
+            .machine
+            .trust
+            .devices
+            .iter()
+            .any(|d| d.public_key == key_a),
+        "startup reconciliation under writer lock must drop intervening revoked device"
+    );
+    assert!(relay.machine.trust.is_key_revoked(&host_pub, &key_a));
+    assert!(relay.writes.is_key_restricted(&host_pub, &key_a));
+
+    // Actual authorization rejects dev_a, and a subsequent gen2 save + reload preserves revocation.
+    let (_, connect_a) = BrowserConnect::start(
+        NoiseKeys {
+            private: &dev_a.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .open(61, &relay.machine)
+        .unwrap();
+    assert_eq!(
+        authorize(
+            relay.routes.as_mut().unwrap().entries.get_mut(&61).unwrap(),
+            &connect_a,
+            &mut relay.machine,
+            &relay.pairing_window,
+            &Clock::default(),
+            &mut None,
+            &HashMap::new(),
+            &relay.writes,
+        )
+        .unwrap_err(),
+        Reject::UnknownDevice
+    );
+    let _ = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    let after_gen2_save = Trust::load(relay.root.path()).unwrap();
+    assert!(after_gen2_save.is_key_revoked(&host_pub, &key_a));
+    assert!(!after_gen2_save
+        .devices
+        .iter()
+        .any(|d| d.public_key == key_a));
+
+    // Part B: Learn a sibling binding for dev_b at gen2 WITHOUT reconciling its receipt into
+    // machine.trust, add an unconfirmed row, advance_identity_generation() as ResetIdentity Step 1
+    // does, and run invalidate_pending. Must merge durable private state for the same actual host!
+    let (outcome, _) = relay
+        .writes
+        .learn_installation_binding(
+            gen2,
+            host_pub.clone(),
+            key_b.clone(),
+            inst_b_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, LearnOutcome::Inserted);
+    // Simulate actor not having received the binding receipt yet (stale machine.trust).
+    assert!(relay.machine.trust.installation_bindings.is_none());
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &dev_u.public,
+            "Unconfirmed".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.writes.seed_unconfirmed(key_u.clone(), false);
+
+    let _gen3 = relay.machine.advance_identity_generation();
+    let (removed, receipt) = relay
+        .writes
+        .invalidate_pending(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+            PendingScope::All,
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed, vec![key_u.clone()]);
+    relay.writes.reconcile_receipt(&receipt, &mut relay.machine);
+
+    let on_disk = Trust::load(relay.root.path()).unwrap();
+    assert!(!on_disk.devices.iter().any(|d| d.public_key == key_u));
+    assert!(
+        on_disk.is_key_revoked(&host_pub, &key_a),
+        "pre-reset generation bump must preserve durable revocation history on disk"
+    );
+    assert_eq!(
+        on_disk.binding_for_key(&host_pub, &key_b),
+        super::super::trust::InstallationBindingLookup::Known(inst_b_pub),
+        "pre-reset generation bump must preserve durable sibling binding on disk"
+    );
+}
+
+#[tokio::test]
+async fn empty_invalidation_preserves_gated_fifth_pin_lock_and_queued_rollback() {
+    // Part A: Hold the 5th failed PIN save at test_save_gate, with another trusted device already
+    // on disk. Commit that device's installation binding WHILE the PIN save is gated, then run
+    // ClosePairingWindow invalidation with NO unconfirmed rows -> binding must NOT supersede the
+    // queued 5th PIN save, empty invalidation must wait for it, and reload sees BOTH failed_pins=5,
+    // pin_locked=true AND the committed binding.
+    let mut relay = Relay::new();
+    let store = Arc::new(MemoryStore::default());
+    relay.machine.identity.as_mut().unwrap().pin = Some(remote::Secret("012345".into()));
+    let host_id = relay.machine.identity.clone().unwrap();
+    host_id.save(store.as_ref()).unwrap();
+    let host_pub = relay.machine.host_public_key().unwrap();
+    let existing_dev = remote::HostKey::generate().unwrap();
+    let existing_key = remote::encode_key(&existing_dev.public);
+    let existing_inst = remote::HostKey::generate().unwrap();
+    let existing_inst_pub = remote::encode_key(&existing_inst.public);
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &existing_dev.public,
+            "Existing Trusted".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    for _ in 0..4 {
+        relay.machine.trust.record_failed_pin();
+    }
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    let browser = relay.pair_pin_start(1, "999999").await;
+    let pair_reply = relay.frame(1).await;
+    let pin_gate = super::super::TestGate::new();
+    relay.writes.set_test_save_gate(Some(pin_gate.clone()));
+    let (_, finish, _) = browser.finish(&pair_reply, "Wrong PIN Peer").unwrap();
+    let (tx, rx) = oneshot::channel();
+    let instance = relay.routes.as_ref().unwrap().entries[&1].instance;
+    relay.routes.as_mut().unwrap().handle(
+        Event::Handshake {
+            channel: 1,
+            instance,
+            frame: finish,
+            reply: tx,
+        },
+        &mut relay.machine,
+        &relay.pairing_window,
+        relay.root.path(),
+        &Clock::default(),
+        &relay.events,
+    );
+    tokio::time::timeout(Duration::from_secs(5), pin_gate.entered())
+        .await
+        .expect("fifth failed PIN save must pause at test_save_gate");
+
+    // While the 5th failed PIN write is gated, commit the existing trusted device's binding
+    // (writing the 4-failure durable snapshot + binding with a higher issue revision).
+    let (binding_outcome, binding_receipt) = relay
+        .writes
+        .learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            existing_key.clone(),
+            existing_inst_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(binding_outcome, LearnOutcome::Inserted);
+    let binding_receipt = binding_receipt.expect("binding write must emit receipt");
+
+    // Start ClosePairingWindow invalidation (removed.is_empty()) while 5th failed PIN is gated.
+    let writes_inv = relay.writes.clone();
+    let machine_trust = relay.machine.trust.clone();
+    let inv_root = relay.root.path().to_path_buf();
+    let inv_gen = relay.machine.identity_generation;
+    let mut inv_machine = Machine::default();
+    inv_machine.identity_generation = inv_gen;
+    inv_machine.set_identity(relay.machine.identity.clone());
+    let inv_task = tokio::spawn(async move {
+        writes_inv
+            .invalidate_pending(&inv_machine, machine_trust, inv_root, PendingScope::Link)
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !inv_task.is_finished(),
+        "empty invalidation must wait for in-flight dirty 5th PIN save"
+    );
+
+    pin_gate.release();
+    let (removed, _) = inv_task.await.unwrap().unwrap();
+    assert!(removed.is_empty());
+    let completion = relay.writes.next().await;
+    let pin_receipt_rev = completion.receipt.as_ref().unwrap().revision;
+    assert!(
+        pin_receipt_rev > binding_receipt.revision,
+        "surviving public PIN lock commit must receive a later commit revision than the earlier binding commit"
+    );
+    relay.writes.complete(
+        completion,
+        relay.routes.as_mut(),
+        &mut relay.machine,
+        &relay.pairing_window,
+        relay.root.path(),
+        &relay.events,
+    );
+    assert!(matches!(
+        rx.await.unwrap(),
+        Decision::Reject(Reject::PinLocked)
+    ));
+
+    let reloaded = Trust::load(relay.root.path()).unwrap();
+    assert_eq!(reloaded.failed_pins, 5);
+    assert!(reloaded.pin_locked);
+    assert_eq!(
+        reloaded.binding_for_key(&host_pub, &existing_key),
+        super::super::trust::InstallationBindingLookup::Known(existing_inst_pub),
+        "5th failed PIN commit must merge and preserve the earlier binding commit on disk"
+    );
+
+    // Part B: Hold a queued rollback save (whose unconfirmed entry was just removed in
+    // complete_in_pools) at test_save_gate, commit a sibling device's binding while rollback is
+    // gated, then run Shutdown's empty invalidation -> BOTH rollback removal AND sibling binding
+    // must survive on reload.
+    let mut relay_b = Relay::new();
+    let store_b = Arc::new(MemoryStore::default());
+    relay_b
+        .machine
+        .identity
+        .as_ref()
+        .unwrap()
+        .save(store_b.as_ref())
+        .unwrap();
+    let host_b_pub = relay_b.machine.host_public_key().unwrap();
+    let sibling_dev = remote::HostKey::generate().unwrap();
+    let sibling_key = remote::encode_key(&sibling_dev.public);
+    let sibling_inst = remote::HostKey::generate().unwrap();
+    let sibling_inst_pub = remote::encode_key(&sibling_inst.public);
+    relay_b
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_b_pub),
+            &sibling_dev.public,
+            "Sibling Trusted".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay_b.machine.trust.save(relay_b.root.path()).unwrap();
+    relay_b.writes.reconcile_on_startup_from_disk(
+        relay_b.machine.identity_generation,
+        &host_b_pub,
+        relay_b.root.path(),
+        &mut relay_b.machine.trust,
+    );
+    let completion_b = relay_b.saved_pending_pair(2).await;
+    // Bump pairing_generation without removing unconfirmed so complete_in_pools triggers rollback.
+    relay_b.machine.pairing_generation += 1;
+    let rollback_gate = super::super::TestGate::new();
+    relay_b
+        .writes
+        .set_test_save_gate(Some(rollback_gate.clone()));
+    relay_b.writes.complete(
+        completion_b,
+        relay_b.routes.as_mut(),
+        &mut relay_b.machine,
+        &relay_b.pairing_window,
+        relay_b.root.path(),
+        &relay_b.events,
+    );
+    tokio::time::timeout(Duration::from_secs(5), rollback_gate.entered())
+        .await
+        .expect("queued rollback save must pause at test_save_gate");
+
+    // Commit sibling binding while rollback is gated.
+    let (sib_outcome, _) = relay_b
+        .writes
+        .learn_installation_binding(
+            relay_b.machine.identity_generation,
+            host_b_pub.clone(),
+            sibling_key.clone(),
+            sibling_inst_pub.clone(),
+            relay_b.machine.trust.clone(),
+            relay_b.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sib_outcome, LearnOutcome::Inserted);
+
+    let writes_b = relay_b.writes.clone();
+    let trust_b = relay_b.machine.trust.clone();
+    let root_b = relay_b.root.path().to_path_buf();
+    let mut shutdown_machine = Machine::default();
+    shutdown_machine.identity_generation = relay_b.machine.identity_generation;
+    shutdown_machine.set_identity(relay_b.machine.identity.clone());
+    let shutdown_inv = tokio::spawn(async move {
+        writes_b
+            .invalidate_pending(&shutdown_machine, trust_b, root_b, PendingScope::All)
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !shutdown_inv.is_finished(),
+        "empty invalidation must wait for queued rollback save"
+    );
+    rollback_gate.release();
+    shutdown_inv.await.unwrap().unwrap();
+    let after_rollback = Trust::load(relay_b.root.path()).unwrap();
+    assert_eq!(
+        after_rollback.devices.len(),
+        1,
+        "queued rollback must remove the rolled-back pairing even after an intervening binding save"
+    );
+    assert_eq!(after_rollback.devices[0].public_key, sibling_key);
+    assert_eq!(
+        after_rollback.binding_for_key(&host_b_pub, &sibling_key),
+        super::super::trust::InstallationBindingLookup::Known(sibling_inst_pub),
+        "queued rollback commit must merge and preserve the sibling binding commit on disk"
+    );
+}
+
+#[tokio::test]
+async fn installation_proof_host_protocol_cap_invalid_proof_non_advertised_and_drains() {
+    // Helper to send one companion JSON message and read the next companion host message.
+    async fn send_msg(
+        relay: &mut Relay,
+        ch: u32,
+        browser: &mut Records,
+        msg: &companion::ClientMessage,
+    ) {
+        let bytes = serde_json::to_vec(msg).unwrap();
+        browser.queue(bytes).unwrap();
+        while let Some(frame) = browser.next_frame().unwrap() {
+            relay.feed(ch, &frame);
+        }
+    }
+    async fn recv_msg(relay: &mut Relay, ch: u32, browser: &mut Records) -> companion::HostMessage {
+        loop {
+            let frame = relay.frame(ch).await;
+            if let Some(bytes) = browser.receive(&frame).unwrap() {
+                let msg: companion::HostMessage = serde_json::from_slice(&bytes).unwrap();
+                browser.handled();
+                return msg;
+            }
+        }
+    }
+
+    // 1. Non-advertised host rejects InstallationProof with UnknownRequest without closing channel.
+    let mut legacy_relay = Relay::new();
+    legacy_relay.routes.as_mut().unwrap().features = crate::companion::FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != companion::INSTALLATION_PROOF_FEATURE)
+        .collect();
+    let host_key = legacy_relay
+        .machine
+        .identity
+        .as_ref()
+        .unwrap()
+        .host_key()
+        .unwrap();
+    let client_pair = remote::HostKey::generate().unwrap();
+    let client_inst = remote::HostKey::generate().unwrap();
+    legacy_relay
+        .machine
+        .trust
+        .record_paired(
+            &client_pair.public,
+            "Legacy Client".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    legacy_relay.open(1);
+    let (bc, first) = BrowserConnect::start(
+        NoiseKeys {
+            private: &client_pair.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    legacy_relay.feed(1, &first);
+    let accept = legacy_relay.frame(1).await;
+    let (transport, ctx) = bc.accept_with_context(&accept).unwrap();
+    let mut browser = Records::new(transport);
+    let welcome = legacy_relay.hello(1, &mut browser).await;
+    assert!(
+        !welcome["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == companion::INSTALLATION_PROOF_FEATURE),
+        "legacy host Welcome must not advertise installationProofV1"
+    );
+    let (_, proof_bytes) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &client_inst.private,
+            fixed_ephemeral: None,
+        },
+        &ctx,
+    )
+    .unwrap();
+    send_msg(
+        &mut legacy_relay,
+        1,
+        &mut browser,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 10,
+            proof: companion::ProofBytes(proof_bytes),
+        }),
+    )
+    .await;
+    match recv_msg(&mut legacy_relay, 1, &mut browser).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(10));
+            assert_eq!(err.code, companion::ErrorCode::UnknownRequest);
+        }
+        other => panic!("expected UnknownRequest error, got {other:?}"),
+    }
+    // Channel stays open: Ping still works.
+    send_msg(
+        &mut legacy_relay,
+        1,
+        &mut browser,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 11 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut legacy_relay, 1, &mut browser).await,
+        companion::HostMessage::Pong(p) if p.id == 11
+    ));
+
+    // 2. Capable host: invalid proof returns correlated BadRequest without closing channel or
+    //    incrementing failed_pins; older phone peer works with no proof; valid proof waits on
+    //    durable save while ordinary Ping proceeds concurrently; second proof returns Failed!
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let pair_a = remote::HostKey::generate().unwrap();
+    let pair_a_pub = remote::encode_key(&pair_a.public);
+    let inst_a = remote::HostKey::generate().unwrap();
+    let inst_a_pub = remote::encode_key(&inst_a.public);
+    let phone_pair = remote::HostKey::generate().unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &pair_a.public,
+            "Desktop A".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .record_paired_for_host(
+            Some(&host_pub),
+            &phone_pair.public,
+            "Old iPhone".into(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    // 2a. Older phone peer connects and never sends proof -> works cleanly.
+    relay.open(2);
+    let (bc_phone, first_phone) = BrowserConnect::start(
+        NoiseKeys {
+            private: &phone_pair.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(2, &first_phone);
+    let accept_phone = relay.frame(2).await;
+    let mut phone_browser = Records::new(bc_phone.accept(&accept_phone).unwrap());
+    let _ = relay.hello_as(2, &mut phone_browser, "ios").await;
+    send_msg(
+        &mut relay,
+        2,
+        &mut phone_browser,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 20 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut relay, 2, &mut phone_browser).await,
+        companion::HostMessage::Pong(p) if p.id == 20
+    ));
+    assert_eq!(
+        relay
+            .machine
+            .trust
+            .devices
+            .iter()
+            .find(|d| d.name == "Old iPhone")
+            .unwrap()
+            .kind,
+        remote::DeviceKind::Phone
+    );
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &remote::encode_key(&phone_pair.public)),
+        super::super::trust::InstallationBindingLookup::Unknown
+    );
+
+    // 2b. Invalid proof on channel 3 -> BadRequest, channel stays open, failed_pins stays 0.
+    relay.open(3);
+    let (bc3, first3) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_a.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(3, &first3);
+    let accept3 = relay.frame(3).await;
+    let (t3, mut wrong_ctx) = bc3.accept_with_context(&accept3).unwrap();
+    let mut b3 = Records::new(t3);
+    let _ = relay.hello(3, &mut b3).await;
+    wrong_ctx.handshake_hash[0] ^= 0xff;
+    let (_, bad_proof) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_a.private,
+            fixed_ephemeral: None,
+        },
+        &wrong_ctx,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        3,
+        &mut b3,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 30,
+            proof: companion::ProofBytes(bad_proof),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 3, &mut b3).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(30));
+            assert_eq!(err.code, companion::ErrorCode::BadRequest);
+        }
+        other => panic!("expected correlated BadRequest error, got {other:?}"),
+    }
+    assert_eq!(relay.machine.trust.failed_pins, 0);
+    // Channel stays open after invalid proof: Ping succeeds!
+    send_msg(
+        &mut relay,
+        3,
+        &mut b3,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 31 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut relay, 3, &mut b3).await,
+        companion::HostMessage::Pong(p) if p.id == 31
+    ));
+
+    // 2c. Valid proof on channel 4: gate disk write to prove ordinary traffic proceeds while
+    //     proof persistence is in flight AND reply arrives ONLY AFTER durable write; then a
+    //     second InstallationProof on the same channel returns correlated Failed!
+    relay.open(4);
+    let (bc4, first4) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_a.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(4, &first4);
+    let accept4 = relay.frame(4).await;
+    let (t4, ctx4) = bc4.accept_with_context(&accept4).unwrap();
+    let mut b4 = Records::new(t4);
+    let _ = relay.hello(4, &mut b4).await;
+    // Drain ALL prior Event::Authenticated metadata saves before arming the save gate for proof
+    // so an earlier metadata write cannot steal the shared gate.
+    tokio::time::timeout(Duration::from_secs(5), relay.writes.wait_idle())
+        .await
+        .expect("all prior authenticated last_seen saves must settle before arming proof gate");
+
+    struct ReleaseGateOnDrop(Arc<super::super::TestGate>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let save_gate = super::super::TestGate::new();
+    let _gate_guard = ReleaseGateOnDrop(save_gate.clone());
+    relay.writes.set_test_save_gate(Some(save_gate.clone()));
+    let (initiator4, proof4) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_a.private,
+            fixed_ephemeral: None,
+        },
+        &ctx4,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 40,
+            proof: companion::ProofBytes(proof4),
+        }),
+    )
+    .await;
+    // Send Ping while proof save is gated; drive relay until save_gate is entered AND Pong returns!
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 41 }),
+    )
+    .await;
+    let mut got_pong = false;
+    let mut gate_entered = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(got_pong && gate_entered) {
+        let writes = relay.writes.clone();
+        let routes = relay.routes.as_mut().unwrap();
+        let gate_fut = async {
+            if !gate_entered {
+                save_gate.entered().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!(
+                    "timed out waiting for Pong ({got_pong}) and save_gate ({gate_entered})"
+                );
+            }
+            _ = gate_fut => {
+                gate_entered = true;
+            }
+            event = routes.next() => {
+                if let Some(Message::Binary(bytes)) = routes.handle(
+                    event,
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &Clock::default(),
+                    &relay.events,
+                ) {
+                    let (ch, frame) = channel::unwrap(&bytes).unwrap();
+                    assert_eq!(ch, 4);
+                    if let Some(plain) = b4.receive(frame).unwrap() {
+                        let msg: companion::HostMessage = serde_json::from_slice(&plain).unwrap();
+                        b4.handled();
+                        match msg {
+                            companion::HostMessage::Pong(p) if p.id == 41 => got_pong = true,
+                            companion::HostMessage::Result(r) if r.id == 40 => {
+                                panic!("proof Result must NEVER arrive before durable disk save!")
+                            }
+                            other => panic!("unexpected message while proof save gated: {other:?}"),
+                        }
+                    }
+                }
+            }
+            completion = writes.next() => {
+                writes.complete(
+                    completion,
+                    Some(routes),
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &relay.events,
+                );
+            }
+        }
+    }
+    // Still NOT on disk while gated.
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_a_pub),
+        super::super::trust::InstallationBindingLookup::Unknown
+    );
+    save_gate.release();
+    match recv_msg(&mut relay, 4, &mut b4).await {
+        companion::HostMessage::Result(res) => {
+            assert_eq!(res.id, 40);
+            let parsed = companion::InstallationProofResult::decode_value(&res.result).unwrap();
+            initiator4.finish(&parsed.reply.0).unwrap();
+        }
+        other => panic!("expected proof Result after durable save, got {other:?}"),
+    }
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_a_pub),
+        super::super::trust::InstallationBindingLookup::Known(inst_a_pub.clone())
+    );
+
+    // Duplicate InstallationProof on the SAME channel must be rejected with Failed without closing.
+    let (_, proof4_dup) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_a.private,
+            fixed_ephemeral: None,
+        },
+        &ctx4,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 42,
+            proof: companion::ProofBytes(proof4_dup),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 4, &mut b4).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(42));
+            assert_eq!(err.code, companion::ErrorCode::Failed);
+        }
+        other => panic!("expected Failed on duplicate proof, got {other:?}"),
+    }
+    // Channel still open after duplicate proof rejection.
+    send_msg(
+        &mut relay,
+        4,
+        &mut b4,
+        &companion::ClientMessage::Ping(companion::PingRequest { id: 43 }),
+    )
+    .await;
+    assert!(matches!(
+        recv_msg(&mut relay, 4, &mut b4).await,
+        companion::HostMessage::Pong(p) if p.id == 43
+    ));
+}
+
+#[tokio::test]
+async fn installation_proof_sync_evidence_on_immediate_revoke_saturated_slots_sibling_coverage_and_cancel_gate(
+) {
+    struct ReleaseGateOnDrop(Arc<super::super::TestGate>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    async fn send_msg(
+        relay: &mut Relay,
+        ch: u32,
+        browser: &mut Records,
+        msg: &companion::ClientMessage,
+    ) {
+        browser.queue(serde_json::to_vec(msg).unwrap()).unwrap();
+        while let Some(frame) = browser.next_frame().unwrap() {
+            relay.feed(ch, &frame);
+        }
+    }
+
+    async fn recv_msg(relay: &mut Relay, ch: u32, browser: &mut Records) -> companion::HostMessage {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, relay.frame(ch))
+                .await
+                .expect("timed out waiting for host companion message");
+            if let Some(plain) = browser.receive(&frame).unwrap() {
+                browser.handled();
+                return serde_json::from_slice(&plain).unwrap();
+            }
+        }
+    }
+
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+
+    let pair_sat = remote::HostKey::generate().unwrap();
+    let inst_sat = remote::HostKey::generate().unwrap();
+    let pair_sat_pub = remote::encode_key(&pair_sat.public);
+    let inst_sat_pub = remote::encode_key(&inst_sat.public);
+
+    let pair_imm = remote::HostKey::generate().unwrap();
+    let inst_imm = remote::HostKey::generate().unwrap();
+    let pair_imm_pub = remote::encode_key(&pair_imm.public);
+    let inst_imm_pub = remote::encode_key(&inst_imm.public);
+
+    let pair_sib_rev = remote::HostKey::generate().unwrap();
+    let inst_sib_rev = remote::HostKey::generate().unwrap();
+    let pair_sib_rev_pub = remote::encode_key(&pair_sib_rev.public);
+    let inst_sib_rev_pub = remote::encode_key(&inst_sib_rev.public);
+
+    let pair_sib_learn = remote::HostKey::generate().unwrap();
+    let inst_sib_learn = remote::HostKey::generate().unwrap();
+    let pair_sib_learn_pub = remote::encode_key(&pair_sib_learn.public);
+    let inst_sib_learn_pub = remote::encode_key(&inst_sib_learn.public);
+
+    let pair_cancel = remote::HostKey::generate().unwrap();
+    let inst_cancel = remote::HostKey::generate().unwrap();
+    let pair_cancel_pub = remote::encode_key(&pair_cancel.public);
+    let inst_cancel_pub = remote::encode_key(&inst_cancel.public);
+
+    for (key, name) in [
+        (&pair_sat, "Saturated Peer"),
+        (&pair_imm, "Immediate Revoke Peer"),
+        (&pair_sib_rev, "Sibling Revoke Peer"),
+        (&pair_sib_learn, "Sibling Learn Peer"),
+        (&pair_cancel, "Cancelled Proof Peer"),
+    ] {
+        relay
+            .machine
+            .trust
+            .record_paired_for_host(
+                Some(&host_pub),
+                &key.public,
+                name.into(),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+    }
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    // 1A-i. Saturated writer slots: proof fails with "busy", yet verified evidence was recorded
+    //       synchronously so an immediate Revoke still blocks the installation durably across restart!
+    relay.open(1);
+    let (bc1, first1) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_sat.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(1, &first1);
+    let accept1 = relay.frame(1).await;
+    let (t1, ctx1) = bc1.accept_with_context(&accept1).unwrap();
+    let mut b1 = Records::new(t1);
+    let _ = relay.hello(1, &mut b1).await;
+    relay.writes.wait_idle().await;
+
+    let held_permits = tokio::time::timeout(
+        Duration::from_secs(5),
+        relay.writes.slots.clone().acquire_many_owned(16),
+    )
+    .await
+    .expect("timed out acquiring all 16 trust writer slots")
+    .expect("trust writer semaphore must remain open");
+    let (_, proof_sat) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_sat.private,
+            fixed_ephemeral: None,
+        },
+        &ctx1,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        1,
+        &mut b1,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 101,
+            proof: companion::ProofBytes(proof_sat),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 1, &mut b1).await {
+        companion::HostMessage::Error(err) => {
+            assert_eq!(err.id, Some(101));
+            assert_eq!(err.code, companion::ErrorCode::Failed);
+        }
+        other => panic!("expected busy error when writer slots saturated, got {other:?}"),
+    }
+    drop(held_permits);
+    // Evidence was captured synchronously before slot check -> Revoke blocks inst_sat durably!
+    assert_eq!(
+        relay.writes.known_binding(&host_pub, &pair_sat_pub),
+        Some(inst_sat_pub.clone())
+    );
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        pair_sat_pub.clone(),
+        remote::fingerprint(&pair_sat.public),
+        None,
+    );
+    let (rev_rec_sat, cov_sat) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_sat_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cov_sat.installation_blocked,
+        "Revoke after saturated proof must block the verified installation"
+    );
+    relay
+        .writes
+        .reconcile_receipt(&rev_rec_sat, &mut relay.machine);
+
+    // 1A-ii. Immediate same-turn Revoke right after Channels::handle verifies Event::InstallationProof,
+    //        BEFORE the spawned task ever gets a chance to poll!
+    relay.open(2);
+    let (bc2, first2) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_imm.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(2, &first2);
+    let accept2 = relay.frame(2).await;
+    let (t2, ctx2) = bc2.accept_with_context(&accept2).unwrap();
+    let mut b2 = Records::new(t2);
+    let _ = relay.hello(2, &mut b2).await;
+    relay.writes.wait_idle().await;
+
+    let (_, proof_imm) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_imm.private,
+            fixed_ephemeral: None,
+        },
+        &ctx2,
+    )
+    .unwrap();
+    let (imm_reply_tx, imm_reply_rx) = oneshot::channel();
+    let imm_cancel = CancellationToken::new();
+    let routes = relay.routes.as_mut().unwrap();
+    let ch2_instance = routes.entries.get(&2).unwrap().instance;
+    routes.handle(
+        Event::InstallationProof {
+            channel: 2,
+            instance: ch2_instance,
+            context: ctx2,
+            proof: proof_imm,
+            cancel: imm_cancel,
+            deadline: std::time::Instant::now() + HOST_INSTALLATION_PROOF_DEADLINE,
+            reply: imm_reply_tx,
+        },
+        &mut relay.machine,
+        &relay.pairing_window,
+        relay.root.path(),
+        &Clock::default(),
+        &relay.events,
+    );
+    // SAME TURN (no `.await` yield before register_pending_revoke!):
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        pair_imm_pub.clone(),
+        remote::fingerprint(&pair_imm.public),
+        None,
+    );
+    // Spawned proof task must now fail with KeyRevoked, while commit_pending_revoke blocks inst_imm!
+    assert!(imm_reply_rx.await.unwrap().is_err());
+    let (rev_rec_imm, cov_imm) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_imm_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cov_imm.installation_blocked,
+        "immediate same-turn Revoke must block the synchronously recorded verified installation"
+    );
+    relay
+        .writes
+        .reconcile_receipt(&rev_rec_imm, &mut relay.machine);
+
+    // Verify both installation blocks survive a full TrustWrites restart from disk.
+    let mut restarted_trust = Trust::load(relay.root.path()).unwrap();
+    let restarted_writes = Arc::new(TrustWrites::default());
+    restarted_writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut restarted_trust,
+    );
+    assert_eq!(
+        restarted_writes.check_installation_admission(&host_pub, &inst_sat_pub, &restarted_trust),
+        InstallationAdmissionCheck::Blocked
+    );
+    assert_eq!(
+        restarted_writes.check_installation_admission(&host_pub, &inst_imm_pub, &restarted_trust),
+        InstallationAdmissionCheck::Blocked
+    );
+
+    // 1B. Concurrent sibling binding save commits and pops pending revoke first -> target
+    //     commit_pending_revoke still resolves exact durable `installation_blocked == true`!
+    relay
+        .writes
+        .record_in_memory_binding(&host_pub, &pair_sib_rev_pub, &inst_sib_rev_pub)
+        .unwrap();
+    relay.writes.register_pending_revoke(
+        relay.machine.identity_generation,
+        host_pub.clone(),
+        pair_sib_rev_pub.clone(),
+        remote::fingerprint(&pair_sib_rev.public),
+        Some(inst_sib_rev_pub.clone()),
+    );
+    let (sib_outcome, sib_receipt) = relay
+        .writes
+        .learn_installation_binding(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_sib_learn_pub.clone(),
+            inst_sib_learn_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sib_outcome, LearnOutcome::Inserted);
+    let sib_receipt = sib_receipt.expect("sibling binding write must commit to disk");
+    // Pending revoke for pair_sib_rev was ALREADY committed & popped by the sibling binding save!
+    // Arming a save failure proves commit_pending_revoke returns the exact durable receipt and
+    // coverage without attempting a redundant disk replacement.
+    relay.writes.set_fail_next_save(true);
+    let (sib_rev_receipt, sib_cov) = relay
+        .writes
+        .commit_pending_revoke(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            pair_sib_rev_pub.clone(),
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        relay.writes.fail_next_save.load(Ordering::Acquire),
+        "already-durable revoke must not attempt a second disk save"
+    );
+    relay.writes.set_fail_next_save(false);
+    assert_eq!(sib_rev_receipt.revision, sib_receipt.revision);
+    assert!(
+        sib_cov.installation_blocked,
+        "commit_pending_revoke must resolve exact durable coverage even when a sibling save committed it first"
+    );
+    relay
+        .writes
+        .reconcile_receipt(&sib_rev_receipt, &mut relay.machine);
+
+    // 2A. Host proof cancellation: gate proof before `saved` lock, close channel before releasing
+    //     gate -> must NOT write or publish durable binding, while keeping evidence for Revoke
+    //     and allowing clean retry on a new channel!
+    relay.open(5);
+    let (bc5, first5) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(5, &first5);
+    let accept5 = relay.frame(5).await;
+    let (t5, ctx5) = bc5.accept_with_context(&accept5).unwrap();
+    let mut b5 = Records::new(t5);
+    let _ = relay.hello(5, &mut b5).await;
+    relay.writes.wait_idle().await;
+
+    let cancel_gate = super::super::TestGate::new();
+    let _cancel_gate_guard = ReleaseGateOnDrop(cancel_gate.clone());
+    relay.writes.set_test_save_gate(Some(cancel_gate.clone()));
+    let (_, proof_cancel) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &ctx5,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        5,
+        &mut b5,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 501,
+            proof: companion::ProofBytes(proof_cancel),
+        }),
+    )
+    .await;
+    // Drive relay until the proof save hits cancel_gate.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let routes = relay.routes.as_mut().unwrap();
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!("timed out waiting for cancelled proof to enter save gate");
+            }
+            _ = cancel_gate.entered() => break,
+            event = routes.next() => {
+                let _ = routes.handle(
+                    event,
+                    &mut relay.machine,
+                    &relay.pairing_window,
+                    relay.root.path(),
+                    &Clock::default(),
+                    &relay.events,
+                );
+            }
+        }
+    }
+    // Close channel 5 BEFORE releasing cancel_gate!
+    relay.routes.as_mut().unwrap().closed(5);
+    cancel_gate.release();
+    relay.writes.wait_idle().await;
+
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_cancel_pub),
+        super::super::trust::InstallationBindingLookup::Unknown,
+        "proof cancelled by channel close must NOT persist binding to disk"
+    );
+    assert!(
+        !relay
+            .writes
+            .durable_bindings_for_host(&host_pub)
+            .contains_key(&pair_cancel_pub),
+        "proof cancelled by channel close must NOT publish durable binding"
+    );
+    assert_eq!(
+        relay.writes.known_binding(&host_pub, &pair_cancel_pub),
+        Some(inst_cancel_pub.clone()),
+        "verified evidence must remain available in memory for concurrent Revoke"
+    );
+
+    // Clean retry on a fresh channel 6 succeeds and persists durably!
+    relay.open(6);
+    let (bc6, first6) = BrowserConnect::start(
+        NoiseKeys {
+            private: &pair_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &host_key.public,
+    )
+    .unwrap();
+    relay.feed(6, &first6);
+    let accept6 = relay.frame(6).await;
+    let (t6, ctx6) = bc6.accept_with_context(&accept6).unwrap();
+    let mut b6 = Records::new(t6);
+    let _ = relay.hello(6, &mut b6).await;
+    relay.writes.wait_idle().await;
+    let (init6, proof6) = channel::InstallationProofInitiator::start(
+        NoiseKeys {
+            private: &inst_cancel.private,
+            fixed_ephemeral: None,
+        },
+        &ctx6,
+    )
+    .unwrap();
+    send_msg(
+        &mut relay,
+        6,
+        &mut b6,
+        &companion::ClientMessage::InstallationProof(companion::InstallationProofRequest {
+            id: 601,
+            proof: companion::ProofBytes(proof6),
+        }),
+    )
+    .await;
+    match recv_msg(&mut relay, 6, &mut b6).await {
+        companion::HostMessage::Result(res) => {
+            assert_eq!(res.id, 601);
+            let parsed = companion::InstallationProofResult::decode_value(&res.result).unwrap();
+            init6.finish(&parsed.reply.0).unwrap();
+        }
+        other => panic!("expected clean retry proof Result on channel 6, got {other:?}"),
+    }
+    assert_eq!(
+        Trust::load(relay.root.path())
+            .unwrap()
+            .binding_for_key(&host_pub, &pair_cancel_pub),
+        super::super::trust::InstallationBindingLookup::Known(inst_cancel_pub)
     );
 }

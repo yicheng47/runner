@@ -290,8 +290,26 @@ async fn execute_connected(
         }
         RemoteCommand::Revoke { fingerprint } => {
             let fingerprint = fingerprint.clone();
-            typed(client, move |c| c.remote_revoke_device(fingerprint)).await?;
-            println!("Device revoked.");
+            let result = match typed(client, move |c| {
+                c.remote_revoke_device_with_coverage(fingerprint)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(err) if err.to_string().to_ascii_lowercase().contains("timed out") => {
+                    return Err(ClientError::Protocol(format!(
+                        "{err}. Revocation outcome is unknown; run `runner remote devices` to refresh trust before retrying."
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if result.installation_blocked {
+                println!("Device revoked.");
+            } else {
+                println!(
+                    "Device revoked. No verified installation identity was recorded for this key; only that pairing key was revoked."
+                );
+            }
             Ok(0)
         }
         RemoteCommand::Logout => {
@@ -738,8 +756,10 @@ fn format_status(s: &RemoteStatus, trust: &RemoteTrust) -> String {
             s.host_id.as_deref().unwrap_or("unknown")
         );
     }
-    if let Some(fp) = trust.fingerprint.as_ref().or(s.fingerprint.as_ref()) {
-        let _ = writeln!(out, "Fingerprint  {fp}");
+    if runner_core::remote::shows_hosting_fingerprint(s, trust) {
+        if let Some(fp) = trust.fingerprint.as_ref().or(s.fingerprint.as_ref()) {
+            let _ = writeln!(out, "Fingerprint  {fp}");
+        }
     }
     let _ = writeln!(out, "Service      {}", s.origin);
     let _ = writeln!(
@@ -1374,5 +1394,232 @@ mod computer_tests {
             let text = String::from_utf8(out).unwrap();
             assert_eq!(text.contains("runner remote pin"), expects_hint);
         }
+    }
+
+    #[test]
+    fn format_status_hides_hosting_fingerprint_for_client_only_profile_and_preserves_json() {
+        let fp = "630d cd29 66c4 3366 9112".to_owned();
+        let client_only_status = RemoteStatus {
+            fingerprint: Some(fp.clone()),
+            ..Default::default()
+        };
+        let client_only_trust = RemoteTrust {
+            fingerprint: Some(fp.clone()),
+            ..Default::default()
+        };
+        let text = format_status(&client_only_status, &client_only_trust);
+        assert!(
+            !text.contains("Fingerprint"),
+            "client-only status must hide unused hosting fingerprint:\n{text}"
+        );
+        // Existing JSON fields stay intact.
+        let json = status_with_trust(&client_only_status, &client_only_trust);
+        assert_eq!(json["trust"]["fingerprint"], fp);
+        assert_eq!(json["fingerprint"], fp);
+
+        // Enabling a direct route, enrollment, pairing window, or incoming device shows Fingerprint.
+        let mut lan_status = client_only_status.clone();
+        lan_status.lan = LanListenerStatus::Listening {
+            interface: "en0".into(),
+            ipv4: "192.168.1.20".into(),
+            port: 41920,
+        };
+        assert!(format_status(&lan_status, &client_only_trust).contains(&fp));
+
+        let mut incoming_trust = client_only_trust.clone();
+        incoming_trust
+            .devices
+            .push(runner_core::remote::PairedDevice {
+                fingerprint: "1111 2222 3333 4444 5555".into(),
+                name: "Laptop".into(),
+                public_key: "pub".into(),
+                paired_at: chrono::Utc::now(),
+                last_seen_at: chrono::Utc::now(),
+                connected: false,
+                connected_route: None,
+                kind: runner_core::remote::DeviceKind::Computer,
+            });
+        assert!(format_status(&client_only_status, &incoming_trust).contains(&fp));
+    }
+
+    #[tokio::test]
+    async fn cli_revoke_uses_coverage_api_surfaces_errors_and_timeouts_and_keeps_list_json_shapes()
+    {
+        use runner_core::{
+            protocol::{
+                ClientError as ProtocolError, EventSubscription, Request, Response, Transport,
+            },
+            remote::{DeviceKind, PairedDevice, RemoteRevokeResult},
+        };
+        struct NoEvents;
+        impl EventSubscription for NoEvents {
+            fn recv(
+                &mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                runner_core::protocol::ClientEvent,
+                                runner_core::protocol::EventError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Err(runner_core::protocol::EventError::Closed) })
+            }
+        }
+        struct RevokeMock {
+            response: std::sync::Mutex<Result<RemoteRevokeResult, ProtocolError>>,
+            called_with_coverage: std::sync::atomic::AtomicBool,
+            devices: Vec<PairedDevice>,
+            computers: Vec<Computer>,
+        }
+        impl Transport for RevokeMock {
+            fn call(&self, request: Request) -> Result<Response, ProtocolError> {
+                Ok(match request {
+                    Request::remote_status {} => {
+                        Response::remote_status(Ok(RemoteStatus::default()))
+                    }
+                    Request::remote_trust {} => Response::remote_trust(Ok(RemoteTrust {
+                        devices: self.devices.clone(),
+                        ..Default::default()
+                    })),
+                    Request::remote_computers {} => {
+                        Response::remote_computers(Ok(self.computers.clone()))
+                    }
+                    Request::remote_revoke_device_with_coverage { .. } => {
+                        self.called_with_coverage
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        Response::remote_revoke_device_with_coverage(
+                            self.response.lock().unwrap().clone(),
+                        )
+                    }
+                    other => panic!("unexpected CLI request: {other:?}"),
+                })
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(NoEvents)
+            }
+        }
+
+        let device = PairedDevice {
+            fingerprint: "1111 2222 3333 4444 5555".into(),
+            name: "MacBook Pro".into(),
+            public_key: "pub-key".into(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: false,
+            connected_route: None,
+            kind: DeviceKind::Computer,
+        };
+        let computer = Computer {
+            id: "aaaa bbbb cccc dddd eeee".into(),
+            fingerprint: "aaaa bbbb cccc dddd eeee".into(),
+            name: "Mac Studio".into(),
+            paired: true,
+            ..Default::default()
+        };
+
+        // 1. Both CLI list JSON shapes remain free of binding/match keys.
+        let device_json = serde_json::to_value(std::slice::from_ref(&device)).unwrap();
+        let dev_obj = device_json[0].as_object().unwrap();
+        for forbidden in [
+            "installation",
+            "installation_public_key",
+            "installation_bindings",
+            "matched_computer_id",
+            "device_matches",
+        ] {
+            assert!(
+                !dev_obj.contains_key(forbidden),
+                "unexpected key {forbidden}"
+            );
+        }
+        let comp_json = serde_json::to_value(std::slice::from_ref(&computer)).unwrap();
+        let comp_obj = comp_json[0].as_object().unwrap();
+        for forbidden in [
+            "installation",
+            "installation_public_key",
+            "installation_bindings",
+            "matched_device_fingerprint",
+            "device_matches",
+        ] {
+            assert!(
+                !comp_obj.contains_key(forbidden),
+                "unexpected key {forbidden}"
+            );
+        }
+
+        // 2. Success with installation_blocked = true and false both call coverage RPC cleanly.
+        for blocked in [true, false] {
+            let mock = std::sync::Arc::new(RevokeMock {
+                response: std::sync::Mutex::new(Ok(RemoteRevokeResult {
+                    trust: RemoteTrust::default(),
+                    installation_blocked: blocked,
+                    tailscale_node_blocked: false,
+                })),
+                called_with_coverage: std::sync::atomic::AtomicBool::new(false),
+                devices: vec![device.clone()],
+                computers: vec![computer.clone()],
+            });
+            let code = execute_connected(
+                &RemoteCommand::Revoke {
+                    fingerprint: device.fingerprint.clone(),
+                },
+                false,
+                DaemonClient::new(mock.clone()),
+                Box::new(NoEvents),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            assert!(mock
+                .called_with_coverage
+                .load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // 3. Actionable daemon failure (restart warning + retry) surfaces verbatim.
+        let restart_msg = "Could not save revocation (disk full). Access is restricted while Runner stays running, but a full daemon restart can lose this unsaved restriction. Retry revoking this device.";
+        let err_mock = std::sync::Arc::new(RevokeMock {
+            response: std::sync::Mutex::new(Err(ProtocolError::msg(restart_msg))),
+            called_with_coverage: std::sync::atomic::AtomicBool::new(false),
+            devices: vec![device.clone()],
+            computers: vec![computer.clone()],
+        });
+        let err = execute_connected(
+            &RemoteCommand::Revoke {
+                fingerprint: device.fingerprint.clone(),
+            },
+            false,
+            DaemonClient::new(err_mock),
+            Box::new(NoEvents),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("full daemon restart"));
+        assert!(err.to_string().contains("Retry revoking"));
+
+        // 4. Timeout reports unknown outcome and tells user to refresh via `runner remote devices`.
+        let timeout_mock = std::sync::Arc::new(RevokeMock {
+            response: std::sync::Mutex::new(Err(ProtocolError::msg(
+                "request remote_revoke_device_with_coverage timed out after 45000 ms",
+            ))),
+            called_with_coverage: std::sync::atomic::AtomicBool::new(false),
+            devices: vec![device.clone()],
+            computers: vec![computer],
+        });
+        let err = execute_connected(
+            &RemoteCommand::Revoke {
+                fingerprint: device.fingerprint,
+            },
+            false,
+            DaemonClient::new(timeout_mock),
+            Box::new(NoEvents),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("outcome is unknown"));
+        assert!(err.to_string().contains("runner remote devices"));
     }
 }

@@ -528,9 +528,11 @@ impl NativeRoot {
         }
         let clients = self.app_store.read(cx).remote_clients.read(cx);
         let computers = clients.computers.clone();
+        let device_matches = &self.app_store.read(cx).remote_device_matches;
         let peers = crate::surfaces::remote_client::settings_peers(
             &computers,
             &trust,
+            device_matches,
             &status,
             clients,
             &self.settings_page.content_scroll,
@@ -964,18 +966,93 @@ impl NativeRoot {
         let reset = self.settings_page.remote.reset_identity;
         self.settings_page.remote.confirm = false;
         self.settings_page.remote.reset_identity = false;
-        self.remote_request(
-            false,
-            move |client| {
-                if reset {
-                    client.remote_reset_identity()?;
-                } else {
+        if !reset {
+            self.remote_request(
+                false,
+                move |client| {
                     client.remote_logout()?;
+                    client.remote_status()
+                },
+                cx,
+            );
+            return;
+        }
+        self.app_store.update(cx, |store, cx| {
+            store.clear_remote_device_matches(true);
+            cx.notify();
+        });
+        let store = self.app_store.clone();
+        let refresh_token = store.read(cx).begin_remote_matches_fetch();
+        let reset_seq_at_start = store.read(cx).remote_reset_seq();
+        let status_gen_at_start = store.read(cx).remote_status_generation();
+        #[cfg(test)]
+        let reset_reply_gate = store.update(cx, |store, _| store.reset_reply_gate.take());
+        self.settings_page.remote.busy = true;
+        self.settings_page.remote.opening = false;
+        self.settings_page.remote.request_generation += 1;
+        let generation = self.settings_page.remote.request_generation;
+        self.settings_page.remote.error = None;
+        let client = self.core(cx).clone();
+        let task = cx.background_spawn(async move {
+            match client.remote_reset_identity() {
+                Ok(trust) => {
+                    let status = client.remote_status().ok();
+                    Ok((trust, status))
                 }
-                client.remote_status()
-            },
-            cx,
-        );
+                Err(error) => {
+                    let trust = client.remote_trust().ok();
+                    let matches = client.remote_device_matches().ok();
+                    Err((error, trust, matches))
+                }
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            #[cfg(test)]
+            let _gate_ack = if let Some(gate) = reset_reply_gate {
+                Some(gate.wait().await)
+            } else {
+                None
+            };
+            let _ = weak.update(cx, |root, cx| {
+                if root.settings_page.remote.request_generation != generation {
+                    return;
+                }
+                root.settings_page.remote.busy = false;
+                match result {
+                    Ok((trust, status)) => {
+                        root.settings_page.remote.popover = None;
+                        let already_handled =
+                            root.app_store.read(cx).remote_reset_seq() != reset_seq_at_start;
+                        if !already_handled {
+                            root.app_store.update(cx, |store, cx| {
+                                let _ = store.apply_remote_identity_reset(trust, cx);
+                                if let Some(status) = status {
+                                    if store.remote_status_generation() == status_gen_at_start {
+                                        store.apply_remote_status(status, true);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            root.remote_client.prune_computer_route_page(cx);
+                        }
+                    }
+                    Err((error, trust, matches)) => {
+                        root.settings_page.remote.error = Some(error.message);
+                        if store.read(cx).remote_reset_seq() == reset_seq_at_start {
+                            store.update(cx, |store, cx| {
+                                store.apply_guarded_remote_refresh(refresh_token, trust, matches);
+                                cx.notify();
+                            });
+                            root.remote_client.refresh_computers(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn remote_confirm_overlay(

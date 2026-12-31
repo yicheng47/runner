@@ -1373,6 +1373,7 @@ impl RemoteClient {
         });
 
         let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
         let target_addr = normalized.address.clone();
         let target_port = normalized.port;
 
@@ -1389,6 +1390,9 @@ impl RemoteClient {
             cx.spawn_in(window, async move |weak, cx| {
                 let result = task.await;
                 let _ = weak.update_in(cx, |root, _, cx| {
+                    if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                        return;
+                    }
                     let matches = root
                         .remote_client
                         .ui
@@ -1408,7 +1412,7 @@ impl RemoteClient {
                         Ok(DirectEndpointSaveResult::Saved { rtt_ms, computer }) => {
                             let updated = *computer;
                             state(&root.app_store, cx).update(cx, |clients, cx| {
-                                clients.upsert_computer(updated.clone(), cx);
+                                clients.upsert_computer_if_epoch(reset_epoch, updated.clone(), cx);
                             });
                             let observed_route = state(&root.app_store, cx)
                                 .read(cx)
@@ -1508,6 +1512,9 @@ impl RemoteClient {
             cx.spawn_in(window, async move |weak, cx| {
                 let result = task.await;
                 let _ = weak.update_in(cx, |root, _, cx| {
+                    if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                        return;
+                    }
                     let matches = root
                         .remote_client
                         .ui
@@ -1828,6 +1835,11 @@ impl RemoteClient {
         page.policy = next.clone();
         page.busy = true;
         page.error = None;
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
+        #[cfg(test)]
+        let route_policy_reply_gate = self
+            .app_store
+            .update(cx, |store, _| store.route_policy_reply_gate.take());
         let client = self.core(cx).clone();
         for (route, attempt_id) in cancel_probes {
             let cancel_client = client.clone();
@@ -1845,7 +1857,16 @@ impl RemoteClient {
             .background_spawn(async move { client.remote_set_computer_routes(computer_id, next) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
+            #[cfg(test)]
+            let _gate_ack = if let Some(gate) = route_policy_reply_gate {
+                Some(gate.wait().await)
+            } else {
+                None
+            };
             let _ = weak.update(cx, |root, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
                 let matches = root
                     .remote_client
                     .ui
@@ -1855,7 +1876,7 @@ impl RemoteClient {
                 match result {
                     Ok(updated) => {
                         state(&root.app_store, cx).update(cx, |clients, cx| {
-                            clients.upsert_computer(updated.clone(), cx);
+                            clients.upsert_computer_if_epoch(reset_epoch, updated.clone(), cx);
                         });
                         if matches {
                             if let Some(page) = root.remote_client.ui.computer_page.as_mut() {
@@ -2063,6 +2084,7 @@ impl RemoteClient {
                 .update(cx, |field, field_cx| field.set_disabled(true, field_cx));
         }
         let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
         let ParsedImportLink {
             fingerprint,
             lan,
@@ -2075,6 +2097,9 @@ impl RemoteClient {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |root, window, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
                 let matches = root
                     .remote_client
                     .ui
@@ -2089,7 +2114,7 @@ impl RemoteClient {
                 match result {
                     Ok(updated) => {
                         state(&root.app_store, cx).update(cx, |clients, cx| {
-                            clients.upsert_computer(updated.clone(), cx);
+                            clients.upsert_computer_if_epoch(reset_epoch, updated.clone(), cx);
                         });
                         let mut cancel_probe: Option<(String, RouteKind, u64)> = None;
                         if let Some(page) = root
@@ -2204,10 +2229,10 @@ impl RemoteClient {
 
     pub(crate) fn revoke_computer_incoming(
         &mut self,
-        fingerprints: Vec<String>,
+        fingerprint: String,
         cx: &mut Context<NativeRoot>,
     ) {
-        if fingerprints.is_empty() {
+        if fingerprint.is_empty() {
             return;
         }
         let Some(page) = self.ui.computer_page.as_mut() else {
@@ -2217,43 +2242,27 @@ impl RemoteClient {
             return;
         }
         let page_gen = page.generation;
-        page.revoking_incoming = true;
-        let client = self.core(cx).clone();
+        let computer_id = page.computer_id.clone();
         let store = self.app_store.clone();
-        let task = cx.background_spawn(async move {
-            for fp in fingerprints {
-                client.remote_revoke_device(fp)?;
+        let client = self.core(cx).clone();
+        if super::spawn_revoke_incoming_device(
+            store,
+            client,
+            Some(&computer_id),
+            fingerprint,
+            Some(page_gen),
+            cx,
+        ) {
+            if let Some(page) = self
+                .ui
+                .computer_page
+                .as_mut()
+                .filter(|p| p.generation == page_gen)
+            {
+                page.revoking_incoming = true;
             }
-            client.remote_trust()
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |root, cx| {
-                if let Some(page) = root
-                    .remote_client
-                    .ui
-                    .computer_page
-                    .as_mut()
-                    .filter(|p| p.generation == page_gen)
-                {
-                    page.revoking_incoming = false;
-                }
-                match result {
-                    Ok(trust) => store.update(cx, |store, cx| {
-                        store.remote_trust = Some(trust);
-                        cx.notify();
-                    }),
-                    Err(_) => root.show_toast(
-                        crate::i18n::text("client.action_failed"),
-                        crate::toast::ToastTone::Error,
-                        cx,
-                    ),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            cx.notify();
+        }
     }
 
     pub(crate) fn forget_selected_computer(
@@ -2269,6 +2278,10 @@ impl RemoteClient {
         else {
             return;
         };
+        self.app_store.update(cx, |store, cx| {
+            store.clear_remote_device_match_for_computer(&computer_id);
+            cx.notify();
+        });
         state(&self.app_store, cx)
             .read(cx)
             .send(Command::Forget(computer_id));
@@ -2323,12 +2336,12 @@ impl RemoteClient {
         let signed_in = account::signed_in(status);
         let has_relay = signed_in && live_computer.relay_host_id.is_some();
 
-        let incoming_devices = model::incoming_devices(&live_computer, &all_computers, trust);
-        let incoming_allowed = !incoming_devices.is_empty();
-        let incoming_fingerprints: Vec<String> = incoming_devices
-            .iter()
-            .map(|d| d.fingerprint.clone())
-            .collect();
+        let device_matches = self.app_store.read(cx).remote_device_matches.clone();
+        let incoming_devices =
+            model::incoming_devices(&live_computer, &all_computers, trust, &device_matches);
+        let incoming_fingerprint =
+            (incoming_devices.len() == 1).then(|| incoming_devices[0].fingerprint.clone());
+        let incoming_allowed = incoming_fingerprint.is_some();
         let peer_icon = incoming_devices
             .first()
             .map_or("monitor.svg", |d| model::device_icon(d));
@@ -3770,9 +3783,11 @@ impl RemoteClient {
                                 if revoking {
                                     return;
                                 }
-                                let fps = incoming_fingerprints.clone();
+                                let Some(fp) = incoming_fingerprint.clone() else {
+                                    return;
+                                };
                                 let _ = revoke_root.update(cx, |root, cx| {
-                                    root.remote_client.revoke_computer_incoming(fps, cx);
+                                    root.remote_client.revoke_computer_incoming(fp, cx);
                                 });
                             })
                             .child(crate::i18n::text("remote.revoke_incoming")),

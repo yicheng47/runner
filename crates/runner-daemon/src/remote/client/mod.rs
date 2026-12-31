@@ -271,6 +271,7 @@ struct PairState {
 struct PairEntry {
     state: StdMutex<PairState>,
     parked_tx: Arc<watch::Sender<u64>>,
+    cancel: CancellationToken,
 }
 
 #[derive(Default)]
@@ -392,6 +393,10 @@ pub(super) struct ClientTestHooks {
     pub upload_request_timeout_override: StdMutex<Option<Duration>>,
     pub hold_commit_dispatch: Arc<AtomicBool>,
     pub stream_priority_sent: StdMutex<Option<StreamPrioritySentTx>>,
+    pub installation_proof_sent: StdMutex<Option<mpsc::UnboundedSender<u64>>>,
+    pub installation_proof_finished:
+        StdMutex<Option<mpsc::UnboundedSender<std::result::Result<(), String>>>>,
+    pub installation_proof_identity_timeout_override: StdMutex<Option<Duration>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -470,6 +475,9 @@ struct WindowVisibilityState {
 struct Inner {
     root: PathBuf,
     store: Arc<dyn SecretStore>,
+    reset_gate: Arc<super::ResetGate>,
+    identity_requester: Option<super::ClientIdentityRequester>,
+    match_revision: Arc<AtomicU64>,
     writes: Arc<std::sync::Mutex<()>>,
     status: watch::Receiver<RemoteStatus>,
     trust: watch::Receiver<RemoteTrust>,
@@ -494,7 +502,7 @@ struct Inner {
     next_endpoint_test_id: AtomicU64,
     active_pairs: StdMutex<ActivePairs>,
     next_pair_id: AtomicU64,
-    pairing: Mutex<()>,
+    pairing: Arc<Mutex<()>>,
     attachment_cache: Arc<attachments::AttachmentCache>,
     in_flight_attachments: Arc<attachments::InFlightRegistry>,
     active_mission_posts: StdMutex<HashMap<String, CancellationToken>>,
@@ -505,6 +513,42 @@ struct Inner {
     #[cfg(test)]
     hooks: ClientTestHooks,
 }
+pub(super) struct ResetAttemptGuard {
+    reset_gate: Arc<super::ResetGate>,
+    _pairing: tokio::sync::OwnedMutexGuard<()>,
+    finished: bool,
+}
+
+impl ResetAttemptGuard {
+    pub(super) fn rollback(mut self) {
+        self.reset_gate.set_blocked(false);
+        self.finished = true;
+    }
+
+    pub(super) fn commit(mut self) {
+        self.reset_gate.set_blocked(false);
+        self.reset_gate.mark_startup_verified();
+        self.finished = true;
+    }
+
+    pub(super) fn leave_pending(mut self) {
+        self.reset_gate.set_blocked(true);
+        self.reset_gate.mark_startup_verified();
+        self.finished = true;
+    }
+}
+
+impl Drop for ResetAttemptGuard {
+    fn drop(&mut self) {
+        // Default safety on unexpected cancellation/drop while blocked: keep blocked
+        // only if leave_pending was explicitly called or startup isn't clean; on panic/cancel
+        // during an active reset attempt, leave blocked so startup/retry recovers safely.
+        if !self.finished {
+            self.reset_gate.set_blocked(true);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Client(Arc<Inner>);
 impl Client {
@@ -541,10 +585,50 @@ impl Client {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_routes(
         root: PathBuf,
         store: Arc<dyn SecretStore>,
+        status: watch::Receiver<RemoteStatus>,
+        trust: watch::Receiver<RemoteTrust>,
+        route_priority: watch::Receiver<Vec<RouteKind>>,
+        network_signal: watch::Receiver<u64>,
+        route_usage_recorder: Arc<std::sync::OnceLock<super::channels::RouteUsageRecorder>>,
+        events: crate::events::EventChannel,
+        cancel: CancellationToken,
+        http: transport::HttpClient,
+        power_rx: watch::Receiver<liveness::PowerSnapshot>,
+        wake_released_rx: watch::Receiver<u64>,
+        clock: Clock,
+    ) -> Self {
+        Self::new_with_routes_and_reset_gate(
+            root,
+            store,
+            super::ResetGate::new(),
+            None,
+            Arc::new(AtomicU64::new(0)),
+            status,
+            trust,
+            route_priority,
+            network_signal,
+            route_usage_recorder,
+            events,
+            cancel,
+            http,
+            power_rx,
+            wake_released_rx,
+            clock,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_routes_and_reset_gate(
+        root: PathBuf,
+        store: Arc<dyn SecretStore>,
+        reset_gate: Arc<super::ResetGate>,
+        identity_requester: Option<super::ClientIdentityRequester>,
+        match_revision: Arc<AtomicU64>,
         status: watch::Receiver<RemoteStatus>,
         trust: watch::Receiver<RemoteTrust>,
         route_priority: watch::Receiver<Vec<RouteKind>>,
@@ -563,6 +647,9 @@ impl Client {
         let client = Self(Arc::new(Inner {
             root,
             store,
+            reset_gate,
+            identity_requester,
+            match_revision,
             status,
             trust,
             route_priority,
@@ -597,7 +684,7 @@ impl Client {
             next_endpoint_test_id: AtomicU64::new(1),
             active_pairs: StdMutex::new(ActivePairs::default()),
             next_pair_id: AtomicU64::new(0),
-            pairing: Mutex::new(()),
+            pairing: Arc::new(Mutex::new(())),
             #[cfg(test)]
             hooks: ClientTestHooks::default(),
         }));
@@ -631,7 +718,129 @@ impl Client {
     }
 
     pub fn has_paired_computers(&self) -> bool {
-        self.0.has_paired.load(Ordering::Acquire)
+        !self.0.reset_gate.is_blocked() && self.0.has_paired.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_directory_save(&self, fail: bool) {
+        self.0
+            .hooks
+            .fail_directory_save
+            .store(fail, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn hooks_for_test(&self) -> &ClientTestHooks {
+        &self.0.hooks
+    }
+
+    pub(super) fn has_identity_requester(&self) -> bool {
+        self.0.identity_requester.is_some()
+    }
+
+    pub(super) async fn local_paired_outgoing_keys(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.ensure_not_reset_pending().await?;
+        let mut cached = self.cached().await;
+        let keys = self.load_keys(&mut cached).await?;
+        Ok(keys
+            .0
+            .iter()
+            .filter(|(computer_id, key)| {
+                key.public.len() == 32 && remote::fingerprint(&key.public) == **computer_id
+            })
+            .map(|(computer_id, key)| (computer_id.clone(), key.public.clone()))
+            .collect())
+    }
+
+    pub(super) fn identity_requester(&self) -> Option<super::ClientIdentityRequester> {
+        self.0.identity_requester.clone()
+    }
+
+    pub(super) fn is_installation_identity_current(&self, identity_generation: u64) -> bool {
+        self.0
+            .identity_requester
+            .as_ref()
+            .is_some_and(|requester| requester.is_generation_current(identity_generation))
+    }
+
+    pub(super) async fn request_installation_identity(
+        &self,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Option<(remote::HostKey, u64)> {
+        let requester = self.0.identity_requester.as_ref()?;
+        #[cfg(test)]
+        let timeout = self
+            .0
+            .hooks
+            .installation_proof_identity_timeout_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(timeout);
+        requester.request(timeout, cancel).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn notify_installation_proof_sent(&self, id: u64) {
+        if let Some(tx) = self
+            .0
+            .hooks
+            .installation_proof_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = tx.send(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn notify_installation_proof_finished(&self, res: std::result::Result<(), String>) {
+        if let Some(tx) = self
+            .0
+            .hooks
+            .installation_proof_finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = tx.send(res);
+        }
+    }
+
+    async fn ensure_not_reset_pending(&self) -> Result<()> {
+        if self.0.reset_gate.is_blocked() {
+            return Err(
+                "Remote access reset did not finish; retry reset to clear old credentials.".into(),
+            );
+        }
+        if !self.0.reset_gate.is_startup_verified() {
+            let root = self.0.root.clone();
+            let marker =
+                tokio::task::spawn_blocking(move || super::store::check_reset_pending_file(&root))
+                    .await
+                    .map_err(|_| "Remote identity check failed".to_owned())?;
+            match marker {
+                super::store::ResetCleanupMarker::Clear => {
+                    self.0.reset_gate.mark_startup_verified();
+                    if self.0.reset_gate.is_blocked() {
+                        return Err(
+                            "Remote access reset did not finish; retry reset to clear old credentials."
+                                .into(),
+                        );
+                    }
+                }
+                super::store::ResetCleanupMarker::Pending => {
+                    return Err("Remote access reset is still completing; try again.".into());
+                }
+                super::store::ResetCleanupMarker::Inconclusive(err) => {
+                    return Err(format!(
+                        "Could not verify whether a remote access reset is pending ({err}); try again."
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve_visibility_computer(&self, id: &str) -> String {
@@ -1592,6 +1801,7 @@ impl Client {
         self.load_keys(&mut cached).await
     }
     async fn load_keys(&self, cached: &mut Cached) -> Result<ClientKeys> {
+        self.ensure_not_reset_pending().await?;
         if let Some(keys) = &cached.keys {
             return Ok(keys.clone());
         }
@@ -1710,6 +1920,7 @@ impl Client {
                     .store(!keys.0.is_empty(), Ordering::Release);
                 cached.keys = Some(keys);
                 cached.local = local;
+                super::emit_device_matches_changed(&self.0.events, &self.0.match_revision);
                 Ok(())
             }
             Err(error) => {
@@ -1767,6 +1978,7 @@ impl Client {
             .store(!keys.0.is_empty(), Ordering::Release);
         cached.keys = Some(keys);
         self.sync_directory(&mut cached, hosts).await;
+        super::emit_device_matches_changed(&self.0.events, &self.0.match_revision);
         Ok(())
     }
     #[cfg(test)]
@@ -1949,6 +2161,7 @@ impl Client {
     }
 
     async fn computers_inner(&self, reserved_id: Option<u64>) -> Result<Vec<Computer>> {
+        self.ensure_not_reset_pending().await?;
         if let Some(id) = reserved_id {
             if !self.is_list_refresh_reservation_pending(id) {
                 return Ok(Vec::new());
@@ -2263,6 +2476,7 @@ impl Client {
         id: String,
         policy: ComputerRoutePolicy,
     ) -> Result<Computer> {
+        self.ensure_not_reset_pending().await?;
         let _pairing = self.0.pairing.lock().await;
         let computer = self.resolve_paired_computer(&id).await?;
         let mut cached = self.cached().await;
@@ -2487,6 +2701,7 @@ impl Client {
         port: u16,
         attempt_id: Option<u64>,
     ) -> Result<DirectEndpointSaveResult> {
+        self.ensure_not_reset_pending().await?;
         let endpoint = directory::normalize_direct_endpoint(route, &address, port)?;
         if self.is_fenced() {
             return Err(SLEEPING_ERROR.into());
@@ -2591,6 +2806,7 @@ impl Client {
         lan: Option<DirectEndpoint>,
         tailscale: Option<DirectEndpoint>,
     ) -> Result<Computer> {
+        self.ensure_not_reset_pending().await?;
         let link_fp = fingerprint.trim();
         if !remote::valid_fingerprint(link_fp) {
             return Err("Invalid pairing link fingerprint.".into());
@@ -2670,6 +2886,7 @@ impl Client {
         port: u16,
         attempt_id: Option<u64>,
     ) -> Result<DirectEndpointTestResult> {
+        self.ensure_not_reset_pending().await?;
         if route == RouteKind::Relay {
             return self.test_computer_relay(id, attempt_id).await;
         }
@@ -2867,7 +3084,7 @@ impl Client {
                     _ = test.cancel.cancelled() => break HandshakeStep::Cancelled,
                     _ = wait_for_power_change(&mut power_rx) => {}
                     res = &mut hs_fut => break match res {
-                        Ok((_records, _welcome)) => HandshakeStep::Ok,
+                        Ok((_records, _welcome, _context)) => HandshakeStep::Ok,
                         Err(err) => {
                             let (kind, msg) = classify_relay_test_handshake_failure(&err);
                             HandshakeStep::Failed(kind, msg)
@@ -2946,6 +3163,7 @@ impl Client {
         id: String,
         route: RouteKind,
     ) -> Result<DirectEndpointTestResult> {
+        self.ensure_not_reset_pending().await?;
         if route == RouteKind::Relay {
             return Err("Only direct routes can be retried directly.".into());
         }
@@ -3126,7 +3344,7 @@ impl Client {
                     _ = probe_cancel.cancelled() => break HandshakeStep::Cancelled,
                     _ = wait_for_power_change(&mut power_rx) => {}
                     res = &mut hs_fut => break match res {
-                        Ok((_records, _welcome)) => HandshakeStep::Ok,
+                        Ok((_records, _welcome, _context)) => HandshakeStep::Ok,
                         Err(err) => HandshakeStep::Failed(err.direct_failure_kind()),
                     },
                 }
@@ -3169,6 +3387,7 @@ impl Client {
     }
 
     pub async fn forget(&self, id: String) -> Result<()> {
+        self.ensure_not_reset_pending().await?;
         let _pairing = self.0.pairing.lock().await;
         drop(self.cached().await);
         let fingerprint = if let Some(route) = self.active_route(&id) {
@@ -3205,8 +3424,7 @@ impl Client {
         self.wipe_attachment_cache(&fingerprint);
         self.update_key(fingerprint, None, &[]).await
     }
-    pub async fn reset(&self) -> Result<()> {
-        let _pairing = self.0.pairing.lock().await;
+    fn cancel_live_work(&self) {
         let drained: Vec<_> = self
             .0
             .routes
@@ -3217,9 +3435,70 @@ impl Client {
         for (_, route) in drained {
             route.cancel.cancel();
         }
-        self.clear_all_diagnostics();
+        let tests: Vec<_> = self
+            .0
+            .active_endpoint_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .drain()
+            .collect();
+        for (_, test) in tests {
+            test.cancel.cancel();
+        }
+        let pairs: Vec<_> = self
+            .0
+            .active_pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .values()
+            .cloned()
+            .collect();
+        for entry in pairs {
+            entry.cancel.cancel();
+        }
+        let posts: Vec<_> = self
+            .0
+            .active_mission_posts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (_, token) in posts {
+            token.cancel();
+        }
+        let ops: Vec<_> = self
+            .0
+            .active_attachment_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (_, op) in ops {
+            op.cancel();
+        }
         self.0.in_flight_attachments.cancel_all();
+    }
+
+    pub(super) async fn begin_reset_attempt(&self) -> ResetAttemptGuard {
+        self.0.reset_gate.set_blocked(true);
+        self.cancel_live_work();
+        let pairing = self.0.pairing.clone().lock_owned().await;
+        // Cancel once more after taking `pairing` in case a route spawned just before blocking.
+        self.cancel_live_work();
+        ResetAttemptGuard {
+            reset_gate: self.0.reset_gate.clone(),
+            _pairing: pairing,
+            finished: false,
+        }
+    }
+
+    async fn reset_storage_locked(&self) -> Result<()> {
+        self.cancel_live_work();
+        self.clear_all_diagnostics();
         self.0.attachment_cache.wipe_all();
+        *self.0.directory.lock().await = None;
         let mut cached = self.cached().await;
         let store = self.0.store.clone();
         let writes = self.0.writes.clone();
@@ -3233,10 +3512,23 @@ impl Client {
         self.0.has_paired.store(false, Ordering::Release);
         cached.keys = Some(ClientKeys::default());
         cached.local = directory::LocalDirectory::default();
-        let _ = self.save_directory(&mut cached).await;
+        self.save_directory(&mut cached).await?;
+        super::emit_device_matches_changed(&self.0.events, &self.0.match_revision);
         Ok(())
     }
+
+    pub(super) async fn finish_reset_storage(&self, _guard: &ResetAttemptGuard) -> Result<()> {
+        self.reset_storage_locked().await
+    }
+
+    #[cfg(test)]
+    pub async fn reset(&self) -> Result<()> {
+        let _pairing = self.0.pairing.lock().await;
+        self.reset_storage_locked().await
+    }
+
     pub async fn pair(&self, id: String, pin: Secret) -> Result<()> {
+        self.ensure_not_reset_pending().await?;
         remote::validate_pin_format(&pin.0).map_err(|error| error.message())?;
         if self.is_fenced() {
             return Err(SLEEPING_ERROR.into());
@@ -3289,6 +3581,7 @@ impl Client {
     }
 
     pub async fn pair_link(&self, raw_link: Secret) -> Result<Computer> {
+        self.ensure_not_reset_pending().await?;
         let link = remote::PairingLink::parse(&raw_link.0).map_err(|error| error.to_string())?;
         if self.is_fenced() {
             return Err(SLEEPING_ERROR.into());
@@ -3400,6 +3693,7 @@ impl Client {
             fallback_info,
         } = request;
         let _pairing = self.0.pairing.lock().await;
+        self.ensure_not_reset_pending().await?;
         if self.keys().await?.0.contains_key(&fingerprint) {
             return Err("This computer is already paired; Forget it before pairing again.".into());
         }
@@ -3433,6 +3727,7 @@ impl Client {
         self.wait_for_wake_release().await?;
         let pair_id = self.0.next_pair_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (parked_tx, _) = watch::channel(0u64);
+        let pair_cancel = self.0.cancel.child_token();
         let entry = Arc::new(PairEntry {
             state: StdMutex::new(PairState {
                 close_handle: None,
@@ -3442,6 +3737,7 @@ impl Client {
                 snapshotted_gen: None,
             }),
             parked_tx: Arc::new(parked_tx),
+            cancel: pair_cancel.clone(),
         });
         let pair_start_sleep_gen = {
             let mut active = self
@@ -3515,6 +3811,7 @@ impl Client {
             used_target: DialTarget,
             used_route: RouteKind,
             records: runner_core::companion::channel::Records,
+            handshake_context: runner_core::companion::channel::HandshakeContext,
             public: Vec<u8>,
             welcome: c::Welcome,
         }
@@ -3566,6 +3863,7 @@ impl Client {
                     }
                     tokio::select! {
                         biased;
+                        _ = pair_cancel.cancelled() => break OpenOutcome::Failed("Pairing cancelled.".into()),
                         _ = wait_for_power_change(&mut power_rx) => {}
                         res = &mut open_fut => break match res {
                             Ok(opened) => OpenOutcome::Opened(Box::new(opened)),
@@ -3608,6 +3906,7 @@ impl Client {
                         runner_core::companion::channel::Records,
                         Vec<u8>,
                         c::Welcome,
+                        runner_core::companion::channel::HandshakeContext,
                     )>,
                 ),
                 Power(liveness::PowerSnapshot),
@@ -3650,6 +3949,13 @@ impl Client {
                     }
                     tokio::select! {
                         biased;
+                        _ = pair_cancel.cancelled() => break PairStep::Failed(route::RouteError {
+                            message: "Pairing cancelled.".into(),
+                            transport: false,
+                            reject: None,
+                            host_verified: false,
+                            direct_failure: None,
+                        }),
                         _ = wait_for_power_change(&mut power_rx) => {}
                         res = &mut pair_fut => break match res {
                             Ok(paired) => PairStep::Paired(Box::new(paired)),
@@ -3660,13 +3966,14 @@ impl Client {
             };
             match pair_res {
                 PairStep::Paired(paired) => {
-                    let (records, public, welcome) = *paired;
+                    let (records, public, welcome, handshake_context) = *paired;
                     paired_result = Some(PairedChannel {
                         socket,
                         http_generation,
                         used_target: target.clone(),
                         used_route: target.kind(),
                         records,
+                        handshake_context,
                         public,
                         welcome,
                     });
@@ -3751,6 +4058,7 @@ impl Client {
             used_target,
             used_route,
             records,
+            handshake_context,
             public,
             welcome,
         } = match paired_result {
@@ -3939,6 +4247,7 @@ impl Client {
                         writer,
                         incoming,
                         records,
+                        handshake_context,
                         welcome,
                         http_generation,
                         admitted_sleep_gen: pair_start_sleep_gen,
@@ -4003,6 +4312,7 @@ impl Client {
         }
     }
     async fn route(&self, id: &str) -> Result<route::Handle> {
+        self.ensure_not_reset_pending().await?;
         drop(self.cached().await);
         if let Some(route) = self.active_route(id) {
             if self.is_computer_turned_off(&route.fingerprint).await {
@@ -4209,6 +4519,11 @@ impl Client {
         if matches!(request, c::ClientMessage::AttachmentFetch(_)) {
             return Err(ClientError::remote_unsent(
                 "Attachment fetch messages must use the dedicated remote attachment path.",
+            ));
+        }
+        if matches!(request, c::ClientMessage::InstallationProof(_)) {
+            return Err(ClientError::remote_unsent(
+                "Installation proof is managed automatically by the remote channel.",
             ));
         }
         let route = self
@@ -4784,7 +5099,11 @@ fn signed_in(status: &RemoteStatus) -> bool {
             | RemoteState::Connecting { .. }
             | RemoteState::Reconnecting { .. }
             | RemoteState::Paused
-    )
+    ) || (matches!(status.state, RemoteState::Off)
+        && status.host_id.is_some()
+        && status.account.is_some()
+        && !status.origin.is_empty()
+        && status.last_error.is_some())
 }
 
 #[cfg(test)]

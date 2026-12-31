@@ -119,6 +119,15 @@ pub fn encode_key(public: &[u8]) -> String {
     STANDARD.encode(public)
 }
 
+pub fn decode_key(encoded: &str) -> Result<[u8; 32], &'static str> {
+    let bytes = STANDARD.decode(encoded).map_err(|_| "Invalid public key")?;
+    let key: [u8; 32] = bytes.try_into().map_err(|_| "Invalid public key")?;
+    if STANDARD.encode(key) != encoded {
+        return Err("Non-canonical public key encoding");
+    }
+    Ok(key)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Account {
@@ -448,8 +457,10 @@ mod origin;
 mod status;
 pub use origin::{canonical_origin, same_origin, valid_relay_url};
 pub use status::{
-    DeviceKind, LanListenerStatus, PairedDevice, PairingWindowOpen, PairingWindowStatus,
-    RemoteAccount, RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, TailscaleListenerStatus,
+    shows_hosting_fingerprint, DeviceKind, LanListenerStatus, PairedDevice, PairingWindowOpen,
+    PairingWindowStatus, RemoteAccount, RemoteDeviceMatch, RemoteDeviceMatches, RemoteLogout,
+    RemoteRevokeResult, RemoteState, RemoteStatus, RemoteTrust, TailscaleListenerStatus,
+    REMOTE_DEVICE_MATCHES_CHANGED_EVENT, REMOTE_IDENTITY_RESET_EVENT,
 };
 
 pub fn valid_credential(value: &str) -> bool {
