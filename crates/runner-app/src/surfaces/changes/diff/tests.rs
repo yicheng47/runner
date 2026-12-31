@@ -318,3 +318,235 @@ fn diff_lanes_and_insets_follow_app_zoom() {
         assert_eq!(h_track.right(), px(WIDTH - 18.));
     }
 }
+
+#[test]
+fn diff_row_backgrounds_stop_at_the_viewport_edge() {
+    let _theme_scope = theme::testing::scope();
+    for variant in [
+        theme::ThemeVariant::Carbon,
+        theme::ThemeVariant::RunnerLight,
+    ] {
+        theme::set_active_variant(variant);
+        let light = variant.is_light();
+        let add_bg = theme::with_alpha(theme::accent(), if light { 0.12 } else { 0.10 });
+        let del_bg = theme::with_alpha(theme::danger(), if light { 0.12 } else { 0.13 });
+        let panel_bg = theme::panel();
+        let cursor_bg = theme::with_alpha(theme::info(), 0.06);
+        let divider_color = theme::border();
+
+        for mode in [DiffViewMode::Unified, DiffViewMode::Split] {
+            for (ops, old_lines, new_lines, vertical_overflow) in [
+                (
+                    vec![
+                        DiffOp::Removed { count: 2 },
+                        DiffOp::Added { count: 1 },
+                        DiffOp::Context { count: 1 },
+                    ],
+                    3u32,
+                    2u32,
+                    false,
+                ),
+                (
+                    vec![
+                        DiffOp::Removed { count: 3 },
+                        DiffOp::Added { count: 2 },
+                        DiffOp::Context { count: 1 },
+                        DiffOp::Removed { count: 57 },
+                        DiffOp::Added { count: 38 },
+                        DiffOp::Context { count: 19 },
+                    ],
+                    80u32,
+                    60u32,
+                    true,
+                ),
+            ] {
+                let old_text = "old line\n".repeat(old_lines as usize);
+                let new_text = "new line\n".repeat(new_lines as usize);
+                let old = Arc::new(Document::decode(old_text.as_bytes()));
+                let new = Arc::new(Document::decode(new_text.as_bytes()));
+                let hunk = DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    old_start: 1,
+                    old_lines,
+                    new_start: 1,
+                    new_lines,
+                    ops,
+                };
+                let cx = &mut TestAppContext::single();
+                let window = cx.add_window(|_, cx| {
+                    let mut view = UnifiedDiffView::new(
+                        old,
+                        new,
+                        &[hunk],
+                        None,
+                        "file.rs".into(),
+                        false,
+                        false,
+                        cx,
+                    );
+                    view.set_mode(mode, cx);
+                    view.set_show_viewed_footer(true);
+                    view
+                });
+                let mut visual = VisualTestContext::from_window(window.into(), cx);
+                visual.simulate_resize(size(px(WIDTH), px(HEIGHT)));
+                visual.run_until_parked();
+
+                for (rem_size, expected_inset) in [(16., 12.), (24., 18.)] {
+                    visual.update(|window, _| {
+                        window.set_rem_size(px(rem_size));
+                        window.refresh();
+                    });
+                    visual.run_until_parked();
+
+                    let scroll_steps: &[Pixels] = if vertical_overflow {
+                        &[px(0.), px(60.)]
+                    } else {
+                        &[px(0.)]
+                    };
+                    for &scroll_y in scroll_steps {
+                        window
+                            .update(&mut visual, |view, _, cx| {
+                                view.scroll = point(px(0.), scroll_y);
+                                cx.notify();
+                            })
+                            .unwrap();
+                        visual.run_until_parked();
+
+                        let m = metrics(&window, &visual);
+                        let viewport = m.viewport();
+                        assert_eq!(
+                            viewport.right(),
+                            px(WIDTH - expected_inset),
+                            "{variant:?} {mode:?} rem={rem_size} overflow={vertical_overflow}"
+                        );
+                        let thumb = visual.debug_bounds("SCROLLBAR_THUMB");
+                        assert_eq!(
+                            thumb.is_some(),
+                            vertical_overflow,
+                            "{variant:?} {mode:?} rem={rem_size} overflow={vertical_overflow}"
+                        );
+                        if let Some(thumb) = thumb {
+                            assert!(thumb.left() >= viewport.right());
+                        }
+
+                        visual.update(|window, _| {
+                            let scale = window.scale_factor();
+                            let viewport_right = viewport.right().scale(scale);
+                            let viewport_bottom = viewport.bottom().scale(scale);
+                            let divider_x = (m.bounds.left() + m.left_col_width).scale(scale);
+                            let right_col_left = (m.bounds.left() + m.right_col_left).scale(scale);
+                            let line_h = m.line_height.scale(scale);
+                            let quads = window.painted_quads();
+
+                            let mut saw_add = false;
+                            let mut saw_del = false;
+                            let mut saw_panel = false;
+                            let mut saw_right_filler = false;
+                            let mut saw_cursor = false;
+                            let mut saw_divider = false;
+
+                            for quad in quads {
+                                let Some(solid) = quad.background.as_solid() else {
+                                    continue;
+                                };
+                                let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+                                if visible.is_empty() {
+                                    continue;
+                                }
+                                if solid == add_bg
+                                    || solid == del_bg
+                                    || solid == panel_bg
+                                    || solid == cursor_bg
+                                {
+                                    assert!(
+                                        quad.bounds.right() <= viewport_right,
+                                        "row background quad extended past viewport right: \
+                                         {variant:?} {mode:?} rem={rem_size} scroll={scroll_y:?} \
+                                         quad={:?} viewport_right={viewport_right:?}",
+                                        quad.bounds
+                                    );
+                                    assert!(
+                                        quad.content_mask.bounds.right() <= viewport_right,
+                                        "row background mask extended past viewport right: \
+                                         {variant:?} {mode:?} rem={rem_size} mask={:?}",
+                                        quad.content_mask.bounds
+                                    );
+                                    assert!(visible.right() <= viewport_right);
+                                    assert!(visible.bottom() <= viewport_bottom);
+
+                                    if solid == add_bg {
+                                        saw_add = true;
+                                        assert_eq!(visible.right(), viewport_right);
+                                        if mode == DiffViewMode::Split {
+                                            assert_eq!(visible.left(), right_col_left);
+                                        }
+                                    } else if solid == del_bg {
+                                        saw_del = true;
+                                        match mode {
+                                            DiffViewMode::Unified => {
+                                                assert_eq!(visible.right(), viewport_right);
+                                            }
+                                            DiffViewMode::Split => {
+                                                assert_eq!(visible.right(), divider_x);
+                                            }
+                                        }
+                                    } else if solid == panel_bg {
+                                        saw_panel = true;
+                                        assert_eq!(visible.right(), viewport_right);
+                                        if mode == DiffViewMode::Split
+                                            && visible.left() == right_col_left
+                                        {
+                                            saw_right_filler = true;
+                                        }
+                                    } else if solid == cursor_bg {
+                                        saw_cursor = true;
+                                        assert_eq!(visible.right(), viewport_right);
+                                    }
+                                } else if mode == DiffViewMode::Split
+                                    && solid == divider_color
+                                    && quad.bounds.left() == divider_x
+                                    && (quad.bounds.size.width - px(1.).scale(scale)).0.abs()
+                                        < px(0.5).scale(scale).0
+                                    && (quad.bounds.size.height - line_h).0.abs()
+                                        < px(0.5).scale(scale).0
+                                {
+                                    saw_divider = true;
+                                }
+                            }
+
+                            assert!(
+                                saw_del,
+                                "expected deletion background: {variant:?} {mode:?} rem={rem_size} scroll={scroll_y:?}"
+                            );
+                            assert!(
+                                saw_add,
+                                "expected addition background: {variant:?} {mode:?} rem={rem_size} scroll={scroll_y:?}"
+                            );
+                            if scroll_y == px(0.) {
+                                assert!(
+                                    saw_panel,
+                                    "expected hunk/filler background: {variant:?} {mode:?} rem={rem_size}"
+                                );
+                                assert!(
+                                    saw_cursor,
+                                    "expected cursor tint: {variant:?} {mode:?} rem={rem_size}"
+                                );
+                            }
+                            if mode == DiffViewMode::Split {
+                                assert!(
+                                    saw_divider,
+                                    "expected centered split divider: {variant:?} rem={rem_size}"
+                                );
+                                assert!(
+                                    saw_right_filler,
+                                    "expected split right-column filler background: {variant:?} rem={rem_size} scroll={scroll_y:?}"
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
