@@ -464,8 +464,6 @@ impl Element for UnifiedDiffElement {
     ) {
         let metrics = prepaint.metrics;
         let viewport = metrics.viewport();
-        // Row colours run under the right lane to the edge.
-        let row_area = Bounds::new(bounds.origin, size(bounds.size.width, viewport.size.height));
         window.set_cursor_style(CursorStyle::IBeam, &prepaint.text_hitbox);
         let top = bounds.top() + px(TOP_PAD) - prepaint.scroll.y;
         let cursor_tint =
@@ -474,12 +472,12 @@ impl Element for UnifiedDiffElement {
 
         match &prepaint.rows {
             ShapedRows::Unified(rows) => {
-                window.with_content_mask(Some(ContentMask { bounds: row_area }), |window| {
+                window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
                     for row in rows {
                         let y = top + metrics.line_height * row.row_index as f32;
                         let row_bounds = Bounds::new(
                             point(bounds.left(), y),
-                            size(bounds.size.width, metrics.line_height),
+                            size(viewport.size.width, metrics.line_height),
                         );
                         if let Some(bg) = row.bg {
                             window.paint_quad(fill(row_bounds, bg));
@@ -582,14 +580,16 @@ impl Element for UnifiedDiffElement {
             ShapedRows::Split(rows) => {
                 let hunk_bg = theme::panel();
                 let border_color = theme::border();
+                let left_bg_width = metrics.left_col_width.min(viewport.size.width);
+                let right_bg_width = (viewport.size.width - metrics.right_col_left).max(px(0.));
 
                 // 1. Backgrounds, center divider on code rows, cursor tint, and hunk text.
-                window.with_content_mask(Some(ContentMask { bounds: row_area }), |window| {
+                window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
                     for row in rows {
                         let y = top + metrics.line_height * row.row_index as f32;
                         let row_bounds = Bounds::new(
                             point(bounds.left(), y),
-                            size(bounds.size.width, metrics.line_height),
+                            size(viewport.size.width, metrics.line_height),
                         );
                         match &row.kind {
                             ShapedSplitRowKind::Hunk(hunk) => {
@@ -606,39 +606,37 @@ impl Element for UnifiedDiffElement {
                                         ));
                                     }
                                 }
-                                window.with_content_mask(
-                                    Some(ContentMask { bounds: viewport }),
-                                    |window| {
-                                        let _ = hunk.paint(
-                                            point(
-                                                bounds.left() + px(10.)
-                                                    - prepaint.scroll.x.min(px(0.)),
-                                                y,
-                                            ),
-                                            metrics.line_height,
-                                            TextAlign::Left,
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    },
+                                let _ = hunk.paint(
+                                    point(
+                                        bounds.left() + px(10.) - prepaint.scroll.x.min(px(0.)),
+                                        y,
+                                    ),
+                                    metrics.line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
                                 );
                             }
                             ShapedSplitRowKind::Pair { left, right } => {
-                                if let Some(bg) = left.bg {
+                                if let Some(bg) = left.bg
+                                    && left_bg_width > px(0.)
+                                {
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(bounds.left(), y),
-                                            size(metrics.left_col_width, metrics.line_height),
+                                            size(left_bg_width, metrics.line_height),
                                         ),
                                         bg,
                                     ));
                                 }
-                                if let Some(bg) = right.bg {
+                                if let Some(bg) = right.bg
+                                    && right_bg_width > px(0.)
+                                {
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(bounds.left() + metrics.right_col_left, y),
-                                            size(metrics.right_col_width, metrics.line_height),
+                                            size(right_bg_width, metrics.line_height),
                                         ),
                                         bg,
                                     ));

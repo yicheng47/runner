@@ -42,7 +42,7 @@ Open **Changes** (**⇧⌘G** / **Ctrl+Shift+G**, via **Split → Files** and th
 
 - **Comparison targets:** Choose **Uncommitted changes** (staged, unstaged, and untracked files against `HEAD`), **All changes** (branch commits from the merge base to `HEAD`), or any individual commit on the branch. Click the **Base** chip to change the base branch from **Auto** to any local or remote branch.
 - **Preview vs. pinned tabs:** Single-clicking a changed file opens a preview diff tab in the unified viewer; double-clicking, clicking **Pin**, or flipping **Diff → Code** promotes it to a permanent tab.
-- **Unified and Split views:** Switch between **Unified** and **Split** (side-by-side) diffs in the subbar. Changed images display Before and After previews that zoom and pan together; SVGs offer **Rendered | Source**.
+- **Unified and Split views:** Switch between **Unified** and **Split** (side-by-side) diffs in the subbar. Addition and deletion highlights stop at the content edge so the vertical scrollbar lane stays clear even in short diffs. Changed images display Before and After previews that zoom and pan together; SVGs offer **Rendered | Source**.
 - **Viewed tracking and keyboard review:** Check off files as **Viewed** (or press **Space** in the list) to track review progress—if a viewed file changes again, its indicator turns amber. Navigate with `↑`/`↓` or `j`/`k`, jump between hunks with `]`/`[`, and return focus to the list with **Esc**.
 
 ## Set up Files, Changes and the right sidebar
