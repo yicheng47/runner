@@ -4,7 +4,7 @@ An **agent** does work. A **mission** is a unit of work. The person using Runner
 
 A handoff tests the model. Can someone else take over coordination while the team keeps working, the history stays accurate and messages still reach the right recipients?
 
-This note follows Runner `main` at `6198942661` on 2026-12-28. The last two sections discuss the [agent messaging proposal, #1895](https://github.com/yicheng47/runner/issues/1895), which brings together the operator and direct chat proposals.
+This note follows Runner `main` at `6198942661` on 2026-12-28. The last two sections record the original proposal for explicit links, operator messaging and escalation. Those ideas are deferred. The current [#1895 spec](../features/1895-agent-messaging.md) covers direct messages between existing chats on the same host.
 
 ## Who manages the work?
 
