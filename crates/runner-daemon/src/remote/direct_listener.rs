@@ -566,6 +566,7 @@ pub(super) struct DirectSocketMeta {
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
     pub tunnel_interface: Option<String>,
+    pub tunnel_if_index: Option<u32>,
     pub tunnel_verified: bool,
     pub binding_generation: u64,
 }
@@ -577,6 +578,7 @@ impl DirectSocketMeta {
             local_addr,
             peer_addr,
             tunnel_interface: None,
+            tunnel_if_index: None,
             tunnel_verified: false,
             binding_generation: 0,
         }
@@ -947,9 +949,23 @@ fn spawn_with_providers_and_binder_inner(
         let ts_tunnel_verified = ts_tunnel_verified;
         let mut power_rx = signal.subscribe_power();
         let mut net_rx = signal.subscribe_network();
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct WantedTailscaleSocket {
+            port: u16,
+            interface: String,
+            if_index: Option<u32>,
+            os_tunnel_eligible: Option<bool>,
+        }
+
+        #[derive(Default)]
+        struct TailscaleBindState {
+            bound: BTreeMap<IpAddr, BoundSocket>,
+            wanted: BTreeMap<IpAddr, WantedTailscaleSocket>,
+        }
+
         let mut target = initial;
         let mut lan_bound: BTreeMap<Ipv4Addr, BoundSocket> = BTreeMap::new();
-        let mut ts_bound: BTreeMap<IpAddr, BoundSocket> = BTreeMap::new();
+        let mut ts_bound = TailscaleBindState::default();
         let mut rebind_burst_start: Option<Instant> = None;
         let mut rebind_at: Option<Instant> = None;
 
@@ -1012,6 +1028,7 @@ fn spawn_with_providers_and_binder_inner(
                         let task = spawn_accept_loop(
                             listener,
                             RouteKind::Lan,
+                            None,
                             None,
                             false,
                             None,
@@ -1080,13 +1097,14 @@ fn spawn_with_providers_and_binder_inner(
         }
 
         async fn clear_ts_bound(
-            bound: &mut BTreeMap<IpAddr, BoundSocket>,
+            bound: &mut TailscaleBindState,
             ts_binding_gen: &Arc<std::sync::atomic::AtomicU64>,
             ts_tunnel_verified: &Arc<AtomicBool>,
         ) {
-            if !bound.is_empty() {
+            bound.wanted.clear();
+            if !bound.bound.is_empty() {
                 ts_binding_gen.fetch_add(1, Ordering::AcqRel);
-                clear_bound(bound).await;
+                clear_bound(&mut bound.bound).await;
             }
             ts_tunnel_verified.store(false, Ordering::Release);
         }
@@ -1095,7 +1113,7 @@ fn spawn_with_providers_and_binder_inner(
         async fn park_for_sleep(
             snap: liveness::PowerSnapshot,
             lan_bound: &mut BTreeMap<Ipv4Addr, BoundSocket>,
-            ts_bound: &mut BTreeMap<IpAddr, BoundSocket>,
+            ts_bound: &mut TailscaleBindState,
             ts_binding_gen: &Arc<std::sync::atomic::AtomicU64>,
             ts_tunnel_verified: &Arc<AtomicBool>,
             rebind_burst_start: &mut Option<Instant>,
@@ -1128,7 +1146,7 @@ fn spawn_with_providers_and_binder_inner(
             target: &ListenerTarget,
             power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
             wake_released_rx: &watch::Receiver<u64>,
-            bound: &mut BTreeMap<IpAddr, BoundSocket>,
+            bound: &mut TailscaleBindState,
             provider: &TailscaleInterfaceProvider,
             cli_probe: &TailscaleCliProbeFn,
             ts_binder: &TailscaleBindFn,
@@ -1233,22 +1251,17 @@ fn spawn_with_providers_and_binder_inner(
                 }
             };
 
-            #[derive(PartialEq, Eq)]
-            struct WantedTailscaleSocket<'a> {
-                port: u16,
-                interface: &'a str,
-                if_index: Option<u32>,
-                os_tunnel_eligible: Option<bool>,
-            }
-
             // Key staleness on the exact wanted candidate set (IPs, port, interface name,
             // interface index) AND observed OS tunnel eligibility (tracked separately from
             // `sock.tunnel_verified` so a conventional fallback when OS checks pass but socket
-            // enforcement fails does not churn on unchanged refreshes). Any candidate addition,
-            // removal, interface/index replacement, or OS eligibility transition clears and
-            // rebinds all sockets together at the new `ts_epoch` so no accept loop is stranded
-            // on an older binding generation.
-            let wanted: HashMap<IpAddr, WantedTailscaleSocket<'_>> = candidates
+            // enforcement fails does not churn on unchanged refreshes). Track the previously
+            // desired candidate set separately from successfully bound sockets so a repeated
+            // bind failure on one family (e.g. persistent IPv6 AddrInUse) retries only the
+            // missing bind without cancelling healthy working listeners on another family,
+            // while any genuine candidate addition, removal, interface/index replacement, or
+            // OS eligibility transition still clears and rebinds all sockets together at the
+            // new `ts_epoch`.
+            let wanted: BTreeMap<IpAddr, WantedTailscaleSocket> = candidates
                 .iter()
                 .filter(|c| !c.ip.is_unspecified())
                 .map(|c| {
@@ -1259,28 +1272,29 @@ fn spawn_with_providers_and_binder_inner(
                         c.ip,
                         WantedTailscaleSocket {
                             port: target.port,
-                            interface: c.interface.as_str(),
+                            interface: c.interface.clone(),
                             if_index: c.if_index,
                             os_tunnel_eligible,
                         },
                     )
                 })
                 .collect();
-            let has_stale = bound.len() != wanted.len()
-                || bound.iter().any(|(ip, sock)| {
-                    wanted.get(ip)
-                        != Some(&WantedTailscaleSocket {
-                            port: sock.port,
-                            interface: sock.interface.as_str(),
-                            if_index: sock.if_index,
-                            os_tunnel_eligible: sock.os_tunnel_eligible,
-                        })
-                });
-            if has_stale {
+            let candidate_set_changed = !bound.bound.is_empty() && bound.wanted != wanted;
+            let bound_stale = bound.bound.iter().any(|(ip, sock)| {
+                wanted.get(ip)
+                    != Some(&WantedTailscaleSocket {
+                        port: sock.port,
+                        interface: sock.interface.clone(),
+                        if_index: sock.if_index,
+                        os_tunnel_eligible: sock.os_tunnel_eligible,
+                    })
+            });
+            if candidate_set_changed || bound_stale {
                 clear_ts_bound(bound, ts_binding_gen, ts_tunnel_verified).await;
             }
+            bound.wanted = wanted;
 
-            let ts_epoch = if bound.is_empty() {
+            let ts_epoch = if bound.bound.is_empty() {
                 ts_binding_gen.fetch_add(1, Ordering::AcqRel) + 1
             } else {
                 let current = ts_binding_gen.load(Ordering::Acquire);
@@ -1298,7 +1312,7 @@ fn spawn_with_providers_and_binder_inner(
                 if candidate.ip.is_unspecified() {
                     continue;
                 }
-                if let Some(existing) = bound.get(&candidate.ip) {
+                if let Some(existing) = bound.bound.get(&candidate.ip) {
                     if existing.port == target.port
                         && existing.interface == candidate.interface
                         && existing.if_index == candidate.if_index
@@ -1311,8 +1325,10 @@ fn spawn_with_providers_and_binder_inner(
                     IpAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(v4, target.port)),
                     IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, target.port, 0, 0)),
                 };
-                let os_tunnel_eligible =
-                    wanted.get(&candidate.ip).and_then(|w| w.os_tunnel_eligible);
+                let os_tunnel_eligible = bound
+                    .wanted
+                    .get(&candidate.ip)
+                    .and_then(|w| w.os_tunnel_eligible);
                 match (ts_binder)(addr, &candidate.interface) {
                     Ok((listener, tunnel_verified)) => {
                         let binding_cancel = CancellationToken::new();
@@ -1320,6 +1336,7 @@ fn spawn_with_providers_and_binder_inner(
                             listener,
                             RouteKind::Tailscale,
                             Some(candidate.interface.clone()),
+                            candidate.if_index,
                             tunnel_verified,
                             test_tailscale_addrs,
                             ts_epoch,
@@ -1327,7 +1344,7 @@ fn spawn_with_providers_and_binder_inner(
                             accepted_tx.clone(),
                             binding_cancel.clone(),
                         );
-                        bound.insert(
+                        bound.bound.insert(
                             candidate.ip,
                             BoundSocket {
                                 interface: candidate.interface.clone(),
@@ -1365,10 +1382,12 @@ fn spawn_with_providers_and_binder_inner(
                 return TailscaleReconcile::PowerChanged(*power_rx.borrow_and_update());
             }
 
-            let all_verified = !bound.is_empty() && bound.values().all(|sock| sock.tunnel_verified);
+            let all_verified = !bound.bound.is_empty()
+                && bound.bound.len() == bound.wanted.len()
+                && bound.bound.values().all(|sock| sock.tunnel_verified);
             ts_tunnel_verified.store(all_verified, Ordering::Release);
             for candidate in &candidates {
-                if let Some(sock) = bound.get(&candidate.ip) {
+                if let Some(sock) = bound.bound.get(&candidate.ip) {
                     return TailscaleReconcile::Done {
                         status: TailscaleListenerStatus::Listening {
                             interface: sock.interface.clone(),
@@ -1408,7 +1427,7 @@ fn spawn_with_providers_and_binder_inner(
             power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
             wake_released_rx: &mut watch::Receiver<u64>,
             lan_bound: &mut BTreeMap<Ipv4Addr, BoundSocket>,
-            ts_bound: &mut BTreeMap<IpAddr, BoundSocket>,
+            ts_bound: &mut TailscaleBindState,
             lan_provider: &LanInterfaceProvider,
             ts_provider: &TailscaleInterfaceProvider,
             ts_cli_probe: &TailscaleCliProbeFn,
@@ -1845,6 +1864,7 @@ fn spawn_accept_loop(
     listener: TcpListener,
     route: RouteKind,
     tunnel_interface: Option<String>,
+    tunnel_if_index: Option<u32>,
     tunnel_verified: bool,
     test_tailscale_addrs: Option<(IpAddr, IpAddr)>,
     binding_generation: u64,
@@ -1871,12 +1891,24 @@ fn spawn_accept_loop(
                 drop(tcp);
                 continue;
             };
-            let accepted_tunnel_verified = route == RouteKind::Tailscale
-                && tunnel_verified
-                && (test_tailscale_addrs.is_some()
-                    || tunnel_interface.as_deref().is_some_and(|iface| {
-                        super::tailscale::verify_accepted_tunnel_socket(&tcp, iface, local_addr)
-                    }));
+            let verified_if_index = if route == RouteKind::Tailscale && tunnel_verified {
+                if test_tailscale_addrs.is_some() {
+                    tunnel_if_index.filter(|&idx| idx > 0)
+                } else {
+                    tunnel_interface.as_deref().and_then(|iface| {
+                        super::tailscale::verify_accepted_tunnel_socket(
+                            &tcp,
+                            iface,
+                            tunnel_if_index,
+                            local_addr,
+                        )
+                    })
+                }
+            } else {
+                None
+            };
+            let accepted_tunnel_verified =
+                tunnel_interface.is_some() && verified_if_index.is_some();
             let (meta_local_addr, meta_peer_addr) = match test_tailscale_addrs {
                 Some((local_ip, peer_ip)) => (
                     SocketAddr::new(local_ip, local_addr.port()),
@@ -1888,6 +1920,7 @@ fn spawn_accept_loop(
                 local_addr: meta_local_addr,
                 peer_addr: meta_peer_addr,
                 tunnel_interface: tunnel_interface.clone(),
+                tunnel_if_index: verified_if_index,
                 tunnel_verified: accepted_tunnel_verified,
                 binding_generation,
             };
@@ -3073,6 +3106,7 @@ mod tests {
             listener,
             RouteKind::Lan,
             None,
+            None,
             false,
             None,
             1,
@@ -3154,6 +3188,7 @@ mod tests {
         let accept_task = spawn_accept_loop(
             listener,
             RouteKind::Lan,
+            None,
             None,
             false,
             None,
@@ -3447,8 +3482,9 @@ mod tests {
 
         // 1. Mixed-family bound listeners in BOTH orders (`[v4 unverified, v6 verified]` and
         //    `[v4 verified, v6 unverified]`) keep both listeners serving ordinary traffic while
-        //    reporting `tailscale_tunnel_verified = false` and keeping accepted sockets on BOTH
-        //    families unverified (never promoting a conventional listener or bypassing host status).
+        //    reporting `tailscale_tunnel_verified = false`, yet preserve each socket's own
+        //    per-connection `tunnel_verified` proof (never promoting a conventional listener,
+        //    and keeping verified-socket explicit node learning independent of host-wide status).
         for (v4_ok, v6_ok) in [(false, true), (true, false)] {
             let port = pick_dual_port().expect("free dual-stack loopback port");
             let signal = Arc::new(liveness::Signal::default());
@@ -3666,8 +3702,14 @@ mod tests {
             .await;
         }
 
-        // 3. Adding a second conventional family after binding verified IPv4 must rebind all
-        //    sockets together so the IPv4 accept loop is NOT stranded on an older generation!
+        // 3. Adding a second conventional family after binding verified IPv4:
+        //    (a) a genuine candidate addition rebinds all sockets together at a new generation;
+        //    (b) if the added IPv6 fails with persistent AddrInUse, unchanged refreshes retry ONLY
+        //        the missing IPv6 bind without cancelling healthy IPv4 handshakes or bumping
+        //        `tailscale_binding_generation`;
+        //    (c) once IPv6 succeeds binding on a later unchanged refresh, it joins at the SAME
+        //        generation without disturbing the working IPv4 listener, keeping per-socket proof
+        //        independent (`v4 verified`, `v6 unverified`) and `tailscale_tunnel_verified = false`.
         {
             let port = pick_dual_port().expect("free dual-stack loopback port");
             let signal = Arc::new(liveness::Signal::default());
@@ -3679,8 +3721,14 @@ mod tests {
                 ip: v4_ip,
                 if_index: Some(4),
             }]));
+            let fail_v6_addr_in_use = Arc::new(AtomicBool::new(true));
+            let v4_binds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let v6_binds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cands_p = candidates.clone();
             let cands_cli = candidates.clone();
+            let fail_v6_c = fail_v6_addr_in_use.clone();
+            let v4_binds_c = v4_binds.clone();
+            let v6_binds_c = v6_binds.clone();
             let (handle, mut accepted_rx) = spawn_with_providers_and_binder(
                 ListenerTarget {
                     lan_enabled: false,
@@ -3703,6 +3751,17 @@ mod tests {
                     })
                 }),
                 Arc::new(move |addr, _iface| {
+                    if addr.is_ipv6() {
+                        v6_binds_c.fetch_add(1, Ordering::SeqCst);
+                        if fail_v6_c.load(Ordering::Acquire) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::AddrInUse,
+                                "simulated persistent IPv6 port conflict",
+                            ));
+                        }
+                    } else {
+                        v4_binds_c.fetch_add(1, Ordering::SeqCst);
+                    }
                     let listener = bind_tcp_listener(addr)?;
                     Ok((listener, !addr.is_ipv6()))
                 }),
@@ -3724,8 +3783,10 @@ mod tests {
             .unwrap()
             .clone();
             assert!(s1.tailscale_tunnel_verified);
+            assert_eq!(v4_binds.load(Ordering::SeqCst), 1);
+            assert_eq!(v6_binds.load(Ordering::SeqCst), 0);
 
-            // Add conventional IPv6 candidate alongside verified IPv4.
+            // (a) Add conventional IPv6 candidate alongside verified IPv4 while IPv6 hits AddrInUse.
             candidates.lock().unwrap().push(TailscaleCandidate {
                 interface: "utun4".into(),
                 ip: v6_ip,
@@ -3734,16 +3795,62 @@ mod tests {
             let s2 = handle.trigger_rebind().await;
             assert!(!s2.tailscale_tunnel_verified);
             assert!(s2.tailscale_binding_generation > s1.tailscale_binding_generation);
+            assert_eq!(v4_binds.load(Ordering::SeqCst), 2);
+            assert_eq!(v6_binds.load(Ordering::SeqCst), 1);
 
-            // Newly accepted IPv4 socket must carry the NEW generation (not stranded on s1)
-            // while retaining per-socket `tunnel_verified = true` for explicit node learning!
-            let _ws = connect_ws(SocketAddr::new(v4_ip, port)).await;
-            let accepted = accepted_rx.recv().await.unwrap();
+            let _ws_v4 = connect_ws(SocketAddr::new(v4_ip, port)).await;
+            let acc_v4 = accepted_rx.recv().await.unwrap();
             assert_eq!(
-                accepted.socket_meta.binding_generation,
+                acc_v4.socket_meta.binding_generation,
                 s2.tailscale_binding_generation
             );
-            assert!(accepted.socket_meta.tunnel_verified);
+            assert!(acc_v4.socket_meta.tunnel_verified);
+            assert_eq!(acc_v4.socket_meta.tunnel_if_index, Some(4));
+            let v4_cancel = acc_v4.binding_cancel.clone();
+
+            // (b) Unchanged refresh with persistent IPv6 AddrInUse must retry ONLY IPv6 and keep
+            //     the working IPv4 listener's cancellation token and generation intact!
+            let s3 = handle.trigger_rebind().await;
+            assert!(!v4_cancel.is_cancelled());
+            assert!(!s3.tailscale_tunnel_verified);
+            assert_eq!(
+                s3.tailscale_binding_generation,
+                s2.tailscale_binding_generation
+            );
+            assert_eq!(v4_binds.load(Ordering::SeqCst), 2);
+            assert_eq!(v6_binds.load(Ordering::SeqCst), 2);
+
+            // (c) Once IPv6 frees up on the next unchanged refresh, IPv6 binds at the SAME
+            //     generation without cancelling the working IPv4 listener!
+            fail_v6_addr_in_use.store(false, Ordering::Release);
+            let s4 = handle.trigger_rebind().await;
+            assert!(!v4_cancel.is_cancelled());
+            assert!(!s4.tailscale_tunnel_verified);
+            assert_eq!(
+                s4.tailscale_binding_generation,
+                s2.tailscale_binding_generation
+            );
+            assert_eq!(v4_binds.load(Ordering::SeqCst), 2);
+            assert_eq!(v6_binds.load(Ordering::SeqCst), 3);
+
+            // Both IPv4 (verified) and newly added IPv6 (unverified) carry s2's generation.
+            let _ws_v4_after = connect_ws(SocketAddr::new(v4_ip, port)).await;
+            let acc_v4_after = accepted_rx.recv().await.unwrap();
+            assert_eq!(
+                acc_v4_after.socket_meta.binding_generation,
+                s2.tailscale_binding_generation
+            );
+            assert!(acc_v4_after.socket_meta.tunnel_verified);
+            assert_eq!(acc_v4_after.socket_meta.tunnel_if_index, Some(4));
+
+            let _ws_v6_after = connect_ws(SocketAddr::new(v6_ip, port)).await;
+            let acc_v6_after = accepted_rx.recv().await.unwrap();
+            assert_eq!(
+                acc_v6_after.socket_meta.binding_generation,
+                s2.tailscale_binding_generation
+            );
+            assert!(!acc_v6_after.socket_meta.tunnel_verified);
+            assert_eq!(acc_v6_after.socket_meta.tunnel_if_index, None);
 
             cancel.cancel();
             let _ = tokio::time::timeout(

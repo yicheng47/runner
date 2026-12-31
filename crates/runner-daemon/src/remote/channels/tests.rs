@@ -4909,6 +4909,7 @@ async fn direct_channel_binding_cancel_aborts_in_flight_admission() {
             local_addr,
             peer_addr,
             tunnel_interface: Some("utun4".into()),
+            tunnel_if_index: Some(4),
             tunnel_verified: true,
             binding_generation: 7,
         },
@@ -6825,6 +6826,8 @@ struct MockSocketTailscaleProvider {
     >,
     tunnel_errors_by_ip:
         std::sync::Mutex<HashMap<std::net::IpAddr, super::super::tailscale::TunnelProofError>>,
+    tunnel_if_index_by_ip: std::sync::Mutex<HashMap<std::net::IpAddr, u32>>,
+    verify_tunnel_calls: std::sync::Mutex<Vec<std::net::IpAddr>>,
 }
 
 impl MockSocketTailscaleProvider {
@@ -6853,6 +6856,8 @@ impl MockSocketTailscaleProvider {
                 node_ips: vec!["100.64.0.20".parse().unwrap()],
             })),
             tunnel_errors_by_ip: std::sync::Mutex::new(HashMap::new()),
+            tunnel_if_index_by_ip: std::sync::Mutex::new(HashMap::new()),
+            verify_tunnel_calls: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -6939,12 +6944,20 @@ impl super::super::tailscale::TailscaleProvider for MockSocketTailscaleProvider 
         local_ip: std::net::IpAddr,
     ) -> Result<super::super::tailscale::TunnelBinding, super::super::tailscale::TunnelProofError>
     {
+        self.verify_tunnel_calls.lock().unwrap().push(local_ip);
         if let Some(err) = self.tunnel_errors_by_ip.lock().unwrap().get(&local_ip) {
             return Err(*err);
         }
+        let if_index = self
+            .tunnel_if_index_by_ip
+            .lock()
+            .unwrap()
+            .get(&local_ip)
+            .copied()
+            .unwrap_or(4);
         Ok(super::super::tailscale::TunnelBinding {
             interface: "utun4".into(),
-            if_index: 4,
+            if_index,
             local_ip,
         })
     }
@@ -7007,6 +7020,8 @@ async fn make_loopback_direct_pair(
                 peer_addr.port(),
             ),
             tunnel_interface: (route == remote::RouteKind::Tailscale).then(|| "utun4".into()),
+            tunnel_if_index: (route == remote::RouteKind::Tailscale && tunnel_verified)
+                .then_some(4),
             tunnel_verified,
             binding_generation,
         },
@@ -8646,7 +8661,7 @@ async fn magicdns_before_persist_fence_blocks_racing_revoke_disable_and_binding_
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_node_learning() {
     let mut relay = Relay::new();
     let provider = Arc::new(MockSocketTailscaleProvider::same_owner("nHost1", "nCli1"));
@@ -8794,11 +8809,99 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
             "forwarding on second IP must not erase a saved grant"
         );
         assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+
+        // 1(b). Missing verified `tunnel_if_index` on accepted socket fails closed on open.
+        provider.tunnel_errors_by_ip.lock().unwrap().clear();
+        let (_, msg1) = channel::TailscalePreviewClient::start(
+            None,
+            &make_prologue(channel::TailscalePairOp::Preview),
+        )
+        .unwrap();
+        let (mut accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        accepted.socket_meta.tunnel_if_index = None;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        assert_eq!(reply, Reject::BadHandshake.frame());
+        let mut saw_missing_idx_feedback = false;
+        pump_relay_until_cond(&mut relay, |relay| {
+            let feedback = relay.routes.as_mut().unwrap().take_tailscale_feedback();
+            if feedback.iter().any(|fb| {
+                !fb.confirmed_owner_change
+                    && fb.probe_failed
+                        == Some(
+                            super::super::tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
+                        )
+            }) {
+                saw_missing_idx_feedback = true;
+            }
+            saw_missing_idx_feedback
+        })
+        .await;
+        assert!(relay.writes.tailscale_grant().is_some());
+
+        // 1(c). `NoMatchingInterface` on the actual accepted socket (`host_v4`) alongside healthy
+        //       `Ok` on `host_v6` MUST fail closed (never ignored alongside another family) and
+        //       MUST query each IP strictly ONCE!
+        provider.verify_tunnel_calls.lock().unwrap().clear();
+        provider.tunnel_errors_by_ip.lock().unwrap().insert(
+            host_v4,
+            super::super::tailscale::TunnelProofError::NoMatchingInterface,
+        );
+        let (_, msg1) = channel::TailscalePreviewClient::start(
+            None,
+            &make_prologue(channel::TailscalePairOp::Preview),
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let reply = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        assert_eq!(reply, Reject::BadHandshake.frame());
+        let mut saw_missing_iface_feedback = false;
+        pump_relay_until_cond(&mut relay, |relay| {
+            let feedback = relay.routes.as_mut().unwrap().take_tailscale_feedback();
+            if feedback.iter().any(|fb| {
+                !fb.confirmed_owner_change
+                    && fb.probe_failed
+                        == Some(
+                            super::super::tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
+                        )
+            }) {
+                saw_missing_iface_feedback = true;
+            }
+            saw_missing_iface_feedback
+        })
+        .await;
+        let calls = provider.verify_tunnel_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.iter().filter(|&&ip| ip == host_v4).count(),
+            1,
+            "verify_tailscale_connection must query actual local IP strictly once"
+        );
+        assert_eq!(calls.iter().filter(|&&ip| ip == host_v6).count(), 1);
     }
 
-    // 2. Forwarding loss AFTER accept/open and BEFORE final proof (with NO refresh or generation bump!):
-    //    open succeeds while both IPs verify; then IPv6 flips to forwarding before final proof ->
-    //    final proof MUST reject with encrypted `Unavailable`, write zero new trust, and preserve grant!
+    // 2. Forwarding loss AFTER accept/open and BEFORE final proof (with NO refresh or generation bump!)
+    //    alongside a second pending MagicDNS confirm on a multithreaded runtime:
+    //    the failing confirm MUST deliver encrypted `Unavailable` (never aborted into EOF/Interrupted)
+    //    while the other pending confirm IS cancelled, writing zero new trust and preserving the grant!
     {
         provider.tunnel_errors_by_ip.lock().unwrap().clear();
         let rev = relay.writes.tailscale_policy_revision();
@@ -8812,7 +8915,7 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
             },
             &make_prologue(channel::TailscalePairOp::Confirm),
             host_pub_bytes,
-            rev,
+            rev.clone(),
         )
         .unwrap();
         let (accepted, mut ws, _bc) =
@@ -8827,6 +8930,32 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
             ws_recv_bin(&mut ws).await.unwrap()
         })
         .await;
+
+        // Open a second concurrent pending MagicDNS confirm to verify sibling cancellation.
+        let other_key = remote::HostKey::generate().unwrap();
+        let (_other_client, other_msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &other_key.private,
+                fixed_ephemeral: None,
+            },
+            &make_prologue(channel::TailscalePairOp::Confirm),
+            host_pub_bytes,
+            rev,
+        )
+        .unwrap();
+        let (accepted_other, mut ws_other, _bc_other) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted_other, &relay.machine);
+        let _other_msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws_other, other_msg1).await;
+            ws_recv_bin(&mut ws_other).await.unwrap()
+        })
+        .await;
+
         let (transport, msg3, _hname, ctx) =
             confirm_client.finish(&msg2, "ForwardingMidFlight").unwrap();
         let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
@@ -8874,9 +9003,197 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
             saw_midflight_feedback
         })
         .await;
+        // The sibling pending confirm must have been cancelled/closed.
+        let other_closed = pump_relay_until(&mut relay, ws_recv_bin(&mut ws_other)).await;
+        assert!(other_closed.is_none());
         relay.writes.wait_idle().await;
         assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
         assert!(relay.writes.tailscale_grant().is_some());
+    }
+
+    // 2(b). Same-name / new-`if_index` interface recreation (`utun4` index 4 -> 5) on the actual
+    //       accepted IP AFTER open and BEFORE final proof with NO listener refresh or generation
+    //       bump MUST reject with encrypted `Unavailable`, report `TunnelProofUnavailable` (not
+    //       forwarding), query `host_v4` strictly once, and write zero trust.
+    {
+        provider.tunnel_errors_by_ip.lock().unwrap().clear();
+        provider.tunnel_if_index_by_ip.lock().unwrap().clear();
+        let rev = relay.writes.tailscale_policy_revision();
+        let pair_key = remote::HostKey::generate().unwrap();
+        let inst_key = remote::HostKey::generate().unwrap();
+        let host_pub_bytes: [u8; 32] = host_key.public.clone().try_into().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &pair_key.private,
+                fixed_ephemeral: None,
+            },
+            &make_prologue(channel::TailscalePairOp::Confirm),
+            host_pub_bytes,
+            rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) =
+            confirm_client.finish(&msg2, "RecreatedIfIndex").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &inst_key.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        // Recreate `"utun4"` at new `if_index = 5` (same IP & name, NO generation bump!).
+        provider.verify_tunnel_calls.lock().unwrap().clear();
+        provider
+            .tunnel_if_index_by_ip
+            .lock()
+            .unwrap()
+            .insert(host_v4, 5);
+
+        let enc_reject = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::Unavailable)
+        );
+        let mut saw_index_change_feedback = false;
+        pump_relay_until_cond(&mut relay, |relay| {
+            let feedback = relay.routes.as_mut().unwrap().take_tailscale_feedback();
+            if feedback.iter().any(|fb| {
+                !fb.confirmed_owner_change
+                    && fb.probe_failed
+                        == Some(
+                            super::super::tailscale::TailscaleIdentityUnavailable::TunnelProofUnavailable,
+                        )
+            }) {
+                saw_index_change_feedback = true;
+            }
+            saw_index_change_feedback
+        })
+        .await;
+        let calls = provider.verify_tunnel_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.iter().filter(|&&ip| ip == host_v4).count(),
+            1,
+            "final-proof verification must query actual local IP strictly once"
+        );
+        assert_eq!(calls.iter().filter(|&&ip| ip == host_v6).count(), 1);
+        provider.tunnel_if_index_by_ip.lock().unwrap().clear();
+        relay.writes.wait_idle().await;
+        assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+        assert!(relay.writes.tailscale_grant().is_some());
+    }
+
+    // 2(c). Deterministic actor-first schedule: invoking `Event::TailscaleLocalTunnelUnavailable`
+    //       directly while TWO confirm entries are pending must cancel ONLY the sibling entry and
+    //       keep the exact matching entry alive (writer un-aborted, `is_magicdns_pending = false`)
+    //       so its encrypted pre-commit denial always flushes before close!
+    {
+        provider.tunnel_errors_by_ip.lock().unwrap().clear();
+        let rev = relay.writes.tailscale_policy_revision();
+        let host_pub_bytes: [u8; 32] = host_key.public.clone().try_into().unwrap();
+        let open_pending = |key: &remote::HostKey| {
+            channel::TailscaleConfirmClient::start(
+                NoiseKeys {
+                    private: &key.private,
+                    fixed_ephemeral: None,
+                },
+                &make_prologue(channel::TailscalePairOp::Confirm),
+                host_pub_bytes,
+                rev.clone(),
+            )
+            .unwrap()
+        };
+        let k1 = remote::HostKey::generate().unwrap();
+        let k2 = remote::HostKey::generate().unwrap();
+        let (_c1, m1) = open_pending(&k1);
+        let (_c2, m2) = open_pending(&k2);
+        let (acc1, mut ws1, _bc1) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(acc1, &relay.machine);
+        let _r1 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws1, m1).await;
+            ws_recv_bin(&mut ws1).await.unwrap()
+        })
+        .await;
+        let (acc2, mut ws2, _bc2) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(acc2, &relay.machine);
+        let _r2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws2, m2).await;
+            ws_recv_bin(&mut ws2).await.unwrap()
+        })
+        .await;
+
+        let pending: Vec<(u32, u64)> = relay
+            .routes
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|(_, e)| e.is_magicdns_pending)
+            .map(|(&id, e)| (id, e.instance))
+            .collect();
+        assert_eq!(pending.len(), 2);
+        let (target_id, target_inst) = pending[0];
+        let (other_id, _) = pending[1];
+        let same_owner_local = provider.local.lock().unwrap().as_ref().unwrap().clone();
+        relay.routes.as_mut().unwrap().handle(
+            Event::TailscaleLocalTunnelUnavailable {
+                channel: target_id,
+                instance: target_inst,
+                local: Box::new(same_owner_local),
+                err: super::super::tailscale::TailscaleIdentityUnavailable::IpForwardingEnabled,
+            },
+            &mut relay.machine,
+            &relay.pairing_window,
+            relay.root.path(),
+            &Clock::default(),
+            &relay.events,
+        );
+        let entries = &relay.routes.as_ref().unwrap().entries;
+        assert!(
+            !entries.contains_key(&other_id),
+            "other pending MagicDNS entry must be cancelled"
+        );
+        let target_entry = entries
+            .get(&target_id)
+            .expect("exact matching entry must remain alive so its writer can flush refusal");
+        assert!(!target_entry.is_magicdns_pending);
+        assert!(target_entry.pair.is_none());
+        let _ = relay.routes.as_mut().unwrap().take_tailscale_feedback();
+        relay.routes.as_mut().unwrap().closed(target_id);
+        drop((ws1, ws2));
     }
 
     // 3. Mixed-family host where IPv6 conventional bind succeeds (`listeners_verified = false`)
@@ -9022,9 +9339,84 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
         );
     }
 
-    // 4. Confirmed owner change alongside blocked second IP MUST still clear the saved grant!
+    // 4. Confirmed owner change alongside blocked second IP MUST still clear the saved grant,
+    //    AND on an actor-first schedule before flush must keep the matching entry alive while
+    //    cancelling other pending MagicDNS entries!
     {
+        provider.tunnel_errors_by_ip.lock().unwrap().clear();
+        // Step 3 revoked `nCli1`; use a fresh unrevoked client node `nCli2` for Step 4.
+        provider
+            .peer
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .stable_node_id = "nCli2".into();
         listeners_verified.store(true, Ordering::Release);
+        let rev = relay.writes.tailscale_policy_revision();
+        let host_pub_bytes: [u8; 32] = host_key.public.clone().try_into().unwrap();
+        let mut step4_prologue = make_prologue(channel::TailscalePairOp::Confirm);
+        step4_prologue.client_node_id = "nCli2".into();
+        let k1 = remote::HostKey::generate().unwrap();
+        let k2 = remote::HostKey::generate().unwrap();
+        let (_c1, m1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &k1.private,
+                fixed_ephemeral: None,
+            },
+            &step4_prologue,
+            host_pub_bytes,
+            rev.clone(),
+        )
+        .unwrap();
+        let (_c2, m2) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &k2.private,
+                fixed_ephemeral: None,
+            },
+            &step4_prologue,
+            host_pub_bytes,
+            rev,
+        )
+        .unwrap();
+        let (acc1, mut ws1, _bc1) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(acc1, &relay.machine);
+        let _r1 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws1, m1).await;
+            ws_recv_bin(&mut ws1).await.unwrap()
+        })
+        .await;
+        let (acc2, mut ws2, _bc2) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(acc2, &relay.machine);
+        let _r2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws2, m2).await;
+            ws_recv_bin(&mut ws2).await.unwrap()
+        })
+        .await;
+
+        let pending: Vec<(u32, u64)> = relay
+            .routes
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|(_, e)| e.is_magicdns_pending)
+            .map(|(&id, e)| (id, e.instance))
+            .collect();
+        assert_eq!(pending.len(), 2);
+        let (target_id, target_inst) = pending[0];
+        let (other_id, _) = pending[1];
+
         provider.tunnel_errors_by_ip.lock().unwrap().insert(
             host_v6,
             super::super::tailscale::TunnelProofError::IpForwardingEnabled,
@@ -9037,33 +9429,29 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
             .unwrap()
             .scope
             .owner_user_id = 999;
-        let (_, msg1) = channel::TailscalePreviewClient::start(
-            None,
-            &make_prologue(channel::TailscalePairOp::Preview),
-        )
-        .unwrap();
-        let (accepted, mut ws, _bc) =
-            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
-        relay
-            .routes
-            .as_mut()
-            .unwrap()
-            .open_direct(accepted, &relay.machine);
-        let reply = pump_relay_until(&mut relay, async {
-            ws_send_bin(&mut ws, msg1).await;
-            ws_recv_bin(&mut ws).await.unwrap()
-        })
-        .await;
-        assert_eq!(reply, Reject::BadHandshake.frame());
-        let mut saw_owner_change_feedback = false;
-        pump_relay_until_cond(&mut relay, |relay| {
-            let feedback = relay.routes.as_mut().unwrap().take_tailscale_feedback();
-            if feedback.iter().any(|fb| fb.confirmed_owner_change) {
-                saw_owner_change_feedback = true;
-            }
-            saw_owner_change_feedback && relay.writes.tailscale_grant().is_none()
-        })
-        .await;
+        let changed_owner_local = provider.local.lock().unwrap().as_ref().unwrap().clone();
+        relay.routes.as_mut().unwrap().handle(
+            Event::TailscaleLocalTunnelUnavailable {
+                channel: target_id,
+                instance: target_inst,
+                local: Box::new(changed_owner_local),
+                err: super::super::tailscale::TailscaleIdentityUnavailable::IpForwardingEnabled,
+            },
+            &mut relay.machine,
+            &relay.pairing_window,
+            relay.root.path(),
+            &Clock::default(),
+            &relay.events,
+        );
+        let entries = &relay.routes.as_ref().unwrap().entries;
+        assert!(!entries.contains_key(&other_id));
+        let target_entry = entries
+            .get(&target_id)
+            .expect("owner-change terminal event must keep matching entry alive for refusal flush");
+        assert!(!target_entry.is_magicdns_pending);
+        assert!(target_entry.pair.is_none());
+        let feedback = relay.routes.as_mut().unwrap().take_tailscale_feedback();
+        assert!(feedback.iter().any(|fb| fb.confirmed_owner_change));
         assert!(
             relay.writes.tailscale_grant().is_none(),
             "confirmed owner change must still clear saved grant even when second IP has forwarding enabled"
@@ -9090,5 +9478,7 @@ async fn magicdns_saved_grant_blocked_second_ip_loss_before_proof_and_verified_n
             tokio::task::yield_now().await;
             relay.writes.wait_idle().await;
         }
+        relay.routes.as_mut().unwrap().closed(target_id);
+        drop((ws1, ws2));
     }
 }

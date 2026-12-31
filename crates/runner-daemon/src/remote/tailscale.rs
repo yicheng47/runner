@@ -2055,42 +2055,49 @@ fn try_bind_exclusive_listener(
         .map_err(|_| TunnelProofError::SocketBindFailed)
 }
 
-/// Verifies that an accepted TCP stream actually arrived over the verified Tailscale tunnel.
+/// Verifies that an accepted TCP stream actually arrived over the verified Tailscale tunnel,
+/// returning the verified OS interface index on success.
 pub(crate) fn verify_accepted_tunnel_socket(
     tcp: &tokio::net::TcpStream,
     expected_interface: &str,
+    expected_if_index: Option<u32>,
     local_addr: SocketAddr,
-) -> bool {
+) -> Option<u32> {
     let Ok(binding) = verify_os_tunnel_for_ip(local_addr.ip()) else {
-        return false;
+        return None;
     };
-    if binding.interface != expected_interface {
-        return false;
+    if binding.interface != expected_interface
+        || binding.if_index == 0
+        || expected_if_index.is_some_and(|idx| binding.if_index != idx)
+    {
+        return None;
     }
 
     #[cfg(target_os = "macos")]
-    {
+    let verified = {
         use std::os::unix::io::AsRawFd;
         get_macos_bound_if(tcp.as_raw_fd(), local_addr.is_ipv6()) == Some(binding.if_index)
-    }
+    };
 
     #[cfg(target_os = "linux")]
-    {
+    let verified = {
         use std::os::unix::io::AsRawFd;
         get_linux_bindtodevice(tcp.as_raw_fd()).as_deref() == Some(binding.interface.as_str())
-    }
+    };
 
     #[cfg(windows)]
-    {
+    let verified = {
         let _ = tcp;
         true
-    }
+    };
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
+    let verified = {
         let _ = tcp;
         false
-    }
+    };
+
+    verified.then_some(binding.if_index)
 }
 
 /// Opens a numeric TCP connection bound exclusively to the verified local Tailscale tunnel.

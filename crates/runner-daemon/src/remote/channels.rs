@@ -4639,11 +4639,16 @@ impl Channels {
                 instance,
                 local,
             } => {
-                if self
+                if let Some(entry) = self
                     .entries
-                    .get(&channel)
-                    .is_some_and(|entry| entry.instance == instance)
+                    .get_mut(&channel)
+                    .filter(|entry| entry.instance == instance)
                 {
+                    // This terminal no-write event is sent before `serve` flushes its pre-commit
+                    // refusal; clear pending state on this entry first so cancelling other pending
+                    // MagicDNS entries cannot abort this channel's own writer before flush.
+                    entry.is_magicdns_pending = false;
+                    entry.pair = None;
                     let changed = self.writes.tailscale_grant().is_some_and(|grant| {
                         local.scope.compare_to_grant(&grant.scope())
                             == ScopeComparison::ConfirmedChange
@@ -4664,11 +4669,13 @@ impl Channels {
                 instance,
                 err,
             } => {
-                if self
+                if let Some(entry) = self
                     .entries
-                    .get(&channel)
-                    .is_some_and(|entry| entry.instance == instance)
+                    .get_mut(&channel)
+                    .filter(|entry| entry.instance == instance)
                 {
+                    entry.is_magicdns_pending = false;
+                    entry.pair = None;
                     let next_gen = machine.advance_tailscale_policy_generation();
                     self.writes.sync_tailscale_policy_generation(next_gen);
                     self.cancel_pending_tailscale();
@@ -4686,11 +4693,16 @@ impl Channels {
                 local,
                 err,
             } => {
-                if self
+                if let Some(entry) = self
                     .entries
-                    .get(&channel)
-                    .is_some_and(|entry| entry.instance == instance)
+                    .get_mut(&channel)
+                    .filter(|entry| entry.instance == instance)
                 {
+                    // Mark this exact matching entry no longer pending before cancelling other
+                    // pending MagicDNS entries so a multithreaded actor-first schedule never aborts
+                    // this connection's writer before its encrypted pre-commit denial flushes.
+                    entry.is_magicdns_pending = false;
+                    entry.pair = None;
                     let changed = self.writes.tailscale_grant().is_some_and(|grant| {
                         local.scope.compare_to_grant(&grant.scope())
                             == ScopeComparison::ConfirmedChange
@@ -5387,28 +5399,55 @@ async fn verify_tailscale_connection(
         if !local.tailscale_ips.contains(&local_ip) || local.tailscale_ips.contains(&peer_ip) {
             return VerifyTailscaleOutcome::LocalOnly(local);
         }
-        // Recheck BOTH the actual local socket's tunnel binding AND every OS-present self IP
-        // freshly through the provider so an unbound blocked family or a forwarding/interface
-        // change after accept never slips through before open or final proof.
+        // Fail closed when the accepted socket lacks verified interface name or index evidence.
+        let (Some(expected_iface), Some(expected_if_index)) = (
+            meta.tunnel_interface.clone(),
+            meta.tunnel_if_index.filter(|&idx| idx > 0),
+        ) else {
+            return VerifyTailscaleOutcome::TunnelUnavailable {
+                local,
+                err: TailscaleIdentityUnavailable::TunnelProofUnavailable,
+            };
+        };
+        // Recheck every OS-present self IP freshly ONCE through the provider, reusing the
+        // single result for `local_ip` to verify BOTH interface name and interface index so an
+        // unbound blocked family, a same-name/new-if_index interface recreation, or a
+        // `NoMatchingInterface` on the actual socket never slips through at open or final proof.
         let check_provider = provider.clone();
         let check_ips = local.tailscale_ips.clone();
-        let expected_iface = meta.tunnel_interface.clone();
         let tunnel_check = tokio::task::spawn_blocking(move || {
-            let local_ok = match check_provider.verify_tunnel_for_ip(local_ip) {
-                Ok(binding) => expected_iface
-                    .as_deref()
-                    .is_none_or(|iface| binding.interface == iface),
-                Err(_) => false,
-            };
-            let results: Vec<_> = check_ips
-                .iter()
-                .map(|ip| check_provider.verify_tunnel_for_ip(*ip))
-                .collect();
+            let mut results = Vec::with_capacity(check_ips.len());
+            let mut seen_ips = HashSet::with_capacity(check_ips.len());
+            let mut local_matches = false;
+            let mut local_is_forwarding = false;
+            for ip in check_ips {
+                if !seen_ips.insert(ip) {
+                    continue;
+                }
+                let res = check_provider.verify_tunnel_for_ip(ip);
+                if ip == local_ip {
+                    match &res {
+                        Ok(binding) => {
+                            local_matches = binding.interface == expected_iface
+                                && binding.if_index == expected_if_index;
+                        }
+                        Err(super::tailscale::TunnelProofError::IpForwardingEnabled) => {
+                            local_is_forwarding = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                results.push(res);
+            }
             let all_check = super::tailscale::classify_host_tunnel_checks(&results);
-            if !local_ok {
-                return match all_check {
-                    Err(err) => Err(err),
-                    Ok(()) => Err(TailscaleIdentityUnavailable::TunnelProofUnavailable),
+            if !local_matches {
+                return if local_is_forwarding {
+                    match all_check {
+                        Err(err) => Err(err),
+                        Ok(()) => Err(TailscaleIdentityUnavailable::IpForwardingEnabled),
+                    }
+                } else {
+                    Err(TailscaleIdentityUnavailable::TunnelProofUnavailable)
                 };
             }
             all_check
