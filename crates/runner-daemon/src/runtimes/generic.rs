@@ -355,13 +355,15 @@ impl RuntimeAdapter for GenericAdapter {
         }
     }
 
-    fn prepare_capture(&self, app_data_dir: &Path, _session_id: &str) {
+    fn prepare_capture(&self, app_data_dir: &Path, _session_id: &str) -> bool {
         if matches!(self.0.resume, ResumeStrategy::SessionFile { .. }) {
             let dir = session_file_dir(app_data_dir, self.0.runtime.key());
             if let Err(err) = std::fs::create_dir_all(&dir) {
                 log::warn!("create runtime sessions directory {}: {err}", dir.display());
+                return false;
             }
         }
+        true
     }
 
     fn conversation_exists(&self, key: &str, ctx: &ProbeContext<'_>) -> Option<bool> {

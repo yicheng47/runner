@@ -553,6 +553,26 @@ impl SessionManager {
                 "WSL2 mission slot launch timed out before spawning.",
             ));
         }
+        if self.is_shutting_down() {
+            return Err(Error::msg("runnerd is stopping"));
+        }
+        let adapter = self.runtime_adapter(&role.runtime);
+        let capture_isolated = adapter.prepare_capture(&app_data_dir, &session_id);
+        if !capture_isolated && !adapter.disable_capture_args(&app_data_dir, &session_id, &mut spec)
+        {
+            return Err(Error::msg(format!(
+                "cannot isolate {} launch log for {session_id} before spawning",
+                role.runtime
+            )));
+        }
+        if cancel.load(Ordering::Acquire) || !Self::session_row_exists(&pool, &session_id) {
+            return Ok(CompleteSpawnOutcome::Cancelled);
+        }
+        if self.wsl_deadline_expired(wsl_deadline) {
+            return Err(Error::wsl(
+                "WSL2 mission slot launch timed out before spawning.",
+            ));
+        }
         let spawning = self.shutdown.read().unwrap();
         if *spawning {
             return Err(Error::msg("runnerd is stopping"));
@@ -677,16 +697,18 @@ impl SessionManager {
                 },
             );
         let stop = output.stop_flag();
-        self.start_runtime_capture(
-            &role.runtime,
-            &session_id,
-            Some(mission.id.clone()),
-            &app_data_dir,
-            &row_started_at,
-            Arc::clone(&stop),
-            &pool,
-            &events,
-        );
+        if capture_isolated {
+            self.start_runtime_capture(
+                &role.runtime,
+                &session_id,
+                Some(mission.id.clone()),
+                &app_data_dir,
+                &row_started_at,
+                Arc::clone(&stop),
+                &pool,
+                &events,
+            );
+        }
         let runtime_session_for_log = rt_session.session_id.clone();
         let pending_first_turn = self.build_pending_first_turn(
             &role,

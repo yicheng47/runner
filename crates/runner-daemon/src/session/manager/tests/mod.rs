@@ -160,6 +160,7 @@ struct FakeRuntime {
     /// wants exit_code=143 (SIGTERM) to verify the
     /// stop-vs-crash discrimination still flips correctly.
     status_response: std::sync::Mutex<SessionStatus>,
+    status_override: std::sync::Mutex<Option<std::result::Result<Option<SessionStatus>, String>>>,
 }
 
 /// One spawn/resume capture. `tx` is the live channel the
@@ -234,6 +235,14 @@ impl FakeRuntime {
     fn set_status_exit_code(&self, code: Option<i32>) {
         let mut s = self.status_response.lock().unwrap();
         s.exit_code = code;
+    }
+
+    #[allow(dead_code)]
+    fn set_status_override(
+        &self,
+        override_result: Option<std::result::Result<Option<SessionStatus>, String>>,
+    ) {
+        *self.status_override.lock().unwrap() = override_result;
     }
 
     fn spawn_count(&self) -> usize {
@@ -414,6 +423,12 @@ impl SessionRuntime for FakeRuntime {
     }
 
     fn status(&self, _: &RuntimeSession) -> RuntimeResult<Option<SessionStatus>> {
+        if let Some(override_result) = self.status_override.lock().unwrap().as_ref() {
+            return match override_result {
+                Ok(status) => Ok(status.clone()),
+                Err(message) => Err(RuntimeError::Msg(message.clone())),
+            };
+        }
         Ok(Some(self.status_response.lock().unwrap().clone()))
     }
 }

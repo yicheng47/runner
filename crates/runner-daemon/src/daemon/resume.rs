@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 const AUTO_RESUME_STAGGER_MS: u64 = 300;
 const MAX_CONCURRENT_LAUNCH_RESUMES: usize = 4;
 const MAX_DETACHED_LAUNCH_RESUMES: usize = 16;
-const LAUNCH_RESUME_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const LAUNCH_RESUME_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct ResumeOutcome {
     session_id: String,
@@ -342,7 +342,7 @@ pub(crate) fn consume_resume_on_launch_with_config(
             )
         },
         dims_for,
-        Arc::new(move |session_id, dims, permit| {
+        Arc::new(move |session_id, dims, permit, deadline| {
             #[cfg(windows)]
             if !failed_wsl_preboots.is_empty()
                 && let Ok(conn) = resume_core.db.get()
@@ -355,12 +355,13 @@ pub(crate) fn consume_resume_on_launch_with_config(
                     return Err(reason.clone());
                 }
             }
-            ops::session::session_resume_on_launch_with_permit(
+            ops::session::session_resume_on_launch_with_permit_and_worker_deadline(
                 &resume_core,
                 &session_id,
                 dims.map(|size| size.0),
                 dims.map(|size| size.1),
                 Some(&permit),
+                deadline,
             )
             .map(drop)
             .map_err(|error| error.to_string())
@@ -517,15 +518,17 @@ fn reap_stalled(
     revoked_sessions
 }
 
+type LaunchResumeWorkerFn<D> = Arc<
+    dyn Fn(String, D, LaunchResumePermit, Instant) -> std::result::Result<(), String> + Send + Sync,
+>;
+
 #[allow(clippy::too_many_arguments)]
 fn consume_launch_claims_concurrent_until<D: Send + 'static>(
     enabled: bool,
     mut clear: impl FnMut() -> crate::error::Result<()>,
     mut take: impl FnMut() -> crate::error::Result<Option<repo::session::ResumeOnLaunchClaim>>,
     mut prepare: impl FnMut(&str) -> D,
-    resume: Arc<
-        dyn Fn(String, D, LaunchResumePermit) -> std::result::Result<(), String> + Send + Sync,
-    >,
+    resume: LaunchResumeWorkerFn<D>,
     settle_claim: Arc<dyn Fn(&str) + Send + Sync>,
     mut spawn_worker: impl FnMut(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
     consumer: &ResumeConsumer,
@@ -743,7 +746,7 @@ fn consume_launch_claims_concurrent_until<D: Send + 'static>(
                 guard.finish_stopped();
                 return;
             }
-            let result = worker_resume(worker_session_id, prepared, worker_permit);
+            let result = worker_resume(worker_session_id, prepared, worker_permit, deadline);
             guard.finish(result);
         })) {
             Ok(()) => {
@@ -890,7 +893,7 @@ mod tests {
                     }
                 },
                 |_| (),
-                Arc::new(move |id, _, _| {
+                Arc::new(move |id, _, _, _| {
                     if id == "wedged" {
                         let _ = entered_tx.send(());
                         let _ = release_rx.lock().unwrap().recv();
@@ -953,7 +956,7 @@ mod tests {
                 || Ok(()),
                 || Ok(claims.lock().unwrap().pop_front()),
                 |_| (),
-                Arc::new(move |id, _, permit| {
+                Arc::new(move |id, _, permit, _| {
                     if id == "stalled" {
                         let _ = stalled_entered_tx.send(());
                         let _ = stalled_release_rx.lock().unwrap().recv();
@@ -1032,7 +1035,7 @@ mod tests {
                 || Ok(()),
                 || Ok(claims.lock().unwrap().pop_front()),
                 |_| (),
-                Arc::new(move |id, _, permit| {
+                Arc::new(move |id, _, permit, _| {
                     if id == "just-published" {
                         assert!(permit.try_publish());
                         let _ = published_tx.send(());
@@ -1109,7 +1112,7 @@ mod tests {
                     Ok(next)
                 },
                 |_| (),
-                Arc::new(move |id, _, permit| {
+                Arc::new(move |id, _, permit, _| {
                     assert!(permit.try_publish());
                     worker_dispatched.lock().unwrap().push(id.clone());
                     let _ = first_batch_tx.send(id);
@@ -1178,7 +1181,7 @@ mod tests {
                 || Ok(()),
                 || Ok(claims.lock().unwrap().pop_front()),
                 |_| (),
-                Arc::new(move |id, _, permit| {
+                Arc::new(move |id, _, permit, _| {
                     if id.starts_with("stalled-") {
                         let current = worker_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
                         worker_peak.fetch_max(current, Ordering::AcqRel);
@@ -1252,7 +1255,7 @@ mod tests {
                 || Ok(()),
                 || Ok(claims.lock().unwrap().pop_front()),
                 |_| (),
-                Arc::new(move |id, _, permit| {
+                Arc::new(move |id, _, permit, _| {
                     let current = worker_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
                     worker_peak.fetch_max(current, Ordering::AcqRel);
                     let result = match id.as_str() {
@@ -1343,7 +1346,7 @@ mod tests {
                 || Ok(()),
                 || Ok(claims.lock().unwrap().pop_front()),
                 |_| (),
-                Arc::new(move |_, _, permit| {
+                Arc::new(move |_, _, permit, _| {
                     let _ = release_rx.lock().unwrap().recv();
                     assert!(!permit.try_publish());
                     Err("launch resume timed out".into())
@@ -1391,7 +1394,7 @@ mod tests {
             || Ok(()),
             || Ok(claims.lock().unwrap().pop_front()),
             |_| (),
-            Arc::new(|id, _, permit| {
+            Arc::new(|id, _, permit, _| {
                 if id == "panicking" {
                     panic!("simulated worker panic");
                 }
@@ -1438,7 +1441,7 @@ mod tests {
             || panic!("stopped consumer must not run clear"),
             || panic!("stopped consumer must not run take"),
             |_| (),
-            Arc::new(|_, _, _| panic!("stopped consumer must not run resume")),
+            Arc::new(|_, _, _, _| panic!("stopped consumer must not run resume")),
             Arc::new(|_| panic!("stopped consumer must not settle claims")),
             spawn_launch_resume_thread,
             &consumer,

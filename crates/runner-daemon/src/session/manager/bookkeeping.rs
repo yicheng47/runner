@@ -262,6 +262,11 @@ impl SessionManager {
         self.agy_capture_exit_count.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn runtime_capture_start_count(&self) -> u64 {
+        self.runtime_capture_start_count.load(Ordering::Acquire)
+    }
+
     pub fn session_live(&self, session_id: &str) -> bool {
         self.session_state(session_id)
             .is_some_and(|session| session.lock().unwrap().handle.is_some())

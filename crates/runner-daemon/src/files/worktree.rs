@@ -1897,6 +1897,15 @@ impl FilesService {
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<Option<MissingWorktreeInfo>> {
+        self.probe_missing_worktree_with_deadline(cwd, project_cwd_hint, None)
+    }
+
+    fn probe_missing_worktree_with_deadline(
+        &self,
+        cwd: &Path,
+        project_cwd_hint: Option<&Path>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<MissingWorktreeInfo>> {
         if self.stopped_wsl_distro(cwd).is_some() {
             return Ok(None);
         }
@@ -1905,29 +1914,40 @@ impl FilesService {
             .map(Path::to_path_buf);
         let git_lookup = self.git_lookup();
         let cwd_owned = cwd.to_path_buf();
-        self.path_lookup.run(cwd, move |budget| {
-            let op_deadline = std::time::Instant::now() + budget;
-            if is_existing_dir(&cwd_owned) {
-                return Ok(None);
-            }
-            let Some(git) = git_lookup.find_for(&cwd_owned) else {
-                return Ok(None);
-            };
-            let git =
-                git.with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
-            detect_missing_worktree(&git, &cwd_owned, hint_owned.as_deref())
-        })
+        self.path_lookup
+            .run_with_deadline(cwd, deadline, move |budget| {
+                let op_deadline = std::time::Instant::now() + budget;
+                if is_existing_dir(&cwd_owned) {
+                    return Ok(None);
+                }
+                let Some(git) = git_lookup.find_for(&cwd_owned) else {
+                    return Ok(None);
+                };
+                let git = git
+                    .with_timeout(op_deadline.saturating_duration_since(std::time::Instant::now()));
+                detect_missing_worktree(&git, &cwd_owned, hint_owned.as_deref())
+            })
     }
 
+    #[cfg(test)]
     pub(crate) fn check_missing_worktree_path(
         &self,
         cwd: &Path,
         project_cwd_hint: Option<&Path>,
     ) -> Result<bool> {
+        self.check_missing_worktree_path_with_deadline(cwd, project_cwd_hint, None)
+    }
+
+    pub(crate) fn check_missing_worktree_path_with_deadline(
+        &self,
+        cwd: &Path,
+        project_cwd_hint: Option<&Path>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool> {
         #[cfg(test)]
         self.run_missing_worktree_hook(cwd);
         Ok(self
-            .probe_missing_worktree(cwd, project_cwd_hint)?
+            .probe_missing_worktree_with_deadline(cwd, project_cwd_hint, deadline)?
             .is_some())
     }
 

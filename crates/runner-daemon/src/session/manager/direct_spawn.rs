@@ -417,6 +417,8 @@ impl SessionManager {
                 wsl_staging_guard,
             },
             persisted_role_id,
+            &role.runtime,
+            app_data_dir,
             &pool,
         )?;
 
@@ -447,16 +449,18 @@ impl SessionManager {
             None
         };
 
-        self.start_runtime_capture(
-            &role.runtime,
-            &session_id,
-            None,
-            app_data_dir,
-            &started_at,
-            started.output.stop_flag(),
-            &pool,
-            &events,
-        );
+        if started.capture_isolated {
+            self.start_runtime_capture(
+                &role.runtime,
+                &session_id,
+                None,
+                app_data_dir,
+                &started_at,
+                started.output.stop_flag(),
+                &pool,
+                &events,
+            );
+        }
         let pending_first_turn = self.build_pending_first_turn(
             &role,
             &plan,
@@ -504,6 +508,7 @@ impl SessionManager {
                 rollout_capture: rollout_capture.clone(),
                 arm_completion: first_turn_delivered_via_argv,
             }),
+            false,
             &pool,
             &events,
         );
@@ -571,10 +576,12 @@ impl SessionManager {
         &self,
         process: PreparedProcess,
         persisted_role_id: Option<&str>,
+        runtime: &str,
+        app_data_dir: &Path,
         pool: &DbPool,
     ) -> Result<(StartedProcess, std::sync::RwLockReadGuard<'_, bool>)> {
         let PreparedProcess {
-            spec,
+            mut spec,
             command,
             prompt_file,
             wsl_deadline,
@@ -583,6 +590,25 @@ impl SessionManager {
         let session_id = spec.session_id.clone();
         let initial_size = spec.initial_size.expect("direct spawn size is resolved");
         let initial_cell_size = spec.initial_cell_size;
+        if self.wsl_deadline_expired(wsl_deadline) {
+            let _ = delete_session_row(pool, &session_id);
+            return Err(Error::wsl(
+                "WSL2 direct chat launch timed out before spawning.",
+            ));
+        }
+        if self.is_shutting_down() {
+            let _ = delete_session_row(pool, &session_id);
+            return Err(Error::msg("runnerd is stopping"));
+        }
+        let adapter = self.runtime_adapter(runtime);
+        let capture_isolated = adapter.prepare_capture(app_data_dir, &session_id);
+        if !capture_isolated && !adapter.disable_capture_args(app_data_dir, &session_id, &mut spec)
+        {
+            let _ = delete_session_row(pool, &session_id);
+            return Err(Error::msg(format!(
+                "cannot isolate {runtime} launch log for {session_id} before spawning"
+            )));
+        }
         if self.wsl_deadline_expired(wsl_deadline) {
             let _ = delete_session_row(pool, &session_id);
             return Err(Error::wsl(
@@ -661,6 +687,7 @@ impl SessionManager {
                 spawn_pid,
                 initial_cell_size,
                 prompt_file,
+                capture_isolated,
             },
             spawning,
         ))

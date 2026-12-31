@@ -2230,6 +2230,7 @@ type SpawnHook = Box<dyn FnOnce() + Send>;
 struct RecordingLaunchRuntime {
     write_hook: Mutex<Option<WriteHook>>,
     spawned: Mutex<Vec<String>>,
+    spawn_specs: Mutex<Vec<crate::session::runtime::SpawnSpec>>,
     stopped: Mutex<Vec<String>>,
     streams:
         Mutex<HashMap<String, std::sync::mpsc::Sender<crate::session::runtime::RuntimeOutput>>>,
@@ -2245,6 +2246,7 @@ impl RecordingLaunchRuntime {
         Arc::new(Self {
             write_hook: Mutex::default(),
             spawned: Mutex::new(Vec::new()),
+            spawn_specs: Mutex::new(Vec::new()),
             stopped: Mutex::new(Vec::new()),
             streams: Mutex::new(HashMap::new()),
             stop_flags: Mutex::new(HashMap::new()),
@@ -2309,6 +2311,16 @@ impl RecordingLaunchRuntime {
         self.spawned.lock().unwrap().clone()
     }
 
+    fn spawn_specs(&self, session_id: &str) -> Vec<crate::session::runtime::SpawnSpec> {
+        self.spawn_specs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|spec| spec.session_id == session_id)
+            .cloned()
+            .collect()
+    }
+
     fn stopped(&self) -> Vec<String> {
         self.stopped.lock().unwrap().clone()
     }
@@ -2329,6 +2341,7 @@ impl crate::session::runtime::SessionRuntime for RecordingLaunchRuntime {
         let (tx, rx) = std::sync::mpsc::channel();
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.spawned.lock().unwrap().push(spec.session_id.clone());
+        self.spawn_specs.lock().unwrap().push(spec.clone());
         self.streams
             .lock()
             .unwrap()
@@ -7608,6 +7621,1002 @@ async fn desktop_input_paused_in_server_handoff_blocks_cli_writes_and_cleans_up_
 
     crate::ops::session::session_stop(&core, &shell).unwrap();
     core.sessions.drain_terminal_workers();
+}
+
+fn seed_resumable_antigravity_chat_1939(
+    conn: &rusqlite::Connection,
+    id: &str,
+    role_id: &str,
+    cwd: &std::path::Path,
+    agy_home: &std::path::Path,
+    started_at: &str,
+    key: &str,
+) {
+    let conv_dir = agy_home.join(".gemini/antigravity-cli/conversations");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    std::fs::write(conv_dir.join(format!("{key}.db")), "").unwrap();
+
+    let mut def = crate::test_support::session_definition("antigravity", "agy");
+    def.env.insert(
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),
+        agy_home.to_string_lossy().into_owned(),
+    );
+    let mut row = crate::test_support::test_session_row(id, crate::model::SessionStatus::Stopped);
+    row.role_id = Some(role_id.into());
+    row.cwd = Some(cwd.to_string_lossy().into_owned());
+    row.started_at = Some(started_at.parse().unwrap());
+    row.agent_runtime = Some("antigravity".into());
+    row.agent_command = Some("agy".into());
+    row.launch_definition = Some(def);
+    row.agent_session_key = Some(key.into());
+    row.resume_on_launch = true;
+    crate::test_support::insert_session_row(conn, &row).unwrap();
+}
+
+#[test]
+fn launch_resume_recovers_from_same_path_stall_released_in_time_and_preserves_key_1939() {
+    let root = tempfile::tempdir().unwrap();
+    let agy_home = root.path().join("agy-home");
+    let stalled_cwd = root.path().join("stalled-agy-cwd");
+    let trust_stalled_cwd = root.path().join("trust-stalled-agy-cwd");
+    let sibling_cwd = root.path().join("healthy-sibling-cwd");
+    std::fs::create_dir_all(&agy_home).unwrap();
+    std::fs::create_dir_all(&stalled_cwd).unwrap();
+    std::fs::create_dir_all(&trust_stalled_cwd).unwrap();
+    std::fs::create_dir_all(&sibling_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(80));
+
+    let key_stalled = "00000000-0000-0000-0000-000000001939";
+    let key_trust = "00000000-0000-0000-0000-000000001940";
+    let key_sibling = "00000000-0000-0000-0000-000000001941";
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "stalled-agy",
+            "r-agy",
+            &stalled_cwd,
+            &agy_home,
+            "2026-01-01T00:00:00Z",
+            key_stalled,
+        );
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "trust-stalled-agy",
+            "r-agy",
+            &trust_stalled_cwd,
+            &agy_home,
+            "2026-01-01T00:00:01Z",
+            key_trust,
+        );
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "healthy-sibling",
+            "r-agy",
+            &sibling_cwd,
+            &agy_home,
+            "2026-01-01T00:00:02Z",
+            key_sibling,
+        );
+    }
+
+    // Seed a prior launch log for `trust-stalled-agy` to verify that a pre-fork
+    // trust-seeding stall does not prematurely rotate or wipe it before Attempt 2 forks.
+    let trust_log = crate::runtimes::antigravity::agy_capture::log_path(
+        &core.app_data_dir,
+        "trust-stalled-agy",
+    );
+    let trust_prev = crate::runtimes::antigravity::agy_capture::previous_log_path(
+        &core.app_data_dir,
+        "trust-stalled-agy",
+    );
+    std::fs::create_dir_all(trust_log.parent().unwrap()).unwrap();
+    std::fs::write(&trust_log, "prior failed launch diagnostics\n").unwrap();
+
+    // 1. Another lookup (`worktree_checkout`) stalls on `stalled_cwd` past the per-path deadline.
+    let (other_entered, other_release) = core.files.path_lookup.hold_path(&stalled_cwd);
+    let other_err = crate::files::worktree::worktree_checkout(&core, &stalled_cwd, None)
+        .expect_err("external worktree_checkout must time out and mark path stuck");
+    assert!(other_err.is_path_unavailable(), "{other_err}");
+    other_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // 2. For `trust-stalled-agy`: allow check_missing_worktree_path (1st) and
+    //    check_working_dir (2nd) to pass, then stall trust seeding (3rd).
+    core.files.path_lookup.add_hook(&trust_stalled_cwd, || {});
+    core.files.path_lookup.add_hook(&trust_stalled_cwd, || {});
+    let (trust_entered, trust_release) = core.files.path_lookup.hold_path(&trust_stalled_cwd);
+
+    let (stalled_waiting_tx, stalled_waiting_rx) = std::sync::mpsc::channel();
+    core.sessions
+        .set_on_path_stall_wait_hook("stalled-agy", move || {
+            let _ = stalled_waiting_tx.send(());
+        });
+    let (trust_waiting_tx, trust_waiting_rx) = std::sync::mpsc::channel();
+    core.sessions
+        .set_on_path_stall_wait_hook("trust-stalled-agy", move || {
+            let _ = trust_waiting_tx.send(());
+        });
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::default());
+    let consume_core = core.clone();
+    let consume_consumer = Arc::clone(&consumer);
+    let dispatcher = std::thread::spawn(move || {
+        crate::daemon::resume::consume_resume_on_launch_with_config(
+            &consume_core,
+            true,
+            |_| Some((130, 31)),
+            &consume_consumer,
+            crate::daemon::resume::LaunchResumeConfig {
+                max_concurrency: 4,
+                max_detached: 4,
+                stagger: Duration::ZERO,
+                stall_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap()
+    });
+
+    // Healthy sibling resumes immediately while the other two paths are still stalled.
+    assert!(
+        wait_until_cond(Duration::from_secs(5), || {
+            core.sessions
+                .live_session_ids()
+                .iter()
+                .any(|id| id == "healthy-sibling")
+        }),
+        "unaffected sibling must resume while other paths are stalled"
+    );
+    stalled_waiting_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    trust_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    trust_waiting_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    // While `trust-stalled-agy` is waiting to retry, its prior log must still be untouched.
+    assert!(trust_log.exists());
+    assert!(!trust_prev.exists());
+    assert!(runtime.spawn_specs("stalled-agy").is_empty());
+    assert!(runtime.spawn_specs("trust-stalled-agy").is_empty());
+
+    // Release both transient stalls -> both recover and spawn exactly once with original keys.
+    other_release.send(()).unwrap();
+    trust_release.send(()).unwrap();
+
+    let report = dispatcher.join().unwrap();
+    assert_eq!(
+        report.resumed,
+        vec!["stalled-agy", "trust-stalled-agy", "healthy-sibling"]
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    for (id, expected_key) in [
+        ("stalled-agy", key_stalled),
+        ("trust-stalled-agy", key_trust),
+        ("healthy-sibling", key_sibling),
+    ] {
+        let specs = runtime.spawn_specs(id);
+        assert_eq!(specs.len(), 1, "{id} must spawn exactly once");
+        assert!(
+            specs[0]
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "--conversation" && pair[1] == expected_key),
+            "{id} must preserve its original conversation key: {:?}",
+            specs[0].args
+        );
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, id).unwrap().unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Running);
+        assert_eq!(row.agent_session_key.as_deref(), Some(expected_key));
+        assert_eq!(raw_resume_on_launch(&conn, id), 0);
+    }
+
+    // `trust-stalled-agy` rotated its prior log exactly once right before its actual fork.
+    assert!(!trust_log.exists());
+    assert_eq!(
+        std::fs::read_to_string(&trust_prev).unwrap(),
+        "prior failed launch diagnostics\n"
+    );
+
+    for id in ["stalled-agy", "trust-stalled-agy", "healthy-sibling"] {
+        core.sessions.kill(id).unwrap();
+    }
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
+}
+
+#[test]
+fn launch_resume_persistent_stall_and_missing_directory_never_spawn_1939() {
+    let root = tempfile::tempdir().unwrap();
+    let agy_home = root.path().join("agy-home");
+    let stalled_cwd = root.path().join("persistent-stalled-cwd");
+    let missing_cwd = root.path().join("genuinely-missing-cwd");
+    let healthy_cwd = root.path().join("healthy-cwd");
+    std::fs::create_dir_all(&agy_home).unwrap();
+    std::fs::create_dir_all(&stalled_cwd).unwrap();
+    std::fs::create_dir_all(&healthy_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(60));
+
+    let key_stalled = "00000000-0000-0000-0000-000000002001";
+    let key_missing = "00000000-0000-0000-0000-000000002002";
+    let key_healthy = "00000000-0000-0000-0000-000000002003";
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "persistent-stall",
+            "r-agy",
+            &stalled_cwd,
+            &agy_home,
+            "2026-01-01T00:00:00Z",
+            key_stalled,
+        );
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "missing-dir",
+            "r-agy",
+            &missing_cwd,
+            &agy_home,
+            "2026-01-01T00:00:01Z",
+            key_missing,
+        );
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "healthy-sibling",
+            "r-agy",
+            &healthy_cwd,
+            &agy_home,
+            "2026-01-01T00:00:02Z",
+            key_healthy,
+        );
+    }
+
+    let (entered, release) = core.files.path_lookup.hold_path(&stalled_cwd);
+    let duplicate_stalled_spawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let duplicate_stalled_spawn_flag = Arc::clone(&duplicate_stalled_spawn);
+    core.files.path_lookup.add_hook(&stalled_cwd, move || {
+        duplicate_stalled_spawn_flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let other_err = crate::files::worktree::worktree_checkout(&core, &stalled_cwd, None)
+        .expect_err("stuck lookup must mark path unavailable");
+    assert!(other_err.is_path_unavailable(), "{other_err}");
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::default());
+    let report = crate::daemon::resume::consume_resume_on_launch_with_config(
+        &core,
+        true,
+        |_| Some((120, 30)),
+        &consumer,
+        crate::daemon::resume::LaunchResumeConfig {
+            max_concurrency: 4,
+            max_detached: 4,
+            stagger: Duration::ZERO,
+            stall_timeout: Duration::from_millis(300),
+        },
+    )
+    .unwrap();
+    assert!(consumer.wait_for_workers(Duration::from_secs(5)));
+
+    assert_eq!(report.resumed, vec!["healthy-sibling"]);
+    assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("persistent-stall") && e.contains("path unavailable")),
+        "{:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("missing-dir") && e.contains("working directory does not exist")),
+        "{:?}",
+        report.errors
+    );
+
+    // No duplicate/late PTY for persistent stall or missing directory; keys preserved; claims settled.
+    assert_eq!(runtime.spawned(), vec!["healthy-sibling"]);
+    {
+        let conn = core.db.get().unwrap();
+        for (id, expected_key) in [
+            ("persistent-stall", key_stalled),
+            ("missing-dir", key_missing),
+        ] {
+            let row = crate::repo::session::get_row(&conn, id).unwrap().unwrap();
+            assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+            assert_eq!(row.agent_session_key.as_deref(), Some(expected_key));
+            assert_eq!(raw_resume_on_launch(&conn, id), 0);
+        }
+    }
+
+    // Release the stuck path AFTER launch-resume finished: still no late spawn
+    // and no duplicate path-lookup thread was ever spawned while stuck.
+    assert!(
+        !duplicate_stalled_spawn.load(std::sync::atomic::Ordering::Acquire),
+        "persistent stall must not spawn another path lookup while stuck"
+    );
+    release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_cwd, Duration::from_secs(5)));
+    assert_eq!(runtime.spawned(), vec!["healthy-sibling"]);
+    core.sessions.kill("healthy-sibling").unwrap();
+    assert_eq!(core.files.path_lookup.active_entries(), 0);
+}
+
+#[test]
+fn launch_resume_permit_revocation_during_path_wait_cancels_without_late_spawn_1939() {
+    let root = tempfile::tempdir().unwrap();
+    let agy_home = root.path().join("agy-home");
+    let stalled_cwd = root.path().join("revoke-stalled-cwd");
+    std::fs::create_dir_all(&agy_home).unwrap();
+    std::fs::create_dir_all(&stalled_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(60));
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "sess-revoke",
+            "r-agy",
+            &stalled_cwd,
+            &agy_home,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000003001",
+        );
+    }
+
+    let (entered, release) = core.files.path_lookup.hold_path(&stalled_cwd);
+    let _ = crate::files::worktree::worktree_checkout(&core, &stalled_cwd, None).unwrap_err();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    core.sessions
+        .set_on_path_stall_wait_hook("sess-revoke", move || {
+            let _ = waiting_tx.send(());
+        });
+
+    let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+    let consume_core = core.clone();
+    let consume_consumer = Arc::clone(&consumer);
+    let dispatcher = std::thread::spawn(move || {
+        crate::daemon::resume::consume_resume_on_launch_with_config(
+            &consume_core,
+            true,
+            |_| Some((120, 30)),
+            &consume_consumer,
+            crate::daemon::resume::LaunchResumeConfig {
+                max_concurrency: 2,
+                max_detached: 2,
+                stagger: Duration::ZERO,
+                stall_timeout: Duration::from_secs(30),
+            },
+        )
+        .unwrap()
+    });
+
+    waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    consumer.expire_session("sess-revoke");
+    let report = dispatcher.join().unwrap();
+    assert!(report.resumed.is_empty());
+    assert_eq!(report.errors.len(), 1);
+    assert!(
+        report.errors[0].contains("timed out"),
+        "{:?}",
+        report.errors
+    );
+    assert!(
+        consumer.wait_for_workers(Duration::from_secs(5)),
+        "revoked worker must exit wait_until_free promptly without waiting for path release"
+    );
+
+    // Releasing the path after revocation must never cause a late PTY spawn.
+    release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_cwd, Duration::from_secs(5)));
+    assert!(runtime.spawned().is_empty());
+    let conn = core.db.get().unwrap();
+    assert_eq!(
+        crate::repo::session::get_row(&conn, "sess-revoke")
+            .unwrap()
+            .unwrap()
+            .status,
+        crate::model::SessionStatus::Stopped
+    );
+    assert_eq!(raw_resume_on_launch(&conn, "sess-revoke"), 0);
+}
+
+#[test]
+fn launch_resume_manual_race_during_path_wait_never_duplicates_pty_1939() {
+    for stop_manual_before_retry in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let agy_home = root.path().join("agy-home");
+        let cwd = root.path().join("manual-race-cwd");
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        core.files
+            .path_lookup
+            .set_timeout(Duration::from_millis(60));
+        let key = "00000000-0000-0000-0000-000000003002";
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+            seed_resumable_antigravity_chat_1939(
+                &conn,
+                "sess-manual-race",
+                "r-agy",
+                &cwd,
+                &agy_home,
+                "2026-01-01T00:00:00Z",
+                key,
+            );
+        }
+
+        let (entered, release) = core.files.path_lookup.hold_path(&cwd);
+        let _ = crate::files::worktree::worktree_checkout(&core, &cwd, None).unwrap_err();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        core.sessions
+            .set_on_path_stall_wait_hook("sess-manual-race", move || {
+                let _ = waiting_tx.send(());
+            });
+        let (retry_paused_tx, retry_paused_rx) = std::sync::mpsc::channel();
+        let (retry_proceed_tx, retry_proceed_rx) = std::sync::mpsc::channel();
+        core.sessions
+            .set_before_path_stall_retry_hook("sess-manual-race", move || {
+                let _ = retry_paused_tx.send(());
+                let _ = retry_proceed_rx.recv();
+            });
+
+        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::default());
+        let consume_core = core.clone();
+        let consume_consumer = Arc::clone(&consumer);
+        let dispatcher = std::thread::spawn(move || {
+            crate::daemon::resume::consume_resume_on_launch_with_config(
+                &consume_core,
+                true,
+                |_| Some((120, 30)),
+                &consume_consumer,
+                crate::daemon::resume::LaunchResumeConfig {
+                    max_concurrency: 2,
+                    max_detached: 2,
+                    stagger: Duration::ZERO,
+                    stall_timeout: Duration::from_secs(10),
+                },
+            )
+            .unwrap()
+        });
+
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        retry_paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // Manual Resume wins on the now-free path.
+        core.files
+            .path_lookup
+            .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+        crate::ops::session::session_resume(&core, "sess-manual-race", Some(120), Some(30), false)
+            .unwrap();
+        assert_eq!(runtime.spawned(), vec!["sess-manual-race"]);
+        if stop_manual_before_retry {
+            core.sessions.kill("sess-manual-race").unwrap();
+        }
+
+        // Now let auto-resume Attempt 1 proceed: it must recheck eligibility and NEVER spawn a duplicate.
+        retry_proceed_tx.send(()).unwrap();
+        let report = dispatcher.join().unwrap();
+        assert!(
+            report.resumed.is_empty(),
+            "stop_manual_before_retry={stop_manual_before_retry}: {report:?}"
+        );
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(
+            runtime.spawned().len(),
+            1,
+            "stop_manual_before_retry={stop_manual_before_retry}: auto-resume must never spawn a duplicate PTY"
+        );
+        {
+            let conn = core.db.get().unwrap();
+            assert_eq!(raw_resume_on_launch(&conn, "sess-manual-race"), 0);
+            let expected_status = if stop_manual_before_retry {
+                crate::model::SessionStatus::Stopped
+            } else {
+                crate::model::SessionStatus::Running
+            };
+            assert_eq!(
+                crate::repo::session::get_row(&conn, "sess-manual-race")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                expected_status
+            );
+        }
+        if !stop_manual_before_retry {
+            core.sessions.kill("sess-manual-race").unwrap();
+        }
+    }
+}
+
+#[test]
+fn launch_resume_shutdown_during_path_wait_preserves_claim_for_requeue_1939() {
+    let root = tempfile::tempdir().unwrap();
+    let agy_home = root.path().join("agy-home");
+    let stalled_cwd = root.path().join("shutdown-stalled-cwd");
+    std::fs::create_dir_all(&agy_home).unwrap();
+    std::fs::create_dir_all(&stalled_cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(60));
+    {
+        let mut conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "sess-shutdown",
+            "r-agy",
+            &stalled_cwd,
+            &agy_home,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000003003",
+        );
+        let claim = crate::repo::session::take_resume_on_launch_excluding(
+            &mut conn,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(claim.session_id, "sess-shutdown");
+        assert_eq!(raw_resume_on_launch(&conn, "sess-shutdown"), 2);
+    }
+
+    let (entered, release) = core.files.path_lookup.hold_path(&stalled_cwd);
+    let _ = crate::files::worktree::worktree_checkout(&core, &stalled_cwd, None).unwrap_err();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    core.sessions
+        .set_on_path_stall_wait_hook("sess-shutdown", move || {
+            let _ = waiting_tx.send(());
+        });
+
+    let worker_core = core.clone();
+    let worker = std::thread::spawn(move || {
+        crate::ops::session::session_resume_on_launch(
+            &worker_core,
+            "sess-shutdown",
+            Some(120),
+            Some(30),
+        )
+    });
+
+    waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    core.sessions.begin_shutdown();
+
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(err.to_string().contains("runnerd is stopping"), "{err}");
+    assert!(runtime.spawned().is_empty());
+    assert_eq!(
+        raw_resume_on_launch(&core.db.get().unwrap(), "sess-shutdown"),
+        2,
+        "shutdown during path wait must leave CLAIMED intact for stamp_shutdown_sessions"
+    );
+    let _ = stamp_shutdown_sessions(&core).unwrap();
+    assert_eq!(
+        raw_resume_on_launch(&core.db.get().unwrap(), "sess-shutdown"),
+        1,
+        "stamp_shutdown_sessions must requeue CLAIMED -> PENDING"
+    );
+
+    release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&stalled_cwd, Duration::from_secs(5)));
+    assert!(runtime.spawned().is_empty());
+}
+
+#[test]
+fn launch_resume_post_capture_cancellation_and_deadline_expiry_prevent_spawn_including_shells_1939()
+{
+    // 1. Antigravity chat: permit revocation after `prepare_capture` -> zero spawns.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let agy_home = root.path().join("agy-home");
+        let cwd = root.path().join("post-capture-revoke-cwd");
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+            seed_resumable_antigravity_chat_1939(
+                &conn,
+                "sess-post-capture-revoke",
+                "r-agy",
+                &cwd,
+                &agy_home,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000004001",
+            );
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        core.sessions
+            .set_before_resume_spawn_hook("sess-post-capture-revoke", move || {
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.recv();
+            });
+
+        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::with_manual_expiry());
+        let consume_core = core.clone();
+        let consume_consumer = Arc::clone(&consumer);
+        let dispatcher = std::thread::spawn(move || {
+            crate::daemon::resume::consume_resume_on_launch_with_config(
+                &consume_core,
+                true,
+                |_| Some((120, 30)),
+                &consume_consumer,
+                crate::daemon::resume::LaunchResumeConfig {
+                    max_concurrency: 2,
+                    max_detached: 2,
+                    stagger: Duration::ZERO,
+                    stall_timeout: Duration::from_secs(30),
+                },
+            )
+            .unwrap()
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        consumer.expire_session("sess-post-capture-revoke");
+        let report = dispatcher.join().unwrap();
+        proceed_tx.send(()).unwrap();
+        assert!(report.resumed.is_empty());
+        assert!(consumer.wait_for_workers(Duration::from_secs(5)));
+        assert!(
+            runtime.spawned().is_empty(),
+            "revocation during capture prep must prevent spawn_runtime"
+        );
+    }
+
+    // 2. Permit-less launch + absolute deadline expiry after `prepare_capture` -> zero spawns.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let agy_home = root.path().join("agy-home");
+        let cwd = root.path().join("post-capture-deadline-cwd");
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+            seed_resumable_antigravity_chat_1939(
+                &conn,
+                "sess-post-capture-deadline",
+                "r-agy",
+                &cwd,
+                &agy_home,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000004002",
+            );
+        }
+
+        let hook_sessions = Arc::clone(&core.sessions);
+        core.sessions
+            .set_before_resume_spawn_hook("sess-post-capture-deadline", move || {
+                hook_sessions.advance_test_deadline_offset(Duration::from_secs(60));
+            });
+
+        let err = crate::ops::session::session_resume_on_launch(
+            &core,
+            "sess-post-capture-deadline",
+            Some(120),
+            Some(30),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            runtime.spawned().is_empty(),
+            "expired worker deadline before spawn must prevent spawn_runtime"
+        );
+    }
+
+    // 3. Shutdown during `prepare_capture` -> zero spawns and CLAIMED preserved.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let agy_home = root.path().join("agy-home");
+        let cwd = root.path().join("post-capture-shutdown-cwd");
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let mut conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+            seed_resumable_antigravity_chat_1939(
+                &conn,
+                "sess-post-capture-shutdown",
+                "r-agy",
+                &cwd,
+                &agy_home,
+                "2026-01-01T00:00:00Z",
+                "00000000-0000-0000-0000-000000004003",
+            );
+            assert!(crate::repo::session::take_resume_on_launch_excluding(
+                &mut conn,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap()
+            .is_some());
+        }
+
+        let hook_sessions = Arc::clone(&core.sessions);
+        core.sessions
+            .set_before_resume_spawn_hook("sess-post-capture-shutdown", move || {
+                hook_sessions.begin_shutdown();
+            });
+
+        let err = crate::ops::session::session_resume_on_launch(
+            &core,
+            "sess-post-capture-shutdown",
+            Some(120),
+            Some(30),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("runnerd is stopping"), "{err}");
+        assert!(runtime.spawned().is_empty());
+        assert_eq!(
+            raw_resume_on_launch(&core.db.get().unwrap(), "sess-post-capture-shutdown"),
+            2
+        );
+    }
+
+    // 4. Shell restore: deadline expiry right before spawn -> zero spawns.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("shell-post-capture-cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        {
+            let conn = core.db.get().unwrap();
+            let mut shell_row = crate::test_support::test_session_row(
+                "sess-shell-deadline",
+                crate::model::SessionStatus::Stopped,
+            );
+            shell_row.cwd = Some(cwd.to_string_lossy().into_owned());
+            shell_row.started_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
+            shell_row.agent_runtime = Some("shell".into());
+            shell_row.agent_command = Some("/bin/sh".into());
+            shell_row.launch_definition =
+                Some(crate::test_support::session_definition("shell", "/bin/sh"));
+            shell_row.resume_on_launch = true;
+            crate::test_support::insert_session_row(&conn, &shell_row).unwrap();
+        }
+
+        let hook_sessions = Arc::clone(&core.sessions);
+        core.sessions
+            .set_before_resume_spawn_hook("sess-shell-deadline", move || {
+                hook_sessions.advance_test_deadline_offset(Duration::from_secs(60));
+            });
+
+        let err = crate::ops::session::session_resume_on_launch(
+            &core,
+            "sess-shell-deadline",
+            Some(80),
+            Some(24),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            runtime.spawned().is_empty(),
+            "expired worker deadline on shell restore must prevent spawn_runtime"
+        );
+    }
+}
+
+#[test]
+fn launch_resume_retry_revalidates_claim_and_archive_during_trust_without_spawn_or_log_rotation_1939(
+) {
+    for mode in ["clear_claim", "archive_chat"] {
+        let root = tempfile::tempdir().unwrap();
+        let agy_home = root.path().join("agy-home");
+        let cwd = root.path().join(format!("revalidate-{mode}-cwd"));
+        std::fs::create_dir_all(&agy_home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let runtime = RecordingLaunchRuntime::new();
+        let core =
+            crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+        core.files
+            .path_lookup
+            .set_timeout(Duration::from_millis(60));
+        let session_id = format!("sess-revalidate-{mode}");
+        let key = "00000000-0000-0000-0000-000000004010";
+        {
+            let conn = core.db.get().unwrap();
+            crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+            seed_resumable_antigravity_chat_1939(
+                &conn,
+                &session_id,
+                "r-agy",
+                &cwd,
+                &agy_home,
+                "2026-01-01T00:00:00Z",
+                key,
+            );
+        }
+
+        let log =
+            crate::runtimes::antigravity::agy_capture::log_path(&core.app_data_dir, &session_id);
+        let prev = crate::runtimes::antigravity::agy_capture::previous_log_path(
+            &core.app_data_dir,
+            &session_id,
+        );
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "prior launch diagnostics\n").unwrap();
+
+        // Trigger a transient same-path stall so launch-resume enters its retry attempt.
+        let (entered, release) = core.files.path_lookup.hold_path(&cwd);
+        let _ = crate::files::worktree::worktree_checkout(&core, &cwd, None).unwrap_err();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        core.sessions
+            .set_on_path_stall_wait_hook(&session_id, move || {
+                let _ = waiting_tx.send(());
+            });
+
+        // During the retry's trust lookup, mutate DB eligibility while timestamps stay unchanged.
+        let hook_db = Arc::clone(&core.db);
+        let hook_id = session_id.clone();
+        core.sessions.set_resume_trust_hook(&session_id, move || {
+            let conn = hook_db.get().unwrap();
+            if mode == "clear_claim" {
+                crate::repo::session::clear_chat_resume_on_launch(&conn).unwrap();
+            } else {
+                crate::repo::session::archive(&conn, &hook_id, chrono::Utc::now()).unwrap();
+            }
+        });
+
+        let consumer = Arc::new(crate::daemon::resume::ResumeConsumer::default());
+        let consume_core = core.clone();
+        let consume_consumer = Arc::clone(&consumer);
+        let dispatcher = std::thread::spawn(move || {
+            crate::daemon::resume::consume_resume_on_launch_with_config(
+                &consume_core,
+                true,
+                |_| Some((120, 30)),
+                &consume_consumer,
+                crate::daemon::resume::LaunchResumeConfig {
+                    max_concurrency: 2,
+                    max_detached: 2,
+                    stagger: Duration::ZERO,
+                    stall_timeout: Duration::from_secs(10),
+                },
+            )
+            .unwrap()
+        });
+
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+
+        let report = dispatcher.join().unwrap();
+        assert!(report.resumed.is_empty(), "{mode}: {report:?}");
+        assert_eq!(report.errors.len(), 1, "{mode}: {report:?}");
+        assert!(
+            runtime.spawned().is_empty(),
+            "{mode}: ineligible retry must never fork a PTY"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "prior launch diagnostics\n",
+            "{mode}: ineligible retry must preserve original log untouched"
+        );
+        assert!(
+            !prev.exists(),
+            "{mode}: ineligible retry must not rotate log before failing"
+        );
+        let conn = core.db.get().unwrap();
+        let row = crate::repo::session::get_row(&conn, &session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, crate::model::SessionStatus::Stopped);
+        assert_eq!(row.agent_session_key.as_deref(), Some(key));
+        assert_eq!(raw_resume_on_launch(&conn, &session_id), 0);
+    }
+}
+
+#[test]
+fn headless_fork_resume_does_not_emit_automatic_resume_exit_log_1939() {
+    let root = tempfile::tempdir().unwrap();
+    let agy_home = root.path().join("agy-home");
+    let cwd = root.path().join("fork-cwd");
+    std::fs::create_dir_all(&agy_home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let runtime = RecordingLaunchRuntime::new();
+    let core =
+        crate::test_support::test_core_in_with_runtime(root.path().to_owned(), runtime.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "r-agy", "agy", "antigravity", "agy");
+        seed_resumable_antigravity_chat_1939(
+            &conn,
+            "sess-headless-fork",
+            "r-agy",
+            &cwd,
+            &agy_home,
+            "2026-01-01T00:00:00Z",
+            "00000000-0000-0000-0000-000000004020",
+        );
+    }
+
+    let emitter: Arc<dyn crate::session::manager::SessionEvents> = Arc::new(core.session_events());
+    core.sessions
+        .resume_fork_with_deadline(
+            "sess-headless-fork",
+            Some(120),
+            Some(30),
+            &core.app_data_dir,
+            Arc::clone(&core.db),
+            emitter,
+            None,
+        )
+        .unwrap();
+    core.sessions.kill("sess-headless-fork").unwrap();
+    assert!(
+        core.sessions.automatic_resume_exit_logs().is_empty(),
+        "user-initiated headless fork must not emit resume-on-launch exit diagnostics"
+    );
 }
 
 mod typed_input {

@@ -495,6 +495,35 @@ impl SessionManager {
                         return Err(Error::wsl("WSL2 fork timed out before spawning."));
                     }
                 }
+                if self.is_shutting_down() {
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
+                    return Err(Error::msg("runnerd is stopping"));
+                }
+                if !adapter.prepare_capture(app_data_dir, &session_id)
+                    && !adapter.disable_capture_args(app_data_dir, &session_id, &mut spec)
+                {
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
+                    return Err(Error::msg(format!(
+                        "cannot isolate {} launch log for {session_id} before spawning",
+                        role.runtime
+                    )));
+                }
+                if wsl_env.is_some() && self.wsl_deadline_expired(Some(fork_deadline)) {
+                    let _ = delete_failed_fork(&pool, &session_id);
+                    events.updated(&SessionUpdatedEvent {
+                        session_id: session_id.clone(),
+                        mission_id: None,
+                    });
+                    return Err(Error::wsl("WSL2 fork timed out before spawning."));
+                }
                 let spawning = self.shutdown.read().unwrap();
                 if *spawning {
                     drop(spawning);
@@ -808,7 +837,7 @@ impl SessionManager {
                 }
 
                 let resume_started_at = Instant::now();
-                let resume_result = self.resume_on_launch_with_deadline(
+                let resume_result = self.resume_fork_with_deadline(
                     &session_id,
                     cols,
                     rows,

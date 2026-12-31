@@ -1,5 +1,27 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchResumeTimestamps {
+    pub(crate) started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) stopped_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LaunchResumeOptions<'a> {
+    pub(crate) permit: Option<&'a LaunchResumePermit>,
+    pub(crate) wsl_deadline: Option<std::time::Instant>,
+    pub(crate) launch_deadline: Option<std::time::Instant>,
+    pub(crate) expected_timestamps: Option<LaunchResumeTimestamps>,
+    pub(crate) require_launch_claim: bool,
+    pub(crate) automatic_resume: bool,
+}
+
+impl LaunchResumeOptions<'_> {
+    pub(super) fn requires_eligibility_recheck(self) -> bool {
+        self.automatic_resume || self.require_launch_claim || self.expected_timestamps.is_some()
+    }
+}
+
 // Held through handle and forwarder installation. Drop in reverse acquisition order.
 pub(super) struct ResumePublication<'a> {
     shutdown: std::sync::RwLockReadGuard<'a, bool>,
@@ -47,8 +69,7 @@ impl SessionManager {
             events,
             true,
             false,
-            None,
-            None,
+            LaunchResumeOptions::default(),
         )
     }
 
@@ -64,20 +85,24 @@ impl SessionManager {
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
     ) -> Result<SpawnedSession> {
-        self.resume_on_launch_with_permit(
+        self.resume_on_launch_with_options(
             session_id,
             cols,
             rows,
             app_data_dir,
             pool,
             events,
-            None,
-            None,
+            LaunchResumeOptions {
+                automatic_resume: true,
+                ..Default::default()
+            },
         )
     }
 
+    /// Launches a freshly materialized headless fork without allowing fresh
+    /// fallback, while keeping user-initiated fork semantics (`automatic_resume = false`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resume_on_launch_with_deadline(
+    pub(crate) fn resume_fork_with_deadline(
         self: &Arc<Self>,
         session_id: &str,
         cols: Option<u16>,
@@ -87,20 +112,22 @@ impl SessionManager {
         events: Arc<dyn SessionEvents>,
         wsl_deadline: Option<std::time::Instant>,
     ) -> Result<SpawnedSession> {
-        self.resume_with_fresh_fallback(
+        self.resume_on_launch_with_options(
             session_id,
             cols,
             rows,
             app_data_dir,
             pool,
             events,
-            false,
-            false,
-            None,
-            wsl_deadline,
+            LaunchResumeOptions {
+                wsl_deadline,
+                automatic_resume: false,
+                ..Default::default()
+            },
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resume_on_launch_with_permit(
         self: &Arc<Self>,
@@ -113,6 +140,33 @@ impl SessionManager {
         permit: Option<&LaunchResumePermit>,
         wsl_deadline: Option<std::time::Instant>,
     ) -> Result<SpawnedSession> {
+        self.resume_on_launch_with_options(
+            session_id,
+            cols,
+            rows,
+            app_data_dir,
+            pool,
+            events,
+            LaunchResumeOptions {
+                permit,
+                wsl_deadline,
+                automatic_resume: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_on_launch_with_options(
+        self: &Arc<Self>,
+        session_id: &str,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        app_data_dir: &Path,
+        pool: Arc<DbPool>,
+        events: Arc<dyn SessionEvents>,
+        options: LaunchResumeOptions<'_>,
+    ) -> Result<SpawnedSession> {
         self.resume_with_fresh_fallback(
             session_id,
             cols,
@@ -122,8 +176,7 @@ impl SessionManager {
             events,
             false,
             false,
-            permit,
-            wsl_deadline,
+            options,
         )
     }
 
@@ -160,8 +213,10 @@ impl SessionManager {
             events,
             true,
             true,
-            None,
-            wsl_deadline,
+            LaunchResumeOptions {
+                wsl_deadline,
+                ..Default::default()
+            },
         )
     }
 
@@ -176,13 +231,12 @@ impl SessionManager {
         events: Arc<dyn SessionEvents>,
         allow_fresh_fallback: bool,
         fresh: bool,
-        permit: Option<&LaunchResumePermit>,
-        explicit_wsl_deadline: Option<std::time::Instant>,
+        options: LaunchResumeOptions<'_>,
     ) -> Result<SpawnedSession> {
         let claim = self
             .try_claim_resume(session_id)
             .ok_or_else(|| Error::msg(format!("session {session_id} is already being resumed")))?;
-        self.resume_claimed_with_permit(
+        self.resume_claimed_with_options(
             claim,
             session_id,
             cols,
@@ -192,8 +246,7 @@ impl SessionManager {
             events,
             allow_fresh_fallback,
             fresh,
-            permit,
-            explicit_wsl_deadline,
+            options,
         )
     }
 
@@ -211,7 +264,7 @@ impl SessionManager {
         fresh: bool,
         explicit_wsl_deadline: Option<std::time::Instant>,
     ) -> Result<SpawnedSession> {
-        self.resume_claimed_with_permit(
+        self.resume_claimed_with_options(
             claim,
             session_id,
             cols,
@@ -221,13 +274,15 @@ impl SessionManager {
             events,
             allow_fresh_fallback,
             fresh,
-            None,
-            explicit_wsl_deadline,
+            LaunchResumeOptions {
+                wsl_deadline: explicit_wsl_deadline,
+                ..Default::default()
+            },
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn resume_claimed_with_permit(
+    fn resume_claimed_with_options(
         self: &Arc<Self>,
         _claim: ResumeClaim,
         session_id: &str,
@@ -238,33 +293,17 @@ impl SessionManager {
         events: Arc<dyn SessionEvents>,
         allow_fresh_fallback: bool,
         fresh: bool,
-        permit: Option<&LaunchResumePermit>,
-        explicit_wsl_deadline: Option<std::time::Instant>,
+        options: LaunchResumeOptions<'_>,
     ) -> Result<SpawnedSession> {
-        self.check_resume_allowed(permit)?;
+        let permit = options.permit;
+        let explicit_wsl_deadline = options.wsl_deadline;
+        let path_lookup_deadline = options.launch_deadline;
+        self.check_resume_allowed(permit, options.launch_deadline)?;
         // Validate the row + collect everything we need under a single
         // short-lived connection. We deliberately don't hold the conn
         // across the spawn (which itself grabs a pool slot for the
         // status update).
-        let snap = {
-            let conn = pool.get()?;
-            let row = crate::repo::session::get_row(&conn, session_id)?
-                .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
-            if !fresh && matches!(row.status, crate::model::SessionStatus::Running) {
-                return Err(Error::msg(format!(
-                    "session {session_id} is already running — attach instead"
-                )));
-            }
-            if row.archived_at.is_some() {
-                return Err(Error::msg(format!(
-                    "session {session_id} is archived — un-archive before resuming"
-                )));
-            }
-            if fresh && (row.mission_id.is_none() || row.slot_id.is_none()) {
-                return Err(Error::msg("only mission slots can be restarted"));
-            }
-            row
-        };
+        let snap = Self::verify_resume_eligibility(&pool, session_id, fresh, options)?;
 
         self.stop_retained_late_handles_for_session(session_id)?;
 
@@ -286,9 +325,7 @@ impl SessionManager {
                 app_data_dir,
                 pool,
                 events,
-                allow_fresh_fallback,
-                permit,
-                explicit_wsl_deadline,
+                options,
             );
         }
 
@@ -462,7 +499,7 @@ impl SessionManager {
                 .as_deref()
                 .filter(|cwd| !cwd.is_empty())
             {
-                if !self.check_working_dir(Path::new(cwd))? {
+                if !self.check_working_dir_with_deadline(Path::new(cwd), path_lookup_deadline)? {
                     return Err(Error::msg(format!(
                         "working directory does not exist: {cwd}"
                     )));
@@ -617,7 +654,8 @@ impl SessionManager {
         // can silently substitute HOME. Non-shell working directories were
         // already validated above.
         let (resolved_cwd, shell_cwd_notice) = if role_shell {
-            let (cwd, notice) = self.shell_resume_cwd(&snap, &pool)?;
+            let (cwd, notice) =
+                self.shell_resume_cwd_with_deadline(&snap, &pool, path_lookup_deadline)?;
             (Some(cwd), notice)
         } else {
             (resolved_cwd_for_check, None)
@@ -910,14 +948,14 @@ impl SessionManager {
             accounts.apply_spawn_spec(&pool, definition, &role, &mut spec)?;
         }
 
-        self.check_resume_allowed(permit)?;
+        self.check_resume_allowed(permit, options.launch_deadline)?;
 
         // Seed project trust and prepare fallible WSL staging BEFORE killing the
         // old PTY or committing a fresh restart's new definition/key so any
         // rejected preflight/staging leaves the live slot and saved key intact (#988 SF-2).
         #[cfg(test)]
         self.run_resume_trust_hook(session_id);
-        let starts_trusted = self.seed_runtime_project_trust_for_target(
+        let starts_trusted = self.seed_runtime_project_trust_for_target_with_deadline(
             session_id,
             &role.runtime,
             spec.cwd.as_deref(),
@@ -926,6 +964,7 @@ impl SessionManager {
             Some(&spec.args),
             &spec.env,
             spec.wsl_target.as_ref(),
+            path_lookup_deadline,
         )?;
         let capture_root = match self
             .runtime_adapter(&role.runtime)
@@ -952,11 +991,14 @@ impl SessionManager {
             )?;
         }
 
-        // Recheck launch-resume revocation, shutdown, and WSL deadline after
-        // potentially slow WSL staging before touching the old PTY or DB (#988 SF-10).
-        self.check_resume_allowed(permit)?;
+        // Recheck launch-resume revocation, shutdown, deadline, and eligibility after
+        // potentially slow trust/WSL staging before touching the old PTY or DB (#988 SF-10).
+        self.check_resume_allowed(permit, options.launch_deadline)?;
         if self.wsl_deadline_expired(wsl_deadline) {
             return Err(Error::wsl("WSL2 session resume timed out before spawning."));
+        }
+        if options.requires_eligibility_recheck() {
+            Self::verify_resume_eligibility(&pool, session_id, fresh, options)?;
         }
 
         if fresh && matches!(snap.status, crate::model::SessionStatus::Running) {
@@ -986,6 +1028,9 @@ impl SessionManager {
                 },
                 |effect| {
                     let conn = pool.get()?;
+                    if !fresh && options.requires_eligibility_recheck() {
+                        Self::verify_resume_eligibility_in_conn(&conn, session_id, false, options)?;
+                    }
                     let updated = crate::repo::session::resume_in_place(
                         &conn,
                         session_id,
@@ -1015,7 +1060,9 @@ impl SessionManager {
         let defer_running_until_publish = !fresh;
         if !defer_running_until_publish {
             let resume_result = match self.run_unless_shutting_down(|| {
-                if permit.is_some_and(LaunchResumePermit::is_revoked) {
+                if permit.is_some_and(LaunchResumePermit::is_revoked)
+                    || self.deadline_expired(options.launch_deadline)
+                {
                     return Err(Error::msg("launch resume timed out"));
                 }
                 persist_running()
@@ -1040,11 +1087,11 @@ impl SessionManager {
                 wsl_staging_guard,
             },
             &snap,
+            app_data_dir,
             &pool,
             &role.runtime,
             size_source,
-            allow_fresh_fallback,
-            permit,
+            options,
             defer_running_until_publish.then_some(persist_running),
         )?;
 
@@ -1076,6 +1123,7 @@ impl SessionManager {
         };
 
         let capture_stop = started.output.stop_flag();
+        let capture_isolated = started.capture_isolated;
         let pending_first_turn = self.build_pending_first_turn(
             &role,
             &plan,
@@ -1139,21 +1187,24 @@ impl SessionManager {
                 resume_check,
                 emit_ctx: resume_emit_ctx,
             }),
+            options.automatic_resume,
             &pool,
             &events,
         );
         drop(publication);
 
-        self.start_runtime_capture(
-            &role.runtime,
-            session_id,
-            snap.mission_id.clone(),
-            app_data_dir,
-            &started_at,
-            capture_stop,
-            &pool,
-            &events,
-        );
+        if capture_isolated {
+            self.start_runtime_capture(
+                &role.runtime,
+                session_id,
+                snap.mission_id.clone(),
+                app_data_dir,
+                &started_at,
+                capture_stop,
+                &pool,
+                &events,
+            );
+        }
 
         if let Some(ctx) = rollout_capture.as_ref() {
             self.spawn_rollout_capture_if_unkeyed(session_id, ctx);
@@ -1179,14 +1230,77 @@ impl SessionManager {
         })
     }
 
-    fn check_resume_allowed(&self, permit: Option<&LaunchResumePermit>) -> Result<()> {
+    pub(super) fn check_resume_allowed(
+        &self,
+        permit: Option<&LaunchResumePermit>,
+        launch_deadline: Option<Instant>,
+    ) -> Result<()> {
         if self.is_shutting_down() {
             return Err(Error::msg("runnerd is stopping"));
         }
-        if permit.is_some_and(LaunchResumePermit::is_revoked) {
+        if permit.is_some_and(LaunchResumePermit::is_revoked)
+            || self.deadline_expired(launch_deadline)
+        {
             return Err(Error::msg("launch resume timed out"));
         }
         Ok(())
+    }
+
+    pub(super) fn verify_resume_eligibility(
+        pool: &DbPool,
+        session_id: &str,
+        fresh: bool,
+        options: LaunchResumeOptions<'_>,
+    ) -> Result<crate::repo::session::SessionRowDb> {
+        let conn = pool.get()?;
+        Self::verify_resume_eligibility_in_conn(&conn, session_id, fresh, options)
+    }
+
+    pub(super) fn verify_resume_eligibility_in_conn(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        fresh: bool,
+        options: LaunchResumeOptions<'_>,
+    ) -> Result<crate::repo::session::SessionRowDb> {
+        let row = crate::repo::session::get_row(conn, session_id)?
+            .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
+        if !fresh && matches!(row.status, crate::model::SessionStatus::Running) {
+            return Err(Error::msg(format!(
+                "session {session_id} is already running — attach instead"
+            )));
+        }
+        if row.archived_at.is_some() {
+            return Err(Error::msg(format!(
+                "session {session_id} is archived — un-archive before resuming"
+            )));
+        }
+        if fresh && (row.mission_id.is_none() || row.slot_id.is_none()) {
+            return Err(Error::msg("only mission slots can be restarted"));
+        }
+        if let Some(mid) = row.mission_id.as_deref() {
+            let mission_active = crate::repo::mission::get(conn, mid)?.is_some_and(|mission| {
+                mission.archived_at.is_none()
+                    && mission.status == crate::model::MissionStatus::Running
+            });
+            if !mission_active {
+                return Err(Error::msg("mission is not running"));
+            }
+        }
+        if options.require_launch_claim
+            && !crate::repo::session::is_resume_on_launch_claimed(conn, session_id)?
+        {
+            return Err(Error::msg(format!(
+                "session {session_id} launch claim was already settled"
+            )));
+        }
+        if let Some(expected) = options.expected_timestamps {
+            if row.started_at != expected.started_at || row.stopped_at != expected.stopped_at {
+                return Err(Error::msg(format!(
+                    "session {session_id} changed state before automatic resume"
+                )));
+            }
+        }
+        Ok(row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1194,11 +1308,11 @@ impl SessionManager {
         &self,
         process: PreparedProcess,
         snap: &crate::repo::session::SessionRowDb,
+        app_data_dir: &Path,
         pool: &Arc<DbPool>,
         runtime: &str,
         size_source: &str,
-        manual: bool,
-        permit: Option<&LaunchResumePermit>,
+        options: LaunchResumeOptions<'_>,
         publish_row: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(StartedProcess, ResumePublication<'_>)> {
         let PreparedProcess {
@@ -1208,6 +1322,7 @@ impl SessionManager {
             wsl_deadline,
             mut wsl_staging_guard,
         } = process;
+        let permit = options.permit;
         let session_id = snap.id.as_str();
         let initial_size = spec
             .initial_size
@@ -1225,15 +1340,19 @@ impl SessionManager {
                 }
             }
         };
-        // Re-check cancellation and WSL deadline right before `spawn_runtime` so
-        // shutdown or timeout revocation never forks a new child merely to kill it.
-        if let Err(error) = self.check_resume_allowed(permit) {
+        // Re-check cancellation, deadline, and DB eligibility after slow preflight
+        // work (trust seeding, WSL staging, shell cwd lookup) BEFORE touching
+        // capture logs or starting a PTY.
+        if let Err(error) = self.check_resume_allowed(permit, options.launch_deadline) {
             rollback_stopped();
             return Err(error);
         }
         if self.wsl_deadline_expired(wsl_deadline) {
             rollback_stopped();
             return Err(Error::wsl("WSL2 session resume timed out before spawning."));
+        }
+        if !already_running && options.requires_eligibility_recheck() {
+            Self::verify_resume_eligibility(pool, session_id, false, options)?;
         }
         if let Some(cell) = self
             .latest_requested_cell_size(session_id)
@@ -1242,6 +1361,30 @@ impl SessionManager {
             spec.initial_cell_size = Some(cell);
         }
         let initial_cell_size = spec.initial_cell_size;
+        let adapter = self.runtime_adapter(runtime);
+        let capture_isolated = adapter.prepare_capture(app_data_dir, session_id);
+        if !capture_isolated && !adapter.disable_capture_args(app_data_dir, session_id, &mut spec) {
+            rollback_stopped();
+            return Err(Error::msg(format!(
+                "cannot isolate {runtime} launch log for {session_id} before spawning"
+            )));
+        }
+        if !already_running && options.requires_eligibility_recheck() {
+            Self::verify_resume_eligibility(pool, session_id, false, options)?;
+        }
+        #[cfg(test)]
+        self.run_before_resume_spawn_hook(session_id);
+        // Re-check cancellation and deadlines AFTER blocking capture preparation
+        // and final DB eligibility work immediately before `spawn_runtime` so
+        // shutdown/revocation/expiry never forks a child merely to kill it.
+        if let Err(error) = self.check_resume_allowed(permit, options.launch_deadline) {
+            rollback_stopped();
+            return Err(error);
+        }
+        if self.wsl_deadline_expired(wsl_deadline) {
+            rollback_stopped();
+            return Err(Error::wsl("WSL2 session resume timed out before spawning."));
+        }
         let (rt_session, output) = match self.spawn_runtime(spec) {
             Ok(p) => {
                 if let Some(guard) = wsl_staging_guard.as_mut() {
@@ -1270,7 +1413,9 @@ impl SessionManager {
         };
         let rejected = if *publication.shutdown {
             Some(("shutdown", Error::msg("runnerd is stopping")))
-        } else if permit.is_some_and(LaunchResumePermit::is_revoked) {
+        } else if permit.is_some_and(LaunchResumePermit::is_revoked)
+            || self.deadline_expired(options.launch_deadline)
+        {
             Some(("timed-out", Error::msg("launch resume timed out")))
         } else if self.wsl_deadline_expired(wsl_deadline) {
             Some((
@@ -1315,7 +1460,11 @@ impl SessionManager {
         // came from (#366).
         log::info!(
             "{} fork: session={session_id} runtime={} size={}x{} source={size_source}",
-            if manual { "resume" } else { "resume-on-launch" },
+            if options.automatic_resume {
+                "resume-on-launch"
+            } else {
+                "resume"
+            },
             runtime,
             initial_size.0,
             initial_size.1,
@@ -1336,6 +1485,7 @@ impl SessionManager {
                 spawn_pid,
                 initial_cell_size,
                 prompt_file,
+                capture_isolated,
             },
             publication,
         ))

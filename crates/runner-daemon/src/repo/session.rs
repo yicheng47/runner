@@ -1057,6 +1057,16 @@ pub fn finish_resume_on_launch(conn: &Connection, id: &str) -> rusqlite::Result<
     .map(|updated| updated > 0)
 }
 
+pub(crate) fn is_resume_on_launch_claimed(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT resume_on_launch = ?2 FROM sessions WHERE id = ?1",
+        rusqlite::params![id, RESUME_ON_LAUNCH_CLAIMED],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|claimed| claimed.unwrap_or(false))
+}
+
 pub fn mark_resume_on_launch_claimed(conn: &Connection, id: &str) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE sessions SET resume_on_launch = ?2 WHERE id = ?1",
