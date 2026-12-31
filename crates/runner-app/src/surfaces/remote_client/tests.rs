@@ -25421,6 +25421,47 @@ fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interru
             let (store, fake, clients) = fixture(&mut cx, temp.path());
             let window = add_window(&mut cx, &store, temp.path(), "magicdns-client-flow");
 
+            // Shared localized interrupted-recovery formatter checks across all 3 outcomes in
+            // both EN and zh-hans (ensuring {computer} is always substituted, local_save_failed
+            // never claims definite failure, unknown-fingerprint never directs guessing/revoking,
+            // and known-fingerprint requires checking local save + `runner remote devices`)!
+            {
+                let fp = "9999 8888 7777 6666 5555";
+                let (d_lost, s_lost) =
+                    pairing::format_interrupted_magic_dns_copy("Mac Studio", Some(fp), false);
+                assert!(d_lost.contains("Mac Studio") && !d_lost.contains("{computer}"));
+                assert!(
+                    s_lost.contains("Mac Studio")
+                        && s_lost.contains(fp)
+                        && s_lost.contains("runner remote devices")
+                        && s_lost.contains(&format!("runner remote revoke \"{fp}\""))
+                        && !s_lost.contains("{computer}")
+                        && !s_lost.contains("{fingerprint}")
+                );
+
+                let (d_save, s_save) =
+                    pairing::format_interrupted_magic_dns_copy("Mac Studio", Some(fp), true);
+                assert!(d_save.contains("Mac Studio") && !d_save.contains("{computer}"));
+                assert!(
+                    !d_save.contains("could not save it locally")
+                        && !d_save.contains("未能将其保存到本地"),
+                    "timeout/cancel local_save_failed must not claim local save definitely failed: {d_save}"
+                );
+                assert!(s_save.contains("runner remote devices") && s_save.contains(fp));
+
+                let (d_unk, s_unk) =
+                    pairing::format_interrupted_magic_dns_copy("Mac Studio", None, false);
+                assert!(d_unk.contains("Mac Studio") && !d_unk.contains("{computer}"));
+                assert!(
+                    s_unk.contains("Mac Studio")
+                        && s_unk.contains("runner remote devices")
+                        && !s_unk.contains("{computer}")
+                        && !s_unk.contains("Revoke any unexpected")
+                        && !s_unk.contains("请在主机上撤销"),
+                    "unknown-fingerprint recovery must format host and never direct revoking an arbitrary key: {s_unk}"
+                );
+            }
+
             // 1. Add computer chooser shows both methods in SIGNED-OUT and SIGNED-IN states.
             store.update(&mut cx, |store, cx| {
                 store.remote_status = Some(RemoteStatus {

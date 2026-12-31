@@ -524,6 +524,39 @@ fn localized_magic_dns_error(kind: MagicDnsErrorKind, attempted_port: Option<u16
     }
 }
 
+pub(super) fn format_interrupted_magic_dns_copy(
+    host_name: &str,
+    attempted_fingerprint: Option<&str>,
+    local_save_failed: bool,
+) -> (String, String) {
+    let host = host_name.to_owned();
+    if let Some(fp) = attempted_fingerprint {
+        let detail = crate::i18n::tf(
+            if local_save_failed {
+                "client.magic_dns_interrupted_save_failed"
+            } else {
+                "client.magic_dns_interrupted_detail"
+            },
+            &[("computer", host.clone())],
+        );
+        let steps = crate::i18n::tf(
+            "client.magic_dns_recovery_steps",
+            &[("computer", host), ("fingerprint", fp.to_owned())],
+        );
+        (detail, steps)
+    } else {
+        let detail = crate::i18n::tf(
+            "client.magic_dns_interrupted_unknown",
+            &[("computer", host.clone())],
+        );
+        let steps = crate::i18n::tf(
+            "client.magic_dns_recovery_steps_unknown",
+            &[("computer", host)],
+        );
+        (detail, steps)
+    }
+}
+
 fn record_stale_interrupted_magic_dns(
     root: &mut NativeRoot,
     host_name: String,
@@ -2292,32 +2325,11 @@ impl RemoteClient {
             "client.magic_dns_interrupted_banner_title",
             &[("computer", notice.host_name.clone())],
         );
-        let detail = if notice.attempted_fingerprint.is_some() {
-            crate::i18n::tf(
-                if notice.local_save_failed {
-                    "client.magic_dns_interrupted_save_failed"
-                } else {
-                    "client.magic_dns_interrupted_detail"
-                },
-                &[("computer", notice.host_name.clone())],
-            )
-        } else {
-            crate::i18n::tf(
-                "client.magic_dns_interrupted_unknown",
-                &[("computer", notice.host_name.clone())],
-            )
-        };
-        let steps = if let Some(fp) = notice.attempted_fingerprint.as_ref() {
-            crate::i18n::tf(
-                "client.magic_dns_recovery_steps",
-                &[
-                    ("computer", notice.host_name.clone()),
-                    ("fingerprint", fp.clone()),
-                ],
-            )
-        } else {
-            crate::i18n::text("client.magic_dns_recovery_steps_unknown").to_owned()
-        };
+        let (detail, steps) = format_interrupted_magic_dns_copy(
+            &notice.host_name,
+            notice.attempted_fingerprint.as_deref(),
+            notice.local_save_failed,
+        );
 
         let (copy_fp_focus, copy_cmd_focus, dismiss_focus) = match focus_handles {
             Some((a, b, c)) => (Some(a), Some(b), Some(c)),
@@ -3440,35 +3452,25 @@ impl RemoteClient {
                         .whitespace_normal()
                         .child(crate::i18n::text("client.magic_dns_revoked_detail")),
                 )
+                .child(
+                    div()
+                        .text_size(theme::text_meta())
+                        .line_height(rems(18. / 16.))
+                        .text_color(theme::faint())
+                        .whitespace_normal()
+                        .child(crate::i18n::text("client.magic_dns_revoked_existing_hint")),
+                )
                 .into_any_element(),
             MagicDnsStep::Interrupted {
                 attempted_fingerprint,
                 host_name,
                 local_save_failed,
             } => {
-                let detail = if attempted_fingerprint.is_some() {
-                    crate::i18n::tf(
-                        if *local_save_failed {
-                            "client.magic_dns_interrupted_save_failed"
-                        } else {
-                            "client.magic_dns_interrupted_detail"
-                        },
-                        &[("computer", host_name.clone())],
-                    )
-                } else {
-                    crate::i18n::tf(
-                        "client.magic_dns_interrupted_unknown",
-                        &[("computer", host_name.clone())],
-                    )
-                };
-                let steps = if let Some(fp) = attempted_fingerprint.as_ref() {
-                    crate::i18n::tf(
-                        "client.magic_dns_recovery_steps",
-                        &[("computer", host_name.clone()), ("fingerprint", fp.clone())],
-                    )
-                } else {
-                    crate::i18n::text("client.magic_dns_recovery_steps_unknown").to_owned()
-                };
+                let (detail, steps) = format_interrupted_magic_dns_copy(
+                    host_name,
+                    attempted_fingerprint.as_deref(),
+                    *local_save_failed,
+                );
                 let mut body = div()
                     .debug_selector(|| "COMPUTER_PAIR_INTERRUPTED".into())
                     .flex()

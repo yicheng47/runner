@@ -2446,6 +2446,7 @@ impl NativeRoot {
             return;
         };
         let client = self.core(cx).clone();
+        let refresh_client = client.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let result =
                 spawn_blocking_tailscale_rpc("remote-tailscale-admission-set", move || {
@@ -2462,6 +2463,17 @@ impl NativeRoot {
                         "Tailscale settings worker exited unexpectedly.",
                     ))
                 });
+            // On an unconfirmed RPC error (e.g. lost reply after commit or consumed/expired
+            // probe_ref), refresh authoritative daemon status before updating UI.
+            let refreshed_status = if result.is_err() {
+                spawn_blocking_tailscale_rpc("remote-tailscale-status-refresh", move || {
+                    refresh_client.remote_status()
+                })
+                .await
+                .and_then(Result::ok)
+            } else {
+                None
+            };
             let _ = weak.update_in(cx, |root, window, cx| {
                 let matches_gen = root
                     .settings_page
@@ -2471,6 +2483,7 @@ impl NativeRoot {
                     .is_some_and(|d| d.generation == generation);
                 match result {
                     Ok(set_result) => {
+                        let saved_allowed = set_result.status.tailscale_admission.saved_allowed;
                         // Always apply the committed daemon status and surface any partial-save
                         // consent failure even if the dialog state changed while the RPC ran.
                         root.app_store.update(cx, |store, cx| {
@@ -2481,32 +2494,37 @@ impl NativeRoot {
                             root.close_tailscale_admission_dialog(Some(window), cx);
                         }
                         if set_result.consent_error.is_some() {
-                            root.show_toast(
-                                crate::i18n::text("remote.tailscale_admission_save_failed"),
-                                crate::toast::ToastTone::Error,
-                                cx,
-                            );
+                            let (key, tone) = if saved_allowed {
+                                (
+                                    "remote.tailscale_admission_rpc_uncertain",
+                                    crate::toast::ToastTone::Warning,
+                                )
+                            } else {
+                                (
+                                    "remote.tailscale_admission_save_failed",
+                                    crate::toast::ToastTone::Error,
+                                )
+                            };
+                            root.show_toast(crate::i18n::text(key), tone, cx);
                         }
                     }
                     Err(_) => {
-                        if matches_gen {
-                            if let Some(dialog) =
-                                root.settings_page.remote.tailscale_dialog.as_mut()
-                            {
-                                dialog.submitting = false;
-                                dialog.error = Some(
-                                    crate::i18n::text("remote.tailscale_admission_save_failed")
-                                        .into(),
-                                );
-                            }
-                            cx.notify();
-                        } else {
-                            root.show_toast(
-                                crate::i18n::text("remote.tailscale_admission_save_failed"),
-                                crate::toast::ToastTone::Error,
-                                cx,
-                            );
+                        if let Some(status) = refreshed_status {
+                            root.app_store.update(cx, |store, cx| {
+                                store.apply_remote_status(status, false);
+                                cx.notify();
+                            });
                         }
+                        // Discard the consumed/expired owner probe by closing the dialog so
+                        // retrying requires reopening and running a fresh owner review.
+                        if matches_gen {
+                            root.close_tailscale_admission_dialog(Some(window), cx);
+                        }
+                        root.show_toast(
+                            crate::i18n::text("remote.tailscale_admission_rpc_uncertain"),
+                            crate::toast::ToastTone::Warning,
+                            cx,
+                        );
                     }
                 }
             });

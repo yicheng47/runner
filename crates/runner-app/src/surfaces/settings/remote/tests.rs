@@ -297,9 +297,12 @@ struct RemoteRequests {
     revoke_installation_blocked: std::sync::atomic::AtomicBool,
     revoke_tailscale_node_blocked: std::sync::atomic::AtomicBool,
     tailscale_probe_result: std::sync::Mutex<Option<runner_core::remote::TailscaleAdmissionProbe>>,
+    tailscale_probe_calls: std::sync::atomic::AtomicUsize,
     tailscale_admission_set_requests: std::sync::Mutex<Vec<TailscaleAdmissionSetCall>>,
+    tailscale_admission_set_probe_refs: std::sync::Mutex<Vec<Option<String>>>,
     tailscale_admission_set_result:
         std::sync::Mutex<Option<runner_core::remote::TailscaleAdmissionSetResult>>,
+    tailscale_admission_set_error: std::sync::Mutex<Option<String>>,
     tailscale_admission_set_gates: TailscaleAdmissionGateQueue,
     tailscale_disable_calls: std::sync::atomic::AtomicUsize,
     fail_trust: std::sync::atomic::AtomicBool,
@@ -326,6 +329,8 @@ impl runner_core::protocol::Transport for RemoteRequests {
         use runner_core::protocol::{Request, Response};
         if let Request::remote_tailscale_probe {} = request {
             self.calls.lock().unwrap().push("tailscale probe");
+            self.tailscale_probe_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let probe = self
                 .tailscale_probe_result
                 .lock()
@@ -360,6 +365,23 @@ impl runner_core::protocol::Transport for RemoteRequests {
                 port,
                 probe_ref.is_some(),
             ));
+            self.tailscale_admission_set_probe_refs
+                .lock()
+                .unwrap()
+                .push(probe_ref.as_ref().map(|s| s.0.clone()));
+            let gate = self
+                .tailscale_admission_set_gates
+                .lock()
+                .unwrap()
+                .pop_front();
+            if let Some((entered_tx, release_rx, done_tx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+            }
+            if let Some(err) = self.tailscale_admission_set_error.lock().unwrap().take() {
+                return Err(runner_core::protocol::ClientError::msg(err));
+            }
             let res = self
                 .tailscale_admission_set_result
                 .lock()
@@ -390,16 +412,6 @@ impl runner_core::protocol::Transport for RemoteRequests {
                     }
                 });
             *self.status.lock().unwrap() = res.status.clone();
-            let gate = self
-                .tailscale_admission_set_gates
-                .lock()
-                .unwrap()
-                .pop_front();
-            if let Some((entered_tx, release_rx, done_tx)) = gate {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-                let _ = done_tx.send(());
-            }
             return Ok(Response::remote_set_tailscale_admission(Ok(res)));
         }
         if let Request::remote_disable_tailscale_admission {} = request {
@@ -9649,6 +9661,183 @@ fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix()
                     assert!(!toast.message.contains("RAW_ENGLISH_CONSENT_ERROR"));
                 })
                 .unwrap();
+
+            // 5b. Unconfirmed RPC error (e.g. lost reply after daemon committed OR consumed/expired
+            //     probe_ref): closes dialog (discarding consumed probe), refreshes authoritative
+            //     status, shows uncertain warning (NEVER falsely claiming "remains off"), and
+            //     reopening runs a fresh probe with a new token!
+            *requests.status.lock().unwrap() = active_status.clone();
+            *requests.tailscale_admission_set_error.lock().unwrap() =
+                Some("connection lost after commit".into());
+            *requests.tailscale_probe_result.lock().unwrap() = Some(TailscaleAdmissionProbe {
+                listener_enabled: true,
+                direct_port: 42920,
+                first_use_suggestion: false,
+                saved_allowed: false,
+                effective: TailscaleAdmissionStatus::default(),
+                verified_owner: Some(TailscaleVerifiedOwnerInfo {
+                    display_name: "Alex".into(),
+                    login_name: Some("alex@example.com".into()),
+                    magic_dns_name: Some("mac-studio.tail1a2b.ts.net".into()),
+                    probe_ref: Secret("opaque-probe-consumed".into()),
+                }),
+                unavailable_reason: None,
+                unavailable_message: None,
+            });
+            let before_probes = requests
+                .tailscale_probe_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            window
+                .update(&mut cx, |root, window, cx| {
+                    while root.toasts.dismiss().is_some() {}
+                    root.open_tailscale_admission_dialog(
+                        routes::TailscaleDialogMode::EnableAdmission,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let p3_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page
+                            .remote
+                            .tailscale_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.loading)
+                    })
+                    .unwrap();
+                if ready {
+                    break;
+                }
+                assert!(std::time::Instant::now() < p3_deadline);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
+            let submit = visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_SUBMIT")
+                .unwrap();
+            visual.simulate_click(submit.center(), Default::default());
+            let err_close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let closed = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page.remote.tailscale_dialog.is_none()
+                    })
+                    .unwrap();
+                if closed {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < err_close_deadline,
+                    "unconfirmed RPC Err must close dialog and discard consumed probe_ref"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            window
+                .read_with(&cx, |root, _| {
+                    let toast = root.toasts.active().unwrap();
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Warning);
+                    assert_eq!(
+                        toast.message,
+                        crate::i18n::text("remote.tailscale_admission_rpc_uncertain")
+                    );
+                    assert_ne!(
+                        toast.message,
+                        crate::i18n::text("remote.tailscale_admission_save_failed")
+                    );
+                })
+                .unwrap();
+            store.read_with(&cx, |store, _| {
+                let refreshed = store.remote_status.as_ref().unwrap();
+                assert!(
+                    refreshed.tailscale_admission.saved_allowed,
+                    "unconfirmed RPC Err must refresh authoritative committed daemon status"
+                );
+                assert_eq!(
+                    refreshed.tailscale_admission.state,
+                    TailscaleAdmissionState::Active
+                );
+            });
+            // Reopening requires a fresh owner probe and uses a new token, never the consumed one!
+            *requests.tailscale_probe_result.lock().unwrap() = Some(TailscaleAdmissionProbe {
+                listener_enabled: true,
+                direct_port: 42920,
+                first_use_suggestion: false,
+                saved_allowed: false,
+                effective: TailscaleAdmissionStatus::default(),
+                verified_owner: Some(TailscaleVerifiedOwnerInfo {
+                    display_name: "Alex".into(),
+                    login_name: Some("alex@example.com".into()),
+                    magic_dns_name: Some("mac-studio.tail1a2b.ts.net".into()),
+                    probe_ref: Secret("opaque-probe-fresh".into()),
+                }),
+                unavailable_reason: None,
+                unavailable_message: None,
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.open_tailscale_admission_dialog(
+                        routes::TailscaleDialogMode::EnableAdmission,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let p4_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page
+                            .remote
+                            .tailscale_dialog
+                            .as_ref()
+                            .is_some_and(|d| !d.loading)
+                    })
+                    .unwrap();
+                if ready {
+                    break;
+                }
+                assert!(std::time::Instant::now() < p4_deadline);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            assert!(
+                requests
+                    .tailscale_probe_calls
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= before_probes + 2,
+                "reopening after RPC error must execute a fresh owner probe"
+            );
+            let submit = visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_SUBMIT")
+                .unwrap();
+            visual.simulate_click(submit.center(), Default::default());
+            let fresh_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let closed = window
+                    .read_with(&cx, |root, _| {
+                        root.settings_page.remote.tailscale_dialog.is_none()
+                    })
+                    .unwrap();
+                if closed {
+                    break;
+                }
+                assert!(std::time::Instant::now() < fresh_deadline);
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            {
+                let refs = requests.tailscale_admission_set_probe_refs.lock().unwrap();
+                assert_eq!(
+                    refs.last().and_then(|r| r.as_deref()),
+                    Some("opaque-probe-fresh"),
+                    "retry after reopen must use the fresh probe_ref, never the consumed token"
+                );
+            }
 
             // 6. All 4 revoke coverage combinations produce explicit localized notices!
             for (inst_blk, node_blk, expected_key) in [
