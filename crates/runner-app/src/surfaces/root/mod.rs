@@ -218,6 +218,7 @@ pub(crate) struct NativeRoot {
     pub(crate) remote_client: surfaces::remote_client::RemoteClient,
     pub(crate) render_regions: HashMap<String, Entity<surfaces::render_cache::CachedRegion<Self>>>,
     pub(crate) window_label: String,
+    pub(crate) last_window_title_host: Option<String>,
     pub(crate) log_dir: PathBuf,
     pub(crate) closing: bool,
     pub(crate) window_active: bool,

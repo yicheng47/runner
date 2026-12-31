@@ -8600,6 +8600,7 @@ fn switching_back_to_a_computer_restores_its_selection_and_split_focus() {
     fake.set_overview(data.clone());
     cx.run_until_parked();
     let window = add_window(&mut cx, &store, temp.path(), "remember-remote-selection");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
     let visit = |cx: &mut TestAppContext, computer: Computer| {
         window
             .update(cx, |root, window, cx| {
@@ -8622,6 +8623,7 @@ fn switching_back_to_a_computer_restores_its_selection_and_split_focus() {
 
     visit(&mut cx, computers()[1].clone());
     assert_eq!(active(&mut cx), ("host".into(), "remote-tab".into()));
+    assert_eq!(visual.window_title().as_deref(), Some("Studio — Runner"));
     let focused = window
         .update(&mut cx, |root, _, cx| {
             root.select_remote_item(Item::Tab("project-tab".into()), cx);
@@ -8634,6 +8636,7 @@ fn switching_back_to_a_computer_restores_its_selection_and_split_focus() {
 
     visit(&mut cx, other.clone());
     assert_eq!(active(&mut cx), ("other".into(), "remote-tab".into()));
+    assert_eq!(visual.window_title().as_deref(), Some("Mini — Runner"));
     window
         .update(&mut cx, |root, _, cx| {
             root.select_remote_item(Item::Tab("recent-tab".into()), cx)
@@ -8641,6 +8644,7 @@ fn switching_back_to_a_computer_restores_its_selection_and_split_focus() {
         .unwrap();
 
     visit(&mut cx, computers()[0].clone());
+    assert_eq!(visual.window_title().as_deref(), Some("Runner"));
     assert!(window
         .read_with(&cx, |root, _| root.remote_client.is_local())
         .unwrap());

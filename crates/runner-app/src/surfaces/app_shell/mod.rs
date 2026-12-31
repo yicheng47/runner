@@ -113,12 +113,26 @@ pub(crate) fn terminal_style_for(
 }
 
 impl NativeRoot {
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let host = self.remote_client.active_host_name().unwrap_or_default();
+        if self.last_window_title_host.as_deref() == Some(host) {
+            return;
+        }
+        self.last_window_title_host = Some(host.to_owned());
+        let name = host.replace(char::is_control, " ");
+        match name.trim() {
+            "" => window.set_window_title("Runner"),
+            name => window.set_window_title(&format!("{name} — Runner")),
+        }
+    }
+
     pub(crate) fn render_app_shell(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_theme(window, cx);
+        self.sync_window_title(window);
         self.sync_remote_visibility(window, cx);
         if self.command_palette.read(cx).is_open() {
             let palette = self.command_palette.read(cx);

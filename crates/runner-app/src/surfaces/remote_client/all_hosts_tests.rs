@@ -1246,6 +1246,7 @@ fn all_hosts_cross_host_activation_pane_header_control_bar_footer_and_launcher()
         .unwrap();
     refresh_and_render(&mut visual);
     let local_host_btn_fill = recorded_fill("SIDEBAR_HOST_BUTTON");
+    assert_eq!(visual.window_title().as_deref(), Some("Runner"));
 
     // 1. Click remote row -> opens remote workspace with `{host} · {title}` header, passive ControlBar,
     //    tinted host button in footer, while keeping left sidebar on All Hosts.
@@ -1254,6 +1255,7 @@ fn all_hosts_cross_host_activation_pane_header_control_bar_footer_and_launcher()
         .expect("Win PC tab row");
     visual.simulate_click(remote_row.center(), Default::default());
     refresh_and_render(&mut visual);
+    assert_eq!(visual.window_title().as_deref(), Some("Win PC — Runner"));
 
     window
         .read_with(&visual, |root, cx| {
@@ -1287,6 +1289,7 @@ fn all_hosts_cross_host_activation_pane_header_control_bar_footer_and_launcher()
         .expect("Win PC mission row");
     visual.simulate_click(remote_mission.center(), Default::default());
     refresh_and_render(&mut visual);
+    assert_eq!(visual.window_title().as_deref(), Some("Win PC — Runner"));
     window
         .read_with(&visual, |root, _| {
             assert!(root.all_hosts_mode);
@@ -1319,6 +1322,7 @@ fn all_hosts_cross_host_activation_pane_header_control_bar_footer_and_launcher()
         .expect("local running row");
     visual.simulate_click(local_row.center(), Default::default());
     refresh_and_render(&mut visual);
+    assert_eq!(visual.window_title().as_deref(), Some("Runner"));
     window
         .read_with(&visual, |root, cx| {
             assert!(root.all_hosts_mode, "sidebar must stay on All Hosts");
@@ -2677,6 +2681,7 @@ fn all_hosts_open_in_new_window_preserves_source_window_all_hosts_mode() {
     let window_a = add_window(&mut cx, &store, temp.path(), "all-hosts-win-a");
     let window_b = add_window(&mut cx, &store, temp.path(), "all-hosts-win-b");
     let mut visual_a = VisualTestContext::from_window(window_a.into(), &cx);
+    let mut visual_b = VisualTestContext::from_window(window_b.into(), &cx);
     wait_for_computers(&mut visual_a, &clients, &["self", "win-pc"]);
     clients.update(&mut visual_a, |c, cx| {
         c.connections.insert("win-pc".into(), Connection::Connected);
@@ -2706,6 +2711,8 @@ fn all_hosts_open_in_new_window_preserves_source_window_all_hosts_mode() {
         .unwrap();
     refresh_and_render(&mut visual_a);
 
+    assert_eq!(visual_a.window_title().as_deref(), Some("Runner"));
+    assert_eq!(visual_b.window_title().as_deref(), Some("Win PC — Runner"));
     window_b
         .read_with(&visual_a, |root, _| {
             assert!(!root.all_hosts_mode);
