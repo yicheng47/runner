@@ -11,7 +11,7 @@ A coding agent wants to ask the existing Design chat why a parser accepts empty 
 ## Scope
 
 - Any two distinct, unarchived direct agent chats on the same Runner host can exchange text by default, even across projects. The sending agent chooses whom to message by session ID. A stopped recipient can still receive mail.
-- Runner trusts `RUNNER_SESSION_ID` as the caller for every DM command. `--session` selects the peer. Reject missing or unknown caller IDs, shell and mission sessions, and remote CLI requests.
+- Runner trusts `RUNNER_SESSION_ID` as the caller for every DM command. `--session` selects a peer by full ID. Reject missing, unknown or archived callers, shell and mission sessions, and remote CLI requests.
 - Scope inboxes, reads, acknowledgments and replies to the caller's exchanges. Sending a DM grants no access to the other chat's transcript, terminal, missions or approvals. A fork has its own session ID and starts with no DMs.
 - Keep mission messages in their existing Feed and event log. Existing mission links, report settings, question routing, human approvals and settlement keep their current behavior.
 
@@ -49,8 +49,9 @@ runner msg read --session "$parser" --all
 ```
 
 - `inbox` lists peers with at least one exchanged message, including conversations with zero unread or only outgoing mail. Sort by latest message first. Listing never marks mail read.
-- `read --session` returns unread incoming messages from that peer in order, each with its ID. The first read above leaves Release's count unchanged. `--all` includes retained messages in both directions.
-- Only an unfiltered read that successfully prints and flushes its output acknowledges the incoming messages it returned. A new arrival during output stays unread. Filtering with `--since <message-id>` inspects later messages within the pair and never acknowledges them, even with `--all`. Reject a cursor from another pair.
+- `read --session` returns unread incoming messages from that peer in ID order. The first read above leaves Release's count unchanged. `--all` includes retained messages in both directions.
+- With `--since <message-id>`, show all retained incoming messages after that ID, including previously read messages. Add `--all` to show both directions. The cursor must belong to the pair. Neither filtered form marks anything read.
+- A read without `--since` marks incoming messages read only after all output has printed and flushed successfully. Messages arriving after the read begins stay unread.
 - `reply <message-id> <text>` looks up an incoming DM, rechecks eligibility and sends a new DM to the original sender. Reject unknown, outgoing, unrelated and mission IDs. Replying leaves read state and pending mission questions unchanged.
 
 ### Keep CLI scopes distinct
@@ -64,11 +65,13 @@ runner msg read --session "$parser" --all
 
 Keep `runner msg post` as a compatibility alias for `send`. Preserve existing mission permissions, attribution, attachments, broadcasts, repeated `--to`, leading mentions, filters and output. Members can still omit their mission scope. No mission gains a new recipient or reply route.
 
-Reject mixed scopes, bare sends or reads from a direct chat, DM recipient or sender overrides, and scope or recipient overrides on replies. Never infer a peer from focus. Keep `runner session send` and `send-key` for terminal automation. Never use them as a fallback for messaging.
+Reject mixed scopes, bare sends or reads from a direct chat, and scope or recipient overrides on replies. Reject blank DM text, attachments, sender overrides, `--to` and `--from` on DMs. Never infer a peer from focus. Keep `runner session send` and `send-key` for terminal automation. Never use them as a fallback for messaging.
 
 ## Delivery and lifetime
 
-A short notice points to `runner msg inbox` without exposing the body. Deliver it only when the chat is safely idle. Hold during startup, active work, typing, drafts, composition, pending approval and uncertain input state, including remote control of a local tab ([#1813](https://github.com/yicheng47/runner/issues/1813)). Leave terminal ownership and raw input checks intact. If the recipient reads the message first, cancel its pending notice. Retrying a notice cannot duplicate or acknowledge a message.
+A short notice points to `runner msg inbox` without exposing the body. Deliver it only when the chat is safely idle. Hold during startup, active work, typing, drafts, composition, pending approval and uncertain input state. A draft never times out for DM delivery. If the recipient reads the message first, cancel its pending notice. Retrying a notice cannot duplicate or acknowledge a message.
+
+When a remote client controls the recipient's tab, the host can still store DMs and the recipient agent can read and reply. The host cannot see remote composition, so automatic notices wait until control returns to the host and input is safe, even if the remote user clears a draft. Viewing without taking control adds no hold. Runner never takes control to send a notice. The terminal controls in [#1813](https://github.com/yicheng47/runner/issues/1813) stay unchanged.
 
 | Event | Result |
 | --- | --- |
@@ -81,7 +84,7 @@ A short notice points to `runner msg inbox` without exposing the body. Deliver i
 
 In **Settings → Storage → Automatic cleanup**, the **Keep direct messages** menu offers **7 days**, **30 days**, **90 days** and **Forever** on this computer. **Forever** is the default.
 
-- Count from the recipient's first read. Once the selected period has elapsed, background cleanup removes the message from both chats, including archived chats. Unread messages never expire.
+- Count from the recipient's first read. Background cleanup removes messages older than the selected period from both chats, including archived chats. Unread messages never expire.
 - Before shortening the period, including moving from **Forever** to a fixed duration, preview how many existing messages would be removed. Cancel keeps the previous choice.
 - Extending the period protects remaining history. **Forever** stops automatic cleanup. Neither action restores deleted messages. One-time cleanup and permanent chat deletion remain available.
 
@@ -101,9 +104,11 @@ Show one total for this computer. Break it down into **Missions**, **Direct mess
 
 In Storage, both cleanup rows use a neutral **Delete all** button that opens a confirmation dialog. Give each button an accessible name that includes its target. The final red button names the count and item type, such as **Delete 8 missions** or **Delete 18,420 messages**.
 
-Keep **Storage** and **Archived** as separate Settings tabs. **View in Archived** selects **Missions**, clears search and sorts the list largest first. Open a mission to inspect its history, restore it or delete it individually. Storage has no second mission list.
+Keep **Storage** and **Archived** as separate Settings tabs. **View in Archived** selects **Missions**, clears search and sorts the list largest first. Show the size on each mission row. Open the row to inspect history. Use **Restore** or **Delete** on the row to act on that mission. Storage has no second mission list.
 
-In Archived, **Delete all N missions** covers only matching archived missions. With a search active, show **Delete N matches**. Disable deletion when nothing matches. Confirm the count, size and permanent loss of the missions, their chats and attachments. Active missions, direct chats and project files stay untouched. Refresh both tabs after deletion or restore.
+In **Archived → Missions**, **Delete all N missions** covers only matching archived missions. With a search active, show **Delete N matches**. Confirm the count, size and permanent loss of the missions, their chats and attachments. Mission cleanup leaves active missions, direct chats and project files untouched.
+
+In **All** and **Chats**, confirm only the matching items, with counts by type. When deleting direct chats, warn that their peers will lose all shared DMs, including unread mail. Disable deletion when nothing matches. Refresh both tabs after deletion or restore. If a mission is deleted but some files remain, show a warning and include those files in **Other app data**.
 
 In the private design repo, `runner/desktop/specs/1895-agent-messaging.pen` shows Storage (`DMjEG`), Archived → Missions (`E5DaDf`, work card `shWqV`), search results (`hl4ww`) and the shared bulk confirmation (`qDIWj`). The alternative (`Szu9t`) places mission deletion only in Archived. The filter bug is tracked separately in [#1940](https://github.com/yicheng47/runner/issues/1940).
 
@@ -124,9 +129,9 @@ Update the managed Runner and Runner Dev skills, [Sessions](../guide/concepts/se
 | --- | --- | --- |
 | A. Two peers | Send to two same-role chats on the host, one in the sender's project and one in another project. Switch tabs and pins. Read and reply across projects. | Both exchanges work without setup or approval. Only the selected session gets each DM. Counts and histories stay independent. No mission or Feed event appears. |
 | B. Boundaries | Have a third chat use its own ID to read or reply to another pair's DM. Also try a missing or unknown caller ID, shell, mission member, self, archived recipient and conflicting flags. | The third chat sees only its own exchanges. Refusals leave messages, notices and read state unchanged. |
-| C. Acknowledgment | Filter history, fail output, overlap reads and send during a read. | Only successfully returned incoming IDs are acknowledged. A later arrival stays unread. |
-| D. Delivery | Hold a notice through work, a draft, approval, stop and daemon restart. Repeat while a remote viewer composes input on the host chat. | One stored message, intact input, no transfer of control and no premature acknowledgment. The recipient can read and reply when safe. |
+| C. Acknowledgment | Compare both `--since` forms, fail output, overlap reads and send during a large read. | Filtered reads preserve unread counts. Complete unfiltered reads acknowledge only incoming mail through the starting boundary. A later arrival stays unread. |
+| D. Delivery | Hold a notice through work, a long-lived draft, approval, stop and daemon restart. Clear a remote draft while retaining control. Try reading during the hold and leaving a second DM unread. | No automatic input or ownership change during remote control. Reading cancels the first notice. After control returns and the composer is safe, only the unread mail triggers a notice. A linked mission's report stays independent. |
 | E. Lifecycle | Fork, archive, restore and permanently delete an owned test chat with read and unread DMs. | A fork starts empty. Archiving removes nothing. Restore shows retained history. Successful deletion removes every exchange involving that chat and leaves other pairs intact. |
 | F. Compatibility | Compare mission `send` and `post` with and without explicit scope. Exercise member reads, reports and terminal input. | Existing mission routing and isolation hold. Terminal writes never create or acknowledge DMs. |
 | G. Local cleanup | Try all four choices, cancel a shorter period, restart Runner and extend the period during cleanup. Include old unread mail, a message first read today, archived history and a newer reply to an expired message. | The saved choice persists. The preview matches the chosen period. Only eligible read messages expire. Counts, surviving history and reply routing remain correct. |
-| H. Storage | Open Archived from Storage, inspect a mission, restore one and search. Try individual deletion, filtered deletion and deleting all archived missions from Storage. Cancel before confirming each action. | Counts and sizes match the targets. Cancel changes nothing. Deletion preserves unrelated items. Both tabs refresh and report failures. |
+| H. Storage | Open Archived from Storage, inspect a mission, restore one and search. Try individual deletion, filtered deletion under All, Missions and Chats and all archived missions from Storage. Test cancellation and partial failures. | Confirmed counts and sizes match the targets. Cancel changes nothing. Hidden and restored items survive. Both tabs refresh. Failed deletions remain retryable and leftover files are reported separately. |

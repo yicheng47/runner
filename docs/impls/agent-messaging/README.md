@@ -18,7 +18,7 @@ Parser chat ── msg send --session ──▶ Design chat's inbox    #1895
 
 **Done when** a chat can exchange messages with two peers, read one conversation without touching the other and reply by message ID. Restarting with mail pending preserves history and unread state. Archive suspends delivery and restoration resumes the same conversation.
 
-Explicit chat links, relationship permissions, operator messaging and escalation are separate design work. The [original proposal](https://github.com/yicheng47/runner/blob/f6cb8fc1c9fc10b178cd759d6757b43667bdbaf5/docs/features/1895-agent-messaging.md) preserves the handoff and question-routing scenarios.
+Explicit chat links, relationship permissions, operator messaging and escalation are separate design work. The [orchestration model](../../tech/orchestration-model.md#proposed-messaging-boundaries), [#1751](https://github.com/yicheng47/runner/issues/1751) and [#1695](https://github.com/yicheng47/runner/issues/1695) describe the earlier handoff and question-routing proposals.
 
 ## Phase 2 · Delivery policy [#1108](https://github.com/yicheng47/runner/issues/1108)
 
