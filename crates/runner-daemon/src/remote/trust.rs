@@ -11,6 +11,12 @@ use std::{
 
 pub const TAILSCALE_ADMISSION_FIELD: &str = "tailscale_admission";
 
+#[derive(Debug)]
+pub enum SaveFencedError<E> {
+    Io(&'static str),
+    Aborted(E),
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TailscaleNodeId {
     pub control_authority: String,
@@ -357,8 +363,29 @@ impl Trust {
             || self.revocations.is_some()
             || !self.extra.is_empty()
     }
+    #[cfg(test)]
     pub fn save(&self, root: &Path) -> Result<(), &'static str> {
-        std::fs::create_dir_all(root).map_err(|_| "Could not create remote trust directory")?;
+        match self.save_fenced(root, || Ok::<(), std::convert::Infallible>(())) {
+            Ok(()) => Ok(()),
+            Err(SaveFencedError::Io(err)) => Err(err),
+            Err(SaveFencedError::Aborted(never)) => match never {},
+        }
+    }
+
+    /// Writes `remote-trust.json` to a synced temp file first, then acquires the caller's fence
+    /// immediately before each atomic `persist` replacement attempt (releasing it before any
+    /// Windows retry sleep). If `before_persist` returns `Err(e)`, the temp file is discarded
+    /// without touching `remote-trust.json`.
+    pub fn save_fenced<G, E, F>(
+        &self,
+        root: &Path,
+        mut before_persist: F,
+    ) -> Result<(), SaveFencedError<E>>
+    where
+        F: FnMut() -> Result<G, E>,
+    {
+        std::fs::create_dir_all(root)
+            .map_err(|_| SaveFencedError::Io("Could not create remote trust directory"))?;
         let builder = tempfile::Builder::new();
         #[cfg(unix)]
         let builder = {
@@ -369,29 +396,34 @@ impl Trust {
         };
         let mut file = builder
             .tempfile_in(root)
-            .map_err(|_| "Could not create remote trust file")?;
+            .map_err(|_| SaveFencedError::Io("Could not create remote trust file"))?;
         let mut saved = self.clone();
         for device in &mut saved.devices {
             device.connected = false;
             device.connected_route = None;
         }
-        serde_json::to_writer(&mut file, &saved).map_err(|_| "Could not serialize remote trust")?;
-        file.flush().map_err(|_| "Could not write remote trust")?;
+        serde_json::to_writer(&mut file, &saved)
+            .map_err(|_| SaveFencedError::Io("Could not serialize remote trust"))?;
+        file.flush()
+            .map_err(|_| SaveFencedError::Io("Could not write remote trust"))?;
         file.as_file()
             .sync_all()
-            .map_err(|_| "Could not sync remote trust")?;
+            .map_err(|_| SaveFencedError::Io("Could not sync remote trust"))?;
         // Windows refuses to replace a file while anything holds it open, as a
         // reader or a virus scanner checking the last write briefly does.
         let mut attempts = if cfg!(windows) { 50 } else { 1 };
         loop {
             attempts -= 1;
-            match file.persist(root.join("remote-trust.json")) {
+            let guard = before_persist().map_err(SaveFencedError::Aborted)?;
+            let persist_res = file.persist(root.join("remote-trust.json"));
+            drop(guard);
+            match persist_res {
                 Ok(_) => return Ok(()),
                 Err(error) if attempts > 0 => {
                     file = error.file;
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                Err(_) => return Err("Could not replace remote trust"),
+                Err(_) => return Err(SaveFencedError::Io("Could not replace remote trust")),
             }
         }
     }

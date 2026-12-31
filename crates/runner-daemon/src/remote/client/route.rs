@@ -5435,12 +5435,14 @@ async fn run(
                 }
             }
             let proof_cancel = CancelOnDrop(session.session_closed.child_token());
+            let should_schedule_proof = !installation_proof_completed
+                && session.supports(c::INSTALLATION_PROOF_FEATURE)
+                && client.has_identity_requester();
+            #[cfg(test)]
+            client.notify_installation_proof_decision(should_schedule_proof);
             let mut proof_identity_fut: Option<
                 BoxFuture<'static, Option<(remote::HostKey, u64)>>,
-            > = if !installation_proof_completed
-                && session.supports(c::INSTALLATION_PROOF_FEATURE)
-                && client.has_identity_requester()
-            {
+            > = if should_schedule_proof {
                 let req_client = client.clone();
                 let req_cancel = proof_cancel.0.clone();
                 Some(Box::pin(async move {

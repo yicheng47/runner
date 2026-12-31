@@ -3,12 +3,13 @@ use super::{
     machine::Machine,
     pairing_window::{FinishGate, PairingWindow},
     tailscale::{
-        ScopeComparison, TailscaleOwnerScope, TailscaleProvider, VerifiedLocalTailscale,
-        VerifiedPeerNode,
+        ScopeComparison, TailscaleIdentityUnavailable, TailscaleOwnerScope, TailscaleProvider,
+        VerifiedLocalTailscale, VerifiedPeerNode,
     },
     trust::{
         FieldState, InstallationAdmissionCheck, LearnBindingError, LearnOutcome,
-        MagicDnsCommitError, RollbackReconcileOutcome, TailscaleNodeId, TailscaleOwnerGrant, Trust,
+        MagicDnsCommitError, RollbackReconcileOutcome, SaveFencedError, TailscaleNodeId,
+        TailscaleOwnerGrant, Trust,
     },
     Clock,
 };
@@ -151,8 +152,21 @@ pub(super) enum TailscaleHostDecision {
         expected_revision: channel::TailscalePolicyRevision,
         binding_generation: u64,
     },
+    RejectEncrypted {
+        transport: Box<Transport>,
+        reason: channel::TailscaleRejectReason,
+    },
     RejectPlain(Reject),
     RejectTailscale(channel::TailscaleRejectReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreHelloCommitError {
+    /// Proven before `remote-trust.json` replacement: no device was written.
+    ProvenNoWrite(channel::TailscaleRejectReason),
+    /// Outcome is uncertain (a durable write may already have completed, or timeout/cancel/drop
+    /// raced with commit). Host must close without sending a pre-commit refusal.
+    Uncertain,
 }
 
 pub(super) type PreHelloProofResult = Result<
@@ -162,8 +176,15 @@ pub(super) type PreHelloProofResult = Result<
         String,
         crate::companion::LingerToken,
     ),
-    channel::TailscaleRejectReason,
+    PreHelloCommitError,
 >;
+
+#[derive(Clone, Default)]
+pub(super) struct TailscaleChannelFeedback {
+    pub confirmed_owner_change: bool,
+    pub observed_local: Option<VerifiedLocalTailscale>,
+    pub probe_failed: Option<TailscaleIdentityUnavailable>,
+}
 
 pub(super) enum Event {
     Authenticated {
@@ -212,13 +233,23 @@ pub(super) enum Event {
                 [u8; channel::INSTALLATION_PROOF_REPLY_LEN],
                 remote::PairedDevice,
             ),
-            channel::TailscaleRejectReason,
+            PreHelloCommitError,
         >,
         reply: oneshot::Sender<PreHelloProofResult>,
     },
     TailscaleConfirmedOwnerChange {
         channel: u32,
         instance: u64,
+    },
+    TailscaleLocalIdentityObserved {
+        channel: u32,
+        instance: u64,
+        local: Box<VerifiedLocalTailscale>,
+    },
+    TailscaleLocalProbeFailed {
+        channel: u32,
+        instance: u64,
+        err: TailscaleIdentityUnavailable,
     },
     InstallationProof {
         channel: u32,
@@ -335,6 +366,7 @@ pub(super) struct Channels {
     endpoint_provider: DirectEndpointProvider,
     route_usage_recorder: Option<RouteUsageRecorder>,
     tailscale_provider: Option<Arc<dyn TailscaleProvider>>,
+    tailscale_feedback: VecDeque<TailscaleChannelFeedback>,
     next_direct_id: u32,
     pub(super) features: Vec<&'static str>,
 }
@@ -435,6 +467,10 @@ pub(super) struct SavedTrustState {
     host_public_key: Option<String>,
     has_durable_state: bool,
     last_durable_trust: Option<Trust>,
+    /// Public `PairedDevice` rows durably added by `ConfirmAdmission` for the current host
+    /// identity. Delayed public snapshots (`last_seen`, PIN/link, revoke of another key) merge
+    /// non-revoked entries from here so an acknowledged MagicDNS pairing is never erased on disk.
+    magicdns_added_devices: BTreeMap<String, remote::PairedDevice>,
     revocations: Option<serde_json::Value>,
     installation_bindings: Option<serde_json::Value>,
     extra: BTreeMap<String, serde_json::Value>,
@@ -580,6 +616,10 @@ pub(super) struct TrustWrites {
     #[cfg(test)]
     test_save_gate: Mutex<Option<Arc<super::TestGate>>>,
     #[cfg(test)]
+    test_before_persist_gate: Mutex<Option<Arc<super::TestGate>>>,
+    #[cfg(test)]
+    after_magicdns_commit_gate: Mutex<Option<Arc<super::TestGate>>>,
+    #[cfg(test)]
     fail_next_save: std::sync::atomic::AtomicBool,
 }
 struct InFlightWriteGuard {
@@ -629,6 +669,10 @@ impl Default for TrustWrites {
             #[cfg(test)]
             test_save_gate: Mutex::new(None),
             #[cfg(test)]
+            test_before_persist_gate: Mutex::new(None),
+            #[cfg(test)]
+            after_magicdns_commit_gate: Mutex::new(None),
+            #[cfg(test)]
             fail_next_save: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -640,6 +684,30 @@ impl TrustWrites {
             .test_save_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_before_persist_gate(&self, gate: Option<Arc<super::TestGate>>) {
+        *self
+            .test_before_persist_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_after_magicdns_commit_gate(&self, gate: Option<Arc<super::TestGate>>) {
+        *self
+            .after_magicdns_commit_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    #[cfg(test)]
+    fn take_after_magicdns_commit_gate(&self) -> Option<Arc<super::TestGate>> {
+        self.after_magicdns_commit_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     #[cfg(test)]
@@ -733,6 +801,7 @@ impl TrustWrites {
             saved.host_public_key = Some(host_public_key.to_owned());
             saved.has_durable_state = false;
             saved.last_durable_trust = None;
+            saved.magicdns_added_devices.clear();
             saved.revocations = None;
             saved.installation_bindings = None;
             saved.extra.clear();
@@ -783,6 +852,7 @@ impl TrustWrites {
         saved.host_public_key = Some(new_host_public_key.to_owned());
         saved.has_durable_state = false;
         saved.last_durable_trust = None;
+        saved.magicdns_added_devices.clear();
         saved.revocations = None;
         saved.installation_bindings = None;
         saved.extra.clear();
@@ -922,6 +992,7 @@ impl TrustWrites {
         saved.host_public_key = Some(host_public_key.to_owned());
         saved.has_durable_state = true;
         saved.last_durable_trust = Some(trust.clone());
+        saved.magicdns_added_devices.clear();
         saved.revocations = trust.revocations.clone();
         saved.installation_bindings = trust.installation_bindings.clone();
         saved.extra = trust.extra.clone();
@@ -1416,6 +1487,18 @@ impl TrustWrites {
         let mut committed_device: Option<remote::PairedDevice> = None;
         let mut learned_node: Option<(String, TailscaleNodeId)> = None;
         let mut cleared_grant_rev: Option<u64> = None;
+        struct ConfirmFenceInfo {
+            host_generation: u64,
+            host_pub: String,
+            pairing_pub: String,
+            installation_pub: String,
+            peer_node: TailscaleNodeId,
+            expected_grant_scope: TailscaleOwnerScope,
+            expected_policy_generation: u64,
+            expected_binding_generation: u64,
+            liveness: ProofLiveness,
+        }
+        let mut confirm_fence: Option<ConfirmFenceInfo> = None;
         let is_binding_only = !req.is_reset && req.binding_change.is_some();
         let is_tailscale_op = !req.is_reset && req.tailscale_op.is_some();
         let is_private_rebase = is_binding_only || is_tailscale_op;
@@ -1531,6 +1614,24 @@ impl TrustWrites {
                     snapshot.revocations = saved.revocations.clone();
                     snapshot.installation_bindings = saved.installation_bindings.clone();
                     snapshot.extra = saved.extra.clone();
+                    // Preserve public `PairedDevice` rows durably added by `ConfirmAdmission` so
+                    // an earlier-snapshotted `last_seen`, PIN/link, or unrelated revoke save never
+                    // erases the newly confirmed device on disk while keeping its newer PIN/link
+                    // state and never restoring any revoked key.
+                    if let Some(host_pub) = req.host_public_key.as_deref() {
+                        for (pub_key, added) in &saved.magicdns_added_devices {
+                            let pair_key = (host_pub.to_owned(), pub_key.clone());
+                            let revoked = req.target_revoke_key.as_deref()
+                                == Some(pub_key.as_str())
+                                || policy.pending_revokes.contains_key(&pair_key)
+                                || policy.durable_revoked_keys.contains(&pair_key);
+                            if !revoked
+                                && !snapshot.devices.iter().any(|d| d.public_key == *pub_key)
+                            {
+                                snapshot.devices.push(added.clone());
+                            }
+                        }
+                    }
                 }
                 if let Some(host_pub) = req.host_public_key.as_deref() {
                     snapshot.devices.retain(|device| {
@@ -1800,6 +1901,17 @@ impl TrustWrites {
                                     .iter()
                                     .find(|d| d.public_key == encoded_pairing)
                                     .cloned();
+                                confirm_fence = Some(ConfirmFenceInfo {
+                                    host_generation: req.host_generation,
+                                    host_pub: host_pub.to_owned(),
+                                    pairing_pub: encoded_pairing.clone(),
+                                    installation_pub: installation_public_key,
+                                    peer_node: peer_node.clone(),
+                                    expected_grant_scope,
+                                    expected_policy_generation,
+                                    expected_binding_generation,
+                                    liveness,
+                                });
                                 learned_node = Some((encoded_pairing, peer_node));
                             }
                             TailscaleSaveOp::ReconcileRollback => {
@@ -1909,12 +2021,107 @@ impl TrustWrites {
         if self.fail_next_save.swap(false, Ordering::AcqRel) {
             return Err(PersistError::Io("Simulated trust save failure"));
         }
-        snapshot.save(&req.root).map_err(PersistError::Io)?;
+        snapshot
+            .save_fenced(&req.root, || {
+                #[cfg(test)]
+                if req.allow_test_gate {
+                    let gate = self
+                        .test_before_persist_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(gate) = gate {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.block_on(gate.wait());
+                        } else {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("test gate runtime");
+                            rt.block_on(gate.wait());
+                        }
+                    }
+                }
+                let policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref fence) = confirm_fence {
+                    if fence.host_generation < policy.host_generation
+                        || !fence.liveness.is_live()
+                        || fence.expected_binding_generation
+                            != self.current_tailscale_binding_generation()
+                    {
+                        return Err(channel::TailscaleRejectReason::PolicyChanged);
+                    }
+                    if policy.pending_grant_clear.is_some()
+                        || policy.tailscale_history_unreadable
+                        || policy.tailscale_reconciliation_pending
+                        || policy
+                            .durable_tailscale_grant
+                            .as_ref()
+                            .is_none_or(|g| g.scope() != fence.expected_grant_scope)
+                    {
+                        return Err(channel::TailscaleRejectReason::Disabled);
+                    }
+                    let pair_key = (fence.host_pub.clone(), fence.pairing_pub.clone());
+                    if policy.pending_revokes.contains_key(&pair_key)
+                        || policy.durable_revoked_keys.contains(&pair_key)
+                    {
+                        return Err(channel::TailscaleRejectReason::Revoked);
+                    }
+                    if policy
+                        .durable_blocked_installations
+                        .contains(&(fence.host_pub.clone(), fence.installation_pub.clone()))
+                        || policy.pending_revokes.values().any(|pending| {
+                            pending.host_public_key == fence.host_pub
+                                && pending.installation_public_key.as_deref()
+                                    == Some(fence.installation_pub.as_str())
+                        })
+                    {
+                        return Err(channel::TailscaleRejectReason::Revoked);
+                    }
+                    if policy
+                        .durable_blocked_nodes
+                        .contains(&(fence.host_pub.clone(), fence.peer_node.clone()))
+                        || policy.pending_revokes.values().any(|pending| {
+                            pending.host_public_key == fence.host_pub
+                                && pending.tailscale_nodes.contains(&fence.peer_node)
+                        })
+                    {
+                        return Err(channel::TailscaleRejectReason::Revoked);
+                    }
+                    if policy.tailscale_policy_generation != fence.expected_policy_generation {
+                        return Err(channel::TailscaleRejectReason::PolicyChanged);
+                    }
+                }
+                Ok(policy)
+            })
+            .map_err(|err| match err {
+                SaveFencedError::Io(reason) => PersistError::Io(reason),
+                SaveFencedError::Aborted(reason) => PersistError::MagicDns(reason),
+            })?;
         if !is_private_rebase {
             saved.public_issue_revision = saved.public_issue_revision.max(revision);
         }
         saved.commit_revision = saved.commit_revision.saturating_add(1);
         let commit_revision = saved.commit_revision;
+        if req.is_reset || saved.host_public_key != req.host_public_key {
+            saved.magicdns_added_devices.clear();
+        }
+        if let Some(ref dev) = committed_device {
+            saved
+                .magicdns_added_devices
+                .insert(dev.public_key.clone(), dev.clone());
+        }
+        for dev in &snapshot.devices {
+            if let Some(existing) = saved.magicdns_added_devices.get_mut(&dev.public_key) {
+                *existing = dev.clone();
+            }
+        }
+        for revoked_key in &stripped_revoked_keys {
+            saved.magicdns_added_devices.remove(revoked_key);
+        }
+        for (revoked_key, ..) in &included_revokes {
+            saved.magicdns_added_devices.remove(revoked_key);
+        }
         saved.host_generation = req.host_generation;
         saved.host_public_key = req.host_public_key.clone();
         saved.has_durable_state = true;
@@ -2460,6 +2667,20 @@ impl TrustWrites {
         }
     }
 
+    /// Applies a Tailscale grant clear immediately in memory before awaiting disk without
+    /// advancing the shared public `latest_restrictive_revision` (so queued unrelated PIN/link
+    /// public saves are never skipped while private grant clearing still applies to every save).
+    pub(super) fn begin_tailscale_grant_clear(&self, expected_policy_generation: u64) -> u64 {
+        let rev = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        policy.pending_grant_clear = Some(rev);
+        policy.durable_tailscale_grant = None;
+        policy.tailscale_policy_generation = policy
+            .tailscale_policy_generation
+            .max(expected_policy_generation);
+        rev
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn set_tailscale_owner_grant(
         self: &Arc<Self>,
@@ -2470,19 +2691,14 @@ impl TrustWrites {
         trust: Trust,
         root: PathBuf,
     ) -> Result<SaveReceipt, &'static str> {
-        let restrictive = grant.is_none();
-        if restrictive {
+        if grant.is_none() {
             // Apply disable immediately in memory before awaiting disk so no racing admission can
             // slip through while the write is in flight or if the write fails.
-            let rev = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
-            policy.latest_restrictive_revision = policy.latest_restrictive_revision.max(rev);
-            policy.pending_grant_clear = Some(rev);
-            policy.durable_tailscale_grant = None;
-            policy.tailscale_policy_generation = policy
-                .tailscale_policy_generation
-                .max(expected_policy_generation);
+            self.begin_tailscale_grant_clear(expected_policy_generation);
         }
+        // Private Tailscale grant writes rebase onto `saved.last_durable_trust` and do not carry
+        // newer public PIN/link/device snapshots, so pass `restrictive = false` and never advance
+        // `latest_restrictive_revision`.
         let (receipt, _, _) = self
             .enqueue_save(
                 SaveRequest {
@@ -2502,7 +2718,7 @@ impl TrustWrites {
                     #[cfg(test)]
                     allow_test_gate: true,
                 },
-                restrictive,
+                false,
             )
             .await
             .map_err(|_| "Trust writer failed")?
@@ -2533,7 +2749,7 @@ impl TrustWrites {
                     #[cfg(test)]
                     allow_test_gate: false,
                 },
-                true,
+                false,
             )
             .await
             .map_err(|_| "Trust writer failed")?
@@ -2642,7 +2858,7 @@ impl TrustWrites {
         liveness: ProofLiveness,
         trust: Trust,
         root: PathBuf,
-    ) -> Result<(SaveReceipt, remote::PairedDevice), channel::TailscaleRejectReason> {
+    ) -> Result<(SaveReceipt, remote::PairedDevice), PreHelloCommitError> {
         let (receipt, _, _) = self
             .enqueue_save(
                 SaveRequest {
@@ -2672,18 +2888,18 @@ impl TrustWrites {
                 false,
             )
             .await
-            .map_err(|_| channel::TailscaleRejectReason::BadHandshake)?
+            .map_err(|_| PreHelloCommitError::Uncertain)?
             .map_err(|err| match err {
-                PersistError::MagicDns(reason) => reason,
-                PersistError::Io(_) | PersistError::Binding(_) => {
-                    channel::TailscaleRejectReason::BadHandshake
-                }
+                PersistError::MagicDns(reason) => PreHelloCommitError::ProvenNoWrite(reason),
+                PersistError::Io(_) | PersistError::Binding(_) => PreHelloCommitError::Uncertain,
             })?;
         if !receipt.wrote_disk {
-            return Err(channel::TailscaleRejectReason::PolicyChanged);
+            return Err(PreHelloCommitError::ProvenNoWrite(
+                channel::TailscaleRejectReason::PolicyChanged,
+            ));
         }
         let Some(device) = receipt.committed_device.clone() else {
-            return Err(channel::TailscaleRejectReason::BadHandshake);
+            return Err(PreHelloCommitError::Uncertain);
         };
         Ok((receipt, device))
     }
@@ -3057,6 +3273,7 @@ impl Channels {
             endpoint_provider: Arc::new(|| (None, None)),
             route_usage_recorder: None,
             tailscale_provider: None,
+            tailscale_feedback: VecDeque::new(),
             next_direct_id: 1,
             features: crate::companion::FEATURES.to_vec(),
         }
@@ -3069,6 +3286,9 @@ impl Channels {
     }
     pub fn set_tailscale_provider(&mut self, provider: Arc<dyn TailscaleProvider>) {
         self.tailscale_provider = Some(provider);
+    }
+    pub fn take_tailscale_feedback(&mut self) -> Vec<TailscaleChannelFeedback> {
+        self.tailscale_feedback.drain(..).collect()
     }
     pub fn cancel_pending_tailscale(&mut self) {
         let ids: Vec<u32> = self
@@ -3933,10 +4153,22 @@ impl Channels {
                     let _ = reply.send(TailscaleHostDecision::RejectPlain(Reject::BadHandshake));
                     return None;
                 };
+                let observed_local = verified.local.clone();
                 let (decision, confirmed_owner_change) =
                     authorize_tailscale_open(entry, &frame, verified, machine, &self.writes);
                 if confirmed_owner_change {
                     self.clear_grant_on_confirmed_owner_change(machine, root);
+                    self.tailscale_feedback.push_back(TailscaleChannelFeedback {
+                        confirmed_owner_change: true,
+                        observed_local: Some(observed_local),
+                        probe_failed: None,
+                    });
+                } else {
+                    self.tailscale_feedback.push_back(TailscaleChannelFeedback {
+                        confirmed_owner_change: false,
+                        observed_local: Some(observed_local),
+                        probe_failed: None,
+                    });
                 }
                 let _ = reply.send(decision);
                 None
@@ -3977,11 +4209,15 @@ impl Channels {
                     .get(&channel)
                     .filter(|entry| entry.instance == instance && !entry.ready)
                 else {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::PolicyChanged,
+                    )));
                     return None;
                 };
                 if Instant::now() >= entry.deadline || machine.sleeping || machine.shutting_down {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::PolicyChanged,
+                    )));
                     return None;
                 }
                 let liveness = ProofLiveness {
@@ -3990,11 +4226,15 @@ impl Channels {
                     deadline,
                 };
                 if !liveness.is_live() {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::PolicyChanged,
+                    )));
                     return None;
                 }
                 if binding_generation != self.writes.current_tailscale_binding_generation() {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::PolicyChanged,
+                    )));
                     return None;
                 }
                 let Some(host_key) = machine
@@ -4002,7 +4242,9 @@ impl Channels {
                     .as_ref()
                     .and_then(|identity| identity.host_key().ok())
                 else {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::Disabled,
+                    )));
                     return None;
                 };
                 let host_pub = remote::encode_key(&host_key.public);
@@ -4011,24 +4253,37 @@ impl Channels {
                     || device.public_key != context.client_pairing_public_key
                     || context.operation != channel::HandshakeOperation::MagicDnsConfirm
                 {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::BadHandshake));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::BadHandshake,
+                    )));
                     return None;
                 }
                 if self.writes.tailscale_history_unreadable()
                     || self.writes.tailscale_reconciliation_pending()
                 {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::Disabled,
+                    )));
                     return None;
                 }
                 let Some(grant) = self.writes.tailscale_grant() else {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::Disabled,
+                    )));
                     return None;
                 };
                 match refreshed.local.scope.compare_to_grant(&grant.scope()) {
                     ScopeComparison::Matches => {}
                     ScopeComparison::ConfirmedChange => {
                         self.clear_grant_on_confirmed_owner_change(machine, root);
-                        let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                        self.tailscale_feedback.push_back(TailscaleChannelFeedback {
+                            confirmed_owner_change: true,
+                            observed_local: Some(refreshed.local.clone()),
+                            probe_failed: None,
+                        });
+                        let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                            channel::TailscaleRejectReason::Disabled,
+                        )));
                         return None;
                     }
                 }
@@ -4036,7 +4291,9 @@ impl Channels {
                 if self.writes.is_key_restricted(&host_pub, &pairing_pub)
                     || machine.trust.is_key_revoked(&host_pub, &pairing_pub)
                 {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::Revoked,
+                    )));
                     return None;
                 }
                 match self.writes.check_tailscale_node_admission(
@@ -4046,16 +4303,22 @@ impl Channels {
                 ) {
                     InstallationAdmissionCheck::Allowed => {}
                     InstallationAdmissionCheck::Blocked => {
-                        let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                        let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                            channel::TailscaleRejectReason::Revoked,
+                        )));
                         return None;
                     }
                     InstallationAdmissionCheck::Unavailable => {
-                        let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                        let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                            channel::TailscaleRejectReason::Disabled,
+                        )));
                         return None;
                     }
                 }
                 if expected_revision != self.writes.tailscale_policy_revision() {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::PolicyChanged));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::PolicyChanged,
+                    )));
                     return None;
                 }
                 let verified_proof = match channel::verify_installation_proof(
@@ -4068,7 +4331,9 @@ impl Channels {
                 ) {
                     Ok(v) => v,
                     Err(_) => {
-                        let _ = reply.send(Err(channel::TailscaleRejectReason::BadHandshake));
+                        let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                            channel::TailscaleRejectReason::BadHandshake,
+                        )));
                         return None;
                     }
                 };
@@ -4081,16 +4346,22 @@ impl Channels {
                 ) {
                     InstallationAdmissionCheck::Allowed => {}
                     InstallationAdmissionCheck::Blocked => {
-                        let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                        let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                            channel::TailscaleRejectReason::Revoked,
+                        )));
                         return None;
                     }
                     InstallationAdmissionCheck::Unavailable => {
-                        let _ = reply.send(Err(channel::TailscaleRejectReason::Disabled));
+                        let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                            channel::TailscaleRejectReason::Disabled,
+                        )));
                         return None;
                     }
                 }
                 let Ok(permit) = self.writes.slots.clone().try_acquire_owned() else {
-                    let _ = reply.send(Err(channel::TailscaleRejectReason::BadHandshake));
+                    let _ = reply.send(Err(PreHelloCommitError::ProvenNoWrite(
+                        channel::TailscaleRejectReason::BadHandshake,
+                    )));
                     return None;
                 };
                 let writes = self.writes.clone();
@@ -4123,6 +4394,12 @@ impl Channels {
                         .map(|(receipt, committed_device)| {
                             (receipt, proof_reply_bytes, committed_device)
                         });
+                    #[cfg(test)]
+                    if result.is_ok() {
+                        if let Some(gate) = writes.take_after_magicdns_commit_gate() {
+                            gate.wait().await;
+                        }
+                    }
                     let _ = tx
                         .send(Event::TailscalePreHelloProofDone {
                             channel,
@@ -4158,7 +4435,9 @@ impl Channels {
                             .filter(|entry| entry.instance == instance && !entry.ready)?;
                         entry.is_magicdns_pending = false;
                         if !still_valid {
-                            let _ = reply.send(Err(channel::TailscaleRejectReason::Revoked));
+                            // Row was already durably committed; never send a retry-permitting
+                            // pre-commit refusal after commit.
+                            let _ = reply.send(Err(PreHelloCommitError::Uncertain));
                             return None;
                         }
                         entry.fingerprint = Some(device.fingerprint.clone());
@@ -4179,7 +4458,7 @@ impl Channels {
                             linger_token,
                         )));
                     }
-                    Err(reason) => {
+                    Err(err) => {
                         if let Some(entry) = self
                             .entries
                             .get_mut(&channel)
@@ -4187,7 +4466,7 @@ impl Channels {
                         {
                             entry.is_magicdns_pending = false;
                         }
-                        let _ = reply.send(Err(reason));
+                        let _ = reply.send(Err(err));
                     }
                 }
                 None
@@ -4199,6 +4478,57 @@ impl Channels {
                     .is_some_and(|entry| entry.instance == instance)
                 {
                     self.clear_grant_on_confirmed_owner_change(machine, root);
+                    self.tailscale_feedback.push_back(TailscaleChannelFeedback {
+                        confirmed_owner_change: true,
+                        observed_local: None,
+                        probe_failed: None,
+                    });
+                }
+                None
+            }
+            Event::TailscaleLocalIdentityObserved {
+                channel,
+                instance,
+                local,
+            } => {
+                if self
+                    .entries
+                    .get(&channel)
+                    .is_some_and(|entry| entry.instance == instance)
+                {
+                    let changed = self.writes.tailscale_grant().is_some_and(|grant| {
+                        local.scope.compare_to_grant(&grant.scope())
+                            == ScopeComparison::ConfirmedChange
+                    });
+                    if changed {
+                        self.clear_grant_on_confirmed_owner_change(machine, root);
+                    }
+                    self.tailscale_feedback.push_back(TailscaleChannelFeedback {
+                        confirmed_owner_change: changed,
+                        observed_local: Some(*local),
+                        probe_failed: None,
+                    });
+                }
+                None
+            }
+            Event::TailscaleLocalProbeFailed {
+                channel,
+                instance,
+                err,
+            } => {
+                if self
+                    .entries
+                    .get(&channel)
+                    .is_some_and(|entry| entry.instance == instance)
+                {
+                    let next_gen = machine.advance_tailscale_policy_generation();
+                    self.writes.sync_tailscale_policy_generation(next_gen);
+                    self.cancel_pending_tailscale();
+                    self.tailscale_feedback.push_back(TailscaleChannelFeedback {
+                        confirmed_owner_change: false,
+                        observed_local: None,
+                        probe_failed: Some(err),
+                    });
                 }
                 None
             }
@@ -4207,7 +4537,7 @@ impl Channels {
 
     fn clear_grant_on_confirmed_owner_change(&mut self, machine: &mut Machine, root: &Path) {
         let next_gen = machine.advance_tailscale_policy_generation();
-        self.writes.sync_tailscale_policy_generation(next_gen);
+        self.writes.begin_tailscale_grant_clear(next_gen);
         self.cancel_pending_tailscale();
         let Some(host_pub) = machine.host_public_key() else {
             return;
@@ -4731,12 +5061,6 @@ fn authorize_tailscale_finish(
     machine: &Machine,
     writes: &TrustWrites,
 ) -> TailscaleHostDecision {
-    if Instant::now() >= entry.deadline || machine.sleeping || machine.shutting_down {
-        entry.is_magicdns_pending = false;
-        return TailscaleHostDecision::RejectTailscale(
-            channel::TailscaleRejectReason::PolicyChanged,
-        );
-    }
     let Some(ActivePair::TailscaleConfirm {
         host,
         verified,
@@ -4747,59 +5071,93 @@ fn authorize_tailscale_finish(
         entry.is_magicdns_pending = false;
         return TailscaleHostDecision::RejectPlain(Reject::BadHandshake);
     };
-    if binding_generation != writes.current_tailscale_binding_generation()
+    // Finish the Noise XX handshake FIRST so any typed post-message-3 denial travels encrypted
+    // inside `Records` instead of leaking a plaintext typed frame to a client already expecting
+    // encrypted pre-Hello records.
+    let (transport, device, context) = match host.finish(frame) {
+        Ok(done) => done,
+        Err(_) => {
+            entry.is_magicdns_pending = false;
+            return TailscaleHostDecision::RejectPlain(Reject::BadHandshake);
+        }
+    };
+    if Instant::now() >= entry.deadline
+        || machine.sleeping
+        || machine.shutting_down
+        || binding_generation != writes.current_tailscale_binding_generation()
         || expected_revision != writes.tailscale_policy_revision()
     {
         entry.is_magicdns_pending = false;
-        return TailscaleHostDecision::RejectTailscale(
-            channel::TailscaleRejectReason::PolicyChanged,
-        );
+        return TailscaleHostDecision::RejectEncrypted {
+            transport: Box::new(transport),
+            reason: channel::TailscaleRejectReason::PolicyChanged,
+        };
     }
     let Some(host_pub) = machine.host_public_key() else {
         entry.is_magicdns_pending = false;
-        return TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled);
+        return TailscaleHostDecision::RejectEncrypted {
+            transport: Box::new(transport),
+            reason: channel::TailscaleRejectReason::Disabled,
+        };
     };
     if writes.tailscale_grant().is_none()
         || writes.tailscale_history_unreadable()
         || writes.tailscale_reconciliation_pending()
     {
         entry.is_magicdns_pending = false;
-        return TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Disabled);
+        return TailscaleHostDecision::RejectEncrypted {
+            transport: Box::new(transport),
+            reason: channel::TailscaleRejectReason::Disabled,
+        };
     }
     let peer_node = verified.peer_node_id();
-    if writes.check_tailscale_node_admission(&host_pub, &peer_node, &machine.trust)
-        != InstallationAdmissionCheck::Allowed
+    match writes.check_tailscale_node_admission(&host_pub, &peer_node, &machine.trust) {
+        InstallationAdmissionCheck::Allowed => {}
+        InstallationAdmissionCheck::Blocked => {
+            entry.is_magicdns_pending = false;
+            return TailscaleHostDecision::RejectEncrypted {
+                transport: Box::new(transport),
+                reason: channel::TailscaleRejectReason::Revoked,
+            };
+        }
+        InstallationAdmissionCheck::Unavailable => {
+            entry.is_magicdns_pending = false;
+            return TailscaleHostDecision::RejectEncrypted {
+                transport: Box::new(transport),
+                reason: channel::TailscaleRejectReason::Disabled,
+            };
+        }
+    }
+    let encoded = remote::encode_key(&device.public_key);
+    if writes.is_key_restricted(&host_pub, &encoded)
+        || machine.trust.is_key_revoked(&host_pub, &encoded)
     {
         entry.is_magicdns_pending = false;
-        return TailscaleHostDecision::RejectTailscale(channel::TailscaleRejectReason::Revoked);
+        return TailscaleHostDecision::RejectEncrypted {
+            transport: Box::new(transport),
+            reason: channel::TailscaleRejectReason::Revoked,
+        };
     }
-    match host.finish(frame) {
-        Ok((transport, device, context)) => {
-            let encoded = remote::encode_key(&device.public_key);
-            if writes.is_key_restricted(&host_pub, &encoded)
-                || machine.trust.is_key_revoked(&host_pub, &encoded)
-            {
-                entry.is_magicdns_pending = false;
-                return TailscaleHostDecision::RejectTailscale(
-                    channel::TailscaleRejectReason::Revoked,
-                );
-            }
-            // Hold the connection pending before `Hello` until the mandatory pre-Hello
-            // installation proof is verified and durably committed!
-            TailscaleHostDecision::AwaitPreHelloProof {
-                transport: Box::new(transport),
-                context,
-                device,
-                verified,
-                expected_revision,
-                binding_generation,
-            }
-        }
-        Err(_) => {
-            entry.is_magicdns_pending = false;
-            TailscaleHostDecision::RejectPlain(Reject::BadHandshake)
-        }
+    // Hold the connection pending before `Hello` until the mandatory pre-Hello
+    // installation proof is verified and durably committed.
+    TailscaleHostDecision::AwaitPreHelloProof {
+        transport: Box::new(transport),
+        context,
+        device,
+        verified,
+        expected_revision,
+        binding_generation,
     }
+}
+
+enum VerifyTailscaleOutcome {
+    Verified(VerifiedTailscaleHandshake),
+    /// Local Tailscale identity succeeded, then local IP validation or peer verification failed.
+    /// Still delivered to the actor so confirmed local owner changes clear any saved grant
+    /// independently of peer verification success.
+    LocalOnly(VerifiedLocalTailscale),
+    ProbeFailed(TailscaleIdentityUnavailable),
+    Cancelled,
 }
 
 async fn verify_tailscale_connection(
@@ -4807,28 +5165,33 @@ async fn verify_tailscale_connection(
     meta: &DirectSocketMeta,
     deadline: Instant,
     binding_cancel: &Option<CancellationToken>,
-) -> Option<VerifiedTailscaleHandshake> {
+) -> VerifyTailscaleOutcome {
     if !meta.tunnel_verified {
-        return None;
+        return VerifyTailscaleOutcome::Cancelled;
     }
     let cancel = CancellationToken::new();
     let _cancel_guard = CancelOnDrop(cancel.clone());
     let local_ip = meta.local_addr.ip();
     let peer_ip = meta.peer_addr.ip();
     let probe = async {
-        let local = provider.probe_local_identity(&cancel).await.ok()?;
+        let local = match provider.probe_local_identity(&cancel).await {
+            Ok(local) => local,
+            Err(err) => return VerifyTailscaleOutcome::ProbeFailed(err),
+        };
         if !local.tailscale_ips.contains(&local_ip) || local.tailscale_ips.contains(&peer_ip) {
-            return None;
+            return VerifyTailscaleOutcome::LocalOnly(local);
         }
-        let peer = provider
+        match provider
             .verify_peer_endpoint(&local, meta.local_addr, meta.peer_addr, &cancel)
             .await
-            .ok()?;
-        Some(VerifiedTailscaleHandshake {
-            local,
-            peer,
-            binding_generation: meta.binding_generation,
-        })
+        {
+            Ok(peer) => VerifyTailscaleOutcome::Verified(VerifiedTailscaleHandshake {
+                local,
+                peer,
+                binding_generation: meta.binding_generation,
+            }),
+            Err(_) => VerifyTailscaleOutcome::LocalOnly(local),
+        }
     };
     tokio::select! {
         biased;
@@ -4837,8 +5200,11 @@ async fn verify_tailscale_connection(
                 Some(tok) => tok.cancelled().await,
                 None => std::future::pending().await,
             }
-        } => None,
-        res = tokio::time::timeout_at(deadline, probe) => res.ok().flatten(),
+        } => VerifyTailscaleOutcome::Cancelled,
+        res = tokio::time::timeout_at(deadline, probe) => match res {
+            Ok(outcome) => outcome,
+            Err(_) => VerifyTailscaleOutcome::Cancelled,
+        },
     }
 }
 
@@ -4922,12 +5288,41 @@ async fn serve(
                 sink.send(Reject::BadHandshake.frame()).await?;
                 return Ok(HandshakeReady::Closed);
             };
-            let Some(verified) =
-                verify_tailscale_connection(provider, meta, deadline, &binding_cancel).await
-            else {
-                // Return generic failure to unverified peers without leaking private details.
-                sink.send(Reject::BadHandshake.frame()).await?;
-                return Ok(HandshakeReady::Closed);
+            let verified = match verify_tailscale_connection(
+                provider,
+                meta,
+                deadline,
+                &binding_cancel,
+            )
+            .await
+            {
+                VerifyTailscaleOutcome::Verified(verified) => verified,
+                VerifyTailscaleOutcome::LocalOnly(local) => {
+                    let _ = tx
+                        .send(Event::TailscaleLocalIdentityObserved {
+                            channel: id,
+                            instance,
+                            local: Box::new(local),
+                        })
+                        .await;
+                    sink.send(Reject::BadHandshake.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                VerifyTailscaleOutcome::ProbeFailed(err) => {
+                    let _ = tx
+                        .send(Event::TailscaleLocalProbeFailed {
+                            channel: id,
+                            instance,
+                            err,
+                        })
+                        .await;
+                    sink.send(Reject::BadHandshake.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
+                VerifyTailscaleOutcome::Cancelled => {
+                    sink.send(Reject::BadHandshake.frame()).await?;
+                    return Ok(HandshakeReady::Closed);
+                }
             };
             let (reply, rx) = oneshot::channel();
             tx.send(Event::TailscaleHandshake {
@@ -4955,7 +5350,8 @@ async fn serve(
                 TailscaleHostDecision::Reply(msg2) => {
                     sink.send(msg2).await?;
                 }
-                TailscaleHostDecision::AwaitPreHelloProof { .. } => {
+                TailscaleHostDecision::AwaitPreHelloProof { .. }
+                | TailscaleHostDecision::RejectEncrypted { .. } => {
                     sink.send(Reject::BadHandshake.frame()).await?;
                     return Ok(HandshakeReady::Closed);
                 }
@@ -5003,16 +5399,22 @@ async fn serve(
                     expected_revision,
                     binding_generation,
                 ),
+                TailscaleHostDecision::RejectEncrypted { transport, reason } => {
+                    in_encrypted_pre_hello.store(true, Ordering::Release);
+                    let mut records = Records::new(*transport);
+                    let _ = flush_encrypted_record(
+                        &mut records,
+                        &sink,
+                        channel::encode_pre_hello_reject(reason),
+                    )
+                    .await;
+                    return Ok(HandshakeReady::Closed);
+                }
                 TailscaleHostDecision::RejectPlain(reason) => {
                     sink.send(reason.frame()).await?;
                     return Ok(HandshakeReady::Closed);
                 }
-                TailscaleHostDecision::RejectTailscale(reason) => {
-                    sink.send(reason.frame()).await?;
-                    return Ok(HandshakeReady::Closed);
-                }
                 _ => {
-                    sink.send(Reject::BadHandshake.frame()).await?;
                     return Ok(HandshakeReady::Closed);
                 }
             };
@@ -5075,17 +5477,65 @@ async fn serve(
                 }
             };
             // Refresh live self & peer Tailscale endpoints before the host's final admission decision.
-            let Some(refreshed) =
-                verify_tailscale_connection(provider, meta, proof_deadline, &binding_cancel).await
-            else {
-                let _ = flush_encrypted_record(
-                    &mut records,
-                    &sink,
-                    channel::encode_pre_hello_reject(channel::TailscaleRejectReason::PolicyChanged),
-                )
-                .await;
-                return Ok(HandshakeReady::Closed);
-            };
+            let refreshed =
+                match verify_tailscale_connection(provider, meta, proof_deadline, &binding_cancel)
+                    .await
+                {
+                    VerifyTailscaleOutcome::Verified(refreshed) => refreshed,
+                    VerifyTailscaleOutcome::LocalOnly(local) => {
+                        let owner_changed =
+                            local.scope.compare_to_grant(&initial_verified.local.scope)
+                                == ScopeComparison::ConfirmedChange;
+                        let _ = tx
+                            .send(Event::TailscaleLocalIdentityObserved {
+                                channel: id,
+                                instance,
+                                local: Box::new(local),
+                            })
+                            .await;
+                        let reason = if owner_changed {
+                            channel::TailscaleRejectReason::Disabled
+                        } else {
+                            channel::TailscaleRejectReason::PolicyChanged
+                        };
+                        let _ = flush_encrypted_record(
+                            &mut records,
+                            &sink,
+                            channel::encode_pre_hello_reject(reason),
+                        )
+                        .await;
+                        return Ok(HandshakeReady::Closed);
+                    }
+                    VerifyTailscaleOutcome::ProbeFailed(err) => {
+                        let _ = tx
+                            .send(Event::TailscaleLocalProbeFailed {
+                                channel: id,
+                                instance,
+                                err,
+                            })
+                            .await;
+                        let _ = flush_encrypted_record(
+                            &mut records,
+                            &sink,
+                            channel::encode_pre_hello_reject(
+                                channel::TailscaleRejectReason::PolicyChanged,
+                            ),
+                        )
+                        .await;
+                        return Ok(HandshakeReady::Closed);
+                    }
+                    VerifyTailscaleOutcome::Cancelled => {
+                        let _ = flush_encrypted_record(
+                            &mut records,
+                            &sink,
+                            channel::encode_pre_hello_reject(
+                                channel::TailscaleRejectReason::PolicyChanged,
+                            ),
+                        )
+                        .await;
+                        return Ok(HandshakeReady::Closed);
+                    }
+                };
             match refreshed
                 .local
                 .scope
@@ -5138,6 +5588,9 @@ async fn serve(
             })
             .await
             .map_err(|_| "route closed")?;
+            // Once proof is handed to the actor/writer, any timeout, retired binding, or dropped
+            // reply is UNCERTAIN because the trust write may already be durable while completion
+            // waits for the actor. Only `ProvenNoWrite` may emit a retry-permitting refusal.
             let commit_outcome = tokio::select! {
                 biased;
                 _ = async {
@@ -5145,11 +5598,11 @@ async fn serve(
                         Some(tok) => tok.cancelled().await,
                         None => std::future::pending().await,
                     }
-                } => Err(channel::TailscaleRejectReason::PolicyChanged),
+                } => Err(PreHelloCommitError::Uncertain),
                 _ = tokio::time::sleep_until(proof_deadline) => {
-                    Err(channel::TailscaleRejectReason::BadHandshake)
+                    Err(PreHelloCommitError::Uncertain)
                 }
-                res = reply_rx => res.unwrap_or(Err(channel::TailscaleRejectReason::BadHandshake)),
+                res = reply_rx => res.unwrap_or(Err(PreHelloCommitError::Uncertain)),
             };
             match commit_outcome {
                 Ok((proof_reply_bytes, name, fingerprint, linger_token)) => {
@@ -5169,13 +5622,16 @@ async fn serve(
                         proof_already_completed: true,
                     });
                 }
-                Err(reason) => {
+                Err(PreHelloCommitError::ProvenNoWrite(reason)) => {
                     let _ = flush_encrypted_record(
                         &mut records,
                         &sink,
                         channel::encode_pre_hello_reject(reason),
                     )
                     .await;
+                    return Ok(HandshakeReady::Closed);
+                }
+                Err(PreHelloCommitError::Uncertain) => {
                     return Ok(HandshakeReady::Closed);
                 }
             }

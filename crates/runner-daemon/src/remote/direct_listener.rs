@@ -677,6 +677,9 @@ pub(super) struct DirectListenerStatus {
     /// Current Tailscale binding generation epoch, included in watch status so even a
     /// verified -> verified same-name/same-IP replacement wakes `DirectStatusChanged`.
     pub tailscale_binding_generation: u64,
+    /// Monotonic counter incremented every time Tailscale reconciliation completes (including
+    /// unchanged-IP refreshes, retries, and wakes) so host owner verification always re-runs.
+    pub tailscale_probe_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1431,6 +1434,8 @@ fn spawn_with_providers_and_binder_inner(
                             current_status.tailscale_tunnel_verified = tunnel_verified;
                             current_status.tailscale_binding_generation =
                                 ts_binding_gen.load(Ordering::Acquire);
+                            current_status.tailscale_probe_generation =
+                                current_status.tailscale_probe_generation.saturating_add(1);
                         }
                         TailscaleReconcile::Cancelled => {
                             clear_bound(lan_bound).await;

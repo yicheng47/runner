@@ -7863,3 +7863,753 @@ async fn magicdns_pre_commit_races_binding_retire_policy_change_revoke_and_expir
         assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
     }
 }
+
+#[tokio::test]
+async fn magicdns_uncertain_post_save_completion_closes_without_precommit_reject_and_msg3_encrypted_denial(
+) {
+    let mut relay = Relay::new();
+    let provider = Arc::new(MockSocketTailscaleProvider::same_owner("nHost01", "nCli01"));
+    let ts_gen = Arc::new(AtomicU64::new(1));
+    relay
+        .writes
+        .set_tailscale_binding_generation(ts_gen.clone());
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .set_tailscale_provider(provider.clone());
+
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let scope = provider
+        .local
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .scope
+        .clone();
+    relay
+        .writes
+        .set_host_identity(relay.machine.identity_generation, &host_pub);
+    let policy_gen = relay.machine.advance_tailscale_policy_generation();
+    relay.writes.sync_tailscale_policy_generation(policy_gen);
+    let grant = super::super::trust::TailscaleOwnerGrant::from_scope(&scope, chrono::Utc::now());
+    let receipt = relay
+        .writes
+        .set_tailscale_owner_grant(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            Some(grant.clone()),
+            policy_gen,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay.writes.reconcile_receipt(&receipt, &mut relay.machine);
+
+    let host_pub_arr: [u8; 32] = host_key.public.clone().try_into().unwrap();
+    let confirm_prologue = channel::TailscalePairPrologue {
+        operation: channel::TailscalePairOp::Confirm,
+        tailnet_stable_id: "T-socket-1".into(),
+        host_node_id: "nHost01".into(),
+        client_node_id: "nCli01".into(),
+        owner_user_id: 42,
+    };
+
+    // 1. Post-save uncertain outcome: withhold `TailscalePreHelloProofDone` AFTER the actual
+    //    disk save finishes, then retire the binding so `serve` wakes up with an uncertain outcome.
+    //    Host MUST close without sending any encrypted pre-commit reject so the client surfaces
+    //    `Interrupted` (never `safe_to_retry = true`), while the device IS durable on disk.
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let ck = remote::HostKey::generate().unwrap();
+        let expected_fp = remote::fingerprint(&ck.public);
+        let inst = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, binding_cancel) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "UncertainMac").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &inst.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        let commit_gate = super::super::TestGate::new();
+        relay
+            .writes
+            .set_after_magicdns_commit_gate(Some(commit_gate.clone()));
+        let entered = commit_gate.clone();
+        pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            entered.entered().await;
+        })
+        .await;
+
+        // Device is ALREADY durable on disk while `TailscalePreHelloProofDone` is withheld!
+        let on_disk = Trust::load(relay.root.path()).unwrap();
+        assert!(
+            on_disk.devices.iter().any(|d| d.fingerprint == expected_fp),
+            "device must already be durable on disk before actor completion arrives"
+        );
+
+        // Retire binding while completion is withheld -> host MUST close WITHOUT sending a
+        // pre-commit reject frame!
+        binding_cancel.cancel();
+        let next_frame = pump_relay_until(&mut relay, ws_recv_bin(&mut ws)).await;
+        assert!(
+            next_frame.is_none(),
+            "uncertain post-save outcome must close without sending a pre-commit reject frame, got {next_frame:?}"
+        );
+        commit_gate.release();
+        relay.writes.wait_idle().await;
+    }
+
+    // 2. Policy / disable change between msg 2 and msg 3: host MUST finish the valid Noise XX
+    //    msg 3 and send an ENCRYPTED pre-Hello reject inside `Records`, NEVER a plaintext typed
+    //    denial frame!
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let ck = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &ck.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, _ctx) = confirm_client.finish(&msg2, "Msg3Mac").unwrap();
+        let mut recs = Records::new(transport);
+
+        // Disable grant BEFORE msg 3 arrives (without changing policy_gen so Disabled triggers).
+        let disable_gen = relay.machine.advance_tailscale_policy_generation();
+        relay.writes.begin_tailscale_grant_clear(disable_gen);
+
+        let reply_frame = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        // Must NOT be a plaintext typed TailscaleRejectReason frame!
+        assert!(
+            channel::TailscaleRejectReason::parse_frame(&reply_frame).is_none(),
+            "post-msg-3 denial must be encrypted inside Records, not plaintext"
+        );
+        let plain = recs
+            .receive(&reply_frame)
+            .expect("client Records must decrypt post-msg-3 denial")
+            .expect("single encrypted pre-Hello reject record");
+        assert!(
+            matches!(
+                channel::decode_pre_hello_reject(&plain),
+                Some(
+                    channel::TailscaleRejectReason::Disabled
+                        | channel::TailscaleRejectReason::PolicyChanged
+                )
+            ),
+            "expected encrypted pre-Hello reject after msg 3, got {:?}",
+            channel::decode_pre_hello_reject(&plain)
+        );
+    }
+}
+
+#[tokio::test]
+async fn magicdns_confirm_admission_survives_delayed_metadata_concurrent_pin_link_disable_and_restart(
+) {
+    let mut relay = Relay::new();
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    relay
+        .writes
+        .set_host_identity(relay.machine.identity_generation, &host_pub);
+    let policy_gen = relay.machine.advance_tailscale_policy_generation();
+    relay.writes.sync_tailscale_policy_generation(policy_gen);
+    let ts_gen = Arc::new(AtomicU64::new(1));
+    relay
+        .writes
+        .set_tailscale_binding_generation(ts_gen.clone());
+
+    let scope = super::super::tailscale::TailscaleOwnerScope {
+        profile_id: "prof-meta".into(),
+        control_authority: super::super::tailscale::DEFAULT_CONTROL_AUTHORITY.into(),
+        tailnet_stable_id: "T-meta-1".into(),
+        owner_user_id: 42,
+        self_node_id: "nHostMeta".into(),
+    };
+    let device_a = remote::HostKey::generate().unwrap();
+    let device_a_pub = remote::encode_key(&device_a.public);
+    let t0 = chrono::Utc::now() - chrono::Duration::minutes(10);
+    let t1 = chrono::Utc::now();
+    relay
+        .machine
+        .trust
+        .record_paired(&device_a.public, "Device A".into(), t0)
+        .unwrap();
+    let init_receipt = relay
+        .writes
+        .save_for_machine(
+            &relay.machine,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay
+        .writes
+        .reconcile_receipt(&init_receipt, &mut relay.machine);
+
+    let grant = super::super::trust::TailscaleOwnerGrant::from_scope(&scope, t0);
+    let grant_receipt = relay
+        .writes
+        .set_tailscale_owner_grant(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            Some(grant),
+            policy_gen,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    relay
+        .writes
+        .reconcile_receipt(&grant_receipt, &mut relay.machine);
+
+    // 1. Capture a delayed `last_seen` public snapshot of Device A (WITHOUT Device M) and hold
+    //    it on `test_save_gate` while `ConfirmAdmission` commits Device M!
+    let mut delayed_meta_trust = relay.machine.trust.clone();
+    delayed_meta_trust.devices[0].last_seen_at = t1;
+    let meta_gate = super::super::TestGate::new();
+    relay.writes.set_test_save_gate(Some(meta_gate.clone()));
+    let meta_writes = relay.writes.clone();
+    let meta_root = relay.root.path().to_path_buf();
+    let meta_job =
+        meta_writes.job_for_machine(&relay.machine, delayed_meta_trust, meta_root, false);
+    meta_gate.entered().await;
+
+    let device_m = remote::HostKey::generate().unwrap();
+    let device_m_pub = remote::encode_key(&device_m.public);
+    let inst_m = remote::encode_key(&remote::HostKey::generate().unwrap().public);
+    let node_m = TailscaleNodeId {
+        control_authority: super::super::tailscale::DEFAULT_CONTROL_AUTHORITY.into(),
+        tailnet_stable_id: "T-meta-1".into(),
+        node_id: "nMetaM".into(),
+    };
+    let live = ProofLiveness {
+        channel: CancellationToken::new(),
+        request: CancellationToken::new(),
+        deadline: std::time::Instant::now() + Duration::from_secs(10),
+    };
+    let (confirm_receipt, committed_m) = relay
+        .writes
+        .commit_magicdns_admission(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            device_m.public.clone(),
+            "MagicDNS M".into(),
+            t1,
+            inst_m.clone(),
+            node_m.clone(),
+            scope.clone(),
+            policy_gen,
+            1,
+            live,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed_m.public_key, device_m_pub);
+
+    // Release delayed `last_seen` snapshot AFTER ConfirmAdmission has committed!
+    meta_gate.release();
+    let (meta_receipt, _) = meta_job.await.unwrap().unwrap();
+    assert!(meta_receipt.wrote_disk);
+    relay
+        .writes
+        .reconcile_receipt(&confirm_receipt, &mut relay.machine);
+    relay
+        .writes
+        .reconcile_receipt(&meta_receipt, &mut relay.machine);
+
+    // Simulate restart by loading directly from disk: BOTH Device A's updated `last_seen_at`
+    // AND MagicDNS Device M (plus its installation + node bindings) MUST survive!
+    let disk_after_meta = Trust::load(relay.root.path()).unwrap();
+    assert!(
+        disk_after_meta
+            .devices
+            .iter()
+            .any(|d| d.public_key == device_a_pub && d.last_seen_at == t1),
+        "delayed last_seen update for Device A must persist"
+    );
+    assert!(
+        disk_after_meta
+            .devices
+            .iter()
+            .any(|d| d.public_key == device_m_pub),
+        "MagicDNS Device M must NOT be erased by a delayed last_seen public snapshot"
+    );
+    assert_eq!(
+        disk_after_meta.parse_installation_bindings(&host_pub),
+        FieldState::Valid(super::super::trust::InstallationBindingsRecord {
+            version: 1,
+            host_public_key: host_pub.clone(),
+            bindings: [(device_m_pub.clone(), inst_m.clone())]
+                .into_iter()
+                .collect(),
+        })
+    );
+
+    // 2. Concurrent PIN/link public save paused on writer gate while a private Tailscale grant
+    //    clear (`set_tailscale_owner_grant(None)`) commits -> the private clear MUST NOT advance
+    //    the shared restrictive revision or skip the queued PIN/link save!
+    let device_b = remote::HostKey::generate().unwrap();
+    let device_b_pub = remote::encode_key(&device_b.public);
+    let mut pin_link_trust = relay.machine.trust.clone();
+    // Intentionally snapshot WITHOUT Device M as well to prove public rebase preserves M too!
+    pin_link_trust
+        .devices
+        .retain(|d| d.public_key != device_m_pub);
+    pin_link_trust
+        .record_paired(&device_b.public, "Link Device B".into(), t1)
+        .unwrap();
+    pin_link_trust.failed_pins = 5;
+    pin_link_trust.pin_locked = true;
+
+    let pin_gate = super::super::TestGate::new();
+    relay.writes.set_test_save_gate(Some(pin_gate.clone()));
+    let pin_writes = relay.writes.clone();
+    let pin_root = relay.root.path().to_path_buf();
+    let pin_job = pin_writes.job_for_machine(&relay.machine, pin_link_trust, pin_root, false);
+    pin_gate.entered().await;
+
+    let disable_gen = relay.machine.advance_tailscale_policy_generation();
+    relay.writes.sync_tailscale_policy_generation(disable_gen);
+    let disable_receipt = relay
+        .writes
+        .set_tailscale_owner_grant(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            None,
+            disable_gen,
+            relay.machine.trust.clone(),
+            relay.root.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert!(disable_receipt.wrote_disk);
+
+    pin_gate.release();
+    let (pin_receipt, _) = pin_job.await.unwrap().unwrap();
+    assert!(
+        pin_receipt.wrote_disk,
+        "queued unrelated PIN/link public save must NOT be skipped by a private Tailscale grant clear"
+    );
+
+    // Reload from disk (restart): Device A, Device M, Device B, failed_pins/pin_locked, AND
+    // cleared Tailscale owner grant MUST ALL be intact!
+    let disk_after_restart = Trust::load(relay.root.path()).unwrap();
+    assert!(disk_after_restart
+        .devices
+        .iter()
+        .any(|d| d.public_key == device_a_pub));
+    assert!(disk_after_restart
+        .devices
+        .iter()
+        .any(|d| d.public_key == device_m_pub));
+    assert!(disk_after_restart
+        .devices
+        .iter()
+        .any(|d| d.public_key == device_b_pub));
+    assert_eq!(disk_after_restart.failed_pins, 5);
+    assert!(disk_after_restart.pin_locked);
+    assert!(
+        matches!(
+            disk_after_restart.parse_tailscale_admission(&host_pub),
+            FieldState::Absent
+                | FieldState::Valid(super::super::trust::TailscaleAdmissionRecord {
+                    owner_grant: None,
+                    ..
+                })
+        ),
+        "cleared Tailscale grant must stay cleared across concurrent PIN/link save and restart"
+    );
+}
+
+#[tokio::test]
+async fn magicdns_before_persist_fence_blocks_racing_revoke_disable_and_binding_retire() {
+    let mut relay = Relay::new();
+    let provider = Arc::new(MockSocketTailscaleProvider::same_owner("nHost01", "nCli01"));
+    let ts_gen = Arc::new(AtomicU64::new(1));
+    relay
+        .writes
+        .set_tailscale_binding_generation(ts_gen.clone());
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .set_tailscale_provider(provider.clone());
+
+    let host_key = relay.machine.identity.as_ref().unwrap().host_key().unwrap();
+    let host_pub = remote::encode_key(&host_key.public);
+    let scope = provider
+        .local
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .scope
+        .clone();
+    relay
+        .writes
+        .set_host_identity(relay.machine.identity_generation, &host_pub);
+    let mut policy_gen = relay.machine.advance_tailscale_policy_generation();
+    relay.writes.sync_tailscale_policy_generation(policy_gen);
+
+    // Seed an existing paired key `old_key` bound to `shared_inst` and `nCli01` so we can race
+    // a REAL pending revoke of `old_key` right before `ConfirmAdmission` replaces `remote-trust.json`.
+    let old_key = remote::HostKey::generate().unwrap();
+    let old_pub = remote::encode_key(&old_key.public);
+    let old_fp = remote::fingerprint(&old_key.public);
+    let shared_inst = remote::HostKey::generate().unwrap();
+    let shared_inst_pub = remote::encode_key(&shared_inst.public);
+    let peer_node = TailscaleNodeId {
+        control_authority: super::super::tailscale::DEFAULT_CONTROL_AUTHORITY.into(),
+        tailnet_stable_id: "T-socket-1".into(),
+        node_id: "nCli01".into(),
+    };
+    relay
+        .machine
+        .trust
+        .record_paired(&old_key.public, "Old Key".into(), chrono::Utc::now())
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .learn_installation_binding(&host_pub, &old_pub, &shared_inst_pub)
+        .unwrap();
+    relay
+        .machine
+        .trust
+        .learn_tailscale_node_binding(&host_pub, &old_pub, peer_node.clone())
+        .unwrap();
+    let grant = super::super::trust::TailscaleOwnerGrant::from_scope(&scope, chrono::Utc::now());
+    relay
+        .machine
+        .trust
+        .set_tailscale_owner_grant(&host_pub, Some(grant.clone()))
+        .unwrap();
+    relay.machine.trust.save(relay.root.path()).unwrap();
+    relay.writes.reconcile_on_startup_from_disk(
+        relay.machine.identity_generation,
+        &host_pub,
+        relay.root.path(),
+        &mut relay.machine.trust,
+    );
+
+    let host_pub_arr: [u8; 32] = host_key.public.clone().try_into().unwrap();
+    let confirm_prologue = channel::TailscalePairPrologue {
+        operation: channel::TailscalePairOp::Confirm,
+        tailnet_stable_id: "T-socket-1".into(),
+        host_node_id: "nHost01".into(),
+        client_node_id: "nCli01".into(),
+        owner_user_id: 42,
+    };
+
+    // Race A: Real pending revoke targeting `old_key` (same installation + Tailscale node) fires
+    //         AFTER serialization & sync_all and JUST BEFORE `file.persist` replacement!
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let new_key = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &new_key.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "RaceRevokeMac").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &shared_inst.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        let persist_gate = super::super::TestGate::new();
+        relay
+            .writes
+            .set_test_before_persist_gate(Some(persist_gate.clone()));
+        let entered = persist_gate.clone();
+        pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            entered.entered().await;
+        })
+        .await;
+
+        // Register a REAL pending revoke targeting `old_key` and enqueue its commit while
+        // `ConfirmAdmission` is paused right before `file.persist`!
+        relay.writes.register_pending_revoke_with_nodes(
+            relay.machine.identity_generation,
+            host_pub.clone(),
+            old_pub.clone(),
+            old_fp.clone(),
+            Some(shared_inst_pub.clone()),
+            std::slice::from_ref(&peer_node),
+        );
+        let mut revoke_trust = relay.machine.trust.clone();
+        revoke_trust.devices.retain(|d| d.public_key != old_pub);
+        let rev_writes = relay.writes.clone();
+        let rev_host = host_pub.clone();
+        let rev_old = old_pub.clone();
+        let rev_root = relay.root.path().to_path_buf();
+        let rev_gen = relay.machine.identity_generation;
+        let rev_task = tokio::spawn(async move {
+            rev_writes
+                .commit_pending_revoke(rev_gen, rev_host, rev_old, revoke_trust, rev_root)
+                .await
+        });
+
+        persist_gate.release();
+
+        let enc_reject = pump_relay_until(&mut relay, ws_recv_bin(&mut ws))
+            .await
+            .unwrap();
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::Revoked),
+            "before-persist fence must abort ConfirmAdmission on racing revoke"
+        );
+        let (rev_receipt, cov) = rev_task.await.unwrap().unwrap();
+        assert!(cov.installation_blocked && cov.tailscale_node_blocked);
+        relay
+            .writes
+            .reconcile_receipt(&rev_receipt, &mut relay.machine);
+        relay.writes.wait_idle().await;
+        let disk = Trust::load(relay.root.path()).unwrap();
+        assert!(
+            disk.devices.is_empty(),
+            "neither old_key nor racing new_key may remain on disk after fenced revoke"
+        );
+    }
+
+    // Switch peer to a non-revoked node `nCli02` and fresh installation key for Races B & C.
+    *provider.peer.lock().unwrap() = Ok(super::super::tailscale::VerifiedPeerNode {
+        stable_node_id: "nCli02".into(),
+        owner_user_id: 42,
+        canonical_dns_name: "client2.tail1a2b.ts.net".into(),
+        node_ips: vec!["100.64.0.20".parse().unwrap()],
+    });
+    let confirm_prologue_2 = channel::TailscalePairPrologue {
+        operation: channel::TailscalePairOp::Confirm,
+        tailnet_stable_id: "T-socket-1".into(),
+        host_node_id: "nHost01".into(),
+        client_node_id: "nCli02".into(),
+        owner_user_id: 42,
+    };
+
+    // Race B: Binding retirement right before `file.persist`!
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let new_key = remote::HostKey::generate().unwrap();
+        let fresh_inst = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &new_key.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue_2,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 1).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) = confirm_client.finish(&msg2, "RaceBindMac").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &fresh_inst.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        let persist_gate = super::super::TestGate::new();
+        relay
+            .writes
+            .set_test_before_persist_gate(Some(persist_gate.clone()));
+        let entered = persist_gate.clone();
+        pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            entered.entered().await;
+        })
+        .await;
+
+        ts_gen.store(2, Ordering::Release);
+        persist_gate.release();
+
+        let enc_reject = pump_relay_until(&mut relay, ws_recv_bin(&mut ws))
+            .await
+            .unwrap();
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::PolicyChanged)
+        );
+        relay.writes.wait_idle().await;
+        assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+    }
+
+    // Race C: Disable right before `file.persist`!
+    {
+        let current_rev = relay.writes.tailscale_policy_revision();
+        let new_key = remote::HostKey::generate().unwrap();
+        let fresh_inst = remote::HostKey::generate().unwrap();
+        let (confirm_client, msg1) = channel::TailscaleConfirmClient::start(
+            NoiseKeys {
+                private: &new_key.private,
+                fixed_ephemeral: None,
+            },
+            &confirm_prologue_2,
+            host_pub_arr,
+            current_rev,
+        )
+        .unwrap();
+        let (accepted, mut ws, _bc) =
+            make_loopback_direct_pair(remote::RouteKind::Tailscale, true, 2).await;
+        relay
+            .routes
+            .as_mut()
+            .unwrap()
+            .open_direct(accepted, &relay.machine);
+        let msg2 = pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg1).await;
+            ws_recv_bin(&mut ws).await.unwrap()
+        })
+        .await;
+        let (transport, msg3, _hname, ctx) =
+            confirm_client.finish(&msg2, "RaceDisableMac").unwrap();
+        let (_proof_init, proof_bytes) = channel::InstallationProofInitiator::start(
+            NoiseKeys {
+                private: &fresh_inst.private,
+                fixed_ephemeral: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let mut recs = Records::new(transport);
+        recs.queue(channel::encode_pre_hello_proof_request(&proof_bytes).to_vec())
+            .unwrap();
+        let proof_frame = recs.next_frame().unwrap().unwrap();
+
+        let persist_gate = super::super::TestGate::new();
+        relay
+            .writes
+            .set_test_before_persist_gate(Some(persist_gate.clone()));
+        let entered = persist_gate.clone();
+        pump_relay_until(&mut relay, async {
+            ws_send_bin(&mut ws, msg3).await;
+            ws_send_bin(&mut ws, proof_frame).await;
+            entered.entered().await;
+        })
+        .await;
+
+        policy_gen = relay.machine.advance_tailscale_policy_generation();
+        relay.writes.begin_tailscale_grant_clear(policy_gen);
+        persist_gate.release();
+
+        let enc_reject = pump_relay_until(&mut relay, ws_recv_bin(&mut ws))
+            .await
+            .unwrap();
+        let plain = recs.receive(&enc_reject).unwrap().unwrap();
+        assert_eq!(
+            channel::decode_pre_hello_reject(&plain),
+            Some(channel::TailscaleRejectReason::Disabled)
+        );
+        relay.writes.wait_idle().await;
+        assert!(Trust::load(relay.root.path()).unwrap().devices.is_empty());
+    }
+}

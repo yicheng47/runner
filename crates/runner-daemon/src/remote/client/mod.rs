@@ -364,6 +364,57 @@ impl EndpointTestRegistry {
 
 const MAGICDNS_REVIEW_TTL: Duration = Duration::from_secs(300);
 const MAGICDNS_MAX_HANDLES: usize = 16;
+// Bounded strictly inside `runner_core::protocol::socket::REMOTE_REQUEST_TIMEOUT` (45 s) so
+// callers never time out over IPC after proof transmission starts and always receive any
+// `Interrupted { attempted_fingerprint }` response cleanly.
+const MAGICDNS_PREVIEW_TOTAL_BUDGET: Duration = Duration::from_secs(35);
+const MAGICDNS_CONFIRM_TOTAL_BUDGET: Duration = Duration::from_secs(38);
+const MAGICDNS_CONFIRM_PRE_PROOF_BUDGET: Duration = Duration::from_secs(20);
+const MAGICDNS_CONFIRM_PROOF_REPLY_MARGIN: Duration = Duration::from_secs(4);
+const MAGICDNS_CONFIRM_WELCOME_MARGIN: Duration = Duration::from_secs(2);
+
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+    }
+}
+
+/// Runs `f` with a child cancellation token that cancels automatically if either `parent_cancel`
+/// fires (`Err(true)`) or `deadline` elapses (`Err(false)`).
+async fn run_bounded<T, F, Fut>(
+    parent_cancel: &CancellationToken,
+    deadline: Instant,
+    f: F,
+) -> std::result::Result<T, bool>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    if parent_cancel.is_cancelled() {
+        return Err(true);
+    }
+    if Instant::now() >= deadline {
+        return Err(false);
+    }
+    let step_cancel = parent_cancel.child_token();
+    let fut = f(step_cancel.clone());
+    tokio::select! {
+        biased;
+        _ = parent_cancel.cancelled() => {
+            step_cancel.cancel();
+            Err(true)
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            step_cancel.cancel();
+            Err(false)
+        }
+        res = fut => Ok(res),
+    }
+}
 
 struct ActiveMagicDnsAttempt {
     attempt_id: u64,
@@ -488,12 +539,16 @@ pub(super) struct ClientTestHooks {
     pub hold_commit_dispatch: Arc<AtomicBool>,
     pub stream_priority_sent: StdMutex<Option<StreamPrioritySentTx>>,
     pub installation_proof_sent: StdMutex<Option<mpsc::UnboundedSender<u64>>>,
+    pub installation_proof_decision: StdMutex<Option<mpsc::UnboundedSender<bool>>>,
     pub installation_proof_finished:
         StdMutex<Option<mpsc::UnboundedSender<std::result::Result<(), String>>>>,
     pub installation_proof_identity_timeout_override: StdMutex<Option<Duration>>,
     pub magicdns_after_msg3_drop: AtomicBool,
+    pub magicdns_before_proof_flush_gate: StdMutex<Option<Arc<TestGate>>>,
     pub magicdns_after_proof_sent_gate: StdMutex<Option<Arc<TestGate>>>,
+    pub magicdns_before_welcome_gate: StdMutex<Option<Arc<TestGate>>>,
     pub magicdns_drop_after_proof_sent: AtomicBool,
+    pub magicdns_confirm_budget_override: StdMutex<Option<(Duration, Duration)>>,
 }
 
 fn reconcile_routes_after_account_change(
@@ -918,6 +973,20 @@ impl Client {
             .as_ref()
         {
             let _ = tx.send(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn notify_installation_proof_decision(&self, scheduled: bool) {
+        if let Some(tx) = self
+            .0
+            .hooks
+            .installation_proof_decision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = tx.send(scheduled);
         }
     }
 
@@ -5063,6 +5132,8 @@ impl Client {
             internal_id,
         };
 
+        let op_deadline = Instant::now() + MAGICDNS_PREVIEW_TOTAL_BUDGET;
+
         let parsed = match remote::parse_magicdns_input(&raw_input.0) {
             Ok(target) => target,
             Err(message) => {
@@ -5078,9 +5149,14 @@ impl Client {
         let port = parsed.port;
         let provider = self.tailscale_provider();
 
-        let local = match provider.probe_local_identity(&attempt_cancel).await {
-            Ok(local) => local,
-            Err(_) if attempt_cancel.is_cancelled() => {
+        let local = match run_bounded(&attempt_cancel, op_deadline, |step_cancel| {
+            let p = provider.clone();
+            async move { p.probe_local_identity(&step_cancel).await }
+        })
+        .await
+        {
+            Ok(Ok(local)) => local,
+            Err(true) => {
                 return Ok(remote::MagicDnsPreviewResult::Failed {
                     error: remote::MagicDnsErrorKind::Cancelled,
                     message: "Pairing cancelled.".into(),
@@ -5089,7 +5165,26 @@ impl Client {
                     matching_computer_name: None,
                 });
             }
-            Err(unavail) => {
+            Err(false) => {
+                return Ok(remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    message: "Tailscale verification timed out. Try again or use a pairing link."
+                        .into(),
+                    attempted_port: Some(port),
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                });
+            }
+            Ok(Err(_)) if attempt_cancel.is_cancelled() => {
+                return Ok(remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    attempted_port: Some(port),
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                });
+            }
+            Ok(Err(unavail)) => {
                 let (error, message) = map_magicdns_local_unavailable(unavail);
                 return Ok(remote::MagicDnsPreviewResult::Failed {
                     error,
@@ -5112,12 +5207,38 @@ impl Client {
                 });
             }
         };
-        let resolved = match provider
-            .resolve_magicdns_destination(&fqdn, port, &attempt_cancel)
-            .await
+        let resolved = match run_bounded(&attempt_cancel, op_deadline, |step_cancel| {
+            let p = provider.clone();
+            let fqdn = fqdn.clone();
+            async move {
+                p.resolve_magicdns_destination(&fqdn, port, &step_cancel)
+                    .await
+            }
+        })
+        .await
         {
-            Ok(resolved) => resolved,
-            Err(err) => {
+            Ok(Ok(resolved)) => resolved,
+            Err(true) => {
+                return Ok(remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    attempted_port: Some(port),
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                });
+            }
+            Err(false) => {
+                return Ok(remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    message:
+                        "Resolving that MagicDNS name timed out. Try again or use a pairing link."
+                            .into(),
+                    attempted_port: Some(port),
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                });
+            }
+            Ok(Err(err)) => {
                 let (error, message) = map_magicdns_resolve_error(err);
                 return Ok(remote::MagicDnsPreviewResult::Failed {
                     error,
@@ -5135,7 +5256,13 @@ impl Client {
 
         let service = self.service().await?;
         let (mut socket, local_addr, peer_addr, _pair_guard) = match self
-            .open_magicdns_bound_socket(&provider, &service, &resolved, &attempt_cancel)
+            .open_magicdns_bound_socket(
+                &provider,
+                &service,
+                &resolved,
+                &attempt_cancel,
+                op_deadline,
+            )
             .await
         {
             Ok(opened) => opened,
@@ -5150,18 +5277,44 @@ impl Client {
             }
         };
 
-        // Revalidate connected socket endpoints before sending any pairing bytes.
-        let reverified = match provider
-            .verify_peer_endpoint(&resolved.local, local_addr, peer_addr, &attempt_cancel)
-            .await
+        let local_ip = canonical_ip(local_addr.ip());
+        let peer_ip = canonical_ip(peer_addr.ip());
+        if !resolved.local.tailscale_ips.contains(&local_ip)
+            || resolved.local.tailscale_ips.contains(&peer_ip)
         {
-            Ok(peer)
+            let _ = transport::close_raw_socket(
+                socket,
+                CloseCode::Normal,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+            return Ok(remote::MagicDnsPreviewResult::Failed {
+                error: remote::MagicDnsErrorKind::ResolutionFailed,
+                message: "Connected Tailscale peer did not match the verified MagicDNS target. Use a pairing link instead.".into(),
+                attempted_port: Some(resolved.port),
+                matching_computer_id: None,
+                matching_computer_name: None,
+            });
+        }
+
+        // Revalidate connected socket endpoints before sending any pairing bytes.
+        let reverified = match run_bounded(&attempt_cancel, op_deadline, |step_cancel| {
+            let p = provider.clone();
+            let local_ref = resolved.local.clone();
+            async move {
+                p.verify_peer_endpoint(&local_ref, local_addr, peer_addr, &step_cancel)
+                    .await
+            }
+        })
+        .await
+        {
+            Ok(Ok(peer))
                 if peer.stable_node_id == resolved.peer.stable_node_id
                     && peer.canonical_dns_name == resolved.canonical_dns_name =>
             {
                 peer
             }
-            Ok(_) => {
+            Ok(Ok(_)) => {
                 let _ = transport::close_raw_socket(
                     socket,
                     CloseCode::Normal,
@@ -5176,7 +5329,7 @@ impl Client {
                     matching_computer_name: None,
                 });
             }
-            Err(_) if attempt_cancel.is_cancelled() => {
+            Err(true) => {
                 let _ = transport::close_raw_socket(
                     socket,
                     CloseCode::Normal,
@@ -5191,7 +5344,37 @@ impl Client {
                     matching_computer_name: None,
                 });
             }
-            Err(_) => {
+            Err(false) => {
+                let _ = transport::close_raw_socket(
+                    socket,
+                    CloseCode::Normal,
+                    Instant::now() + Duration::from_millis(200),
+                )
+                .await;
+                return Ok(remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    message: "Verifying the remote Tailscale peer timed out. Try again or use a pairing link.".into(),
+                    attempted_port: Some(resolved.port),
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                });
+            }
+            Ok(Err(_)) if attempt_cancel.is_cancelled() => {
+                let _ = transport::close_raw_socket(
+                    socket,
+                    CloseCode::Normal,
+                    Instant::now() + Duration::from_millis(200),
+                )
+                .await;
+                return Ok(remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    attempted_port: Some(resolved.port),
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                });
+            }
+            Ok(Err(_)) => {
                 let _ = transport::close_raw_socket(
                     socket,
                     CloseCode::Normal,
@@ -5241,6 +5424,7 @@ impl Client {
             route::send(&mut socket, msg1).await?;
             route::read_raw(&mut socket, RouteKind::Tailscale).await
         };
+        let exchange_deadline = op_deadline.min(Instant::now() + route::DIRECT_TAILSCALE_TIMEOUT);
         let reply = tokio::select! {
             biased;
             _ = attempt_cancel.cancelled() => {
@@ -5258,7 +5442,7 @@ impl Client {
                     matching_computer_name: None,
                 });
             }
-            res = tokio::time::timeout(route::DIRECT_TAILSCALE_TIMEOUT, exchange) => match res {
+            res = tokio::time::timeout_at(exchange_deadline, exchange) => match res {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(_)) | Err(_) => {
                     let _ = transport::close_raw_socket(
@@ -5384,16 +5568,6 @@ impl Client {
             });
         }
 
-        if attempt_cancel.is_cancelled() {
-            return Ok(remote::MagicDnsPreviewResult::Failed {
-                error: remote::MagicDnsErrorKind::Cancelled,
-                message: "Pairing cancelled.".into(),
-                attempted_port: Some(resolved.port),
-                matching_computer_id: None,
-                matching_computer_name: None,
-            });
-        }
-
         let token = {
             use rand::RngCore;
             let mut raw = [0u8; 24];
@@ -5402,6 +5576,20 @@ impl Client {
         };
         {
             let mut reg = self.0.magicdns.lock().unwrap_or_else(|e| e.into_inner());
+            let still_active = !attempt_cancel.is_cancelled()
+                && reg
+                    .active
+                    .get(&caller_id)
+                    .is_some_and(|active| active.internal_id == internal_id);
+            if !still_active {
+                return Ok(remote::MagicDnsPreviewResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    attempted_port: Some(resolved.port),
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                });
+            }
             let now = Instant::now();
             reg.prune_expired(now);
             if reg.handles.len() >= MAGICDNS_MAX_HANDLES {
@@ -5451,7 +5639,27 @@ impl Client {
         review_handle: Secret,
         attempt_id: u64,
     ) -> Result<remote::MagicDnsConfirmResult> {
-        let _pairing = self.0.pairing.lock().await;
+        #[cfg(test)]
+        let (pre_proof_budget, total_budget) = self
+            .0
+            .hooks
+            .magicdns_confirm_budget_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or((
+                MAGICDNS_CONFIRM_PRE_PROOF_BUDGET,
+                MAGICDNS_CONFIRM_TOTAL_BUDGET,
+            ));
+        #[cfg(not(test))]
+        let (pre_proof_budget, total_budget) = (
+            MAGICDNS_CONFIRM_PRE_PROOF_BUDGET,
+            MAGICDNS_CONFIRM_TOTAL_BUDGET,
+        );
+        let started_at = Instant::now();
+        let op_deadline = started_at + total_budget;
+        let proof_start_deadline = (started_at + pre_proof_budget).min(op_deadline);
+
         if self.ensure_not_reset_pending().await.is_err() {
             return Ok(remote::MagicDnsConfirmResult::Failed {
                 error: remote::MagicDnsErrorKind::ResetPending,
@@ -5477,27 +5685,50 @@ impl Client {
             let now = Instant::now();
             reg.prune_expired(now);
             if reg.take_cancelled(caller_id, attempt_id) {
-                reg.handles.remove(&review_handle.0);
+                reg.handles.retain(|_, entry| {
+                    !(entry.caller_id == caller_id && entry.attempt_id == attempt_id)
+                });
                 return Ok(remote::MagicDnsConfirmResult::Failed {
                     error: remote::MagicDnsErrorKind::Cancelled,
                     message: "Pairing cancelled.".into(),
                     safe_to_retry: true,
                 });
             }
-            let Some(entry) = reg.handles.remove(&review_handle.0) else {
+            // Validate caller, expiry, and matching review `attempt_id` BEFORE consuming the
+            // handle so another caller or mismatched attempt cannot delete a live review handle.
+            let Some(entry) = reg.handles.get(&review_handle.0) else {
                 return Ok(remote::MagicDnsConfirmResult::Failed {
                     error: remote::MagicDnsErrorKind::HandleExpired,
                     message: "This pairing review expired or was already used. Check the MagicDNS name again.".into(),
                     safe_to_retry: true,
                 });
             };
-            if entry.caller_id != caller_id || entry.expires_at <= now {
+            if entry.caller_id != caller_id {
                 return Ok(remote::MagicDnsConfirmResult::Failed {
                     error: remote::MagicDnsErrorKind::HandleExpired,
                     message: "This pairing review expired or was already used. Check the MagicDNS name again.".into(),
                     safe_to_retry: true,
                 });
             }
+            if entry.expires_at <= now {
+                reg.handles.remove(&review_handle.0);
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::HandleExpired,
+                    message: "This pairing review expired or was already used. Check the MagicDNS name again.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            if entry.attempt_id != attempt_id {
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::HandleExpired,
+                    message: "This pairing review no longer matches the active attempt. Check the MagicDNS name again.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            let entry = reg
+                .handles
+                .remove(&review_handle.0)
+                .expect("verified handle");
             let prev = reg.active.insert(
                 caller_id,
                 ActiveMagicDnsAttempt {
@@ -5539,6 +5770,40 @@ impl Client {
             internal_id,
         };
 
+        let _pairing = tokio::select! {
+            biased;
+            _ = attempt_cancel.cancelled() => {
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            _ = tokio::time::sleep_until(proof_start_deadline) => {
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    message: "Another pairing operation took too long. You can try again safely.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            guard = self.0.pairing.lock() => guard,
+        };
+
+        if self.ensure_not_reset_pending().await.is_err() {
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::ResetPending,
+                message: "Remote access reset is still completing; try again.".into(),
+                safe_to_retry: true,
+            });
+        }
+        if self.is_fenced() {
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::Sleeping,
+                message: SLEEPING_ERROR.into(),
+                safe_to_retry: true,
+            });
+        }
+
         if self.keys().await?.0.contains_key(&review.host_fingerprint) {
             return Ok(remote::MagicDnsConfirmResult::Failed {
                 error: remote::MagicDnsErrorKind::AlreadyPaired,
@@ -5567,16 +5832,35 @@ impl Client {
         let attempted_fingerprint = remote::fingerprint(&client_key.public);
 
         let provider = self.tailscale_provider();
-        let local = match provider.probe_local_identity(&attempt_cancel).await {
-            Ok(local) => local,
-            Err(_) if attempt_cancel.is_cancelled() => {
+        let local = match run_bounded(&attempt_cancel, proof_start_deadline, |step_cancel| {
+            let p = provider.clone();
+            async move { p.probe_local_identity(&step_cancel).await }
+        })
+        .await
+        {
+            Ok(Ok(local)) => local,
+            Err(true) => {
                 return Ok(remote::MagicDnsConfirmResult::Failed {
                     error: remote::MagicDnsErrorKind::Cancelled,
                     message: "Pairing cancelled.".into(),
                     safe_to_retry: true,
                 });
             }
-            Err(unavail) => {
+            Err(false) => {
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    message: "Confirmation timed out before sending credentials. You can try again safely.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            Ok(Err(_)) if attempt_cancel.is_cancelled() => {
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            Ok(Err(unavail)) => {
                 let (error, message) = map_magicdns_local_unavailable(unavail);
                 return Ok(remote::MagicDnsConfirmResult::Failed {
                     error,
@@ -5596,12 +5880,33 @@ impl Client {
                 safe_to_retry: true,
             });
         }
-        let resolved = match provider
-            .resolve_magicdns_destination(&review.canonical_fqdn, review.port, &attempt_cancel)
-            .await
+        let resolved = match run_bounded(&attempt_cancel, proof_start_deadline, |step_cancel| {
+            let p = provider.clone();
+            let fqdn = review.canonical_fqdn.clone();
+            let port = review.port;
+            async move {
+                p.resolve_magicdns_destination(&fqdn, port, &step_cancel)
+                    .await
+            }
+        })
+        .await
         {
-            Ok(resolved) => resolved,
-            Err(err) => {
+            Ok(Ok(resolved)) => resolved,
+            Err(true) => {
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            Err(false) => {
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    message: "Confirmation timed out before sending credentials. You can try again safely.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            Ok(Err(err)) => {
                 let (error, message) = map_magicdns_resolve_error(err);
                 return Ok(remote::MagicDnsConfirmResult::Failed {
                     error,
@@ -5610,6 +5915,20 @@ impl Client {
                 });
             }
         };
+        // Revalidate the SECOND local probe inside `resolve_magicdns_destination` against the
+        // reviewed scope (including `profile_id` and `control_authority`, which are absent from
+        // the Noise prologue).
+        if resolved.local.scope.compare_to_grant(&review.local_scope)
+            != super::tailscale::ScopeComparison::Matches
+        {
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::PolicyChanged,
+                message:
+                    "Your Tailscale account or profile changed. Check the MagicDNS name again."
+                        .into(),
+                safe_to_retry: true,
+            });
+        }
         if resolved.canonical_dns_name != review.canonical_fqdn
             || resolved.peer.stable_node_id != review.peer_stable_node_id
         {
@@ -5620,16 +5939,34 @@ impl Client {
             });
         }
 
-        if self.wait_for_wake_release().await.is_err() {
+        let wake_res = tokio::select! {
+            biased;
+            _ = attempt_cancel.cancelled() => Err(remote::MagicDnsErrorKind::Cancelled),
+            _ = tokio::time::sleep_until(proof_start_deadline) => Err(remote::MagicDnsErrorKind::NoResponse),
+            res = self.wait_for_wake_release() => res.map_err(|_| remote::MagicDnsErrorKind::Sleeping),
+        };
+        if let Err(error) = wake_res {
+            let message = match error {
+                remote::MagicDnsErrorKind::Cancelled => "Pairing cancelled.".into(),
+                remote::MagicDnsErrorKind::Sleeping => SLEEPING_ERROR.into(),
+                _ => "Confirmation timed out before sending credentials. You can try again safely."
+                    .into(),
+            };
             return Ok(remote::MagicDnsConfirmResult::Failed {
-                error: remote::MagicDnsErrorKind::Sleeping,
-                message: SLEEPING_ERROR.into(),
+                error,
+                message,
                 safe_to_retry: true,
             });
         }
         let service = self.service().await?;
         let (mut socket, local_addr, peer_addr, mut pair_guard) = match self
-            .open_magicdns_bound_socket(&provider, &service, &resolved, &attempt_cancel)
+            .open_magicdns_bound_socket(
+                &provider,
+                &service,
+                &resolved,
+                &attempt_cancel,
+                proof_start_deadline,
+            )
             .await
         {
             Ok(opened) => opened,
@@ -5643,14 +5980,64 @@ impl Client {
         };
         let pair_start_sleep_gen = pair_guard.start_sleep_gen;
 
-        // Revalidate connected socket endpoints before starting Noise XX Confirm.
-        match provider
-            .verify_peer_endpoint(&resolved.local, local_addr, peer_addr, &attempt_cancel)
-            .await
+        let local_ip = canonical_ip(local_addr.ip());
+        let peer_ip = canonical_ip(peer_addr.ip());
+        if !resolved.local.tailscale_ips.contains(&local_ip)
+            || resolved.local.tailscale_ips.contains(&peer_ip)
         {
-            Ok(peer)
+            let _ = transport::close_raw_socket(
+                socket,
+                CloseCode::Normal,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::HostKeyChanged,
+                message: "Connected Tailscale peer did not match the reviewed computer. Review again before pairing.".into(),
+                safe_to_retry: true,
+            });
+        }
+
+        // Revalidate connected socket endpoints before starting Noise XX Confirm.
+        match run_bounded(&attempt_cancel, proof_start_deadline, |step_cancel| {
+            let p = provider.clone();
+            let local_ref = resolved.local.clone();
+            async move {
+                p.verify_peer_endpoint(&local_ref, local_addr, peer_addr, &step_cancel)
+                    .await
+            }
+        })
+        .await
+        {
+            Ok(Ok(peer))
                 if peer.stable_node_id == review.peer_stable_node_id
                     && peer.canonical_dns_name == review.canonical_fqdn => {}
+            Err(true) => {
+                let _ = transport::close_raw_socket(
+                    socket,
+                    CloseCode::Normal,
+                    Instant::now() + Duration::from_millis(200),
+                )
+                .await;
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::Cancelled,
+                    message: "Pairing cancelled.".into(),
+                    safe_to_retry: true,
+                });
+            }
+            Err(false) => {
+                let _ = transport::close_raw_socket(
+                    socket,
+                    CloseCode::Normal,
+                    Instant::now() + Duration::from_millis(200),
+                )
+                .await;
+                return Ok(remote::MagicDnsConfirmResult::Failed {
+                    error: remote::MagicDnsErrorKind::NoResponse,
+                    message: "Confirmation timed out before sending credentials. You can try again safely.".into(),
+                    safe_to_retry: true,
+                });
+            }
             _ => {
                 let _ = transport::close_raw_socket(
                     socket,
@@ -5717,6 +6104,8 @@ impl Client {
         };
         let label = pairing_label(&client_name);
 
+        let msg2_deadline =
+            proof_start_deadline.min(Instant::now() + route::DIRECT_TAILSCALE_TIMEOUT);
         let msg2 = tokio::select! {
             biased;
             _ = attempt_cancel.cancelled() => {
@@ -5727,7 +6116,7 @@ impl Client {
                     safe_to_retry: true,
                 });
             }
-            res = tokio::time::timeout(route::DIRECT_TAILSCALE_TIMEOUT, async {
+            res = tokio::time::timeout_at(msg2_deadline, async {
                 route::send(&mut socket, msg1).await?;
                 route::read_raw(&mut socket, RouteKind::Tailscale).await
             }) => match res {
@@ -5825,7 +6214,12 @@ impl Client {
         let send_msg3_res = tokio::select! {
             biased;
             _ = attempt_cancel.cancelled() => Err(true),
-            res = route::send(&mut socket, msg3) => res.map_err(|_| false),
+            res = tokio::time::timeout_at(proof_start_deadline, route::send(&mut socket, msg3)) => {
+                match res {
+                    Ok(Ok(())) => Ok(()),
+                    _ => Err(false),
+                }
+            }
         };
         if let Err(cancelled) = send_msg3_res {
             let _ = transport::close_raw_socket(
@@ -5865,9 +6259,25 @@ impl Client {
             });
         }
 
+        let remaining_id_budget = proof_start_deadline.saturating_duration_since(Instant::now());
+        if remaining_id_budget.is_zero() {
+            let _ = transport::close_raw_socket(
+                socket,
+                CloseCode::Normal,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::NoResponse,
+                message:
+                    "Confirmation timed out before sending credentials. You can try again safely."
+                        .into(),
+                safe_to_retry: true,
+            });
+        }
         let Some((install_key, install_gen)) = self
             .request_installation_identity(
-                route::INSTALLATION_PROOF_IDENTITY_TIMEOUT,
+                route::INSTALLATION_PROOF_IDENTITY_TIMEOUT.min(remaining_id_budget),
                 &attempt_cancel,
             )
             .await
@@ -5955,11 +6365,83 @@ impl Client {
                 local_save_failed,
             };
 
+        #[cfg(test)]
+        {
+            let gate = self
+                .0
+                .hooks
+                .magicdns_before_proof_flush_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
+
+        // Last safe abort checks BEFORE transmitting proof bytes. Once `route::flush` begins,
+        // the host may receive proof and commit, so never start proof after cancellation,
+        // installation identity rotation, or the pre-proof deadline.
+        if attempt_cancel.is_cancelled() {
+            let _ = transport::close_raw_socket(
+                socket,
+                CloseCode::Normal,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::Cancelled,
+                message: "Pairing cancelled.".into(),
+                safe_to_retry: true,
+            });
+        }
+        if !self.is_installation_identity_current(install_gen) {
+            let _ = transport::close_raw_socket(
+                socket,
+                CloseCode::Normal,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::ResetPending,
+                message:
+                    "This computer's remote identity changed before confirmation started. Try again."
+                        .into(),
+                safe_to_retry: true,
+            });
+        }
+        if Instant::now() >= proof_start_deadline {
+            let _ = transport::close_raw_socket(
+                socket,
+                CloseCode::Normal,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+            return Ok(remote::MagicDnsConfirmResult::Failed {
+                error: remote::MagicDnsErrorKind::NoResponse,
+                message:
+                    "Confirmation timed out before sending credentials. You can try again safely."
+                        .into(),
+                safe_to_retry: true,
+            });
+        }
+
         // === PROOF TRANSMISSION BOUNDARY ===
         // Once proof bytes begin transmitting, only a verified encrypted pre-commit rejection
         // from the host can rule out a host-side save. Any disconnect, timeout, cancel, or
         // local save failure must surface `Interrupted` with the exact incoming key fingerprint.
-        if route::flush(&mut socket, &mut records).await.is_err() {
+        let flush_deadline = op_deadline.min(Instant::now() + route::DIRECT_TAILSCALE_TIMEOUT);
+        let flush_res = tokio::select! {
+            biased;
+            _ = attempt_cancel.cancelled() => Err(()),
+            res = tokio::time::timeout_at(flush_deadline, route::flush(&mut socket, &mut records)) => {
+                match res {
+                    Ok(Ok(())) => Ok(()),
+                    _ => Err(()),
+                }
+            }
+        };
+        if flush_res.is_err() {
             let _ = transport::close_raw_socket(
                 socket,
                 CloseCode::Normal,
@@ -6003,7 +6485,10 @@ impl Client {
             Rejected(runner_core::companion::channel::TailscaleRejectReason),
             Interrupted,
         }
-        let proof_reply_deadline = Instant::now() + route::INSTALLATION_PROOF_REPLY_TIMEOUT;
+        let proof_reply_deadline = op_deadline
+            .checked_sub(MAGICDNS_CONFIRM_PROOF_REPLY_MARGIN)
+            .unwrap_or(op_deadline)
+            .min(Instant::now() + route::INSTALLATION_PROOF_REPLY_TIMEOUT);
         let pre_hello = loop {
             let raw_frame = tokio::select! {
                 biased;
@@ -6078,15 +6563,29 @@ impl Client {
             }
         }
 
-        // Continue directly through `Hello` and `Welcome` on the SAME `Records` transport.
-        let welcome = match tokio::time::timeout(
-            route::DIRECT_TAILSCALE_TIMEOUT,
-            route::welcome(&mut socket, &mut records, RouteKind::Tailscale),
-        )
-        .await
+        #[cfg(test)]
         {
-            Ok(Ok(w)) => w,
-            Ok(Err(_)) | Err(_) => {
+            let gate = self
+                .0
+                .hooks
+                .magicdns_before_welcome_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+        }
+
+        // Continue directly through `Hello` and `Welcome` on the SAME `Records` transport,
+        // honoring cancellation and the overall RPC deadline with `Interrupted`.
+        let welcome_deadline = op_deadline
+            .checked_sub(MAGICDNS_CONFIRM_WELCOME_MARGIN)
+            .unwrap_or(op_deadline)
+            .min(Instant::now() + route::DIRECT_TAILSCALE_TIMEOUT);
+        let welcome = tokio::select! {
+            biased;
+            _ = attempt_cancel.cancelled() => {
                 let _ = transport::close_raw_socket(
                     socket,
                     CloseCode::Normal,
@@ -6095,8 +6594,26 @@ impl Client {
                 .await;
                 return Ok(make_interrupted(
                     false,
-                    "The remote computer accepted pairing, but the connection dropped before finishing setup. Check the remote computer before trying again.".into(),
+                    "Confirmation was cancelled after the remote computer accepted pairing. Check the remote computer before trying again.".into(),
                 ));
+            }
+            res = tokio::time::timeout_at(
+                welcome_deadline,
+                route::welcome(&mut socket, &mut records, RouteKind::Tailscale),
+            ) => match res {
+                Ok(Ok(w)) => w,
+                Ok(Err(_)) | Err(_) => {
+                    let _ = transport::close_raw_socket(
+                        socket,
+                        CloseCode::Normal,
+                        Instant::now() + Duration::from_millis(200),
+                    )
+                    .await;
+                    return Ok(make_interrupted(
+                        false,
+                        "The remote computer accepted pairing, but the connection dropped before finishing setup. Check the remote computer before trying again.".into(),
+                    ));
+                }
             }
         };
 
@@ -6305,6 +6822,7 @@ impl Client {
         service: &Arc<dyn Service>,
         resolved: &super::tailscale::ResolvedTailscaleTarget,
         attempt_cancel: &CancellationToken,
+        deadline: Instant,
     ) -> std::result::Result<
         (
             transport::Socket,
@@ -6314,6 +6832,12 @@ impl Client {
         ),
         (remote::MagicDnsErrorKind, String),
     > {
+        if Instant::now() >= deadline {
+            return Err((
+                remote::MagicDnsErrorKind::NoResponse,
+                "Connection timed out before reaching the remote computer. You can try again safely.".into(),
+            ));
+        }
         let pair_id = self.0.next_pair_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (parked_tx, _) = watch::channel(0u64);
         let pair_cancel = self.0.cancel.child_token();
@@ -6355,6 +6879,10 @@ impl Client {
         let mut last_dial_error: Option<String> = None;
 
         for target_addr in &resolved.addresses {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             let local_ip = resolved
                 .local
                 .tailscale_ips
@@ -6371,12 +6899,9 @@ impl Client {
                     continue;
                 }
             };
-            let open_fut = service.open_direct_bound(
-                *target_addr,
-                &binding,
-                &host_header,
-                route::DIRECT_TAILSCALE_TIMEOUT,
-            );
+            let dial_timeout = route::DIRECT_TAILSCALE_TIMEOUT.min(remaining);
+            let open_fut =
+                service.open_direct_bound(*target_addr, &binding, &host_header, dial_timeout);
             tokio::pin!(open_fut);
             let outcome = loop {
                 let snap = *power_rx.borrow_and_update();
@@ -6409,6 +6934,12 @@ impl Client {
                         return Err((
                             remote::MagicDnsErrorKind::Cancelled,
                             "Pairing cancelled.".into(),
+                        ));
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return Err((
+                            remote::MagicDnsErrorKind::NoResponse,
+                            "Connection timed out before reaching the remote computer. You can try again safely.".into(),
                         ));
                     }
                     _ = wait_for_power_change(&mut power_rx) => {}
