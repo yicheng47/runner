@@ -57,8 +57,8 @@ pub use scrollbar::{
     ScrollbarKind, ScrollbarLanes, ScrollbarMetrics,
 };
 pub use select::{
-    runtime_select_options, RuntimeSelect, SelectHandler, SelectLeading, SelectOption, SelectState,
-    StyledSelect,
+    runtime_leading, runtime_select_options, RuntimeSelect, SelectHandler, SelectLeading,
+    SelectOption, SelectState, StyledSelect,
 };
 pub use session_control::{SessionControl, SessionControlKind, SessionControlVariant};
 pub use session_overlay::{SessionOverlay, SessionOverlayKind};

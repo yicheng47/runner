@@ -35,6 +35,11 @@ impl SelectLeading {
         }
     }
 
+    #[cfg(test)]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     fn draw(&self, size: f32) -> AnyElement {
         (self.draw)(size)
     }
@@ -1540,7 +1545,16 @@ pub(crate) fn option_menu(
                     .leading
                     .as_ref()
                     .filter(|_| !style.compact)
-                    .map(|leading| leading.draw(if style.detailed { 28. } else { 13. })),
+                    .map(|leading| {
+                        let icon = leading.draw(if style.detailed { 28. } else { 13. });
+                        #[cfg(test)]
+                        let icon = div()
+                            .debug_selector(|| format!("STYLED_SELECT_OPTION_LEADING_{index}"))
+                            .flex_none()
+                            .child(icon)
+                            .into_any_element();
+                        icon
+                    }),
             )
             .child(
                 div()
@@ -1763,6 +1777,15 @@ pub(crate) fn rerender_after_draw(window: &Window, cx: &mut App) {
     cx.defer(move |cx| cx.notify(view));
 }
 
+/// A menu that grows past the trigger to fit readable content up to a sensible
+/// ceiling, even when no row carries a description.
+pub(crate) fn option_menu_fit_width(min: Pixels, zoom: f32) -> PopupWidth {
+    PopupWidth::Fit {
+        min,
+        max: px(480.) * zoom,
+    }
+}
+
 /// Options with descriptions read best on one line each, so their menu grows
 /// to fit them instead of wrapping inside the trigger's width.
 pub(crate) fn option_menu_width(options: &[SelectOption], min: Pixels, zoom: f32) -> PopupWidth {
@@ -1770,13 +1793,17 @@ pub(crate) fn option_menu_width(options: &[SelectOption], min: Pixels, zoom: f32
         .iter()
         .any(|option| option.description.is_some() || option.trailing_hint.is_some())
     {
-        PopupWidth::Fit {
-            min,
-            max: px(480.) * zoom,
-        }
+        option_menu_fit_width(min, zoom)
     } else {
         PopupWidth::Fixed(min)
     }
+}
+
+pub fn runtime_leading(runtime: &str) -> SelectLeading {
+    let name = runtime.to_owned();
+    SelectLeading::new(format!("runtime:{runtime}"), move |size| {
+        crate::chat_icon::runtime_mark(&name, size)
+    })
 }
 
 pub type RuntimeSelect = StyledSelect;
@@ -1860,6 +1887,7 @@ pub fn runtime_select_options(catalog: &[RuntimeCatalogEntry]) -> Vec<SelectOpti
         .map(|runtime| {
             SelectOption::new(runtime.name.key(), runtime.display_name.clone())
                 .description(runtime_description(runtime.name, &runtime.description))
+                .leading(runtime_leading(runtime.name.key()))
         })
         .collect()
 }
@@ -2490,10 +2518,122 @@ mod tests {
         assert_eq!(
             runtime_select_options(&catalog)
                 .iter()
-                .map(|entry| entry.value.as_str())
+                .map(|entry| (
+                    entry.value.as_str(),
+                    entry.leading.as_ref().map(SelectLeading::key)
+                ))
                 .collect::<Vec<_>>(),
-            ["codex", "copilot", "pi", "antigravity"]
+            [
+                ("codex", Some("runtime:codex")),
+                ("copilot", Some("runtime:copilot")),
+                ("pi", Some("runtime:pi")),
+                ("antigravity", Some("runtime:antigravity")),
+            ]
         );
+    }
+
+    #[test]
+    fn runtime_select_renders_single_mark_in_trigger_and_rows_with_separate_check() {
+        let mut codex = RuntimeCatalogEntry::for_runtime(Runtime::Codex).unwrap();
+        codex.available = true;
+        let mut claude = RuntimeCatalogEntry::for_runtime(Runtime::ClaudeCode).unwrap();
+        claude.available = true;
+        let mut pi = RuntimeCatalogEntry::for_runtime(Runtime::Pi).unwrap();
+        pi.available = true;
+        let catalog = [codex, claude, pi];
+
+        let mut cx = TestAppContext::single();
+        let host = cx.add_window(|window, cx| {
+            window.resize(gpui::size(px(900.), px(700.)));
+            let select = cx.new(|cx| {
+                StyledSelect::runtime(
+                    "role-runtime",
+                    cx.focus_handle(),
+                    "claude-code",
+                    &catalog,
+                    Rc::new(|_, _, _| {}),
+                    cx,
+                )
+                .width(px(272.))
+                .min_menu_width(px(272.))
+            });
+            SelectHost { select }
+        });
+        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+        visual.run_until_parked();
+
+        let trigger = visual.debug_bounds("STYLED_SELECT_TRIGGER").unwrap();
+        let trigger_leading = visual
+            .debug_bounds("STYLED_SELECT_TRIGGER_LEADING")
+            .unwrap();
+        let trigger_text = visual.debug_bounds("STYLED_SELECT_TEXT").unwrap();
+        assert!(trigger_leading.right() < trigger_text.left());
+
+        visual.simulate_click(trigger.center(), Modifiers::default());
+        visual.run_until_parked();
+        for index in 0..3 {
+            let leading = visual
+                .debug_bounds(Box::leak(
+                    format!("STYLED_SELECT_OPTION_LEADING_{index}").into_boxed_str(),
+                ))
+                .unwrap();
+            let label = visual
+                .debug_bounds(Box::leak(
+                    format!("STYLED_SELECT_LABEL_{index}").into_boxed_str(),
+                ))
+                .unwrap();
+            let description = visual
+                .debug_bounds(Box::leak(
+                    format!("STYLED_SELECT_DESCRIPTION_{index}").into_boxed_str(),
+                ))
+                .unwrap();
+            assert!(leading.right() < label.left());
+            assert!(description.top() > label.top());
+        }
+        let selected_leading = visual
+            .debug_bounds("STYLED_SELECT_OPTION_LEADING_1")
+            .unwrap();
+        let selected_label = visual.debug_bounds("STYLED_SELECT_LABEL_1").unwrap();
+        let check = visual.debug_bounds("STYLED_SELECT_CHECK").unwrap();
+        assert!(
+            selected_leading.right() < selected_label.left() && selected_label.right() <= check.left(),
+            "selected runtime row keeps logo on left and separate check on right: {selected_leading:?} {selected_label:?} {check:?}"
+        );
+
+        // Unrelated selects do not acquire leading marks.
+        let mut cx = TestAppContext::single();
+        let plain = cx.add_window(|window, cx| {
+            window.resize(gpui::size(px(900.), px(700.)));
+            let select = cx.new(|cx| {
+                StyledSelect::new(
+                    "effort",
+                    cx.focus_handle(),
+                    "high",
+                    vec![
+                        SelectOption::new("", "default"),
+                        SelectOption::new("high", "high"),
+                    ],
+                    Rc::new(|_, _, _| {}),
+                    cx,
+                )
+            });
+            SelectHost { select }
+        });
+        let mut visual = VisualTestContext::from_window(plain.into(), &cx);
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("STYLED_SELECT_TRIGGER_LEADING")
+            .is_none());
+        let trigger = visual.debug_bounds("STYLED_SELECT_TRIGGER").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("STYLED_SELECT_OPTION_LEADING_0")
+            .is_none());
+        assert!(visual
+            .debug_bounds("STYLED_SELECT_OPTION_LEADING_1")
+            .is_none());
+        assert!(visual.debug_bounds("STYLED_SELECT_CHECK").is_some());
     }
 
     #[test]

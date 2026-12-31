@@ -260,6 +260,66 @@ fn the_runtime_select_leads_with_the_roles_default() {
     let options = slot_runtime_options(&[], "codex", "claude-code");
     assert_eq!(options[0].value, "", "the blank choice pins nothing");
     assert_eq!(options[0].label.as_ref(), "Role default (Codex)");
+    assert_eq!(
+        options[0]
+            .leading
+            .as_ref()
+            .map(runner_app::ui::SelectLeading::key),
+        Some("runtime:codex")
+    );
+}
+
+#[test]
+fn add_slot_runtime_options_attach_harness_marks_including_inherited_role_runtime() {
+    let mut codex = RuntimeCatalogEntry::for_runtime(Runtime::Codex).unwrap();
+    codex.available = true;
+    let mut claude = RuntimeCatalogEntry::for_runtime(Runtime::ClaudeCode).unwrap();
+    claude.available = true;
+    let runtimes = [codex, claude];
+
+    let without_role = super::logic::add_slot_runtime_options(&runtimes, None);
+    assert_eq!(
+        without_role
+            .iter()
+            .map(|option| (
+                option.value.as_str(),
+                option
+                    .leading
+                    .as_ref()
+                    .map(runner_app::ui::SelectLeading::key)
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("", None),
+            ("codex", Some("runtime:codex")),
+            ("claude-code", Some("runtime:claude-code")),
+        ]
+    );
+    assert!(without_role
+        .iter()
+        .all(|option| option.description.is_some()));
+
+    let mut role = slot_with_role(None, None, None).role;
+    role.runtime = "claude-code".into();
+    let role_with_activity = runner_core::protocol::role::RoleWithActivity {
+        activity: runner_core::protocol::role::RoleActivity {
+            role_id: role.id.clone(),
+            active_sessions: 0,
+            active_missions: 0,
+            crew_count: 0,
+            last_started_at: None,
+            direct_session_id: None,
+        },
+        role,
+    };
+    let with_role = super::logic::add_slot_runtime_options(&runtimes, Some(&role_with_activity));
+    assert_eq!(
+        with_role[0]
+            .leading
+            .as_ref()
+            .map(runner_app::ui::SelectLeading::key),
+        Some("runtime:claude-code")
+    );
 }
 
 #[test]
@@ -289,20 +349,26 @@ fn slot_runtime_select_restores_role_and_override_in_selector_order() {
     assert_eq!(
         options
             .iter()
-            .map(|option| option.value.as_str())
+            .map(|option| (
+                option.value.as_str(),
+                option
+                    .leading
+                    .as_ref()
+                    .map(runner_app::ui::SelectLeading::key)
+            ))
             .collect::<Vec<_>>(),
         [
-            "",
-            "codex",
-            "claude-code",
-            "antigravity",
-            "pi",
-            "copilot",
-            "trae",
-            "cursor",
-            "grok",
-            "opencode",
-            "omp"
+            ("", Some("runtime:codex")),
+            ("codex", Some("runtime:codex")),
+            ("claude-code", Some("runtime:claude-code")),
+            ("antigravity", Some("runtime:antigravity")),
+            ("pi", Some("runtime:pi")),
+            ("copilot", Some("runtime:copilot")),
+            ("trae", Some("runtime:trae")),
+            ("cursor", Some("runtime:cursor")),
+            ("grok", Some("runtime:grok")),
+            ("opencode", Some("runtime:opencode")),
+            ("omp", Some("runtime:omp")),
         ]
     );
 }

@@ -15,6 +15,8 @@ A role is a reusable agent configuration—runtime, model, effort, and system pr
 
 Create and edit roles under **Roles** in the left sidebar switcher (**TEAM**). Keep task-specific requests in your chat prompt or mission goal so each role stays reusable.
 
+In the **Model** field, open the menu to browse the selected runtime's catalog or type part of a model's name or ID to filter suggestions; you can also keep a custom model ID or leave it blank to use the runtime's default.
+
 ## Roles in chats and crews
 
 Pick a saved role in the launcher to start a chat with its runtime, model, and instructions. On **Claude Code**, **pi**, **OpenCode v2**, and **oh-my-pi**, Runner passes the system prompt through the CLI's native instruction channel so the chat starts cleanly and keeps its role across compaction; other runtimes receive the role brief in the first turn.

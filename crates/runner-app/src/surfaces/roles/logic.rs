@@ -176,7 +176,8 @@ pub(crate) fn role_edit_runtime_options(
                 || runtime.name.key() == current_runtime
         })
         .map(|runtime| {
-            let option = SelectOption::new(runtime.name.to_string(), runtime.display_name.clone());
+            let option = SelectOption::new(runtime.name.to_string(), runtime.display_name.clone())
+                .leading(runner_app::ui::runtime_leading(runtime.name.key()));
             if runtime.description.is_empty() {
                 option
             } else {

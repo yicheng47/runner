@@ -61,21 +61,28 @@ fn role_edit_restores_disabled_runtimes_in_selector_order() {
     assert_eq!(
         options
             .iter()
-            .map(|option| option.value.as_str())
+            .map(|option| (
+                option.value.as_str(),
+                option
+                    .leading
+                    .as_ref()
+                    .map(runner_app::ui::SelectLeading::key)
+            ))
             .collect::<Vec<_>>(),
         [
-            "codex",
-            "claude-code",
-            "antigravity",
-            "pi",
-            "copilot",
-            "trae",
-            "cursor",
-            "grok",
-            "opencode",
-            "omp"
+            ("codex", Some("runtime:codex")),
+            ("claude-code", Some("runtime:claude-code")),
+            ("antigravity", Some("runtime:antigravity")),
+            ("pi", Some("runtime:pi")),
+            ("copilot", Some("runtime:copilot")),
+            ("trae", Some("runtime:trae")),
+            ("cursor", Some("runtime:cursor")),
+            ("grok", Some("runtime:grok")),
+            ("opencode", Some("runtime:opencode")),
+            ("omp", Some("runtime:omp")),
         ]
     );
+    assert!(options.iter().all(|option| option.description.is_some()));
 }
 
 #[test]
@@ -2058,6 +2065,67 @@ fn new_role_avatar_preview_is_stable_until_the_handle_is_typed() {
                 root.role_surfaces.create.as_ref().unwrap().avatar_seed(cx),
                 initial
             );
+        })
+        .unwrap();
+}
+
+#[test]
+fn role_edit_filtered_model_selection_updates_efforts_and_preserves_draft_on_refresh() {
+    let mut page = role_page_harness("role-edit-filtered-model");
+    let role = create_test_role(&page.core, "filter-role", None);
+    page.open_role("filter-role");
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.open_role_edit(role, window, cx);
+            let mut catalog = runner_daemon::ops::runtime::runtime_catalog(&page.core).unwrap();
+            for entry in &mut catalog {
+                entry.available = true;
+            }
+            root.refresh_role_form_runtimes_with(&Ok(catalog), false, cx);
+            root.select_role_edit_runtime("antigravity".into(), cx);
+            let form = root.role_surfaces.edit.as_ref().unwrap();
+            form.model.read(cx).focus_handle().focus(window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+
+    // Effort starts disabled for Antigravity without a model.
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            let form = root.role_surfaces.edit.as_ref().unwrap();
+            assert!(form.effort_select.read(cx).is_disabled());
+        })
+        .unwrap();
+
+    // Typing filters the suggestions; refreshing the catalog preserves the typed draft.
+    page.visual.simulate_input("hydro");
+    page.visual.run_until_parked();
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            let mut catalog = runner_daemon::ops::runtime::runtime_catalog(&page.core).unwrap();
+            for entry in &mut catalog {
+                entry.available = true;
+            }
+            root.refresh_role_form_runtimes_with(&Ok(catalog), false, cx);
+            let form = root.role_surfaces.edit.as_ref().unwrap();
+            assert_eq!(form.model.read(cx).text(), "hydro");
+            assert!(form.model_field.read(cx).is_open());
+        })
+        .unwrap();
+
+    // Pressing Enter chooses the filtered match, enables supported efforts, and does NOT submit.
+    page.visual.simulate_keystrokes("enter");
+    page.visual.run_until_parked();
+    page.host
+        .update(&mut page.visual, |root, _, cx| {
+            let form = root
+                .role_surfaces
+                .edit
+                .as_ref()
+                .expect("Enter choosing a model must keep Role Edit open");
+            assert_eq!(form.model.read(cx).text(), "gemini-4-hydrogen");
+            assert!(!form.model_field.read(cx).is_open());
+            assert!(!form.effort_select.read(cx).is_disabled());
         })
         .unwrap();
 }
