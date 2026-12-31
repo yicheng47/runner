@@ -578,9 +578,10 @@ impl<T: LocalApiTransport + 'static> TailscaleProvider for LocalApiTailscaleProv
             let (tx, rx) = tokio::sync::oneshot::channel();
             // Hold the permit inside the blocking job until OS DNS resolution actually exits
             // so cancelled or timed-out lookups cannot spawn unbounded blocking resolver threads.
+            // Drop the permit before sending the result so callers waking on `rx` observe freed capacity.
             tokio::task::spawn_blocking(move || {
-                let _permit = permit;
                 let res = (lookup_fn)(rooted, port);
+                drop(permit);
                 let _ = tx.send(res);
             });
             let addrs = tokio::select! {
@@ -3047,17 +3048,20 @@ mod tests {
     #[tokio::test]
     async fn dns_lookup_cancellation_holds_concurrency_permit_until_blocking_job_exits() {
         let mock = Arc::new(MockLocalApi::new());
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let release = Arc::new(std::sync::Barrier::new(2));
-        let entered_c = entered.clone();
-        let release_c = release.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(release_rx));
         let provider = LocalApiTailscaleProvider::with_dns_resolver(
             mock,
             1,
             Arc::new(move |fqdn, _port| {
                 if fqdn == "slow.tail1a2b.ts.net." {
-                    entered_c.wait();
-                    release_c.wait();
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    // Unblocks on either explicit send or drop of `release_tx`.
+                    let _ = release_rx.lock().unwrap().recv();
                 }
                 Ok(vec!["100.64.0.20".parse().unwrap()])
             }),
@@ -3067,42 +3071,34 @@ mod tests {
         let fut1 = provider.lookup_dns_absolute("slow.tail1a2b.ts.net", 41920, &cancel1);
         let cancel1_bg = cancel1.clone();
         let unblock_entered = tokio::task::spawn_blocking(move || {
-            entered.wait();
+            let _ = entered_rx.recv();
             cancel1_bg.cancel();
         });
         assert_eq!(fut1.await.unwrap_err(), ResolveError::Cancelled);
         unblock_entered.await.unwrap();
 
-        // The underlying blocking lookup is still running, so the single DNS permit remains held!
+        // The underlying blocking lookup is still running, so the single DNS permit remains held.
         assert_eq!(provider.dns_limiter.available_permits(), 0);
 
-        // A second lookup cannot acquire capacity while the cancelled blocking job is still running.
+        // A second lookup cannot acquire capacity while the cancelled blocking job is still running:
+        // poll once and confirm it is Pending, then cancel and await it cleanly.
         let cancel2 = CancellationToken::new();
-        let cancel2_bg = cancel2.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            cancel2_bg.cancel();
-        });
-        assert_eq!(
-            provider
-                .lookup_dns_absolute("fast.tail1a2b.ts.net", 41920, &cancel2)
-                .await
-                .unwrap_err(),
-            ResolveError::Cancelled
-        );
+        let mut fut2 = provider.lookup_dns_absolute("fast.tail1a2b.ts.net", 41920, &cancel2);
+        assert!(matches!(
+            futures_util::poll!(&mut fut2),
+            std::task::Poll::Pending
+        ));
+        cancel2.cancel();
+        assert_eq!(fut2.await.unwrap_err(), ResolveError::Cancelled);
 
-        // Release the stuck blocking lookup; once it exits, capacity returns and lookup succeeds.
-        tokio::task::spawn_blocking(move || {
-            release.wait();
-        })
-        .await
-        .unwrap();
+        // Dropping `release_tx` unblocks the worker; the third lookup proves capacity recovered.
+        drop(release_tx);
         let ips = provider
             .lookup_dns_absolute("fast.tail1a2b.ts.net", 41920, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(ips, vec!["100.64.0.20".parse::<IpAddr>().unwrap()]);
-        assert_eq!(provider.dns_limiter.available_permits(), 1);
+        let _permit = provider.dns_limiter.acquire().await.unwrap();
     }
 
     #[cfg(target_os = "macos")]
