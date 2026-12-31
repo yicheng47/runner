@@ -10192,6 +10192,10 @@ async fn installation_proof_dropped_during_pause_and_direct_closing_drains() {
         direct_listener::AcceptedDirect {
             stream: server_ws,
             route: remote::RouteKind::Lan,
+            socket_meta: direct_listener::DirectSocketMeta::unverified_for_test(
+                addr,
+                std::net::SocketAddr::new(peer_ip, 50000),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(10),
             binding_cancel: CancellationToken::new(),
             open_guard,

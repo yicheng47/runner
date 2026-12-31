@@ -1290,3 +1290,399 @@ fn installation_proof_debug_and_errors_are_redacted() {
         }
     }
 }
+
+fn magicdns_pair_vectors() -> Value {
+    let client_pairing = HostKey::from_private(&encode_key(&[1; 32])).unwrap();
+    let host_key = HostKey::from_private(&encode_key(&[2; 32])).unwrap();
+    let client_installation = HostKey::from_private(&encode_key(&[8; 32])).unwrap();
+    let revision = TailscalePolicyRevision {
+        boot_epoch: "boot-epoch-vector-1".into(),
+        generation: 7,
+    };
+    let preview_prologue = TailscalePairPrologue {
+        operation: TailscalePairOp::Preview,
+        tailnet_stable_id: "T1234567890".into(),
+        host_node_id: "nHostStable01".into(),
+        client_node_id: "nClientStable02".into(),
+        owner_user_id: 424242,
+    };
+    let confirm_prologue = TailscalePairPrologue {
+        operation: TailscalePairOp::Confirm,
+        ..preview_prologue.clone()
+    };
+
+    // 1. Preview (messages 1-2 only; client transmits no static key or installation ID).
+    let (preview_client, preview_open) =
+        TailscalePreviewClient::start(Some(&[3; 32]), &preview_prologue).unwrap();
+    assert_eq!(preview_open[0], Kind::TailscalePair as u8);
+    let preview_payload = TailscalePreviewPayload {
+        host_name: "Mac Studio".into(),
+        platform: "macos".into(),
+        runner_version: "0.23.1".into(),
+        policy_revision: revision.clone(),
+    };
+    let preview_reply =
+        host_tailscale_preview(keys(2), &preview_prologue, &preview_open, &preview_payload)
+            .unwrap();
+    assert_eq!(preview_reply[0], Kind::TailscalePairReply as u8);
+    let preview_result = preview_client.finish(&preview_reply).unwrap();
+    assert_eq!(preview_result.host_public_key.as_slice(), host_key.public);
+    assert_eq!(preview_result.payload, preview_payload);
+
+    // 2. Confirm (Noise XX messages 1-3 + mandatory pre-Hello #1924 InstallationProof + Hello).
+    let (confirm_client, confirm_open) = TailscaleConfirmClient::start(
+        keys(1),
+        &confirm_prologue,
+        preview_result.host_public_key,
+        revision.clone(),
+    )
+    .unwrap();
+    let (confirm_host, confirm_reply) = TailscaleConfirmHost::start(
+        keys(2),
+        &confirm_prologue,
+        &confirm_open,
+        "Mac Studio",
+        &revision,
+    )
+    .unwrap();
+    let (client_t, confirm_finish, host_name, client_ctx) = confirm_client
+        .finish(&confirm_reply, "MacBook Pro")
+        .unwrap();
+    assert_eq!(host_name, "Mac Studio");
+    assert_eq!(confirm_finish[0], Kind::TailscalePairFinish as u8);
+    let (host_t, device, host_ctx) = confirm_host.finish(&confirm_finish).unwrap();
+    assert_eq!(device.name, "MacBook Pro");
+    assert_eq!(device.public_key, client_pairing.public);
+    assert_eq!(client_ctx, host_ctx);
+    assert_eq!(host_ctx.operation, HandshakeOperation::MagicDnsConfirm);
+
+    let (proof_init, proof_bytes) =
+        InstallationProofInitiator::start(proof_keys(8), &client_ctx).unwrap();
+    let mut client_records = Records::new(client_t);
+    let mut host_records = Records::new(host_t);
+    let pre_hello_req = encode_pre_hello_proof_request(&proof_bytes);
+    client_records.queue(pre_hello_req.to_vec()).unwrap();
+    let pre_hello_req_frame = client_records.next_frame().unwrap().unwrap();
+    let host_got_req = host_records.receive(&pre_hello_req_frame).unwrap().unwrap();
+    host_records.handled();
+    let verified = verify_installation_proof(
+        proof_keys(2),
+        &host_ctx,
+        decode_pre_hello_proof_request(&host_got_req).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        verified.installation_public_key().as_slice(),
+        client_installation.public
+    );
+    let pre_hello_reply = encode_pre_hello_proof_reply(verified.reply());
+    host_records.queue(pre_hello_reply.to_vec()).unwrap();
+    let pre_hello_reply_frame = host_records.next_frame().unwrap().unwrap();
+    let client_got_reply = client_records
+        .receive(&pre_hello_reply_frame)
+        .unwrap()
+        .unwrap();
+    client_records.handled();
+    proof_init
+        .finish(decode_pre_hello_proof_reply(&client_got_reply).unwrap())
+        .unwrap();
+
+    let hello = br#"{"type":"hello","versions":[1],"client":"runner","build":"vector"}"#;
+    client_records.queue(hello.to_vec()).unwrap();
+    let hello_frame = client_records.next_frame().unwrap().unwrap();
+    assert_eq!(host_records.receive(&hello_frame).unwrap().unwrap(), hello);
+    host_records.handled();
+
+    // 3. Encrypted pre-Hello rejection frames (post-message 3).
+    let mut encrypted_rejects = serde_json::Map::new();
+    for reason in [
+        TailscaleRejectReason::Disabled,
+        TailscaleRejectReason::Revoked,
+        TailscaleRejectReason::PolicyChanged,
+    ] {
+        let (cc, co) = TailscaleConfirmClient::start(
+            keys(1),
+            &confirm_prologue,
+            preview_result.host_public_key,
+            revision.clone(),
+        )
+        .unwrap();
+        let (ch, cr) =
+            TailscaleConfirmHost::start(keys(2), &confirm_prologue, &co, "Mac Studio", &revision)
+                .unwrap();
+        let (ct, cf, _, _) = cc.finish(&cr, "MacBook Pro").unwrap();
+        let (ht, _, _) = ch.finish(&cf).unwrap();
+        let mut c_rec = Records::new(ct);
+        let mut h_rec = Records::new(ht);
+        let plain = encode_pre_hello_reject(reason);
+        h_rec.queue(plain.clone()).unwrap();
+        let rej_frame = h_rec.next_frame().unwrap().unwrap();
+        let got = c_rec.receive(&rej_frame).unwrap().unwrap();
+        assert_eq!(decode_pre_hello_reject(&got), Some(reason));
+        encrypted_rejects.insert(
+            reason.as_str().into(),
+            json!({
+                "plaintext": hex(&plain),
+                "frame": hex(&rej_frame),
+            }),
+        );
+    }
+
+    let plaintext_rejects: serde_json::Map<String, Value> = [
+        TailscaleRejectReason::Disabled,
+        TailscaleRejectReason::Revoked,
+        TailscaleRejectReason::PolicyChanged,
+        TailscaleRejectReason::Unavailable,
+        TailscaleRejectReason::BadHandshake,
+    ]
+    .into_iter()
+    .map(|r| (r.as_str().into(), json!(hex(&r.frame()))))
+    .collect();
+
+    json!({
+        "format": 1,
+        "pattern": TAILSCALE_PAIR_PATTERN,
+        "domain": std::str::from_utf8(TAILSCALE_PAIR_DOMAIN).unwrap(),
+        "version": TAILSCALE_PAIR_VERSION,
+        "kinds": {
+            "tailscalePair": Kind::TailscalePair as u8,
+            "tailscalePairReply": Kind::TailscalePairReply as u8,
+            "tailscalePairFinish": Kind::TailscalePairFinish as u8,
+            "tailscalePairReject": Kind::TailscalePairReject as u8,
+        },
+        "preHelloRejectMagic": hex(&PRE_HELLO_REJECT_MAGIC),
+        "inputs": {
+            "clientPairingStatic": hex(&[1; 32]),
+            "hostStatic": hex(&[2; 32]),
+            "clientInstallationStatic": hex(&[8; 32]),
+            "outerClientEphemeral": hex(&[3; 32]),
+            "outerHostEphemeral": hex(&[4; 32]),
+            "proofClientEphemeral": hex(&[9; 32]),
+            "proofHostEphemeral": hex(&[10; 32]),
+            "tailnetStableId": preview_prologue.tailnet_stable_id,
+            "hostNodeId": preview_prologue.host_node_id,
+            "clientNodeId": preview_prologue.client_node_id,
+            "ownerUserId": preview_prologue.owner_user_id,
+            "policyRevision": revision,
+            "hostName": "Mac Studio",
+            "clientName": "MacBook Pro",
+        },
+        "preview": {
+            "prologue": hex(&preview_prologue.encode().unwrap()),
+            "openFrame": hex(&preview_open),
+            "replyFrame": hex(&preview_reply),
+            "hostPublicHex": hex(&preview_result.host_public_key),
+        },
+        "confirm": {
+            "prologue": hex(&confirm_prologue.encode().unwrap()),
+            "openFrame": hex(&confirm_open),
+            "replyFrame": hex(&confirm_reply),
+            "finishFrame": hex(&confirm_finish),
+            "outerHandshakeHash": hex(&host_ctx.handshake_hash),
+            "proofPrologue": hex(&installation_proof_prologue(&host_ctx)),
+            "preHelloProofRequestFrame": hex(&pre_hello_req_frame),
+            "preHelloProofReplyFrame": hex(&pre_hello_reply_frame),
+            "helloFrame": hex(&hello_frame),
+        },
+        "plaintextRejects": plaintext_rejects,
+        "encryptedRejects": encrypted_rejects,
+    })
+}
+
+#[test]
+fn golden_magicdns_pair_vectors() {
+    let actual = magicdns_pair_vectors();
+    if std::env::var_os("UPDATE_CHANNEL_VECTORS").is_some() {
+        std::fs::write(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/companion/channel/vectors/magicdns_pair.json"),
+            serde_json::to_string_pretty(&actual).unwrap() + "\n",
+        )
+        .unwrap();
+    } else {
+        assert_eq!(
+            actual,
+            serde_json::from_str::<Value>(include_str!("vectors/magicdns_pair.json")).unwrap()
+        );
+    }
+}
+
+#[test]
+fn magicdns_pair_protocol_enforces_prologue_revision_host_key_and_redaction() {
+    let host_key = HostKey::from_private(&encode_key(&[2; 32])).unwrap();
+    let other_host = HostKey::from_private(&encode_key(&[13; 32])).unwrap();
+    let revision = TailscalePolicyRevision {
+        boot_epoch: "epoch-1".into(),
+        generation: 3,
+    };
+    let stale_revision = TailscalePolicyRevision {
+        boot_epoch: "epoch-1".into(),
+        generation: 2,
+    };
+    let base_prologue = TailscalePairPrologue {
+        operation: TailscalePairOp::Preview,
+        tailnet_stable_id: "T123".into(),
+        host_node_id: "nHost".into(),
+        client_node_id: "nClient".into(),
+        owner_user_id: 99,
+    };
+
+    // Prologue validation rejects empty, oversized, control-char, zero-owner, and self-node IDs.
+    for bad in [
+        TailscalePairPrologue {
+            tailnet_stable_id: "".into(),
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            host_node_id: "".into(),
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            client_node_id: "".into(),
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            tailnet_stable_id: "x".repeat(1025),
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            owner_user_id: 0,
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            client_node_id: "nHost".into(),
+            ..base_prologue.clone()
+        },
+    ] {
+        assert!(bad.encode().is_err());
+    }
+
+    // Mismatched tailnet, node, or owner in prologue breaks Noise XX message 2 authentication.
+    let preview_payload = TailscalePreviewPayload {
+        host_name: "Studio".into(),
+        platform: "macos".into(),
+        runner_version: "0.23.1".into(),
+        policy_revision: revision.clone(),
+    };
+    for mismatched in [
+        TailscalePairPrologue {
+            tailnet_stable_id: "T999".into(),
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            host_node_id: "nOtherHost".into(),
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            client_node_id: "nOtherClient".into(),
+            ..base_prologue.clone()
+        },
+        TailscalePairPrologue {
+            owner_user_id: 100,
+            ..base_prologue.clone()
+        },
+    ] {
+        let (client, open) = TailscalePreviewClient::start(Some(&[3; 32]), &base_prologue).unwrap();
+        let reply = host_tailscale_preview(keys(2), &mismatched, &open, &preview_payload).unwrap();
+        assert_eq!(client.finish(&reply).unwrap_err(), Reject::BadHandshake);
+    }
+
+    // Version and op mismatches are rejected.
+    let (_, mut bad_ver) = TailscalePreviewClient::start(Some(&[3; 32]), &base_prologue).unwrap();
+    bad_ver[1] = 2;
+    assert_eq!(
+        parse_tailscale_pair_open(&bad_ver),
+        Err(Reject::BadHandshake)
+    );
+
+    // Confirm rejects policy revision mismatch on host before message 2.
+    let confirm_prologue = TailscalePairPrologue {
+        operation: TailscalePairOp::Confirm,
+        ..base_prologue.clone()
+    };
+    let host_pub: [u8; 32] = host_key.public.clone().try_into().unwrap();
+    let other_host_pub: [u8; 32] = other_host.public.clone().try_into().unwrap();
+    let (_, stale_open) =
+        TailscaleConfirmClient::start(keys(1), &confirm_prologue, host_pub, stale_revision.clone())
+            .unwrap();
+    assert_eq!(
+        TailscaleConfirmHost::start(keys(2), &confirm_prologue, &stale_open, "Studio", &revision)
+            .unwrap_err(),
+        TailscaleConfirmError::PolicyChanged
+    );
+
+    // Confirm rejects host key mismatch on client before sending message 3.
+    let (client_wrong_host, open_wrong_host) =
+        TailscaleConfirmClient::start(keys(1), &confirm_prologue, other_host_pub, revision.clone())
+            .unwrap();
+    let (_, host_reply) = TailscaleConfirmHost::start(
+        keys(2),
+        &confirm_prologue,
+        &open_wrong_host,
+        "Studio",
+        &revision,
+    )
+    .unwrap();
+    assert_eq!(
+        client_wrong_host.finish(&host_reply, "Laptop").unwrap_err(),
+        TailscaleConfirmError::HostKeyMismatch
+    );
+
+    // Confirm cannot use a Preview frame or vice versa.
+    let (_, preview_open) = TailscalePreviewClient::start(Some(&[3; 32]), &base_prologue).unwrap();
+    assert_eq!(
+        TailscaleConfirmHost::start(
+            keys(2),
+            &confirm_prologue,
+            &preview_open,
+            "Studio",
+            &revision
+        )
+        .unwrap_err(),
+        TailscaleConfirmError::BadHandshake
+    );
+
+    // Plaintext TailscalePairReject round-trips cleanly and rejects unknown versions/reasons.
+    for reason in [
+        TailscaleRejectReason::Disabled,
+        TailscaleRejectReason::Revoked,
+        TailscaleRejectReason::PolicyChanged,
+        TailscaleRejectReason::Unavailable,
+        TailscaleRejectReason::BadHandshake,
+    ] {
+        assert_eq!(
+            TailscaleRejectReason::parse_frame(&reason.frame()),
+            Some(reason)
+        );
+        let enc = encode_pre_hello_reject(reason);
+        assert_eq!(decode_pre_hello_reject(&enc), Some(reason));
+    }
+    assert_eq!(TailscaleRejectReason::parse_frame(&[12, 2, b'd']), None);
+    assert_eq!(TailscaleRejectReason::parse_frame(&[12, 1, b'x']), None);
+    assert_eq!(decode_pre_hello_reject(b"P\x01revoked"), None);
+
+    // Debug impls redact private identifiers and state.
+    let (preview_c, _) = TailscalePreviewClient::start(Some(&[3; 32]), &base_prologue).unwrap();
+    let (confirm_c, confirm_open) =
+        TailscaleConfirmClient::start(keys(1), &confirm_prologue, host_pub, revision.clone())
+            .unwrap();
+    let (confirm_h, _) = TailscaleConfirmHost::start(
+        keys(2),
+        &confirm_prologue,
+        &confirm_open,
+        "Studio",
+        &revision,
+    )
+    .unwrap();
+    for dbg in [
+        format!("{base_prologue:?}"),
+        format!("{preview_c:?}"),
+        format!("{confirm_c:?}"),
+        format!("{confirm_h:?}"),
+    ] {
+        assert!(dbg.ends_with("([redacted])"), "unexpected debug: {dbg}");
+        assert!(!dbg.contains("T123"));
+        assert!(!dbg.contains("nHost"));
+        assert!(!dbg.contains("nClient"));
+    }
+}

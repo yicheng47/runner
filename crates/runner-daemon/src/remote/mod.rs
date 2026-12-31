@@ -9,6 +9,7 @@ mod machine;
 mod pairing_window;
 mod persistence;
 pub mod store;
+mod tailscale;
 mod transport;
 mod trust;
 

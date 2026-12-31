@@ -112,6 +112,19 @@ pub(super) trait Service: Send + Sync {
             transport::connect_direct(&endpoint.address, endpoint.port, timeout).await
         })
     }
+    #[allow(dead_code)] // Wired into MagicDNS preview/confirm client flow in the next slice.
+    fn open_direct_bound<'a>(
+        &'a self,
+        target: std::net::SocketAddr,
+        tunnel_binding: &'a super::tailscale::TunnelBinding,
+        host_header: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, std::result::Result<transport::BoundDirectConnection, transport::Failure>>
+    {
+        Box::pin(async move {
+            transport::connect_direct_bound(target, tunnel_binding, host_header, timeout).await
+        })
+    }
 }
 struct HttpService(transport::HttpClient);
 impl Service for HttpService {

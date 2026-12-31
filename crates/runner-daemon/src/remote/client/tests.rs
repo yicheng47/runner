@@ -6920,6 +6920,10 @@ mod lan_route_tests {
                                             AcceptedDirect {
                                                 stream: *ws,
                                                 route,
+                                                socket_meta: super::super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                                                    std::net::SocketAddr::new(peer_ip, 41920),
+                                                    std::net::SocketAddr::new(peer_ip, 50000),
+                                                ),
                                                 deadline,
                                                 binding_cancel: tokio_util::sync::CancellationToken::new(),
                                                 open_guard: og,

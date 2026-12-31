@@ -1,5 +1,5 @@
 use super::{
-    direct_listener::{AcceptedDirect, HandshakeGuard},
+    direct_listener::{AcceptedDirect, DirectSocketMeta, HandshakeGuard},
     machine::Machine,
     pairing_window::{FinishGate, PairingWindow},
     trust::{FieldState, InstallationAdmissionCheck, LearnBindingError, LearnOutcome, Trust},
@@ -194,6 +194,9 @@ struct QueuedFrame {
 struct Entry {
     instance: u64,
     route: RouteKind,
+    #[allow(dead_code)]
+    // Consumed by MagicDNS preview/confirm and node tracking in the next slice.
+    socket_meta: Option<DirectSocketMeta>,
     input: Option<mpsc::UnboundedSender<QueuedFrame>>,
     closing: Option<oneshot::Sender<companion::ClosingReason>>,
     alive: CancelOnDrop,
@@ -1987,6 +1990,7 @@ impl Channels {
             Entry {
                 instance,
                 route: RouteKind::Relay,
+                socket_meta: None,
                 input: Some(input),
                 closing: Some(closing),
                 alive: CancelOnDrop(CancellationToken::new()),
@@ -2020,6 +2024,7 @@ impl Channels {
         let AcceptedDirect {
             stream,
             route,
+            socket_meta,
             deadline,
             binding_cancel: _,
             open_guard,
@@ -2108,6 +2113,7 @@ impl Channels {
             Entry {
                 instance,
                 route,
+                socket_meta: Some(socket_meta),
                 input: None,
                 closing: Some(closing),
                 alive: CancelOnDrop(CancellationToken::new()),

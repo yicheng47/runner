@@ -553,9 +553,32 @@ impl AsyncWrite for GatedTcpStream {
 
 pub(super) type DirectWebSocket = super::transport::Socket;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DirectSocketMeta {
+    pub local_addr: SocketAddr,
+    pub peer_addr: SocketAddr,
+    pub tunnel_interface: Option<String>,
+    pub tunnel_verified: bool,
+    pub binding_generation: u64,
+}
+
+impl DirectSocketMeta {
+    #[cfg(test)]
+    pub(super) fn unverified_for_test(local_addr: SocketAddr, peer_addr: SocketAddr) -> Self {
+        Self {
+            local_addr,
+            peer_addr,
+            tunnel_interface: None,
+            tunnel_verified: false,
+            binding_generation: 0,
+        }
+    }
+}
+
 pub(super) struct AcceptedDirect {
     pub stream: DirectWebSocket,
     pub route: RouteKind,
+    pub socket_meta: DirectSocketMeta,
     pub deadline: Instant,
     pub binding_cancel: CancellationToken,
     pub open_guard: OpenGuard,
@@ -811,6 +834,7 @@ pub(super) fn spawn_with_providers(
     let (accepted_tx, accepted_rx) = mpsc::channel::<AcceptedDirect>(32);
     let (status_tx, status_rx) = watch::channel(DirectListenerStatus::default());
     let limiter = Arc::new(IpLimiter::default());
+    let binding_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     tokio::spawn(async move {
         let mut power_rx = signal.subscribe_power();
@@ -827,6 +851,7 @@ pub(super) fn spawn_with_providers(
             bound: &mut BTreeMap<Ipv4Addr, BoundSocket>,
             provider: &LanInterfaceProvider,
             limiter: &Arc<IpLimiter>,
+            binding_gen: &Arc<std::sync::atomic::AtomicU64>,
             accepted_tx: &mpsc::Sender<AcceptedDirect>,
         ) -> LanListenerStatus {
             if !target.lan_enabled || sleeping {
@@ -875,9 +900,13 @@ pub(super) fn spawn_with_providers(
                 match bind_tcp_listener(addr) {
                     Ok(listener) => {
                         let binding_cancel = CancellationToken::new();
+                        let generation = binding_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         let task = spawn_accept_loop(
                             listener,
                             RouteKind::Lan,
+                            None,
+                            false,
+                            generation,
                             limiter.clone(),
                             accepted_tx.clone(),
                             binding_cancel.clone(),
@@ -974,6 +1003,7 @@ pub(super) fn spawn_with_providers(
             provider: &TailscaleInterfaceProvider,
             cli_probe: &TailscaleCliProbeFn,
             limiter: &Arc<IpLimiter>,
+            binding_gen: &Arc<std::sync::atomic::AtomicU64>,
             accepted_tx: &mpsc::Sender<AcceptedDirect>,
             cancel: &CancellationToken,
         ) -> TailscaleReconcile {
@@ -1083,12 +1113,16 @@ pub(super) fn spawn_with_providers(
                     IpAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(v4, target.port)),
                     IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, target.port, 0, 0)),
                 };
-                match bind_tcp_listener(addr) {
-                    Ok(listener) => {
+                match super::tailscale::bind_tailscale_tcp_listener(addr, &candidate.interface) {
+                    Ok((listener, tunnel_verified)) => {
                         let binding_cancel = CancellationToken::new();
+                        let generation = binding_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         let task = spawn_accept_loop(
                             listener,
                             RouteKind::Tailscale,
+                            Some(candidate.interface.clone()),
+                            tunnel_verified,
+                            generation,
                             limiter.clone(),
                             accepted_tx.clone(),
                             binding_cancel.clone(),
@@ -1164,6 +1198,7 @@ pub(super) fn spawn_with_providers(
             ts_provider: &TailscaleInterfaceProvider,
             ts_cli_probe: &TailscaleCliProbeFn,
             limiter: &Arc<IpLimiter>,
+            binding_gen: &Arc<std::sync::atomic::AtomicU64>,
             accepted_tx: &mpsc::Sender<AcceptedDirect>,
             rebind_burst_start: &mut Option<Instant>,
             rebind_at: &mut Option<Instant>,
@@ -1194,9 +1229,16 @@ pub(super) fn spawn_with_providers(
                 }
                 let _ = wake_released_rx.borrow_and_update();
                 if do_lan {
-                    current_status.lan =
-                        reconcile_lan(target, false, lan_bound, lan_provider, limiter, accepted_tx)
-                            .await;
+                    current_status.lan = reconcile_lan(
+                        target,
+                        false,
+                        lan_bound,
+                        lan_provider,
+                        limiter,
+                        binding_gen,
+                        accepted_tx,
+                    )
+                    .await;
                 }
                 if do_ts {
                     match reconcile_tailscale(
@@ -1207,6 +1249,7 @@ pub(super) fn spawn_with_providers(
                         ts_provider,
                         ts_cli_probe,
                         limiter,
+                        binding_gen,
                         accepted_tx,
                         cancel,
                     )
@@ -1291,6 +1334,7 @@ pub(super) fn spawn_with_providers(
             &ts_provider,
             &ts_cli_probe,
             &limiter,
+            &binding_gen,
             &accepted_tx,
             &mut rebind_burst_start,
             &mut rebind_at,
@@ -1339,6 +1383,7 @@ pub(super) fn spawn_with_providers(
                         &ts_provider,
                         &ts_cli_probe,
                         &limiter,
+                        &binding_gen,
                         &accepted_tx,
                         &mut rebind_burst_start,
                         &mut rebind_at,
@@ -1372,6 +1417,7 @@ pub(super) fn spawn_with_providers(
                         &ts_provider,
                         &ts_cli_probe,
                         &limiter,
+                        &binding_gen,
                         &accepted_tx,
                         &mut rebind_burst_start,
                         &mut rebind_at,
@@ -1415,6 +1461,7 @@ pub(super) fn spawn_with_providers(
                                 &ts_provider,
                                 &ts_cli_probe,
                                 &limiter,
+                                &binding_gen,
                                 &accepted_tx,
                                 &mut rebind_burst_start,
                                 &mut rebind_at,
@@ -1445,6 +1492,7 @@ pub(super) fn spawn_with_providers(
                                 &ts_provider,
                                 &ts_cli_probe,
                                 &limiter,
+                                &binding_gen,
                                 &accepted_tx,
                                 &mut rebind_burst_start,
                                 &mut rebind_at,
@@ -1489,6 +1537,7 @@ pub(super) fn spawn_with_providers(
                         &ts_provider,
                         &ts_cli_probe,
                         &limiter,
+                        &binding_gen,
                         &accepted_tx,
                         &mut rebind_burst_start,
                         &mut rebind_at,
@@ -1521,9 +1570,13 @@ fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(std_listener)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_accept_loop(
     listener: TcpListener,
     route: RouteKind,
+    tunnel_interface: Option<String>,
+    tunnel_verified: bool,
+    binding_generation: u64,
     limiter: Arc<IpLimiter>,
     accepted_tx: mpsc::Sender<AcceptedDirect>,
     binding_cancel: CancellationToken,
@@ -1538,10 +1591,26 @@ fn spawn_accept_loop(
                     continue;
                 }
             };
+            let Ok(local_addr) = tcp.local_addr() else {
+                drop(tcp);
+                continue;
+            };
             let Some((open_guard, handshake_guard)) = limiter.try_acquire(peer.ip()) else {
                 // Gate 1: immediately drop over-limit connections with zero bytes sent.
                 drop(tcp);
                 continue;
+            };
+            let accepted_tunnel_verified = route == RouteKind::Tailscale
+                && tunnel_verified
+                && tunnel_interface.as_deref().is_some_and(|iface| {
+                    super::tailscale::verify_accepted_tunnel_socket(&tcp, iface, local_addr)
+                });
+            let socket_meta = DirectSocketMeta {
+                local_addr,
+                peer_addr: peer,
+                tunnel_interface: tunnel_interface.clone(),
+                tunnel_verified: accepted_tunnel_verified,
+                binding_generation,
             };
             let deadline = Instant::now() + DIRECT_HANDSHAKE_TIMEOUT;
             let accepted_tx = accepted_tx.clone();
@@ -1561,6 +1630,7 @@ fn spawn_accept_loop(
                 let accepted = AcceptedDirect {
                     stream,
                     route,
+                    socket_meta,
                     deadline,
                     binding_cancel: binding_cancel.clone(),
                     open_guard,
@@ -2720,6 +2790,9 @@ mod tests {
         let accept_task = spawn_accept_loop(
             listener,
             RouteKind::Lan,
+            None,
+            false,
+            1,
             limiter.clone(),
             accepted_tx,
             binding_cancel.clone(),
@@ -2795,6 +2868,9 @@ mod tests {
         let accept_task = spawn_accept_loop(
             listener,
             RouteKind::Lan,
+            None,
+            false,
+            1,
             limiter.clone(),
             accepted_tx,
             binding_cancel.clone(),

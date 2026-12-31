@@ -1,5 +1,6 @@
 mod cpace;
 mod handshake;
+mod magicdns;
 mod proof;
 mod records;
 
@@ -7,6 +8,14 @@ pub use cpace::Cpace;
 pub use handshake::{
     connect, connect_with_context, BrowserConnect, BrowserPair, HandshakeContext,
     HandshakeOperation, HostPair, Identity, NoiseKeys, PairMode,
+};
+pub use magicdns::{
+    decode_pre_hello_reject, encode_pre_hello_reject, host_tailscale_preview,
+    parse_tailscale_pair_open, TailscaleConfirmClient, TailscaleConfirmError, TailscaleConfirmHost,
+    TailscaleConfirmReplyPayload, TailscalePairOp, TailscalePairOpen, TailscalePairPrologue,
+    TailscalePolicyRevision, TailscalePreviewClient, TailscalePreviewPayload,
+    TailscalePreviewResult, TailscaleRejectReason, PRE_HELLO_REJECT_MAGIC, TAILSCALE_PAIR_DOMAIN,
+    TAILSCALE_PAIR_PATTERN, TAILSCALE_PAIR_VERSION,
 };
 pub use proof::{
     decode_pre_hello_proof_reply, decode_pre_hello_proof_request, encode_pre_hello_proof_reply,
@@ -40,6 +49,10 @@ pub enum Kind {
     Data,
     Reject,
     PairLink,
+    TailscalePair,
+    TailscalePairReply,
+    TailscalePairFinish,
+    TailscalePairReject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

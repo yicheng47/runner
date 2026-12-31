@@ -3008,6 +3008,10 @@ async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welco
         super::super::direct_listener::AcceptedDirect {
             stream: server_ws,
             route: RouteKind::Lan,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "127.0.0.1:41920".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -3041,6 +3045,10 @@ async fn direct_channel_rejects_closed_window_before_cpace_pairs_and_sends_welco
         super::super::direct_listener::AcceptedDirect {
             stream: server_ws,
             route: RouteKind::Lan,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "127.0.0.1:41920".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -3227,6 +3235,10 @@ async fn direct_peer_close_ends_idle_serve_and_releases_open_permit() {
         super::super::direct_listener::AcceptedDirect {
             stream: server_ws,
             route: RouteKind::Lan,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "127.0.0.1:41920".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -3407,6 +3419,10 @@ async fn direct_half_open_peer_expires_on_heartbeat_and_releases_permit_status_a
         super::super::direct_listener::AcceptedDirect {
             stream: server_ws,
             route: RouteKind::Lan,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "127.0.0.1:41920".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -3912,6 +3928,10 @@ async fn direct_lan_refuses_pin_opener_before_cpace_without_touching_counters() 
             super::super::direct_listener::AcceptedDirect {
                 stream: server_ws,
                 route: RouteKind::Lan,
+                socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                    "127.0.0.1:41920".parse().unwrap(),
+                    "127.0.0.1:50000".parse().unwrap(),
+                ),
                 deadline: tokio::time::Instant::now() + Duration::from_secs(5),
                 binding_cancel: tokio_util::sync::CancellationToken::new(),
                 open_guard,
@@ -3957,6 +3977,10 @@ async fn direct_lan_refuses_pin_opener_before_cpace_without_touching_counters() 
         super::super::direct_listener::AcceptedDirect {
             stream: server_ws,
             route: RouteKind::Lan,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "127.0.0.1:41920".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -4106,6 +4130,10 @@ async fn tailscale_direct_refuses_pin_advertises_welcome_tailscale_and_closes_in
         super::super::direct_listener::AcceptedDirect {
             stream: server_ws,
             route: RouteKind::Tailscale,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "100.64.0.1:41920".parse().unwrap(),
+                "100.64.0.2:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -4148,6 +4176,10 @@ async fn tailscale_direct_refuses_pin_advertises_welcome_tailscale_and_closes_in
         super::super::direct_listener::AcceptedDirect {
             stream: ts_server_ws,
             route: RouteKind::Tailscale,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "100.64.0.1:41920".parse().unwrap(),
+                "100.64.0.2:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -4253,6 +4285,10 @@ async fn tailscale_direct_refuses_pin_advertises_welcome_tailscale_and_closes_in
         super::super::direct_listener::AcceptedDirect {
             stream: lan_server_ws,
             route: RouteKind::Lan,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "127.0.0.1:41920".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,
@@ -4493,6 +4529,10 @@ async fn disabling_tailscale_with_enabled_but_unavailable_lan_sends_paused_and_c
         super::super::direct_listener::AcceptedDirect {
             stream: ts_server_ws,
             route: RouteKind::Tailscale,
+            socket_meta: super::super::direct_listener::DirectSocketMeta::unverified_for_test(
+                "100.64.0.1:41920".parse().unwrap(),
+                "100.64.0.2:50000".parse().unwrap(),
+            ),
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
             binding_cancel: tokio_util::sync::CancellationToken::new(),
             open_guard,

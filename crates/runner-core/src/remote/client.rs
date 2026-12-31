@@ -164,6 +164,198 @@ pub fn normalize_direct_endpoint(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MagicDnsTarget {
+    pub name: String,
+    pub is_short_label: bool,
+    pub port: u16,
+}
+
+const MAGICDNS_INPUT_ERROR: &str =
+    "Enter a Tailscale machine name or MagicDNS name, with an optional :port (1–65535).";
+
+fn valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn looks_like_numeric_host_literal(label: &str) -> bool {
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses a Tailscale short machine name or full MagicDNS name with an optional
+/// trailing dot (for full names) and optional decimal `:port` (1–65535, default 41920).
+/// Rejects IP literals, pairing links, credentials, paths, malformed labels, and extra delimiters.
+pub fn parse_magicdns_input(raw: &str) -> Result<MagicDnsTarget, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | '%' | '\\' | ',')
+        })
+    {
+        return Err(MAGICDNS_INPUT_ERROR);
+    }
+
+    let (host_part, port) = match trimmed.split_once(':') {
+        None => (trimmed, super::DEFAULT_DIRECT_PORT),
+        Some((host, port_str)) => {
+            if port_str.is_empty()
+                || port_str.contains(':')
+                || port_str.starts_with('0')
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(MAGICDNS_INPUT_ERROR);
+            }
+            let parsed_port = port_str.parse::<u16>().map_err(|_| MAGICDNS_INPUT_ERROR)?;
+            if parsed_port == 0 {
+                return Err(MAGICDNS_INPUT_ERROR);
+            }
+            (host, parsed_port)
+        }
+    };
+
+    if host_part.is_empty()
+        || host_part.starts_with('.')
+        || host_part.ends_with("..")
+        || host_part.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err(MAGICDNS_INPUT_ERROR);
+    }
+
+    let had_trailing_dot = host_part.ends_with('.');
+    let host = if had_trailing_dot {
+        &host_part[..host_part.len() - 1]
+    } else {
+        host_part
+    };
+    if host.is_empty() || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok() {
+        return Err(MAGICDNS_INPUT_ERROR);
+    }
+
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|label| !valid_dns_label(label)) {
+        return Err(MAGICDNS_INPUT_ERROR);
+    }
+
+    let is_short_label = labels.len() == 1;
+    if is_short_label {
+        if had_trailing_dot || looks_like_numeric_host_literal(labels[0]) {
+            return Err(MAGICDNS_INPUT_ERROR);
+        }
+    } else {
+        // Multi-label names must have a non-numeric TLD (rejects dotted numeric IP forms like 100.64 or 127.1).
+        if !labels
+            .last()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(MAGICDNS_INPUT_ERROR);
+        }
+    }
+
+    Ok(MagicDnsTarget {
+        name: host.to_ascii_lowercase(),
+        is_short_label,
+        port,
+    })
+}
+
+/// Normalizes a tailnet's MagicDNS suffix (e.g. `tail1a2b.ts.net`).
+pub fn normalize_magicdns_suffix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('.').trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || !trimmed.contains('.')
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| !valid_dns_label(l)) {
+        return None;
+    }
+    if !labels
+        .last()
+        .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Qualifies a parsed `MagicDnsTarget` with the active tailnet's `MagicDNSSuffix`.
+/// Short labels expand to `<label>.<suffix>`. Full names must already belong to `<suffix>`.
+pub fn qualify_magicdns_name(
+    target: &MagicDnsTarget,
+    suffix: &str,
+) -> Result<String, &'static str> {
+    let suffix =
+        normalize_magicdns_suffix(suffix).ok_or("Tailscale MagicDNS suffix is unavailable.")?;
+    if target.is_short_label {
+        let fqdn = format!("{}.{suffix}", target.name);
+        if fqdn.len() > 253 {
+            return Err(MAGICDNS_INPUT_ERROR);
+        }
+        return Ok(fqdn);
+    }
+    let dot_suffix = format!(".{suffix}");
+    if !target.name.ends_with(&dot_suffix) || target.name.len() <= dot_suffix.len() {
+        return Err("Enter a MagicDNS name in your active Tailscale network.");
+    }
+    Ok(target.name.clone())
+}
+
+/// Splits a pasted direct Tailscale/LAN host input containing an optional `:port`
+/// into `(host, Some(port))` while leaving bare IPv6 literals, pairing links, and
+/// host-only inputs untouched (`(trimmed, None)`).
+pub fn split_direct_host_port(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return (trimmed.to_owned(), None);
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if after.is_empty() {
+                return (host.to_owned(), None);
+            }
+            if let Some(port) = after.strip_prefix(':') {
+                if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                    return (host.to_owned(), Some(port.to_owned()));
+                }
+            }
+        }
+        return (trimmed.to_owned(), None);
+    }
+    if let Some((host, port)) = trimmed.split_once(':') {
+        if !host.is_empty()
+            && !port.is_empty()
+            && !port.contains(':')
+            && port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return (host.to_owned(), Some(port.to_owned()));
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DirectEndpointTestResult {
@@ -406,6 +598,139 @@ mod tests {
             Some(("42", "session"))
         );
         assert_eq!(terminal_target("local-session"), None);
+    }
+
+    #[test]
+    fn parse_magicdns_input_accepts_short_full_and_optional_port_and_rejects_invalid() {
+        assert_eq!(
+            parse_magicdns_input("  Mac-Studio  "),
+            Ok(MagicDnsTarget {
+                name: "mac-studio".into(),
+                is_short_label: true,
+                port: super::super::DEFAULT_DIRECT_PORT,
+            })
+        );
+        assert_eq!(
+            parse_magicdns_input("mac-studio:41921"),
+            Ok(MagicDnsTarget {
+                name: "mac-studio".into(),
+                is_short_label: true,
+                port: 41921,
+            })
+        );
+        assert_eq!(
+            parse_magicdns_input("Mac-Studio.Tail1A2B.ts.net."),
+            Ok(MagicDnsTarget {
+                name: "mac-studio.tail1a2b.ts.net".into(),
+                is_short_label: false,
+                port: super::super::DEFAULT_DIRECT_PORT,
+            })
+        );
+        assert_eq!(
+            parse_magicdns_input("mac-studio.tail1a2b.ts.net.:1"),
+            Ok(MagicDnsTarget {
+                name: "mac-studio.tail1a2b.ts.net".into(),
+                is_short_label: false,
+                port: 1,
+            })
+        );
+        assert_eq!(
+            parse_magicdns_input("node1.tail1a2b.ts.net:65535"),
+            Ok(MagicDnsTarget {
+                name: "node1.tail1a2b.ts.net".into(),
+                is_short_label: false,
+                port: 65535,
+            })
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "100.64.0.1",
+            "100.64.0.1:41920",
+            "127.1",
+            "100.64",
+            "12345",
+            "0x7f000001",
+            "[fd7a:115c:a1e0::1]:41920",
+            "fd7a:115c:a1e0::1",
+            "runner://pair?v=1&fp=abc&k=secret",
+            "https://mac-studio.tail1a2b.ts.net",
+            "user@mac-studio",
+            "mac-studio/path",
+            "mac-studio?q=1",
+            "mac-studio#frag",
+            "mac-studio.",
+            "mac-studio.tail1a2b.ts.net..",
+            ".mac-studio.tail1a2b.ts.net",
+            "-mac-studio",
+            "mac-studio-",
+            "mac_studio",
+            "mac studio",
+            "mac-studio:",
+            "mac-studio:0",
+            "mac-studio:041920",
+            "mac-studio:65536",
+            "mac-studio:-1",
+            "mac-studio:41920:41920",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                parse_magicdns_input(invalid).is_err(),
+                "expected invalid input to be rejected: {invalid:?}"
+            );
+        }
+
+        let short = parse_magicdns_input("Mac-Studio").unwrap();
+        assert_eq!(
+            qualify_magicdns_name(&short, "Tail1A2B.ts.net."),
+            Ok("mac-studio.tail1a2b.ts.net".into())
+        );
+        let full = parse_magicdns_input("mac-studio.tail1a2b.ts.net.").unwrap();
+        assert_eq!(
+            qualify_magicdns_name(&full, "tail1a2b.ts.net"),
+            Ok("mac-studio.tail1a2b.ts.net".into())
+        );
+        let wrong_tailnet = parse_magicdns_input("mac-studio.other.ts.net").unwrap();
+        assert!(qualify_magicdns_name(&wrong_tailnet, "tail1a2b.ts.net").is_err());
+        let suffix_only = parse_magicdns_input("tail1a2b.ts.net").unwrap();
+        assert!(qualify_magicdns_name(&suffix_only, "tail1a2b.ts.net").is_err());
+    }
+
+    #[test]
+    fn split_direct_host_port_handles_names_ipv4_ipv6_and_links() {
+        assert_eq!(
+            split_direct_host_port(" mac-studio.tail1a2b.ts.net:41921 "),
+            ("mac-studio.tail1a2b.ts.net".into(), Some("41921".into()))
+        );
+        assert_eq!(
+            split_direct_host_port("mac-studio:41921"),
+            ("mac-studio".into(), Some("41921".into()))
+        );
+        assert_eq!(
+            split_direct_host_port("mac-studio.tail1a2b.ts.net"),
+            ("mac-studio.tail1a2b.ts.net".into(), None)
+        );
+        assert_eq!(
+            split_direct_host_port("100.64.0.9:41922"),
+            ("100.64.0.9".into(), Some("41922".into()))
+        );
+        assert_eq!(
+            split_direct_host_port("fd7a:115c:a1e0::1"),
+            ("fd7a:115c:a1e0::1".into(), None)
+        );
+        assert_eq!(
+            split_direct_host_port("[fd7a:115c:a1e0::1]:41923"),
+            ("fd7a:115c:a1e0::1".into(), Some("41923".into()))
+        );
+        assert_eq!(
+            split_direct_host_port("[fd7a:115c:a1e0::1]"),
+            ("fd7a:115c:a1e0::1".into(), None)
+        );
+        assert_eq!(
+            split_direct_host_port("runner://pair?v=1&fp=a&k=b"),
+            ("runner://pair?v=1&fp=a&k=b".into(), None)
+        );
     }
 }
 

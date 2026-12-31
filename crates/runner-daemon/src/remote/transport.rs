@@ -720,6 +720,72 @@ pub async fn connect_direct(
     }
 }
 
+#[allow(dead_code)] // Wired into MagicDNS preview/confirm client dial in the next slice.
+pub(crate) struct BoundDirectConnection {
+    pub stream: Socket,
+    pub local_addr: std::net::SocketAddr,
+    pub peer_addr: std::net::SocketAddr,
+    pub tunnel_verified: bool,
+}
+
+/// Dials a pre-verified numeric `SocketAddr` directly over the verified Tailscale tunnel
+/// interface without performing DNS resolution, using proxies, or falling back to another route.
+#[allow(dead_code)] // Wired into MagicDNS preview/confirm client dial in the next slice.
+pub(crate) async fn connect_direct_bound(
+    target: std::net::SocketAddr,
+    tunnel_binding: &super::tailscale::TunnelBinding,
+    host_header: &str,
+    timeout: std::time::Duration,
+) -> Result<BoundDirectConnection, Failure> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (tcp, local_addr, peer_addr) =
+        match super::tailscale::connect_tcp_bound(target, tunnel_binding, deadline).await {
+            Ok(connected) => connected,
+            Err(err) => {
+                log::debug!("remote bound tailscale dial failed: {}", err.kind());
+                return Err(classify_direct_io_failure(&err));
+            }
+        };
+    let _ = tcp.set_nodelay(true);
+    let request = tungstenite::http::Request::builder()
+        .uri(format!("ws://{host_header}/runner/v1/channel"))
+        .header("Host", host_header)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        )
+        .body(())
+        .map_err(|_| Failure::protocol())?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(runner_core::companion::channel::MAX_FRAME))
+        .max_frame_size(Some(runner_core::companion::channel::MAX_FRAME));
+    let conn: Box<dyn Connection> = Box::new(tcp);
+    match tokio::time::timeout_at(
+        deadline,
+        tokio_tungstenite::client_async_with_config(request, conn, Some(config)),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => Ok(BoundDirectConnection {
+            stream: ws,
+            local_addr,
+            peer_addr,
+            tunnel_verified: true,
+        }),
+        Ok(Err(err)) => {
+            log::debug!("remote bound tailscale upgrade failed");
+            Err(classify_direct_ws_failure(&err))
+        }
+        Err(_) => {
+            log::debug!("remote bound tailscale upgrade timed out");
+            Err(Failure::direct_timed_out())
+        }
+    }
+}
+
 fn classify_direct_io_failure(err: &std::io::Error) -> Failure {
     use std::io::ErrorKind;
     match err.kind() {
