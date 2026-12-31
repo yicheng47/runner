@@ -14,13 +14,13 @@ Ship the first Tailscale slice on desktop and in the headless host CLI. After se
 
 Keep the host’s existing one-way Runner pairing model. One pairing can authenticate over any configured and enabled route to that host. The client saves only the Tailscale endpoint during this flow. The user can add LAN or link Relay later under the existing rules. Receiving access never grants access in the reverse direction.
 
-**Prerequisite.** [Persistent device identity #1924](https://github.com/yicheng47/runner/issues/1924) must provide a verified identity for the connecting Runner installation, including after local Forget or a change of pairing key. Keep the current host fingerprint and each direction’s pairing credentials. Recognizing an installation never authorizes it. Older versions can still use explicit pairing.
+**Existing devices keep working without pairing again.** [Persistent device identity #1924](./1924-persistent-device-identity.md) landed in [#1926](https://github.com/yicheng47/runner/pull/1926). Runner uses the same host key to identify an installation in either role. Each direction keeps its own pairing credential. Upgrading either end preserves the host fingerprint, saved keys and route choices. Existing connections can learn the installation identity in the background. Only new pairing by name requires that proof before the host grants access. Recognizing an installation alone grants nothing.
 
 The shared controls needed here are the incoming route cards, the MagicDNS row in **Pair a device** and the name entry and review screens in **Add computer**. Keep links, QR codes and account PIN pairing working. Defer [device discovery](https://github.com/yicheng47/runner/issues/1909), the [LAN](https://github.com/yicheng47/runner/issues/1912), [Relay](https://github.com/yicheng47/runner/issues/1913) and [invitation](https://github.com/yicheng47/runner/issues/1914) redesigns beyond those shared controls, a redesign of the outgoing route editor and mobile name entry. Support pasting a copied name with a port into the existing Tailscale editor. No new LAN pairing by IP, Relay authorization method or phone release is required.
 
 ## Signed-off design
 
-Use `runner/desktop/specs/1867-magicdns-pairing.pen` in the private design repo, page **Pairing · 4 journeys**. Mac Studio is the host and MacBook Pro is the client.
+Use `runner/desktop/specs/1867-magicdns-pairing.pen` in the private design repo at `b6b9c52`, page **Pairing · 4 journeys**. Mac Studio is the host and MacBook Pro is the client.
 
 | Board | Implementation reference |
 | --- | --- |
@@ -37,7 +37,7 @@ Use `runner/desktop/specs/1867-magicdns-pairing.pen` in the private design repo,
 | Situation | What the host sees and what takes effect |
 | --- | --- |
 | First Tailscale enable on a new installation | Show **Turn on Tailscale?** with **Let my devices pair without a link** preselected only for a verified personal owner. Name that owner and explain that current and future devices they own can run commands and retain access until revoked, including after leaving Tailscale. **Cancel** changes nothing. **Turn on Tailscale** applies the displayed choice. Turning the switch off in the dialog enables only the listener. |
-| Upgrade, restart or listener toggle | Preserve listener, route, PIN and pairing settings. A legacy host has no grant, even when already listening. No automatic grant on upgrade, reconnect, port change, ordinary listener enable or identity recovery. |
+| Upgrade, restart or listener toggle | Preserve listener, route, PIN and pairing settings. Upgrading from #1924 or earlier leaves name pairing off even on a listening host. A missing first-use marker never qualifies for preselection. Restart, reconnect, port changes, listener toggles and identity recovery cannot create a grant. |
 | Change later | Under **Tailscale → Listening**, turning the choice on shows the verified owner and the same lasting-access warning for confirmation. Turning it off stops new and pending name pairings. Keep the listener and existing pairings. Allow turning off a saved grant in disconnected, missing-client, port-conflict and error details too. |
 | Unverified, tagged or missing owner | Explain why name pairing is unavailable. Offer listener-only setup and explicit pairing. Completing setup this way uses up the first-use suggestion. Restoring verification cannot turn a declined or unavailable choice on. Temporary loss of verification suspends an existing grant. A confirmed change of owner or account requires fresh consent. |
 
@@ -67,7 +67,7 @@ Preserve targeted re-pairing and Relay PIN entry. **Use a pairing link** from a 
 
 ### Compatibility with paired computers
 
-Preserve the existing computer details flow. Keep **Add** beside each missing direct route, the Relay toggle and **Paste pairing link**. The user can add LAN after pairing through MagicDNS, or add Tailscale after pairing through Relay or a link. Neither action needs a new pairing window or permission to pair by name.
+Preserve the existing computer details flow. Keep **Add** beside each missing direct route, the Relay toggle and **Paste pairing link**. The user can add LAN after pairing through MagicDNS, or add Tailscale after pairing through Relay or a link. Neither action needs a new pairing window or permission to pair by name. Keep #1924’s one-to-one matches between incoming and outgoing access. Show unverified or ambiguous entries separately, even when the names match.
 
 - **Local network** accepts an IP or hostname and a port. **Tailscale** accepts the same short or full name and optional port as Add computer. Split a pasted `name:port` into the existing fields. A name alone leaves the port field unchanged. Preserve Tailscale IPs, including IPv6, and custom ports. **Test & Save** must authenticate the destination against the saved host identity before changing the address. A failure preserves the last working configuration.
 - **Paste pairing link** imports addresses only for the same full fingerprint. Keep the pairing, route settings and Relay configuration intact. The link cannot restore revoked access through this action.
@@ -89,7 +89,9 @@ MagicDNS locates the computer. Only the host can authorize a new pairing. Requir
 
 A fresh link, QR code or authorized Relay PIN can pair a new key explicitly. It never revives the revoked key or erases the block on automatic pairing. A Runner identity reset alone cannot bypass a known node block. Changing Tailscale nodes alone cannot bypass a known installation block. If both identities change, Runner cannot recognize the same hardware.
 
-For older pairings, [record only verified identities](../impls/1867-magicdns-pairing.md#2-persist-consent-and-revocation). If just one is known, block it and explain the limit. When neither is known, revoke the key and warn in both the host UI and CLI. For example, “Access revoked for this key. Runner couldn’t identify the installation or Tailscale device. If it still belongs to your account, it can pair again by name when allowed. [Remove the device from Tailscale](https://tailscale.com/docs/features/access-control/device-management/how-to/remove) to prevent this.” Never switch off pairing for unrelated devices.
+For older pairings, [record only verified identities](../impls/1867-magicdns-pairing.md#2-persist-consent-and-revocation). Report the protection actually saved in both the host UI and CLI. If just one identity is known, block it and explain the limit. When neither is known, revoke the key and warn the owner. For example, “Access revoked for this key. Runner couldn’t identify the installation or Tailscale device. If it still belongs to your account, it can pair again by name when allowed. [Remove the device from Tailscale](https://tailscale.com/docs/features/access-control/device-management/how-to/remove) to prevent this.” Never switch off pairing for unrelated devices because a legacy key lacks an identity.
+
+If saving a revocation fails, restrict the selected key immediately, keep the entry available for retry and warn that a daemon restart can lose unsaved restrictions. Show success only after the revocation is saved. If the result is unknown after a timeout, refresh the device list before retrying.
 
 ### Recovery
 
@@ -105,8 +107,8 @@ For older pairings, [record only verified identities](../impls/1867-magicdns-pai
 
 ## Implementation phases
 
-1. Establish the installation proof and revocation contract in #1924. Before enabling #1867, prove on each supported platform that the installed Tailscale client and OS can verify both ends of a direct connection. Keep name pairing unavailable wherever either proof is missing.
-2. Implement the [daemon, transport and local API changes](../impls/1867-magicdns-pairing.md) with backward-compatible policy storage, preview, confirmation and cancellation. Exercise these boundaries before exposing the switch.
+1. Verify that Runner can identify both ends of an actual Tailscale connection on each supported platform. Enable pairing by name only where the host can verify the owner, the Tailscale node and the #1924 installation proof. Keep explicit pairing and existing connections available elsewhere.
+2. Implement [consent, node tracking, preview, confirmation and cancellation](../impls/1867-magicdns-pairing.md) using the existing proof, trust writer and revocation checks. Verify upgrades in either order and revocation across versions before exposing the switch.
 3. Connect host settings, headless commands and the client flow. Update [Remote access](../guide/guides/remote-access.md), [Pair a computer or phone](../guide/remote-control/pairing.md), [Troubleshooting](../guide/guides/troubleshooting.md) and their Simplified Chinese counterparts. Regenerate the CLI reference with `make guide-cli` and update the affected [remote regression cases](../tests/regression/remote.md).
 
 ## Verification
@@ -121,7 +123,7 @@ Use the [same-Mac](../tests/full-smoke-test.md#same-mac-two-host-relay-fixture-m
 | --- | --- |
 | Host settings | **REMOTE-ROUTE-02**. Verify cards, sign-in, pause/resume and switch placement in light/dark themes, narrow/wide windows and English/Simplified Chinese. Use fresh, upgraded and previously disabled profiles to check defaults, Cancel, listener-only setup, later changes and restart. With an available personal owner check disclosure, copy with a custom port, invitation expiry and interactive CLI enable/decline/disable. |
 | Client and invitations | Check both sign-in states, invalid input, Back, Escape, recovery and self-connection refusal. Run **REMOTE-PAIR-10** and the PIN path of **REMOTE-PAIR-01** to verify QR/link with the setting off, unchanged expiry and no direct PIN. |
-| Compatibility | Run the applicable portions of **REMOTE-ROUTE-01**, **REMOTE-PAIR-06** and **REMOTE-PAIR-07**. Test pasted names with ports, priority, failed edits, Forget, two same-name keys, targeted disconnection and the legacy revocation warning. |
+| Compatibility | Run the applicable portions of **REMOTE-ROUTE-01**, **REMOTE-PAIR-06** and **REMOTE-PAIR-07**. Reconnect a pre-existing pairing after upgrade without a new prompt or fingerprint change. Test pasted names with ports, priority, failed edits, Forget, two same-name keys, targeted disconnection and the legacy revocation warning. |
 
 ### 2. Distinct Tailscale devices
 
