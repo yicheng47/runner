@@ -1063,9 +1063,7 @@ impl NativeRoot {
             self.usage.close();
             self.sidebar_switcher.close_without_focus();
             self.remote_client.ui.picker_open = false;
-            if self.remote_client.ui.pair.take().is_some() {
-                self.remote_client.ui.pair_generation += 1;
-            }
+            self.remote_client.close_computer_pair(None, cx);
             self.remote_client.sync_usage_popover(false, cx);
             self.update_popover.close_without_focus();
             let palette = self.command_palette.clone();

@@ -66,9 +66,7 @@ impl RemoteClient {
                 root.remote_client.observed_reset_epoch = reset_epoch;
                 root.remote_client
                     .close_computer_route_page(Some(window), cx);
-                if root.remote_client.ui.pair.take().is_some() {
-                    root.remote_client.ui.pair_generation += 1;
-                }
+                root.remote_client.close_computer_pair(Some(window), cx);
                 root.remote_client.ui.picker_open = false;
                 root.remote_client.ui.picker_signed_in = false;
                 if root.remote_client.is_active() {
@@ -431,6 +429,7 @@ pub(crate) struct ClientUi {
     pub(crate) hovered_peer: Option<String>,
     menus: std::cell::RefCell<HashMap<String, Entity<PopoverMenu>>>,
     pub(crate) pair_generation: u64,
+    pub(crate) next_magicdns_attempt_id: u64,
     pub(crate) epoch: u64,
     pub(crate) selections: HashMap<String, RemoteSelection>,
 }
@@ -449,6 +448,7 @@ impl ClientUi {
             hovered_peer: None,
             menus: Default::default(),
             pair_generation: 0,
+            next_magicdns_attempt_id: 0,
             epoch: 0,
             selections: HashMap::new(),
         }
@@ -903,17 +903,19 @@ pub(crate) fn spawn_revoke_incoming_device(
             }
             match result {
                 Ok((revoked, matches)) => {
-                    let installation_blocked = revoked.installation_blocked;
+                    let notice_key =
+                        match (revoked.installation_blocked, revoked.tailscale_node_blocked) {
+                            (true, true) => None,
+                            (true, false) => Some("remote.revoke_install_only_notice"),
+                            (false, true) => Some("remote.revoke_node_only_notice"),
+                            (false, false) => Some("remote.revoke_key_only_notice"),
+                        };
                     store.update(cx, |store, cx| {
                         store.apply_guarded_remote_refresh(token, Some(revoked.trust), matches);
                         cx.notify();
                     });
-                    if !installation_blocked {
-                        root.show_toast(
-                            crate::i18n::text("remote.revoke_key_only_notice"),
-                            crate::toast::ToastTone::Info,
-                            cx,
-                        );
+                    if let Some(key) = notice_key {
+                        root.show_toast(crate::i18n::text(key), crate::toast::ToastTone::Info, cx);
                     }
                 }
                 Err((error, trust, matches)) => {

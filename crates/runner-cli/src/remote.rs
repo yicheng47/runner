@@ -5,7 +5,7 @@ use runner_core::{
     remote::{
         Computer, LanListenerStatus, PairingLink, PairingWindowOpen, PairingWindowStatus, QrMatrix,
         RemoteLogout, RemoteState, RemoteStatus, RemoteTrust, RouteKind, Secret,
-        TailscaleListenerStatus,
+        TailscaleAdmissionState, TailscaleListenerStatus, TailscaleVerifiedOwnerInfo,
     },
 };
 use std::io::{BufRead, IsTerminal, Write};
@@ -38,6 +38,20 @@ pub enum RemoteCommand {
     Devices,
     /// Revoke a paired device by its fingerprint.
     Revoke { fingerprint: String },
+    /// Configure Tailscale MagicDNS name pairing on this computer.
+    #[command(group(
+        clap::ArgGroup::new("tailscale_admission_mode")
+            .required(true)
+            .args(["allow_my_devices", "disallow_my_devices"])
+    ))]
+    Tailscale {
+        /// Allow devices owned by your verified Tailscale account to pair by MagicDNS name without a link (interactive terminal required).
+        #[arg(long, conflicts_with = "disallow_my_devices")]
+        allow_my_devices: bool,
+        /// Stop new and pending MagicDNS name pairings without disabling the Tailscale listener or revoking existing devices.
+        #[arg(long, conflicts_with = "allow_my_devices")]
+        disallow_my_devices: bool,
+    },
     /// Disconnect, unpair every device and create a new identity (interactive terminal required).
     ResetIdentity,
 }
@@ -67,6 +81,14 @@ impl std::fmt::Debug for RemoteCommand {
                 .debug_struct("Revoke")
                 .field("fingerprint", fingerprint)
                 .finish(),
+            Self::Tailscale {
+                allow_my_devices,
+                disallow_my_devices,
+            } => f
+                .debug_struct("Tailscale")
+                .field("allow_my_devices", allow_my_devices)
+                .field("disallow_my_devices", disallow_my_devices)
+                .finish(),
             Self::ResetIdentity => f.write_str("ResetIdentity"),
         }
     }
@@ -76,6 +98,10 @@ fn interactive_command(command: &RemoteCommand) -> Option<&'static str> {
         RemoteCommand::Login { .. } => Some("login"),
         RemoteCommand::Pin => Some("pin"),
         RemoteCommand::Pair { .. } => Some("pair"),
+        RemoteCommand::Tailscale {
+            allow_my_devices: true,
+            ..
+        } => Some("tailscale --allow-my-devices"),
         RemoteCommand::ResetIdentity => Some("reset-identity"),
         _ => None,
     }
@@ -303,14 +329,42 @@ async fn execute_connected(
                 }
                 Err(err) => return Err(err),
             };
-            if result.installation_blocked {
-                println!("Device revoked.");
-            } else {
-                println!(
-                    "Device revoked. No verified installation identity was recorded for this key; only that pairing key was revoked."
-                );
-            }
+            println!(
+                "{}",
+                format_revoke_message(result.installation_blocked, result.tailscale_node_blocked)
+            );
             Ok(0)
+        }
+        RemoteCommand::Tailscale {
+            allow_my_devices,
+            disallow_my_devices,
+        } => {
+            let mut stdout = std::io::stdout().lock();
+            if *allow_my_devices && !*disallow_my_devices {
+                let mut stdin = std::io::stdin().lock();
+                if json {
+                    let mut stderr = std::io::stderr().lock();
+                    run_tailscale_allow(client, true, &mut stdin, &mut stderr, &mut stdout).await
+                } else {
+                    let mut prompt_buf = std::io::stdout().lock();
+                    drop(stdout);
+                    let mut result_buf = Vec::new();
+                    let code = run_tailscale_allow(
+                        client,
+                        false,
+                        &mut stdin,
+                        &mut prompt_buf,
+                        &mut result_buf,
+                    )
+                    .await?;
+                    prompt_buf
+                        .write_all(&result_buf)
+                        .map_err(|_| ClientError::Protocol("Could not write output".into()))?;
+                    Ok(code)
+                }
+            } else {
+                run_tailscale_disallow(client, json, &mut stdout).await
+            }
         }
         RemoteCommand::Logout => {
             if matches!(status.state, RemoteState::Off) {
@@ -733,6 +787,8 @@ fn format_status(s: &RemoteStatus, trust: &RemoteTrust) -> String {
         TailscaleListenerStatus::Error { message } => format!("error: {message}"),
     };
     let _ = writeln!(out, "Tailscale    {tailscale}");
+    let admission = format_tailscale_admission_state(&s.tailscale_admission);
+    let _ = writeln!(out, "Name pairing {admission}");
     let _ = writeln!(out, "Direct port  {}", s.direct_port);
     let priority: Vec<&str> = s
         .route_priority
@@ -793,6 +849,160 @@ fn format_status(s: &RemoteStatus, trust: &RemoteTrust) -> String {
 
 fn print_status(s: &RemoteStatus, trust: &RemoteTrust) {
     print!("{}", format_status(s, trust));
+}
+
+fn format_tailscale_admission_state(
+    admission: &runner_core::remote::TailscaleAdmissionStatus,
+) -> String {
+    match admission.state {
+        TailscaleAdmissionState::Off => "off".into(),
+        TailscaleAdmissionState::Active => "active (same Tailscale owner)".into(),
+        TailscaleAdmissionState::Suspended => match admission.reason.as_deref() {
+            Some(reason) if !reason.trim().is_empty() => format!("suspended — {reason}"),
+            _ => "suspended".into(),
+        },
+        TailscaleAdmissionState::Unavailable => match admission.reason.as_deref() {
+            Some(reason) if !reason.trim().is_empty() => format!("unavailable — {reason}"),
+            _ => "unavailable".into(),
+        },
+    }
+}
+
+fn format_verified_owner_label(owner: &TailscaleVerifiedOwnerInfo) -> String {
+    let display = owner.display_name.trim();
+    let login = owner
+        .login_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (display.is_empty(), login) {
+        (false, Some(login)) if login != display => format!("{display} ({login})"),
+        (false, _) => display.to_owned(),
+        (true, Some(login)) => login.to_owned(),
+        (true, None) => "your verified Tailscale account".to_owned(),
+    }
+}
+
+fn format_revoke_message(installation_blocked: bool, tailscale_node_blocked: bool) -> &'static str {
+    match (installation_blocked, tailscale_node_blocked) {
+        (true, true) => {
+            "Device revoked. Future automatic pairing is blocked for this Runner installation and Tailscale device."
+        }
+        (true, false) => {
+            "Device revoked. Future automatic pairing is blocked for this Runner installation, but no verified Tailscale device was recorded for this key. If this device resets Runner while staying on your Tailscale account, it could pair again by name when allowed."
+        }
+        (false, true) => {
+            "Device revoked. Future automatic pairing is blocked for this Tailscale device, but no verified Runner installation was recorded for this key. Another Tailscale device with the same Runner installation could pair again by name when allowed."
+        }
+        (false, false) => {
+            "Access revoked for this key. Runner couldn’t identify the installation or Tailscale device. If it still belongs to your account, it can pair again by name when allowed. Remove the device from Tailscale (https://tailscale.com/docs/features/access-control/device-management/how-to/remove) to prevent this."
+        }
+    }
+}
+
+async fn run_tailscale_allow(
+    client: DaemonClient,
+    json: bool,
+    input: &mut impl BufRead,
+    prompt_output: &mut impl Write,
+    output: &mut impl Write,
+) -> Result<i32, ClientError> {
+    let probe = typed(client.clone(), |c| c.remote_tailscale_probe()).await?;
+    let Some(owner) = probe.verified_owner else {
+        let reason = probe
+            .unavailable_message
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(runner_core::remote::redact)
+            .unwrap_or_else(|| {
+                "Runner could not verify a personal Tailscale owner on this computer.".into()
+            });
+        return Err(ClientError::Refused(format!(
+            "{reason} Pairing by MagicDNS name is unavailable on this computer. Use `runner remote pair` to pair explicitly with a one-time link or QR code."
+        )));
+    };
+    let owner_label = format_verified_owner_label(&owner);
+    let listener_line = if probe.listener_enabled {
+        format!(
+            "Tailscale listener is already on (port {}).",
+            probe.direct_port
+        )
+    } else {
+        format!(
+            "Tailscale listener will start on port {}.",
+            probe.direct_port
+        )
+    };
+    writeln!(
+        prompt_output,
+        "Verified Tailscale owner: {owner_label}\n{listener_line}\nDevices owned by {owner_label} on Tailscale will be able to pair by MagicDNS name without a link or PIN and run commands on this computer. Access lasts until you revoke it in Runner, even if a device leaves Tailscale."
+    )
+    .and_then(|_| write!(prompt_output, "Allow your Tailscale devices to pair without a link? [y/N] "))
+    .and_then(|_| prompt_output.flush())
+    .map_err(|_| ClientError::Protocol("Could not display Tailscale confirmation".into()))?;
+    let mut answer = String::new();
+    input
+        .read_line(&mut answer)
+        .map_err(|_| ClientError::Protocol("Could not read confirmation".into()))?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        if json {
+            writeln!(output, "null")
+                .map_err(|_| ClientError::Protocol("Could not write output".into()))?;
+        } else {
+            writeln!(output, "No changes made.")
+                .map_err(|_| ClientError::Protocol("Could not write output".into()))?;
+        }
+        return Ok(0);
+    }
+    let probe_ref = owner.probe_ref;
+    let result = typed(client, move |c| {
+        c.remote_set_tailscale_admission(true, true, None, Some(probe_ref))
+    })
+    .await?;
+    if let Some(consent_error) = result.consent_error {
+        return Err(ClientError::Refused(runner_core::remote::redact(
+            &consent_error,
+        )));
+    }
+    if json {
+        let encoded = serde_json::to_string(&result.status)
+            .map_err(|_| ClientError::Protocol("Could not encode remote status".into()))?;
+        writeln!(output, "{encoded}")
+            .map_err(|_| ClientError::Protocol("Could not write remote status".into()))?;
+    } else {
+        writeln!(
+            output,
+            "Tailscale name pairing: {}",
+            format_tailscale_admission_state(&result.status.tailscale_admission)
+        )
+        .map_err(|_| ClientError::Protocol("Could not write output".into()))?;
+        if let Some(name) = result.copyable_name {
+            writeln!(output, "MagicDNS     {name}")
+                .map_err(|_| ClientError::Protocol("Could not write output".into()))?;
+        }
+    }
+    Ok(0)
+}
+
+async fn run_tailscale_disallow(
+    client: DaemonClient,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<i32, ClientError> {
+    let status = typed(client, |c| c.remote_disable_tailscale_admission()).await?;
+    if json {
+        let encoded = serde_json::to_string(&status)
+            .map_err(|_| ClientError::Protocol("Could not encode remote status".into()))?;
+        writeln!(output, "{encoded}")
+            .map_err(|_| ClientError::Protocol("Could not write remote status".into()))?;
+    } else {
+        writeln!(
+            output,
+            "Tailscale name pairing disabled. New and pending pairings by name are stopped; the Tailscale listener and existing paired devices are unchanged."
+        )
+        .map_err(|_| ClientError::Protocol("Could not write output".into()))?;
+    }
+    Ok(0)
 }
 #[cfg(test)]
 mod tests {
@@ -1621,5 +1831,470 @@ mod computer_tests {
         .unwrap_err();
         assert!(err.to_string().contains("outcome is unknown"));
         assert!(err.to_string().contains("runner remote devices"));
+    }
+
+    #[tokio::test]
+    async fn cli_tailscale_flags_prompts_non_tty_disable_revoke_matrix_and_status() {
+        use clap::Parser;
+        use runner_core::{
+            protocol::{
+                ClientError as ProtocolError, EventSubscription, Request, Response, Transport,
+            },
+            remote::{
+                TailscaleAdmissionProbe, TailscaleAdmissionSetResult, TailscaleAdmissionStatus,
+                TailscaleOwnerUnavailableReason,
+            },
+        };
+        struct NoEvents;
+        impl EventSubscription for NoEvents {
+            fn recv(
+                &mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                runner_core::protocol::ClientEvent,
+                                runner_core::protocol::EventError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Err(runner_core::protocol::EventError::Closed) })
+            }
+        }
+
+        // 1. Clap requires exactly one of --allow-my-devices or --disallow-my-devices.
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: RemoteCommand,
+        }
+        assert!(TestCli::try_parse_from(["remote", "tailscale"]).is_err());
+        assert!(TestCli::try_parse_from([
+            "remote",
+            "tailscale",
+            "--allow-my-devices",
+            "--disallow-my-devices",
+        ])
+        .is_err());
+        let allow_cmd =
+            TestCli::try_parse_from(["remote", "tailscale", "--allow-my-devices"]).unwrap();
+        assert!(interactive_command(&allow_cmd.cmd).is_some());
+        let disallow_cmd =
+            TestCli::try_parse_from(["remote", "tailscale", "--disallow-my-devices"]).unwrap();
+        assert!(interactive_command(&disallow_cmd.cmd).is_none());
+
+        // 2. All 4 revoke coverage combinations produce distinct accurate messages.
+        let both = format_revoke_message(true, true);
+        let inst_only = format_revoke_message(true, false);
+        let node_only = format_revoke_message(false, true);
+        let neither = format_revoke_message(false, false);
+        assert!(both.contains("Runner installation and Tailscale device"));
+        assert!(inst_only.contains("no verified Tailscale device"));
+        assert!(node_only.contains("no verified Runner installation"));
+        assert!(neither.contains("couldn’t identify the installation or Tailscale device"));
+        assert!(neither.contains(
+            "https://tailscale.com/docs/features/access-control/device-management/how-to/remove"
+        ));
+
+        // 3. Status displays effective Name pairing state cleanly without private IDs.
+        let active_status = RemoteStatus {
+            tailscale_admission: TailscaleAdmissionStatus {
+                saved_allowed: true,
+                state: TailscaleAdmissionState::Active,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(format_status(&active_status, &RemoteTrust::default())
+            .contains("Name pairing active (same Tailscale owner)"));
+        let suspended_status = RemoteStatus {
+            tailscale_admission: TailscaleAdmissionStatus {
+                saved_allowed: true,
+                state: TailscaleAdmissionState::Suspended,
+                reason: Some("Tailscale is disconnected".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(format_status(&suspended_status, &RemoteTrust::default())
+            .contains("Name pairing suspended — Tailscale is disconnected"));
+
+        // 4. Mock transport for --allow-my-devices (unavailable, declined, accepted, consent error)
+        //    and --disallow-my-devices (no prompt, works when listener off).
+        struct TailscaleMock {
+            probe: std::sync::Mutex<TailscaleAdmissionProbe>,
+            set_result: std::sync::Mutex<TailscaleAdmissionSetResult>,
+            set_calls: std::sync::atomic::AtomicUsize,
+            disable_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl Transport for TailscaleMock {
+            fn call(&self, request: Request) -> Result<Response, ProtocolError> {
+                Ok(match request {
+                    Request::remote_tailscale_probe {} => {
+                        Response::remote_tailscale_probe(Ok(self.probe.lock().unwrap().clone()))
+                    }
+                    Request::remote_set_tailscale_admission {
+                        enable_listener,
+                        allow_my_devices,
+                        probe_ref,
+                        ..
+                    } => {
+                        assert!(enable_listener && allow_my_devices);
+                        assert!(probe_ref.is_some());
+                        self.set_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Response::remote_set_tailscale_admission(Ok(self
+                            .set_result
+                            .lock()
+                            .unwrap()
+                            .clone()))
+                    }
+                    Request::remote_disable_tailscale_admission {} => {
+                        self.disable_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Response::remote_disable_tailscale_admission(Ok(RemoteStatus::default()))
+                    }
+                    other => panic!("unexpected tailscale CLI request: {other:?}"),
+                })
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(NoEvents)
+            }
+        }
+
+        let unavailable_probe = TailscaleAdmissionProbe {
+            listener_enabled: false,
+            direct_port: 41920,
+            first_use_suggestion: false,
+            saved_allowed: false,
+            effective: TailscaleAdmissionStatus::default(),
+            verified_owner: None,
+            unavailable_reason: Some(TailscaleOwnerUnavailableReason::ProfileAccessDenied),
+            unavailable_message: Some(
+                "Tailscale denied access to the active profile for this user.".into(),
+            ),
+        };
+        let ok_result = TailscaleAdmissionSetResult {
+            status: active_status.clone(),
+            copyable_name: Some("studio.tail1a2b.ts.net:42920".into()),
+            consent_error: None,
+        };
+        let mock = std::sync::Arc::new(TailscaleMock {
+            probe: std::sync::Mutex::new(unavailable_probe),
+            set_result: std::sync::Mutex::new(ok_result.clone()),
+            set_calls: std::sync::atomic::AtomicUsize::new(0),
+            disable_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let client = DaemonClient::new(mock.clone());
+
+        // Unavailable/denied profile refuses cleanly without asking for sudo and suggests `runner remote pair`.
+        let mut prompt_out = Vec::new();
+        let mut out = Vec::new();
+        let err = run_tailscale_allow(
+            client.clone(),
+            false,
+            &mut std::io::Cursor::new("y\n"),
+            &mut prompt_out,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("runner remote pair"));
+        assert!(!err.to_string().to_ascii_lowercase().contains("sudo"));
+        assert_eq!(mock.set_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Verified owner: declining prompt leaves settings untouched.
+        *mock.probe.lock().unwrap() = TailscaleAdmissionProbe {
+            listener_enabled: false,
+            direct_port: 42920,
+            first_use_suggestion: false,
+            saved_allowed: false,
+            effective: TailscaleAdmissionStatus::default(),
+            verified_owner: Some(TailscaleVerifiedOwnerInfo {
+                display_name: "Alex".into(),
+                login_name: Some("alex@example.com".into()),
+                magic_dns_name: Some("studio.tail1a2b.ts.net".into()),
+                probe_ref: Secret("probe-opaque-token".into()),
+            }),
+            unavailable_reason: None,
+            unavailable_message: None,
+        };
+        for decline in ["", "\n", "n\n", "no\n"] {
+            let mut prompt_out = Vec::new();
+            let mut out = Vec::new();
+            let code = run_tailscale_allow(
+                client.clone(),
+                false,
+                &mut std::io::Cursor::new(decline),
+                &mut prompt_out,
+                &mut out,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 0);
+            let prompt_text = String::from_utf8(prompt_out).unwrap();
+            assert!(prompt_text.contains("Alex (alex@example.com)"));
+            assert!(prompt_text.contains("port 42920"));
+            assert!(prompt_text.contains("even if a device leaves Tailscale"));
+            assert!(!prompt_text.contains("probe-opaque-token"));
+            assert!(String::from_utf8(out).unwrap().contains("No changes made."));
+        }
+        assert_eq!(mock.set_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Verified owner: affirmative confirmation calls set_tailscale_admission and prints copyable custom-port name.
+        let mut prompt_out = Vec::new();
+        let mut out = Vec::new();
+        let code = run_tailscale_allow(
+            client.clone(),
+            false,
+            &mut std::io::Cursor::new("yes\n"),
+            &mut prompt_out,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(mock.set_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Tailscale name pairing: active (same Tailscale owner)"));
+        assert!(text.contains("MagicDNS     studio.tail1a2b.ts.net:42920"));
+
+        // JSON mode writes prompt to prompt_output and keeps stdout pure valid JSON!
+        let mut prompt_out = Vec::new();
+        let mut out = Vec::new();
+        let code = run_tailscale_allow(
+            client.clone(),
+            true,
+            &mut std::io::Cursor::new("y\n"),
+            &mut prompt_out,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(String::from_utf8(prompt_out)
+            .unwrap()
+            .contains("Verified Tailscale owner"));
+        let parsed_json: serde_json::Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert_eq!(parsed_json["tailscale_admission"]["state"], "active");
+
+        // Partial setup failure (`consent_error: Some(...)`) reports error cleanly.
+        mock.set_result.lock().unwrap().consent_error =
+            Some("Could not save Tailscale pairing permission.".into());
+        let mut prompt_out = Vec::new();
+        let mut out = Vec::new();
+        let err = run_tailscale_allow(
+            client.clone(),
+            false,
+            &mut std::io::Cursor::new("y\n"),
+            &mut prompt_out,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Could not save Tailscale pairing permission"));
+
+        // --disallow-my-devices works without prompt or TTY.
+        let mut out = Vec::new();
+        let code = run_tailscale_disallow(client, false, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            mock.disable_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("Tailscale name pairing disabled"));
+
+        // 5. Agent/non-TTY refusal applies to `--allow-my-devices` but NOT `--disallow-my-devices`.
+        assert!(!login_allowed(false, true, false));
+        assert!(!login_allowed(true, false, false));
+        assert!(!login_allowed(true, true, true));
+        assert!(login_allowed(true, true, false));
+        assert!(interactive_command(&allow_cmd.cmd).is_some());
+        assert!(interactive_command(&disallow_cmd.cmd).is_none());
+    }
+
+    #[tokio::test]
+    async fn cli_interrupted_confirmation_recovery_by_exact_fingerprint_preserves_reverse_and_sibling(
+    ) {
+        use runner_core::{
+            protocol::{
+                ClientError as ProtocolError, EventSubscription, Request, Response, Transport,
+            },
+            remote::{DeviceKind, PairedDevice, RemoteRevokeResult},
+        };
+        struct NoEvents;
+        impl EventSubscription for NoEvents {
+            fn recv(
+                &mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                runner_core::protocol::ClientEvent,
+                                runner_core::protocol::EventError,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Err(runner_core::protocol::EventError::Closed) })
+            }
+        }
+        struct RecoveryState {
+            devices: Vec<PairedDevice>,
+            computers: Vec<Computer>,
+            fail_devices: bool,
+            revoked_targets: Vec<String>,
+        }
+        struct RecoveryMock(std::sync::Mutex<RecoveryState>);
+        impl Transport for RecoveryMock {
+            fn call(&self, request: Request) -> Result<Response, ProtocolError> {
+                let mut st = self.0.lock().unwrap();
+                Ok(match request {
+                    Request::remote_status {} => {
+                        Response::remote_status(Ok(RemoteStatus::default()))
+                    }
+                    Request::remote_trust {} => {
+                        if st.fail_devices {
+                            Response::remote_trust(Err(ProtocolError::msg(
+                                "daemon trust unavailable",
+                            )))
+                        } else {
+                            Response::remote_trust(Ok(RemoteTrust {
+                                devices: st.devices.clone(),
+                                ..Default::default()
+                            }))
+                        }
+                    }
+                    Request::remote_computers {} => {
+                        Response::remote_computers(Ok(st.computers.clone()))
+                    }
+                    Request::remote_revoke_device_with_coverage { fingerprint } => {
+                        st.revoked_targets.push(fingerprint.clone());
+                        let before = st.devices.len();
+                        st.devices.retain(|d| d.fingerprint != fingerprint);
+                        assert_eq!(
+                            st.devices.len(),
+                            before - 1,
+                            "revoke must remove ONLY the exact incoming fingerprint"
+                        );
+                        Response::remote_revoke_device_with_coverage(Ok(RemoteRevokeResult {
+                            trust: RemoteTrust {
+                                devices: st.devices.clone(),
+                                ..Default::default()
+                            },
+                            installation_blocked: true,
+                            tailscale_node_blocked: true,
+                        }))
+                    }
+                    other => panic!("unexpected recovery request: {other:?}"),
+                })
+            }
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                Box::new(NoEvents)
+            }
+        }
+
+        let sibling_fp = "1111 2222 3333 4444 5555";
+        let attempted_fp = "9999 8888 7777 6666 5555";
+        let reverse_computer_fp = "aaaa bbbb cccc dddd eeee";
+        let now = chrono::Utc::now();
+        let sibling_device = PairedDevice {
+            fingerprint: sibling_fp.into(),
+            name: "MacBook Pro".into(),
+            public_key: "pub-sibling".into(),
+            paired_at: now,
+            last_seen_at: now,
+            connected: true,
+            connected_route: Some(RouteKind::Tailscale),
+            kind: DeviceKind::Computer,
+        };
+        let attempted_device = PairedDevice {
+            fingerprint: attempted_fp.into(),
+            name: "MacBook Pro".into(),
+            public_key: "pub-attempted".into(),
+            paired_at: now,
+            last_seen_at: now,
+            connected: false,
+            connected_route: None,
+            kind: DeviceKind::Computer,
+        };
+        let reverse_computer = Computer {
+            id: reverse_computer_fp.into(),
+            fingerprint: reverse_computer_fp.into(),
+            name: "MacBook Pro".into(),
+            paired: true,
+            online: true,
+            ..Default::default()
+        };
+
+        // 1. Failed listing (`runner remote devices`) returns an error — caller CANNOT treat it
+        //    as confirmed absence or recommend blind retry!
+        let mock = std::sync::Arc::new(RecoveryMock(std::sync::Mutex::new(RecoveryState {
+            devices: vec![sibling_device.clone(), attempted_device.clone()],
+            computers: vec![reverse_computer.clone()],
+            fail_devices: true,
+            revoked_targets: Vec::new(),
+        })));
+        let list_err = execute_connected(
+            &RemoteCommand::Devices,
+            true,
+            DaemonClient::new(mock.clone()),
+            Box::new(NoEvents),
+        )
+        .await
+        .unwrap_err();
+        assert!(list_err.to_string().contains("daemon trust unavailable"));
+
+        // 2. Confirmed absence (only same-name sibling present, NOT `attempted_fp`): exact
+        //    fingerprint lookup distinguishes sibling from attempted key so retry is safe.
+        {
+            let mut st = mock.0.lock().unwrap();
+            st.fail_devices = false;
+            st.devices = vec![sibling_device.clone()];
+        }
+        let trust_absent = DaemonClient::new(mock.clone()).remote_trust().unwrap();
+        assert!(
+            !trust_absent
+                .devices
+                .iter()
+                .any(|d| d.fingerprint == attempted_fp),
+            "confirmed absence must check exact attempted_fingerprint, not device name"
+        );
+        assert!(trust_absent
+            .devices
+            .iter()
+            .any(|d| d.fingerprint == sibling_fp && d.name == "MacBook Pro"));
+
+        // 3. Committed orphan present alongside same-name sibling AND reverse pairing:
+        //    targeted `runner remote revoke "<attempted_fp>"` removes ONLY `attempted_fp`,
+        //    preserving both the same-name sibling AND the reverse computer pairing!
+        mock.0.lock().unwrap().devices = vec![sibling_device.clone(), attempted_device];
+        let code = execute_connected(
+            &RemoteCommand::Revoke {
+                fingerprint: attempted_fp.into(),
+            },
+            false,
+            DaemonClient::new(mock.clone()),
+            Box::new(NoEvents),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let st = mock.0.lock().unwrap();
+        assert_eq!(st.revoked_targets, vec![attempted_fp.to_owned()]);
+        assert_eq!(st.devices.len(), 1);
+        assert_eq!(st.devices[0].fingerprint, sibling_fp);
+        assert_eq!(st.computers.len(), 1);
+        assert_eq!(st.computers[0].fingerprint, reverse_computer_fp);
     }
 }

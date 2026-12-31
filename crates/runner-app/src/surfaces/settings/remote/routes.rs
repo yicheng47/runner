@@ -10,7 +10,8 @@ use gpui::{
 use runner_app::ui::{Button, ButtonSize, ButtonVariant, FieldValidation, TextField, Toggle};
 use runner_core::remote::{
     LanListenerStatus, PairingWindowStatus, RemoteState, RemoteStatus, RemoteTrust, RouteKind,
-    TailscaleListenerStatus, DEFAULT_DIRECT_PORT,
+    TailscaleAdmissionProbe, TailscaleAdmissionState, TailscaleListenerStatus,
+    TailscaleVerifiedOwnerInfo, DEFAULT_DIRECT_PORT,
 };
 use std::rc::Rc;
 
@@ -59,6 +60,39 @@ pub(super) struct DirectPortDialog {
     pub(super) save_focus: FocusHandle,
     pub(super) generation: u64,
     _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TailscaleDialogMode {
+    FirstEnable,
+    EnableAdmission,
+}
+
+pub(super) struct TailscaleAdmissionDialog {
+    pub(super) mode: TailscaleDialogMode,
+    pub(super) loading: bool,
+    pub(super) submitting: bool,
+    pub(super) probe: Option<TailscaleAdmissionProbe>,
+    pub(super) allow_my_devices: bool,
+    pub(super) error: Option<String>,
+    pub(super) focus: FocusHandle,
+    pub(super) cancel_focus: FocusHandle,
+    pub(super) primary_focus: FocusHandle,
+    pub(super) generation: u64,
+}
+
+fn format_owner_for_disclosure(owner: &TailscaleVerifiedOwnerInfo) -> String {
+    let login = owner
+        .login_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let display = owner.display_name.trim();
+    match (login, display.is_empty()) {
+        (Some(login), _) => login.to_owned(),
+        (None, false) => display.to_owned(),
+        (None, true) => "Tailscale".to_owned(),
+    }
 }
 
 #[allow(dead_code)]
@@ -475,6 +509,9 @@ impl NativeRoot {
                     ("remote-tailscale-toggle", "REMOTE_TAILSCALE_TOGGLE")
                 };
                 let root = cx.entity();
+                let first_use_tailscale = route == RouteKind::Tailscale
+                    && state == Off
+                    && status.tailscale_admission.first_use_suggestion;
                 div()
                     .debug_selector(move || toggle_selector.into())
                     .flex_none()
@@ -482,8 +519,18 @@ impl NativeRoot {
                     .child(
                         Toggle::new(toggle_id, state != Off)
                             .disabled(busy)
-                            .on_change(move |next_on, _, cx| {
-                                root.update(cx, |root, cx| root.set_listener(route, next_on, cx));
+                            .on_change(move |next_on, window, cx| {
+                                root.update(cx, |root, cx| {
+                                    if next_on && first_use_tailscale {
+                                        root.open_tailscale_admission_dialog(
+                                            TailscaleDialogMode::FirstEnable,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        root.set_listener(route, next_on, cx);
+                                    }
+                                });
                             }),
                     )
                     .into_any_element()
@@ -1768,6 +1815,103 @@ impl NativeRoot {
                 })
             }),
         ));
+        if ts
+            && (state == ListenerState::Listening
+                || status.tailscale_admission.saved_allowed
+                || status.tailscale_admission.can_disable)
+        {
+            let admission = &status.tailscale_admission;
+            let checked = admission.saved_allowed;
+            let subtitle = if checked {
+                match admission.state {
+                    TailscaleAdmissionState::Active => {
+                        crate::i18n::text("remote.tailscale_allow_my_devices_on_hint").to_owned()
+                    }
+                    TailscaleAdmissionState::Suspended | TailscaleAdmissionState::Unavailable => {
+                        let reason = admission.reason.as_deref().unwrap_or("");
+                        if reason.is_empty() {
+                            crate::i18n::text("remote.tailscale_allow_my_devices_on_hint")
+                                .to_owned()
+                        } else {
+                            tr(
+                                "remote.tailscale_allow_my_devices_suspended_hint",
+                                &[("reason", reason)],
+                            )
+                        }
+                    }
+                    TailscaleAdmissionState::Off => {
+                        crate::i18n::text("remote.tailscale_allow_my_devices_off_hint").to_owned()
+                    }
+                }
+            } else {
+                crate::i18n::text("remote.tailscale_allow_my_devices_off_hint").to_owned()
+            };
+            let toggle_root = cx.entity();
+            let can_turn_on = state == ListenerState::Listening;
+            body = body.child(
+                div()
+                    .debug_selector(|| "REMOTE_TAILSCALE_ADMISSION_ROW".into())
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .pt_2()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(theme::text_ui())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child(crate::i18n::text("remote.tailscale_allow_my_devices")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::text_caption())
+                                    .text_color(theme::muted())
+                                    .whitespace_normal()
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "REMOTE_TAILSCALE_ADMISSION_TOGGLE".into())
+                            .flex_none()
+                            .pt(rems(2. / 16.))
+                            .child(
+                                Toggle::new("remote-tailscale-admission-toggle", checked)
+                                    .disabled(
+                                        self.settings_page.remote.busy
+                                            || (!checked && !can_turn_on),
+                                    )
+                                    .on_change(move |next_on, window, cx| {
+                                        toggle_root.update(cx, |root, cx| {
+                                            root.close_remote_popover(window, cx);
+                                            if next_on {
+                                                root.open_tailscale_admission_dialog(
+                                                    TailscaleDialogMode::EnableAdmission,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                root.remote_request(
+                                                    false,
+                                                    |c| c.remote_disable_tailscale_admission(),
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                            ),
+                    ),
+            );
+        }
         if !ts && state == ListenerState::Listening {
             body = match self.firewall_hint_platform() {
                 HostFirewallHintPlatform::Linux => {
@@ -2065,6 +2209,437 @@ impl NativeRoot {
                                     .on_press(move |window, cx| {
                                         let _ = save_root.update(cx, |root, cx| {
                                             root.submit_direct_port_dialog(window, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .map(crate::platform_ui::window_scrim)
+            .into_any_element()
+    }
+
+    pub(crate) fn open_tailscale_admission_dialog(
+        &mut self,
+        mode: TailscaleDialogMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_page.remote.popover = None;
+        self.settings_page.remote.tailscale_dialog_generation += 1;
+        let generation = self.settings_page.remote.tailscale_dialog_generation;
+        let focus = cx.focus_handle();
+        let cancel_focus = cx.focus_handle();
+        let primary_focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.settings_page.remote.tailscale_dialog = Some(TailscaleAdmissionDialog {
+            mode,
+            loading: true,
+            submitting: false,
+            probe: None,
+            allow_my_devices: false,
+            error: None,
+            focus,
+            cancel_focus,
+            primary_focus,
+            generation,
+        });
+        let client = self.core(cx).clone();
+        let task = cx.background_spawn(async move { client.remote_tailscale_probe() });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |root, window, cx| {
+                let Some(dialog) = root
+                    .settings_page
+                    .remote
+                    .tailscale_dialog
+                    .as_mut()
+                    .filter(|d| d.generation == generation)
+                else {
+                    return;
+                };
+                dialog.loading = false;
+                match result {
+                    Ok(probe) => {
+                        let has_owner = probe.verified_owner.is_some();
+                        dialog.allow_my_devices = match dialog.mode {
+                            TailscaleDialogMode::FirstEnable => {
+                                has_owner && probe.first_use_suggestion
+                            }
+                            TailscaleDialogMode::EnableAdmission => has_owner,
+                        };
+                        dialog.probe = Some(probe);
+                        dialog.error = None;
+                        dialog.primary_focus.focus(window, cx);
+                    }
+                    Err(err) => {
+                        dialog.allow_my_devices = false;
+                        dialog.error = Some(runner_core::remote::redact(&err.message));
+                        dialog.cancel_focus.focus(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn close_tailscale_admission_dialog(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.remote.tailscale_dialog.take().is_some() {
+            self.settings_page.remote.tailscale_dialog_generation += 1;
+            if let Some(window) = window {
+                self.focus_settings_page(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_tailscale_admission_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((generation, enable_listener, allow_my_devices, probe_ref)) = self
+            .settings_page
+            .remote
+            .tailscale_dialog
+            .as_mut()
+            .and_then(|dialog| {
+                if dialog.loading || dialog.submitting {
+                    return None;
+                }
+                let owner = dialog
+                    .probe
+                    .as_ref()
+                    .and_then(|p| p.verified_owner.as_ref());
+                let (enable_listener, allow_my_devices, probe_ref) = match dialog.mode {
+                    TailscaleDialogMode::FirstEnable => {
+                        let allow = dialog.allow_my_devices && owner.is_some();
+                        (true, allow, allow.then(|| owner.unwrap().probe_ref.clone()))
+                    }
+                    TailscaleDialogMode::EnableAdmission => {
+                        let owner = owner?;
+                        (false, true, Some(owner.probe_ref.clone()))
+                    }
+                };
+                dialog.submitting = true;
+                dialog.error = None;
+                Some((
+                    dialog.generation,
+                    enable_listener,
+                    allow_my_devices,
+                    probe_ref,
+                ))
+            })
+        else {
+            return;
+        };
+        let client = self.core(cx).clone();
+        let task = cx.background_spawn(async move {
+            client.remote_set_tailscale_admission(
+                enable_listener,
+                allow_my_devices,
+                None,
+                probe_ref,
+            )
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |root, window, cx| {
+                let matches_gen = root
+                    .settings_page
+                    .remote
+                    .tailscale_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.generation == generation);
+                if !matches_gen {
+                    return;
+                }
+                match result {
+                    Ok(set_result) => {
+                        root.app_store.update(cx, |store, cx| {
+                            store.apply_remote_status(set_result.status, false);
+                            cx.notify();
+                        });
+                        root.close_tailscale_admission_dialog(Some(window), cx);
+                        if let Some(consent_err) = set_result.consent_error {
+                            root.show_toast(
+                                runner_core::remote::redact(&consent_err),
+                                crate::toast::ToastTone::Error,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(dialog) = root.settings_page.remote.tailscale_dialog.as_mut() {
+                            dialog.submitting = false;
+                            dialog.error = Some(runner_core::remote::redact(&err.message));
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn render_tailscale_admission_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dialog = self.settings_page.remote.tailscale_dialog.as_ref().unwrap();
+        let status = self
+            .app_store
+            .read(cx)
+            .remote_status
+            .clone()
+            .unwrap_or_default();
+        let computer = super::host_display_name(&status);
+        let owner = dialog
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.verified_owner.as_ref());
+        let has_owner = owner.is_some();
+        let first_enable = dialog.mode == TailscaleDialogMode::FirstEnable;
+        let can_submit = !dialog.loading && !dialog.submitting && (first_enable || has_owner);
+
+        let title = crate::i18n::text(if first_enable {
+            "remote.tailscale_turn_on_title"
+        } else {
+            "remote.tailscale_allow_my_devices_title"
+        });
+        let primary_label = crate::i18n::text(if first_enable {
+            "remote.tailscale_turn_on_action"
+        } else {
+            "remote.tailscale_allow_my_devices_confirm"
+        });
+
+        let scope_text = if dialog.loading {
+            crate::i18n::text("remote.tailscale_checking_owner").to_owned()
+        } else if let Some(owner) = owner {
+            let owner_label = format_owner_for_disclosure(owner);
+            tr(
+                "remote.tailscale_allow_my_devices_scope",
+                &[("owner", &owner_label), ("computer", &computer)],
+            )
+        } else {
+            let reason = dialog
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.unavailable_message.as_deref())
+                .unwrap_or("");
+            tr(
+                "remote.tailscale_allow_my_devices_unavailable",
+                &[("reason", reason)],
+            )
+        };
+
+        let cancel_root = cx.weak_entity();
+        let close_root = cx.weak_entity();
+        let submit_root = cx.weak_entity();
+        let toggle_root = cx.weak_entity();
+        let mut stops = vec![dialog.cancel_focus.clone()];
+        if can_submit {
+            stops.push(dialog.primary_focus.clone());
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme::scrim())
+            .track_focus(&dialog.focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let _ = cancel_root.update(cx, |root, cx| {
+                    root.close_tailscale_admission_dialog(Some(window), cx);
+                });
+            })
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        root.close_tailscale_admission_dialog(Some(window), cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" if !event.is_held && can_submit => {
+                        root.submit_tailscale_admission_dialog(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" if !stops.is_empty() => {
+                        let current = stops
+                            .iter()
+                            .position(|stop| stop.is_focused(window))
+                            .unwrap_or(0);
+                        let next = if event.keystroke.modifiers.shift {
+                            (current + stops.len() - 1) % stops.len()
+                        } else {
+                            (current + 1) % stops.len()
+                        };
+                        stops[next].focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "REMOTE_TAILSCALE_ADMISSION_DIALOG".into())
+                    .w_full()
+                    .max_w(rems(460. / 16.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p(rems(22. / 16.))
+                    .rounded(rems(12. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(10. / 16.))
+                            .text_size(theme::text_lead())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                svg()
+                                    .path(route_icon_path(RouteKind::Tailscale))
+                                    .size(rems(18. / 16.))
+                                    .flex_none()
+                                    .text_color(theme::accent()),
+                            )
+                            .child(title),
+                    )
+                    .when(first_enable, |el| {
+                        el.child(
+                            div()
+                                .text_size(theme::text_body())
+                                .line_height(rems(20. / 16.))
+                                .text_color(theme::muted())
+                                .child(tr(
+                                    "remote.tailscale_turn_on_body",
+                                    &[("computer", &computer)],
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "REMOTE_TAILSCALE_ADMISSION_CARD".into())
+                            .rounded(rems(8. / 16.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::bg())
+                            .p_3()
+                            .flex()
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_ui())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(crate::i18n::text(
+                                                "remote.tailscale_allow_my_devices",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| {
+                                                "REMOTE_TAILSCALE_ADMISSION_SCOPE".into()
+                                            })
+                                            .text_size(theme::text_meta())
+                                            .line_height(rems(18. / 16.))
+                                            .text_color(theme::muted())
+                                            .whitespace_normal()
+                                            .child(scope_text),
+                                    ),
+                            )
+                            .when(first_enable, |card| {
+                                card.child(
+                                    div()
+                                        .debug_selector(|| {
+                                            "REMOTE_TAILSCALE_FIRST_USE_TOGGLE".into()
+                                        })
+                                        .flex_none()
+                                        .pt(rems(2. / 16.))
+                                        .child(
+                                            Toggle::new(
+                                                "remote-tailscale-first-use-toggle",
+                                                dialog.allow_my_devices && has_owner,
+                                            )
+                                            .disabled(
+                                                dialog.loading || dialog.submitting || !has_owner,
+                                            )
+                                            .on_change(move |next_on, _, cx| {
+                                                let _ = toggle_root.update(cx, |root, cx| {
+                                                    if let Some(d) = root
+                                                        .settings_page
+                                                        .remote
+                                                        .tailscale_dialog
+                                                        .as_mut()
+                                                    {
+                                                        d.allow_my_devices = next_on;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                        ),
+                                )
+                            }),
+                    )
+                    .children(dialog.error.as_ref().map(|err| {
+                        div()
+                            .debug_selector(|| "REMOTE_TAILSCALE_ADMISSION_ERROR".into())
+                            .text_size(theme::text_meta())
+                            .text_color(theme::danger())
+                            .child(err.clone())
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new(
+                                    "cancel-tailscale-admission",
+                                    crate::i18n::text("ui.cancel"),
+                                )
+                                .debug_selector("REMOTE_TAILSCALE_ADMISSION_CANCEL")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Md)
+                                .radius(8.)
+                                .focus_handle(dialog.cancel_focus.clone())
+                                .on_press(move |window, cx| {
+                                    let _ = close_root.update(cx, |root, cx| {
+                                        root.close_tailscale_admission_dialog(Some(window), cx);
+                                    });
+                                }),
+                            )
+                            .child(
+                                Button::new("submit-tailscale-admission", primary_label)
+                                    .debug_selector("REMOTE_TAILSCALE_ADMISSION_SUBMIT")
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ButtonSize::Md)
+                                    .radius(8.)
+                                    .focus_handle(dialog.primary_focus.clone())
+                                    .disabled(!can_submit)
+                                    .loading(dialog.loading || dialog.submitting)
+                                    .on_press(move |window, cx| {
+                                        let _ = submit_root.update(cx, |root, cx| {
+                                            root.submit_tailscale_admission_dialog(window, cx);
                                         });
                                     }),
                             ),

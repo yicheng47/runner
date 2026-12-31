@@ -6,17 +6,30 @@ Pair a Mac, Windows, or Linux computer—or an iPhone or Android phone—with yo
 
 | Method | Works over | Runner account needed | Best for |
 | --- | --- | --- | --- |
-| **One-time QR code or `runner://pair` link** | LAN, Tailscale, or Runner Relay | No (for LAN / Tailscale) | Phones (QR scan), same-network or Tailscale machines, SSH hosts |
+| **Tailscale MagicDNS name** | Tailscale | No | Desktop-to-desktop pairing on your own personal tailnet without SSH, links, or a pairing window |
+| **One-time QR code or `runner://pair` link** | LAN, Tailscale, or Runner Relay | No (for LAN / Tailscale) | Phones (QR scan), same-network or Tailscale machines, tagged or shared Tailscale nodes, SSH hosts |
 | **6-digit Relay PIN** | Runner Relay only | Yes (same account) | Pairing a new device while away without opening a pairing window |
 
 Each pairing creates a dedicated key and pins the host's identity fingerprint. Always verify the fingerprint shown on both devices before approving or re-pairing.
 
+## Pair by Tailscale MagicDNS name (no link or account required)
+
+After one host setup, another desktop signed in to the same personal Tailscale account can pair by entering the host's MagicDNS name—without opening SSH, creating a pairing window, setting a PIN, or signing in to Runner. The name locates the computer; Runner grants access only after the host verifies that both ends of the actual Tailscale connection belong to the same personal Tailscale owner and that the client has not been revoked.
+
+1. **Enable name pairing on the host:** Open **Settings → Remote access** and turn on **Tailscale** under **Allow connections to this computer**. On a brand-new installation with a verified personal Tailscale owner, **Turn on Tailscale?** shows the verified owner and lasting-access warning with **Let my devices pair without a link** preselected (turning that switch off enables only the Tailscale listener). On an existing or upgraded installation, name pairing stays off until you open **Tailscale → Listening** and explicitly turn on **Let my devices pair without a link** after reviewing the verified owner.
+2. **Copy the host's MagicDNS name (optional):** While Tailscale is listening with name pairing active, **Pair a device** shows a **MagicDNS name → Copy name** row (including any non-default port, such as `mac-studio.tail1a2b.ts.net:41921`) that stays usable independent of the 5-minute invitation window and conveys no secret.
+3. **Pair from the other desktop:** Open **Settings → Remote access**, click **+ Add computer**, choose **Enter a MagicDNS name**, enter the short name (`mac-studio`) or full MagicDNS name (with optional `:port`, defaulting to `41920`), click **Continue**, review the host name, destination, and fingerprint, and click **Connect & pair**.
+
+The client pins the host key and saves only the verified full MagicDNS name and port—no pairing window is opened or consumed, and existing devices keep working across upgrades without pairing again. You can add **Local network** or **Runner relay** later from the paired computer's page (pasting a copied `name:port` into the **Tailscale** route editor splits the address and port automatically while keeping bare IPv6 addresses and name-only port values intact).
+
+Turning off **Let my devices pair without a link**—from **Tailscale → Listening** (or from the Tailscale status details even while disconnected or unavailable)—stops new and pending name pairings immediately while keeping the Tailscale listener, existing pairings, and link/QR pairing working. Tagged or shared Tailscale devices, different owners, and hosts where Tailscale denies profile verification continue using explicit links, QR codes, or Relay PINs.
+
 ## Pair over LAN or Tailscale (no account required)
 
-1. **On the host computer:** Open **Settings → Remote access**, turn on **Local network** and/or **Tailscale** under **Allow connections to this computer**, then click **Pair a device**. This opens a single-use, 5-minute pairing window showing a QR code, a one-time `runner://pair` link, and the host fingerprint.
+1. **On the host computer:** Open **Settings → Remote access**, turn on **Local network** and/or **Tailscale** under **Allow connections to this computer**, then click **Pair a device**. This opens a single-use, 5-minute pairing window showing a QR code, a one-time `runner://pair` link, and the host fingerprint (plus **MagicDNS name → Copy name** when Tailscale name pairing is active).
 2. **Pair either a phone or another desktop** (the window is single-use, so click **New link** to replace the prior link with a fresh window when pairing another device):
    - **On iPhone or Android:** Open Runner ([iOS TestFlight](https://testflight.apple.com/join/CRdfZzmS) or [Android APK](https://github.com/yicheng47/runner-android/releases/latest)), choose to add a computer, and scan the QR code.
-   - **On another desktop:** Open **Settings → Remote access**, click **+ Add computer**, paste the `runner://pair` link, verify the host name and fingerprint, and click **Connect & pair**.
+   - **On another desktop:** Open **Settings → Remote access**, click **+ Add computer**, choose **Use a pairing link**, paste the `runner://pair` link, verify the host name and fingerprint, and click **Connect & pair**.
 
 Closing the pairing dialog, choosing **New link**, letting the 5-minute window expire, or completing one pairing ends the active window immediately while leaving already-paired devices connected.
 
@@ -44,6 +57,18 @@ runner remote pair
 # On the client computer: pair with the link from the host
 runner remote pair '<runner://pair?...>'
 ```
+
+To enable or disable Tailscale MagicDNS name pairing on a headless host (verify ownership as the user running `runnerd`; `--allow-my-devices` requires an interactive terminal outside agent sessions, while `--disallow-my-devices` works non-interactively even when Tailscale is unavailable):
+
+```sh
+# Verify the active personal Tailscale owner, review lasting command access, and allow same-owner pairing by name
+runner remote tailscale --allow-my-devices
+
+# Stop new and pending MagicDNS name pairings (keeps the listener and existing pairings)
+runner remote tailscale --disallow-my-devices
+```
+
+If Tailscale denies current-profile access to an ordinary headless service user (for example on Linux without Tailscale operator read access to profiles), Runner explains that pairing by name is unavailable and directs you to `runner remote pair` rather than asking for elevated privileges.
 
 To enroll a headless host on Runner Relay and set its 6-digit relay PIN:
 

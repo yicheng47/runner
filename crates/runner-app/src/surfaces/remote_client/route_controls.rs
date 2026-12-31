@@ -829,6 +829,40 @@ impl RemoteClient {
         cx.notify();
     }
 
+    pub(crate) fn open_computer_route_page_with_tailscale_prefill(
+        &mut self,
+        computer: &Computer,
+        status: &RemoteStatus,
+        prefill: DirectEndpoint,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        self.open_computer_route_page(computer, status, Some(RouteKind::Tailscale), window, cx);
+        if let Some(editor) = self
+            .ui
+            .computer_page
+            .as_mut()
+            .and_then(|page| page.editor.as_mut())
+            .filter(|editor| editor.route == RouteKind::Tailscale)
+        {
+            let addr = prefill.address;
+            let port = prefill.port.to_string();
+            editor.last_addr = addr.clone();
+            editor.last_port = port.clone();
+            editor.error = None;
+            editor.probe = InlineProbeState::Idle;
+            editor.address_field.update(cx, |field, field_cx| {
+                field.reset(addr, field_cx);
+                field.set_validation(FieldValidation::Valid, field_cx);
+            });
+            editor.port_field.update(cx, |field, field_cx| {
+                field.reset(port, field_cx);
+                field.set_validation(FieldValidation::Valid, field_cx);
+            });
+        }
+        cx.notify();
+    }
+
     fn cancel_active_inline_probe(&mut self, cx: &mut Context<NativeRoot>) {
         let cancel_target = self.ui.computer_page.as_mut().and_then(|p| {
             let editor = p.editor.as_mut()?;
@@ -1072,15 +1106,52 @@ impl RemoteClient {
         });
 
         let addr_sub = cx.observe(&address_field, |root, field, cx| {
-            let text = field.read(cx).text().to_owned();
-            let (route, had_saved) = root
+            let mut text = field.read(cx).text().to_owned();
+            let (route, had_saved, port_field_handle) = root
                 .remote_client
                 .ui
                 .computer_page
                 .as_ref()
                 .and_then(|p| p.editor.as_ref())
-                .map(|e| (e.route, e.saved_endpoint.is_some()))
-                .unwrap_or((RouteKind::Lan, false));
+                .map(|e| {
+                    (
+                        e.route,
+                        e.saved_endpoint.is_some(),
+                        Some(e.port_field.clone()),
+                    )
+                })
+                .unwrap_or((RouteKind::Lan, false, None));
+            if route == RouteKind::Tailscale {
+                let (split_host, split_port) = runner_core::remote::split_direct_host_port(&text);
+                if let Some(port_str) = split_port {
+                    text = split_host.clone();
+                    field.update(cx, |field, field_cx| {
+                        field.reset(split_host.clone(), field_cx);
+                    });
+                    if let Some(port_field) = port_field_handle {
+                        let port_val = if parse_required_port(&port_str).is_some() {
+                            FieldValidation::Valid
+                        } else {
+                            FieldValidation::error(crate::i18n::message(
+                                "remote.endpoint_port_invalid",
+                            ))
+                        };
+                        port_field.update(cx, |pf, pf_cx| {
+                            pf.reset(port_str.clone(), pf_cx);
+                            pf.set_validation(port_val, pf_cx);
+                        });
+                    }
+                    if let Some(editor) = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_mut()
+                        .and_then(|p| p.editor.as_mut())
+                    {
+                        editor.last_port = port_str;
+                    }
+                }
+            }
             let validation = validate_direct_address_field(route, &text, !had_saved);
             if field.read(cx).validation() != &validation {
                 field.update(cx, |field, field_cx| {
@@ -1262,14 +1333,24 @@ impl RemoteClient {
                 if matches!(editor.probe, InlineProbeState::Testing { .. }) {
                     return None;
                 }
+                let mut raw_addr = editor.address_field.read(cx).text().to_owned();
+                let mut raw_port = editor.port_field.read(cx).text().to_owned();
+                if editor.route == RouteKind::Tailscale {
+                    let (split_host, split_port) =
+                        runner_core::remote::split_direct_host_port(&raw_addr);
+                    if let Some(port_str) = split_port {
+                        raw_addr = split_host;
+                        raw_port = port_str;
+                    }
+                }
                 Some((
                     p.computer_id.clone(),
                     p.generation,
                     editor.editor_id,
                     editor.route,
                     editor.saved_endpoint.clone(),
-                    editor.address_field.read(cx).text().to_owned(),
-                    editor.port_field.read(cx).text().to_owned(),
+                    raw_addr,
+                    raw_port,
                 ))
             })
         else {

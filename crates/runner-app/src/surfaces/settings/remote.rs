@@ -24,7 +24,7 @@ mod topology;
 use pair_device::PairDeviceDialog;
 pub(crate) use pair_device::PairWindowRequests;
 use pin::PinField;
-use routes::DirectPortDialog;
+use routes::{DirectPortDialog, TailscaleAdmissionDialog};
 
 const PAIRING_CTA: ButtonVariant = ButtonVariant::Tinted;
 
@@ -43,6 +43,8 @@ pub(crate) struct RemotePaneState {
     popover: Option<routes::RemotePopover>,
     port_dialog: Option<DirectPortDialog>,
     port_dialog_generation: u64,
+    tailscale_dialog: Option<TailscaleAdmissionDialog>,
+    tailscale_dialog_generation: u64,
     route_drag: Option<RouteKind>,
     route_drop_target: Option<RouteKind>,
     fingerprint_copy: gpui::Entity<CopyValueButton>,
@@ -144,6 +146,8 @@ impl RemotePaneState {
             popover: None,
             port_dialog: None,
             port_dialog_generation: 0,
+            tailscale_dialog: None,
+            tailscale_dialog_generation: 0,
             route_drag: None,
             route_drop_target: None,
             fingerprint_copy,
@@ -555,6 +559,7 @@ impl NativeRoot {
         self.remote_client.ui.hovered_peer = None;
         self.remote_close_pair_device(None, cx);
         self.close_direct_port_dialog(None, cx);
+        self.close_tailscale_admission_dialog(None, cx);
         self.remote_client.close_computer_route_page(None, cx);
         self.settings_page.remote.pin = None;
         self.settings_page.remote.confirm = false;
@@ -566,6 +571,7 @@ impl NativeRoot {
             || self.settings_page.remote.pair_device.is_some()
             || self.settings_page.remote.popover.is_some()
             || self.settings_page.remote.port_dialog.is_some()
+            || self.settings_page.remote.tailscale_dialog.is_some()
             || self
                 .remote_client
                 .ui
@@ -1068,6 +1074,9 @@ impl NativeRoot {
         }
         if self.settings_page.remote.port_dialog.is_some() {
             return self.render_direct_port_overlay(cx);
+        }
+        if self.settings_page.remote.tailscale_dialog.is_some() {
+            return self.render_tailscale_admission_overlay(cx);
         }
         if let Some(popover) = &self.settings_page.remote.popover {
             return self.render_remote_popover(popover, window, cx);

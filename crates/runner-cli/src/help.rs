@@ -3,7 +3,7 @@ pub const USAGE: &str = r#"runner — operate Runner from a shell or a mission s
 USAGE
   runner status
   runner daemon status|stop
-  runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|reset-identity
+  runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|tailscale|reset-identity
   runner node [list|show]                                            (alias: runner nodes)
   runner project list|show|create|update|rename|delete
   runner worktree create|list|remove

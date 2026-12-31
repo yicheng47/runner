@@ -1,7 +1,10 @@
 use super::*;
 use crate::surfaces::settings::remote::pin::PinField;
 use runner_app::ui::{FieldValidation, TextField};
-use runner_core::remote::{PairingLink, RouteKind, Secret};
+use runner_core::remote::{
+    DirectEndpoint, MagicDnsConfirmResult, MagicDnsErrorKind, MagicDnsPreviewResult, PairingLink,
+    RouteKind, Secret,
+};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -240,9 +243,80 @@ fn format_wrong_origin(parsed: Option<&PairingLink>) -> String {
     crate::i18n::tf("client.pair_wrong_origin", &[("origin", origin.to_owned())])
 }
 
+async fn spawn_blocking_magic_dns_rpc<T: Send + 'static>(
+    name: &'static str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .ok()?;
+    rx.await.ok()
+}
+
+fn spawn_detached_magic_dns_rpc(name: &'static str, work: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(work);
+}
+
+pub(super) enum MagicDnsStep {
+    Entry,
+    Checking {
+        target_display: String,
+    },
+    Review {
+        attempt_id: u64,
+        review_handle: Secret,
+        host_name: String,
+        destination_host: String,
+        port: u16,
+        fingerprint: String,
+    },
+    Confirming {
+        host_name: String,
+        destination_host: String,
+        port: u16,
+        fingerprint: String,
+    },
+    Revoked {
+        message: String,
+    },
+    Interrupted {
+        message: String,
+        attempted_fingerprint: String,
+        host_name: String,
+        local_save_failed: bool,
+    },
+}
+
+pub(super) struct MagicDnsUiError {
+    pub(super) kind: MagicDnsErrorKind,
+    pub(super) message: String,
+    pub(super) attempted_port: Option<u16>,
+    pub(super) matching_computer_id: Option<String>,
+    pub(super) matching_computer_name: Option<String>,
+}
+
+pub(super) struct MagicDnsDialog {
+    pub(super) field: Entity<TextField>,
+    pub(super) step: MagicDnsStep,
+    pub(super) active_attempt_id: Option<u64>,
+    pub(super) error: Option<MagicDnsUiError>,
+    pub(super) copied_fingerprint: bool,
+    pub(super) copied_revoke_cmd: bool,
+}
+
 pub(super) enum PairMode {
-    Link(Entity<TextField>),
+    Choose,
+    Link {
+        field: Entity<TextField>,
+        back_to_chooser: bool,
+        back_to_magic_dns: Option<String>,
+    },
     Pin(Entity<PinField>),
+    MagicDns(MagicDnsDialog),
 }
 
 pub(crate) struct PairDialog {
@@ -260,7 +334,7 @@ pub(crate) struct PairDialog {
     secondary: FocusHandle,
     primary: FocusHandle,
     generation: u64,
-    _subscription: Subscription,
+    _subscription: Option<Subscription>,
 }
 
 impl PairDialog {
@@ -270,16 +344,104 @@ impl PairDialog {
 
     pub(super) fn link_field(&self) -> Option<&Entity<TextField>> {
         match &self.mode {
-            PairMode::Link(field) => Some(field),
-            PairMode::Pin(_) => None,
+            PairMode::Link { field, .. } => Some(field),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn magic_dns_field(&self) -> Option<&Entity<TextField>> {
+        match &self.mode {
+            PairMode::MagicDns(dialog) => Some(&dialog.field),
+            _ => None,
         }
     }
 
     pub(super) fn pin_field(&self) -> Option<&Entity<PinField>> {
         match &self.mode {
             PairMode::Pin(field) => Some(field),
-            PairMode::Link(_) => None,
+            _ => None,
         }
+    }
+}
+
+fn make_magic_dns_field(initial: String, cx: &mut Context<NativeRoot>) -> Entity<TextField> {
+    let root = cx.weak_entity();
+    cx.new(move |field_cx| {
+        TextField::new(
+            field_cx.focus_handle(),
+            initial,
+            crate::i18n::message("client.magic_dns_placeholder"),
+            true,
+        )
+        .text_size(theme::text_ui())
+        .key_interceptor(Rc::new(move |event, window, cx| {
+            if event.keystroke.key == "enter"
+                && !event.is_held
+                && !event.keystroke.modifiers.modified()
+            {
+                let root = root.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = root.update(cx, |root, cx| {
+                        root.remote_client.submit_magic_dns_preview(window, cx)
+                    });
+                });
+                true
+            } else {
+                false
+            }
+        }))
+    })
+}
+
+fn observe_magic_dns_field(
+    field: &Entity<TextField>,
+    cx: &mut Context<NativeRoot>,
+) -> Subscription {
+    cx.observe(field, |root, field, cx| {
+        let text = field.read(cx).text().to_owned();
+        let trimmed = text.trim();
+        let validation =
+            if trimmed.is_empty() || runner_core::remote::parse_magicdns_input(trimmed).is_ok() {
+                FieldValidation::Valid
+            } else {
+                FieldValidation::error(crate::i18n::message("client.magic_dns_invalid"))
+            };
+        if field.read(cx).validation() != &validation {
+            field.update(cx, |field, field_cx| {
+                field.set_validation(validation, field_cx)
+            });
+        }
+        let changed = root
+            .remote_client
+            .ui
+            .pair
+            .as_ref()
+            .is_some_and(|dialog| dialog.last_text != text);
+        if changed {
+            root.remote_client.cancel_active_magic_dns_attempt(cx);
+            root.remote_client.ui.pair_generation += 1;
+            let next_gen = root.remote_client.ui.pair_generation;
+            if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                dialog.last_text = text;
+                dialog.generation = next_gen;
+                if let PairMode::MagicDns(md) = &mut dialog.mode {
+                    md.error = None;
+                    md.step = MagicDnsStep::Entry;
+                }
+            }
+        }
+        cx.notify();
+    })
+}
+
+fn format_magic_dns_destination(host: &str, port: u16) -> String {
+    if port == runner_core::remote::DEFAULT_DIRECT_PORT {
+        host.to_owned()
+    } else if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -423,6 +585,40 @@ impl RemoteClient {
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) {
+        self.cancel_active_magic_dns_attempt(cx);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.ui.pair_generation += 1;
+        self.ui.picker_open = false;
+        self.ui.pair = Some(PairDialog {
+            computer: None,
+            target_missing: false,
+            allow_missing_target: false,
+            purpose,
+            mode: PairMode::Choose,
+            state: PairState::Entry,
+            error_detail: None,
+            again: false,
+            changed: false,
+            last_text: String::new(),
+            _subscription: None,
+            focus,
+            secondary: cx.focus_handle(),
+            primary: cx.focus_handle(),
+            generation: self.ui.pair_generation,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_add_computer_link(
+        &mut self,
+        purpose: Purpose,
+        back_to_chooser: bool,
+        back_to_magic_dns: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        self.cancel_active_magic_dns_attempt(cx);
         let field = make_link_field(cx);
         let subscription = observe_link_field(&field, cx);
         let primary = cx.focus_handle();
@@ -434,19 +630,506 @@ impl RemoteClient {
             target_missing: false,
             allow_missing_target: false,
             purpose,
-            mode: PairMode::Link(field),
+            mode: PairMode::Link {
+                field,
+                back_to_chooser,
+                back_to_magic_dns,
+            },
             state: PairState::Entry,
             error_detail: None,
             again: false,
             changed: false,
             last_text: String::new(),
-            _subscription: subscription,
+            _subscription: Some(subscription),
             focus: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
             generation: self.ui.pair_generation,
         });
         cx.notify();
+    }
+
+    pub(super) fn open_add_computer_magic_dns(
+        &mut self,
+        purpose: Purpose,
+        initial_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        self.cancel_active_magic_dns_attempt(cx);
+        let initial = initial_name.unwrap_or_default();
+        let field = make_magic_dns_field(initial.clone(), cx);
+        let subscription = observe_magic_dns_field(&field, cx);
+        let primary = cx.focus_handle();
+        field.read(cx).focus_handle().focus(window, cx);
+        self.ui.pair_generation += 1;
+        self.ui.picker_open = false;
+        self.ui.pair = Some(PairDialog {
+            computer: None,
+            target_missing: false,
+            allow_missing_target: false,
+            purpose,
+            mode: PairMode::MagicDns(MagicDnsDialog {
+                field,
+                step: MagicDnsStep::Entry,
+                active_attempt_id: None,
+                error: None,
+                copied_fingerprint: false,
+                copied_revoke_cmd: false,
+            }),
+            state: PairState::Entry,
+            error_detail: None,
+            again: false,
+            changed: false,
+            last_text: initial,
+            _subscription: Some(subscription),
+            focus: cx.focus_handle(),
+            secondary: cx.focus_handle(),
+            primary,
+            generation: self.ui.pair_generation,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn cancel_active_magic_dns_attempt(&mut self, cx: &mut Context<NativeRoot>) {
+        let attempt_id = self
+            .ui
+            .pair
+            .as_mut()
+            .and_then(|dialog| match &mut dialog.mode {
+                PairMode::MagicDns(md) => md.active_attempt_id.take().or(match &md.step {
+                    MagicDnsStep::Review { attempt_id, .. } => Some(*attempt_id),
+                    _ => None,
+                }),
+                _ => None,
+            });
+        if let Some(attempt_id) = attempt_id {
+            let client = self.core(cx).clone();
+            spawn_detached_magic_dns_rpc("remote-tailscale-cancel", move || {
+                let _ = client.remote_tailscale_cancel(attempt_id);
+            });
+        }
+    }
+
+    pub(super) fn submit_magic_dns_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some((raw_full, raw, target_display, field)) =
+            self.ui.pair.as_ref().and_then(|dialog| {
+                let PairMode::MagicDns(md) = &dialog.mode else {
+                    return None;
+                };
+                if matches!(
+                    md.step,
+                    MagicDnsStep::Checking { .. } | MagicDnsStep::Confirming { .. }
+                ) {
+                    return None;
+                }
+                let raw_full = md.field.read(cx).text().to_owned();
+                let raw = raw_full.trim().to_owned();
+                Some((raw_full, raw.clone(), raw, md.field.clone()))
+            })
+        else {
+            return;
+        };
+        if runner_core::remote::parse_magicdns_input(&raw).is_err() {
+            field.update(cx, |f, f_cx| {
+                f.set_validation(
+                    FieldValidation::error(crate::i18n::message("client.magic_dns_invalid")),
+                    f_cx,
+                );
+            });
+            cx.notify();
+            return;
+        }
+        self.cancel_active_magic_dns_attempt(cx);
+        self.ui.next_magicdns_attempt_id = self.ui.next_magicdns_attempt_id.wrapping_add(1).max(1);
+        let attempt_id = self.ui.next_magicdns_attempt_id;
+        self.ui.pair_generation += 1;
+        let generation = self.ui.pair_generation;
+        if let Some(dialog) = self.ui.pair.as_mut() {
+            dialog.last_text = raw_full;
+            dialog.generation = generation;
+            dialog.secondary.focus(window, cx);
+            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                md.active_attempt_id = Some(attempt_id);
+                md.error = None;
+                md.step = MagicDnsStep::Checking { target_display };
+                md.field.update(cx, |f, f_cx| {
+                    f.set_disabled(true, f_cx);
+                    f.set_validation(FieldValidation::Valid, f_cx);
+                });
+            }
+        }
+        let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = spawn_blocking_magic_dns_rpc("remote-tailscale-preview", move || {
+                client.remote_tailscale_preview(Secret(raw), attempt_id)
+            })
+            .await
+            .unwrap_or_else(|| {
+                Err(runner_core::protocol::ClientError::msg(
+                    "Tailscale preview worker exited unexpectedly.",
+                ))
+            });
+            let _ = weak.update_in(cx, |root, window, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
+                let matches = root.remote_client.ui.pair.as_ref().is_some_and(|dialog| {
+                    dialog.generation == generation
+                        && matches!(
+                            &dialog.mode,
+                            PairMode::MagicDns(md) if md.active_attempt_id == Some(attempt_id)
+                        )
+                });
+                if !matches {
+                    return;
+                }
+                match result {
+                    Ok(MagicDnsPreviewResult::Review {
+                        review_handle,
+                        host_name,
+                        destination_host,
+                        port,
+                        fingerprint,
+                        ..
+                    }) => {
+                        if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                                md.active_attempt_id = None;
+                                md.error = None;
+                                md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
+                                md.step = MagicDnsStep::Review {
+                                    attempt_id,
+                                    review_handle,
+                                    host_name,
+                                    destination_host,
+                                    port,
+                                    fingerprint,
+                                };
+                            }
+                            dialog.primary.focus(window, cx);
+                        }
+                    }
+                    Ok(MagicDnsPreviewResult::AlreadyPaired {
+                        computer_id,
+                        tailscale_address,
+                        port,
+                        ..
+                    }) => {
+                        let existing = root
+                            .remote_client
+                            .current_computer_snapshot(&computer_id, cx);
+                        root.remote_client.close_computer_pair(Some(window), cx);
+                        if let Some(computer) = existing {
+                            let status = root
+                                .app_store
+                                .read(cx)
+                                .remote_status
+                                .clone()
+                                .unwrap_or_default();
+                            root.route = crate::AppRoute::Settings;
+                            root.settings_page.pane =
+                                crate::surfaces::settings::page::SettingsPane::Remote;
+                            root.remote_client
+                                .open_computer_route_page_with_tailscale_prefill(
+                                    &computer,
+                                    &status,
+                                    DirectEndpoint {
+                                        address: tailscale_address,
+                                        port,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            root.reset_settings_scroll(cx);
+                        } else {
+                            root.remote_client.refresh_computers(cx);
+                            root.show_toast(
+                                crate::i18n::text("client.pair_already_paired"),
+                                crate::toast::ToastTone::Info,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(MagicDnsPreviewResult::Failed {
+                        error,
+                        message,
+                        attempted_port,
+                        matching_computer_id,
+                        matching_computer_name,
+                    }) => {
+                        let redacted = runner_core::remote::redact(&message);
+                        if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                                md.active_attempt_id = None;
+                                md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
+                                if error == MagicDnsErrorKind::AccessRevoked {
+                                    md.error = None;
+                                    md.step = MagicDnsStep::Revoked { message: redacted };
+                                    dialog.primary.focus(window, cx);
+                                } else {
+                                    md.step = MagicDnsStep::Entry;
+                                    md.error = Some(MagicDnsUiError {
+                                        kind: error,
+                                        message: redacted,
+                                        attempted_port,
+                                        matching_computer_id,
+                                        matching_computer_name,
+                                    });
+                                    md.field.read(cx).focus_handle().focus(window, cx);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let redacted = runner_core::remote::redact(&err.message);
+                        if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                                md.active_attempt_id = None;
+                                md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
+                                md.step = MagicDnsStep::Entry;
+                                md.error = Some(MagicDnsUiError {
+                                    kind: MagicDnsErrorKind::Transport,
+                                    message: redacted,
+                                    attempted_port: None,
+                                    matching_computer_id: None,
+                                    matching_computer_name: None,
+                                });
+                                md.field.read(cx).focus_handle().focus(window, cx);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn submit_magic_dns_confirm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let Some((purpose, attempt_id, review_handle)) = self.ui.pair.as_mut().and_then(|dialog| {
+            let PairMode::MagicDns(md) = &mut dialog.mode else {
+                return None;
+            };
+            let current = std::mem::replace(&mut md.step, MagicDnsStep::Entry);
+            match current {
+                MagicDnsStep::Review {
+                    attempt_id,
+                    review_handle,
+                    host_name,
+                    destination_host,
+                    port,
+                    fingerprint,
+                } => {
+                    md.step = MagicDnsStep::Confirming {
+                        host_name,
+                        destination_host,
+                        port,
+                        fingerprint,
+                    };
+                    Some((dialog.purpose, attempt_id, review_handle))
+                }
+                other => {
+                    md.step = other;
+                    None
+                }
+            }
+        }) else {
+            return;
+        };
+        self.ui.pair_generation += 1;
+        let generation = self.ui.pair_generation;
+        if let Some(dialog) = self.ui.pair.as_mut() {
+            dialog.generation = generation;
+            dialog.secondary.focus(window, cx);
+            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                md.active_attempt_id = Some(attempt_id);
+                md.error = None;
+            }
+        }
+        let client = self.core(cx).clone();
+        let reset_epoch = state(&self.app_store, cx).read(cx).reset_epoch();
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = spawn_blocking_magic_dns_rpc("remote-tailscale-confirm", move || {
+                client.remote_tailscale_confirm(review_handle, attempt_id)
+            })
+            .await
+            .unwrap_or_else(|| {
+                Err(runner_core::protocol::ClientError::msg(
+                    "Tailscale confirm worker exited unexpectedly.",
+                ))
+            });
+            let _ = weak.update_in(cx, |root, window, cx| {
+                if state(&root.app_store, cx).read(cx).reset_epoch() != reset_epoch {
+                    return;
+                }
+                if let Ok(MagicDnsConfirmResult::Paired { computer }) = &result {
+                    let paired = (**computer).clone();
+                    state(&root.app_store, cx).update(cx, |clients, cx| {
+                        if let Some(row) =
+                            clients.computers.iter_mut().find(|row| row.id == paired.id)
+                        {
+                            *row = paired.clone();
+                        } else {
+                            clients.computers.push(paired.clone());
+                            clients.computers.sort_by_key(|c| !c.is_self);
+                        }
+                        clients.changed_identities.remove(&paired.id);
+                        clients.connections.remove(&paired.id);
+                        clients.invalidate_capabilities(&paired.id);
+                        let epoch = clients.pair_epochs.entry(paired.id.clone()).or_default();
+                        *epoch = epoch.wrapping_add(1);
+                        clients.send(Command::Paired(paired.id.clone()));
+                        clients.refresh(cx);
+                    });
+                }
+                let matches = root.remote_client.ui.pair.as_ref().is_some_and(|dialog| {
+                    dialog.generation == generation
+                        && matches!(
+                            &dialog.mode,
+                            PairMode::MagicDns(md) if md.active_attempt_id == Some(attempt_id)
+                        )
+                });
+                if !matches {
+                    return;
+                }
+                match result {
+                    Ok(MagicDnsConfirmResult::Paired { computer }) => {
+                        root.remote_client.close_computer_pair(None, cx);
+                        if let Purpose::Open { new_window } = purpose {
+                            if !new_window {
+                                root.clear_template_import_modal();
+                            }
+                            root.remote_client.open_computer(*computer, new_window, cx);
+                        }
+                    }
+                    Ok(MagicDnsConfirmResult::Failed { error, message, .. }) => {
+                        let redacted = runner_core::remote::redact(&message);
+                        if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                                md.active_attempt_id = None;
+                                if error == MagicDnsErrorKind::AccessRevoked {
+                                    md.error = None;
+                                    md.step = MagicDnsStep::Revoked { message: redacted };
+                                    dialog.primary.focus(window, cx);
+                                } else {
+                                    md.step = MagicDnsStep::Entry;
+                                    md.error = Some(MagicDnsUiError {
+                                        kind: error,
+                                        message: redacted,
+                                        attempted_port: None,
+                                        matching_computer_id: None,
+                                        matching_computer_name: None,
+                                    });
+                                    md.field.read(cx).focus_handle().focus(window, cx);
+                                }
+                            }
+                        }
+                    }
+                    Ok(MagicDnsConfirmResult::Interrupted {
+                        message,
+                        attempted_fingerprint,
+                        host_name,
+                        local_save_failed,
+                        ..
+                    }) => {
+                        let redacted = runner_core::remote::redact(&message);
+                        if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                                md.active_attempt_id = None;
+                                md.error = None;
+                                md.copied_fingerprint = false;
+                                md.copied_revoke_cmd = false;
+                                md.step = MagicDnsStep::Interrupted {
+                                    message: redacted,
+                                    attempted_fingerprint,
+                                    host_name,
+                                    local_save_failed,
+                                };
+                            }
+                            dialog.secondary.focus(window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        let redacted = runner_core::remote::redact(&err.message);
+                        if let Some(dialog) = root.remote_client.ui.pair.as_mut() {
+                            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                                md.active_attempt_id = None;
+                                md.step = MagicDnsStep::Entry;
+                                md.error = Some(MagicDnsUiError {
+                                    kind: MagicDnsErrorKind::Transport,
+                                    message: redacted,
+                                    attempted_port: None,
+                                    matching_computer_id: None,
+                                    matching_computer_name: None,
+                                });
+                                md.field.read(cx).focus_handle().focus(window, cx);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn magic_dns_back(&mut self, window: &mut Window, cx: &mut Context<NativeRoot>) {
+        self.cancel_active_magic_dns_attempt(cx);
+        let action = self.ui.pair.as_ref().and_then(|dialog| {
+            let PairMode::MagicDns(md) = &dialog.mode else {
+                return None;
+            };
+            let return_to_chooser = matches!(md.step, MagicDnsStep::Entry);
+            Some((dialog.purpose, return_to_chooser))
+        });
+        let Some((purpose, return_to_chooser)) = action else {
+            return;
+        };
+        if return_to_chooser {
+            self.open_add_computer(purpose, window, cx);
+            return;
+        }
+        self.ui.pair_generation += 1;
+        let next_gen = self.ui.pair_generation;
+        if let Some(dialog) = self.ui.pair.as_mut() {
+            dialog.generation = next_gen;
+            if let PairMode::MagicDns(md) = &mut dialog.mode {
+                md.error = None;
+                md.step = MagicDnsStep::Entry;
+                md.field.update(cx, |f, f_cx| f.set_disabled(false, f_cx));
+                md.field.read(cx).focus_handle().focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn switch_magic_dns_to_link(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) {
+        let info = self.ui.pair.as_ref().and_then(|dialog| {
+            let PairMode::MagicDns(md) = &dialog.mode else {
+                return None;
+            };
+            Some((dialog.purpose, md.field.read(cx).text().to_owned()))
+        });
+        let Some((purpose, typed_name)) = info else {
+            return;
+        };
+        self.open_add_computer_link(purpose, true, Some(typed_name), window, cx);
     }
 
     pub(super) fn open_computer_pair(
@@ -510,7 +1193,7 @@ impl RemoteClient {
             again,
             changed,
             last_text: String::new(),
-            _subscription: subscription,
+            _subscription: Some(subscription),
             focus: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
@@ -592,13 +1275,17 @@ impl RemoteClient {
             target_missing: false,
             allow_missing_target,
             purpose,
-            mode: PairMode::Link(field),
+            mode: PairMode::Link {
+                field,
+                back_to_chooser: false,
+                back_to_magic_dns: None,
+            },
             state,
             error_detail: None,
             again,
             changed,
             last_text: String::new(),
-            _subscription: subscription,
+            _subscription: Some(subscription),
             focus: cx.focus_handle(),
             secondary: cx.focus_handle(),
             primary,
@@ -623,13 +1310,14 @@ impl RemoteClient {
         }
     }
 
-    pub(super) fn close_computer_pair(
+    pub(crate) fn close_computer_pair(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<NativeRoot>,
     ) {
+        self.cancel_active_magic_dns_attempt(cx);
         if let Some(dialog) = self.ui.pair.take() {
-            if let PairMode::Link(field) = dialog.mode {
+            if let PairMode::Link { field, .. } = dialog.mode {
                 field.update(cx, |field, field_cx| field.reset("", field_cx));
             }
             self.ui.pair_generation += 1;
@@ -710,7 +1398,7 @@ impl RemoteClient {
             dialog.state = PairState::Entry;
             dialog.error_detail = None;
             dialog.mode = PairMode::Pin(field);
-            dialog._subscription = subscription;
+            dialog._subscription = Some(subscription);
             cx.spawn(async move |weak, cx| {
                 let _ = weak.update_in(cx, |root, window, cx| {
                     if let Some(field) = root
@@ -771,8 +1459,12 @@ impl RemoteClient {
         dialog.state = PairState::Entry;
         dialog.error_detail = None;
         dialog.last_text = last_text;
-        dialog.mode = PairMode::Link(field);
-        dialog._subscription = subscription;
+        dialog.mode = PairMode::Link {
+            field,
+            back_to_chooser: false,
+            back_to_magic_dns: None,
+        };
+        dialog._subscription = Some(subscription);
         cx.spawn(async move |weak, cx| {
             let _ = weak.update_in(cx, |root, window, cx| {
                 if let Some(field) = root
@@ -919,7 +1611,7 @@ impl RemoteClient {
                         let field = if dialog.state == PairState::WrongPin {
                             let field = cx.new(PinField::new);
                             dialog.mode = PairMode::Pin(field.clone());
-                            dialog._subscription = cx.observe(&field, |_, _, cx| cx.notify());
+                            dialog._subscription = Some(cx.observe(&field, |_, _, cx| cx.notify()));
                             field
                         } else {
                             dialog
@@ -1314,11 +2006,1154 @@ impl RemoteClient {
     pub(crate) fn render_computer_pair(&self, cx: &mut Context<NativeRoot>) -> Option<AnyElement> {
         let dialog = self.ui.pair.as_ref()?;
         match &dialog.mode {
+            PairMode::Choose => Some(self.render_add_computer_chooser(dialog, cx)),
             PairMode::Pin(pin_field) => Some(self.render_computer_pin_pair(dialog, pin_field, cx)),
-            PairMode::Link(link_field) => {
-                Some(self.render_computer_link_pair(dialog, link_field, cx))
-            }
+            PairMode::Link {
+                field,
+                back_to_chooser,
+                back_to_magic_dns,
+            } => Some(self.render_computer_link_pair(
+                dialog,
+                field,
+                *back_to_chooser,
+                back_to_magic_dns.as_deref(),
+                cx,
+            )),
+            PairMode::MagicDns(md) => Some(self.render_computer_magic_dns_pair(dialog, md, cx)),
         }
+    }
+
+    fn render_add_computer_chooser(
+        &self,
+        dialog: &PairDialog,
+        cx: &mut Context<NativeRoot>,
+    ) -> AnyElement {
+        let status = self
+            .app_store
+            .read(cx)
+            .remote_status
+            .clone()
+            .unwrap_or_default();
+        let signed_in = crate::surfaces::settings::remote::account::signed_in(&status);
+        let username = crate::surfaces::settings::remote::account::username(&status).to_owned();
+        let clients = state(&self.app_store, cx).read(cx);
+        let account_computers: Vec<Computer> = if signed_in {
+            clients
+                .computers
+                .iter()
+                .filter(|c| !c.is_self && c.relay_host_id.is_some())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let purpose = dialog.purpose;
+        let cancel = cx.weak_entity();
+        let close = cx.weak_entity();
+        let choose_link = cx.weak_entity();
+        let choose_magic_dns = cx.weak_entity();
+        let sign_in_root = cx.weak_entity();
+        let refresh_root = cx.weak_entity();
+        let focus = dialog.focus.clone();
+
+        type MethodClickHandler = Box<dyn Fn(&mut Window, &mut App) + 'static>;
+        let method_card = |id: &'static str,
+                           selector: &'static str,
+                           icon_path: &'static str,
+                           title_key: &'static str,
+                           hint_key: &'static str,
+                           on_click: MethodClickHandler| {
+            div()
+                .id(id)
+                .debug_selector(move || selector.into())
+                .w_full()
+                .rounded(rems(8. / 16.))
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::bg())
+                .px_3()
+                .py(rems(10. / 16.))
+                .flex()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .tab_index(0)
+                .hover(|el| el.border_color(theme::border_strong()).bg(theme::raised()))
+                .on_click(move |_, window, cx| on_click(window, cx))
+                .child(
+                    div()
+                        .size(rems(28. / 16.))
+                        .flex_none()
+                        .rounded_md()
+                        .bg(theme::surface_bg(theme::accent()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(icon_path, theme::accent())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(theme::text_ui())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child(crate::i18n::text(title_key)),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::text_meta())
+                                .text_color(theme::muted())
+                                .whitespace_normal()
+                                .child(crate::i18n::text(hint_key)),
+                        ),
+                )
+                .child(
+                    svg()
+                        .path("chevron-right.svg")
+                        .size(rems(14. / 16.))
+                        .flex_none()
+                        .text_color(theme::faint()),
+                )
+        };
+
+        let your_computers_section = if signed_in {
+            let mut list = div()
+                .debug_selector(|| "COMPUTER_ADD_ACCOUNT_LIST".into())
+                .rounded(rems(8. / 16.))
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::bg())
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(theme::text_meta())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::muted())
+                                .child(crate::i18n::tf(
+                                    "client.your_computers_account",
+                                    &[("account", username)],
+                                )),
+                        )
+                        .child(
+                            Button::new("add-computer-refresh", crate::i18n::text("ui.refresh"))
+                                .debug_selector("COMPUTER_ADD_REFRESH")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .on_press(move |_, cx| {
+                                    let _ = refresh_root.update(cx, |root, cx| {
+                                        root.remote_client.refresh_computers(cx);
+                                    });
+                                }),
+                        ),
+                );
+            if account_computers.is_empty() {
+                list = list.child(
+                    div()
+                        .px_3()
+                        .py_3()
+                        .text_size(theme::text_meta())
+                        .text_color(theme::faint())
+                        .child(crate::i18n::text("client.your_computers_empty")),
+                );
+            } else {
+                for comp in account_computers {
+                    let row_root = cx.weak_entity();
+                    let comp_clone = comp.clone();
+                    let detail = format!(
+                        "{} · {}",
+                        if comp.info.platform.trim().is_empty() {
+                            "Runner"
+                        } else {
+                            comp.info.platform.trim()
+                        },
+                        if comp.paired {
+                            crate::i18n::text("remote.paired")
+                        } else if comp.online {
+                            crate::i18n::text("client.online")
+                        } else {
+                            crate::i18n::text("client.offline")
+                        }
+                    );
+                    let action: AnyElement = if comp.paired {
+                        Button::new(
+                            SharedString::from(format!("add-open-{}", comp.id)),
+                            crate::i18n::text("ui.open"),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .on_press(move |window, cx| {
+                            let comp_open = comp_clone.clone();
+                            let _ = row_root.update(cx, |root, cx| {
+                                root.remote_client.close_computer_pair(Some(window), cx);
+                                root.remote_client.open_computer(comp_open, false, cx);
+                            });
+                        })
+                        .into_any_element()
+                    } else if comp.online {
+                        Button::new(
+                            SharedString::from(format!("add-pin-{}", comp.id)),
+                            crate::i18n::text("client.pair_with_pin"),
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .on_press(move |window, cx| {
+                            let comp_pair = comp_clone.clone();
+                            let _ = row_root.update(cx, |root, cx| {
+                                root.remote_client
+                                    .open_computer_pin_pair(comp_pair, purpose, window, cx);
+                            });
+                        })
+                        .into_any_element()
+                    } else {
+                        div()
+                            .text_size(theme::text_meta())
+                            .text_color(theme::faint())
+                            .child(crate::i18n::text("client.offline"))
+                            .into_any_element()
+                    };
+                    list = list.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_ui())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(SharedString::from(comp.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::muted())
+                                            .truncate()
+                                            .child(SharedString::from(detail)),
+                                    ),
+                            )
+                            .child(action),
+                    );
+                }
+            }
+            list.into_any_element()
+        } else {
+            div()
+                .debug_selector(|| "COMPUTER_ADD_SIGNED_OUT_CARD".into())
+                .rounded(rems(8. / 16.))
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::bg())
+                .px_3()
+                .py(rems(10. / 16.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(theme::text_ui())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .child(crate::i18n::text("client.your_computers")),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::text_meta())
+                                .text_color(theme::muted())
+                                .whitespace_normal()
+                                .child(crate::i18n::text("client.your_computers_sign_in_hint")),
+                        ),
+                )
+                .child(
+                    Button::new("add-computer-sign-in", crate::i18n::text("account.sign_in"))
+                        .debug_selector("COMPUTER_ADD_SIGN_IN")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .on_press(move |window, cx| {
+                            let _ = sign_in_root.update(cx, |root, cx| {
+                                root.remote_client.close_computer_pair(Some(window), cx);
+                                root.enter_settings_pane(
+                                    crate::surfaces::settings::page::SettingsPane::Account,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme::scrim())
+            .track_focus(&focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let _ = cancel.update(cx, |root, cx| {
+                    root.remote_client.close_computer_pair(Some(window), cx);
+                    root.root_focus.focus(window, cx);
+                });
+            })
+            .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    root.remote_client.close_computer_pair(Some(window), cx);
+                    root.root_focus.focus(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "COMPUTER_ADD_CHOOSER".into())
+                    .w_full()
+                    .max_w(rems(480. / 16.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p(rems(22. / 16.))
+                    .rounded(rems(12. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(10. / 16.))
+                            .text_size(theme::text_lead())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                svg()
+                                    .path("monitor.svg")
+                                    .size(rems(18. / 16.))
+                                    .flex_none()
+                                    .text_color(theme::accent()),
+                            )
+                            .child(crate::i18n::text("client.add_computer")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(method_card(
+                                "add-method-link",
+                                "COMPUTER_ADD_METHOD_LINK",
+                                "link-2.svg",
+                                "client.add_method_link",
+                                "client.add_method_link_hint",
+                                Box::new(move |window, cx| {
+                                    let _ = choose_link.update(cx, |root, cx| {
+                                        root.remote_client.open_add_computer_link(
+                                            purpose, true, None, window, cx,
+                                        );
+                                    });
+                                }),
+                            ))
+                            .child(method_card(
+                                "add-method-magic-dns",
+                                "COMPUTER_ADD_METHOD_MAGIC_DNS",
+                                "network.svg",
+                                "client.add_method_magic_dns",
+                                "client.add_method_magic_dns_hint",
+                                Box::new(move |window, cx| {
+                                    let _ = choose_magic_dns.update(cx, |root, cx| {
+                                        root.remote_client
+                                            .open_add_computer_magic_dns(purpose, None, window, cx);
+                                    });
+                                }),
+                            )),
+                    )
+                    .child(your_computers_section)
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new("cancel-add-computer", crate::i18n::text("ui.cancel"))
+                                .debug_selector("COMPUTER_PAIR_SECONDARY")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Md)
+                                .radius(8.)
+                                .focus_handle(dialog.secondary.clone())
+                                .on_press(move |window, cx| {
+                                    let _ = close.update(cx, |root, cx| {
+                                        root.remote_client.close_computer_pair(Some(window), cx);
+                                        root.root_focus.focus(window, cx);
+                                    });
+                                }),
+                        ),
+                    ),
+            )
+            .map(crate::platform_ui::window_scrim)
+            .into_any_element()
+    }
+
+    fn render_computer_magic_dns_pair(
+        &self,
+        dialog: &PairDialog,
+        md: &MagicDnsDialog,
+        cx: &mut Context<NativeRoot>,
+    ) -> AnyElement {
+        let cancel = cx.weak_entity();
+        let back_root = cx.weak_entity();
+        let submit_root = cx.weak_entity();
+        let use_link_root = cx.weak_entity();
+        let open_match_root = cx.weak_entity();
+        let copy_fp_root = cx.weak_entity();
+        let copy_cmd_root = cx.weak_entity();
+        let focus = dialog.focus.clone();
+
+        let raw_text = md.field.read(cx).text().trim().to_owned();
+        let input_valid =
+            !raw_text.is_empty() && runner_core::remote::parse_magicdns_input(&raw_text).is_ok();
+        let checking = matches!(md.step, MagicDnsStep::Checking { .. });
+        let confirming = matches!(md.step, MagicDnsStep::Confirming { .. });
+        let is_review = matches!(
+            md.step,
+            MagicDnsStep::Review { .. } | MagicDnsStep::Confirming { .. }
+        );
+        let is_revoked = matches!(md.step, MagicDnsStep::Revoked { .. });
+        let is_interrupted = matches!(md.step, MagicDnsStep::Interrupted { .. });
+
+        let title = match &md.step {
+            MagicDnsStep::Entry | MagicDnsStep::Checking { .. } => {
+                crate::i18n::text("client.magic_dns_title").to_owned()
+            }
+            MagicDnsStep::Review { host_name, .. } | MagicDnsStep::Confirming { host_name, .. } => {
+                label("client.pair_title", host_name)
+            }
+            MagicDnsStep::Revoked { .. } => {
+                crate::i18n::text("client.magic_dns_revoked_title").to_owned()
+            }
+            MagicDnsStep::Interrupted { .. } => {
+                crate::i18n::text("client.magic_dns_interrupted_title").to_owned()
+            }
+        };
+
+        let (icon_path, icon_color) = if is_revoked {
+            ("shield-alert.svg", theme::danger())
+        } else if is_interrupted {
+            ("triangle-alert.svg", theme::warning())
+        } else {
+            ("network.svg", theme::accent())
+        };
+
+        let can_primary = match &md.step {
+            MagicDnsStep::Entry => input_valid,
+            MagicDnsStep::Checking { .. } | MagicDnsStep::Confirming { .. } => false,
+            MagicDnsStep::Review { .. } => true,
+            MagicDnsStep::Revoked { .. } | MagicDnsStep::Interrupted { .. } => true,
+        };
+
+        let primary_label = match &md.step {
+            MagicDnsStep::Entry | MagicDnsStep::Checking { .. } => {
+                crate::i18n::text("client.continue")
+            }
+            MagicDnsStep::Review { .. } => crate::i18n::text("client.connect_and_pair"),
+            MagicDnsStep::Confirming { .. } => crate::i18n::text("client.pairing"),
+            MagicDnsStep::Revoked { .. } | MagicDnsStep::Interrupted { .. } => {
+                crate::i18n::text("client.add_method_link")
+            }
+        };
+
+        let mut stops = Vec::new();
+        if matches!(md.step, MagicDnsStep::Entry) {
+            stops.push(md.field.read(cx).focus_handle());
+        }
+        stops.push(dialog.secondary.clone());
+        if can_primary {
+            stops.push(dialog.primary.clone());
+        }
+
+        let content: AnyElement = match &md.step {
+            MagicDnsStep::Entry | MagicDnsStep::Checking { .. } => {
+                let target_checking = match &md.step {
+                    MagicDnsStep::Checking { target_display } => Some(target_display.clone()),
+                    _ => None,
+                };
+                let error_block = md.error.as_ref().map(|err| {
+                    let show_link_action = matches!(
+                        err.kind,
+                        MagicDnsErrorKind::HostDeclined
+                            | MagicDnsErrorKind::TailscaleUnavailable
+                            | MagicDnsErrorKind::MagicDnsDisabled
+                            | MagicDnsErrorKind::OwnerMismatch
+                            | MagicDnsErrorKind::HostKeyChanged
+                    );
+                    let show_already_paired_hint = err.kind == MagicDnsErrorKind::HostDeclined;
+                    let extra_hint = match err.kind {
+                        MagicDnsErrorKind::NoResponse => err.attempted_port.map(|port| {
+                            crate::i18n::tf(
+                                "client.magic_dns_no_response_port",
+                                &[("port", port.to_string())],
+                            )
+                        }),
+                        MagicDnsErrorKind::ResolutionFailed => {
+                            Some(crate::i18n::text("client.magic_dns_dns_hint").to_owned())
+                        }
+                        MagicDnsErrorKind::HostDeclined => Some(
+                            if let Some(name) = err.matching_computer_name.as_deref() {
+                                crate::i18n::tf(
+                                    "client.magic_dns_already_paired_hint",
+                                    &[("computer", name.to_owned())],
+                                )
+                            } else {
+                                crate::i18n::text("client.magic_dns_already_paired_generic")
+                                    .to_owned()
+                            },
+                        ),
+                        _ => None,
+                    };
+                    let match_target = err
+                        .matching_computer_id
+                        .clone()
+                        .zip(err.matching_computer_name.clone());
+                    let use_link = use_link_root.clone();
+                    let open_match = open_match_root.clone();
+                    div()
+                        .debug_selector(|| "COMPUTER_PAIR_ERROR".into())
+                        .rounded(rems(8. / 16.))
+                        .border_1()
+                        .border_color(theme::surface_border(theme::danger()))
+                        .bg(theme::surface_bg(theme::danger()))
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(theme::text_meta())
+                                .line_height(rems(18. / 16.))
+                                .text_color(theme::danger())
+                                .whitespace_normal()
+                                .child(SharedString::from(err.message.clone())),
+                        )
+                        .children(extra_hint.map(|hint| {
+                            div()
+                                .text_size(theme::text_meta())
+                                .line_height(rems(18. / 16.))
+                                .text_color(theme::muted())
+                                .whitespace_normal()
+                                .child(SharedString::from(hint))
+                        }))
+                        .when(
+                            show_link_action || (show_already_paired_hint && match_target.is_some()),
+                            |box_el| {
+                                box_el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .when(show_link_action, |row| {
+                                            row.child(
+                                                Button::new(
+                                                    "magic-dns-error-use-link",
+                                                    crate::i18n::text("client.add_method_link"),
+                                                )
+                                                .debug_selector("COMPUTER_PAIR_USE_LINK")
+                                                .variant(ButtonVariant::Secondary)
+                                                .size(ButtonSize::Sm)
+                                                .on_press(move |window, cx| {
+                                                    let _ = use_link.update(cx, |root, cx| {
+                                                        root.remote_client
+                                                            .switch_magic_dns_to_link(window, cx);
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                        .children(match_target.map(|(comp_id, comp_name)| {
+                                            Button::new(
+                                                "magic-dns-open-matched",
+                                                crate::i18n::tf(
+                                                    "client.magic_dns_open_settings",
+                                                    &[("computer", comp_name)],
+                                                ),
+                                            )
+                                            .debug_selector("COMPUTER_PAIR_OPEN_MATCHED")
+                                            .variant(ButtonVariant::Secondary)
+                                            .size(ButtonSize::Sm)
+                                            .on_press(move |window, cx| {
+                                                let comp_id = comp_id.clone();
+                                                let _ = open_match.update(cx, |root, cx| {
+                                                    let existing = root
+                                                        .remote_client
+                                                        .current_computer_snapshot(&comp_id, cx);
+                                                    root.remote_client
+                                                        .close_computer_pair(Some(window), cx);
+                                                    if let Some(computer) = existing {
+                                                        let status = root
+                                                            .app_store
+                                                            .read(cx)
+                                                            .remote_status
+                                                            .clone()
+                                                            .unwrap_or_default();
+                                                        root.route = crate::AppRoute::Settings;
+                                                        root.settings_page.pane = crate::surfaces::settings::page::SettingsPane::Remote;
+                                                        root.remote_client.open_computer_route_page(
+                                                            &computer,
+                                                            &status,
+                                                            Some(RouteKind::Tailscale),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        root.reset_settings_scroll(cx);
+                                                    }
+                                                });
+                                            })
+                                        })),
+                                )
+                            },
+                        )
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(theme::text_body())
+                            .line_height(rems(20. / 16.))
+                            .text_color(theme::muted())
+                            .child(crate::i18n::text("client.magic_dns_detail")),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "COMPUTER_PAIR_MAGIC_DNS_INPUT".into())
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(theme::text_ui())
+                                    .text_color(theme::muted())
+                                    .child(crate::i18n::text("client.magic_dns_label")),
+                            )
+                            .child(md.field.clone())
+                            .child(
+                                div()
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::faint())
+                                    .child(crate::i18n::text("client.magic_dns_help")),
+                            ),
+                    )
+                    .children(target_checking.map(|target| {
+                        div()
+                            .debug_selector(|| "COMPUTER_PAIR_STATUS".into())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(theme::text_meta())
+                            .text_color(theme::muted())
+                            .child(runner_app::ui::button::spinner(
+                                "magic-dns-checking-spinner",
+                                12.,
+                                theme::accent(),
+                            ))
+                            .child(crate::i18n::tf(
+                                "client.magic_dns_checking",
+                                &[("target", target)],
+                            ))
+                    }))
+                    .children(error_block)
+                    .into_any_element()
+            }
+            MagicDnsStep::Review {
+                host_name,
+                destination_host,
+                port,
+                fingerprint,
+                ..
+            }
+            | MagicDnsStep::Confirming {
+                host_name,
+                destination_host,
+                port,
+                fingerprint,
+            } => {
+                let destination = format_magic_dns_destination(destination_host, *port);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .debug_selector(|| "COMPUTER_PAIR_PREVIEW".into())
+                            .rounded(rems(8. / 16.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::bg())
+                            .p(rems(14. / 16.))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(icon("monitor.svg", theme::muted()))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(theme::text_body())
+                                                    .truncate()
+                                                    .child(SharedString::from(host_name.clone())),
+                                            )
+                                            .child(route_badge(RouteKind::Tailscale)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::accent())
+                                            .child(crate::i18n::text(
+                                                "client.magic_dns_same_owner",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::text_meta())
+                                                    .text_color(theme::faint())
+                                                    .child(crate::i18n::text("client.destination")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                                    .text_size(theme::text_ui())
+                                                    .text_color(theme::text())
+                                                    .truncate()
+                                                    .child(SharedString::from(destination)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(theme::text_meta())
+                                                    .text_color(theme::faint())
+                                                    .child(crate::i18n::text("remote.fingerprint")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                                    .text_size(theme::text_ui())
+                                                    .text_color(theme::text())
+                                                    .truncate()
+                                                    .child(SharedString::from(fingerprint.clone())),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::text_meta())
+                            .line_height(rems(18. / 16.))
+                            .text_color(theme::muted())
+                            .whitespace_normal()
+                            .child(SharedString::from(label(
+                                "client.magic_dns_review_note",
+                                host_name,
+                            ))),
+                    )
+                    .when(confirming, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "COMPUTER_PAIR_STATUS".into())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(theme::text_meta())
+                                .text_color(theme::muted())
+                                .child(runner_app::ui::button::spinner(
+                                    "magic-dns-confirming-spinner",
+                                    12.,
+                                    theme::accent(),
+                                ))
+                                .child(SharedString::from(label("client.pairing_with", host_name))),
+                        )
+                    })
+                    .into_any_element()
+            }
+            MagicDnsStep::Revoked { message } => div()
+                .debug_selector(|| "COMPUTER_PAIR_REVOKED".into())
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(theme::text_body())
+                        .line_height(rems(20. / 16.))
+                        .text_color(theme::muted())
+                        .whitespace_normal()
+                        .child(crate::i18n::text("client.magic_dns_revoked_detail")),
+                )
+                .when(!message.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(theme::text_meta())
+                            .text_color(theme::danger())
+                            .whitespace_normal()
+                            .child(SharedString::from(message.clone())),
+                    )
+                })
+                .into_any_element(),
+            MagicDnsStep::Interrupted {
+                message,
+                attempted_fingerprint,
+                host_name,
+                local_save_failed,
+                ..
+            } => {
+                let detail = crate::i18n::tf(
+                    if *local_save_failed {
+                        "client.magic_dns_interrupted_save_failed"
+                    } else {
+                        "client.magic_dns_interrupted_detail"
+                    },
+                    &[("computer", host_name.clone())],
+                );
+                let steps = crate::i18n::tf(
+                    "client.magic_dns_recovery_steps",
+                    &[
+                        ("computer", host_name.clone()),
+                        ("fingerprint", attempted_fingerprint.clone()),
+                    ],
+                );
+                let fp_copy = attempted_fingerprint.clone();
+                let revoke_cmd = format!("runner remote revoke \"{attempted_fingerprint}\"");
+                div()
+                    .debug_selector(|| "COMPUTER_PAIR_INTERRUPTED".into())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(theme::text_body())
+                            .line_height(rems(20. / 16.))
+                            .text_color(theme::muted())
+                            .whitespace_normal()
+                            .child(SharedString::from(detail)),
+                    )
+                    .when(!message.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(theme::text_meta())
+                                .text_color(theme::warning())
+                                .whitespace_normal()
+                                .child(SharedString::from(message.clone())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .rounded(rems(8. / 16.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::bg())
+                            .p_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::faint())
+                                            .child(crate::i18n::text(
+                                                "client.magic_dns_attempted_fingerprint",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| {
+                                                "COMPUTER_PAIR_INTERRUPTED_FINGERPRINT".into()
+                                            })
+                                            .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                            .text_size(theme::text_ui())
+                                            .text_color(theme::text())
+                                            .truncate()
+                                            .child(SharedString::from(
+                                                attempted_fingerprint.clone(),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new(
+                                    "copy-interrupted-fp",
+                                    crate::i18n::text(if md.copied_fingerprint {
+                                        "ui.copied"
+                                    } else {
+                                        "ui.copy"
+                                    }),
+                                )
+                                .debug_selector("COMPUTER_PAIR_COPY_ATTEMPTED_FP")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Sm)
+                                .on_press(move |_, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        fp_copy.clone(),
+                                    ));
+                                    let _ = copy_fp_root.update(cx, |root, cx| {
+                                        if let Some(PairMode::MagicDns(md)) =
+                                            root.remote_client.ui.pair.as_mut().map(|d| &mut d.mode)
+                                        {
+                                            md.copied_fingerprint = true;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "COMPUTER_PAIR_INTERRUPTED_STEPS".into())
+                            .text_size(theme::text_meta())
+                            .line_height(rems(18. / 16.))
+                            .text_color(theme::muted())
+                            .whitespace_normal()
+                            .child(SharedString::from(steps)),
+                    )
+                    .child(
+                        div().flex().items_center().gap_2().child(
+                            Button::new(
+                                "copy-interrupted-revoke",
+                                crate::i18n::text(if md.copied_revoke_cmd {
+                                    "ui.copied"
+                                } else {
+                                    "client.magic_dns_copy_revoke_cmd"
+                                }),
+                            )
+                            .debug_selector("COMPUTER_PAIR_COPY_REVOKE_CMD")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .icon("copy.svg")
+                            .on_press(move |_, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    revoke_cmd.clone(),
+                                ));
+                                let _ = copy_cmd_root.update(cx, |root, cx| {
+                                    if let Some(PairMode::MagicDns(md)) =
+                                        root.remote_client.ui.pair.as_mut().map(|d| &mut d.mode)
+                                    {
+                                        md.copied_revoke_cmd = true;
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                        ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(theme::scrim())
+            .track_focus(&focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let _ = cancel.update(cx, |root, cx| {
+                    root.remote_client.close_computer_pair(Some(window), cx);
+                    root.root_focus.focus(window, cx);
+                });
+            })
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        root.remote_client.close_computer_pair(Some(window), cx);
+                        root.root_focus.focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" if !event.is_held && can_primary => {
+                        if is_revoked || is_interrupted {
+                            root.remote_client.switch_magic_dns_to_link(window, cx);
+                        } else if is_review {
+                            root.remote_client.submit_magic_dns_confirm(window, cx);
+                        } else {
+                            root.remote_client.submit_magic_dns_preview(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "tab" if !stops.is_empty() => {
+                        let current = stops
+                            .iter()
+                            .position(|stop| stop.is_focused(window))
+                            .unwrap_or(0);
+                        let next = if event.keystroke.modifiers.shift {
+                            (current + stops.len() - 1) % stops.len()
+                        } else {
+                            (current + 1) % stops.len()
+                        };
+                        stops[next].focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "COMPUTER_PAIR_DIALOG".into())
+                    .w_full()
+                    .max_w(rems(500. / 16.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p(rems(22. / 16.))
+                    .rounded(rems(12. / 16.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(10. / 16.))
+                            .text_size(theme::text_lead())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                svg()
+                                    .path(icon_path)
+                                    .size(rems(18. / 16.))
+                                    .flex_none()
+                                    .text_color(icon_color),
+                            )
+                            .child(SharedString::from(title)),
+                    )
+                    .child(content)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new(
+                                    "magic-dns-back",
+                                    crate::i18n::text(if is_interrupted {
+                                        "ui.done"
+                                    } else {
+                                        "client.back"
+                                    }),
+                                )
+                                .debug_selector("COMPUTER_PAIR_SECONDARY")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Md)
+                                .radius(8.)
+                                .focus_handle(dialog.secondary.clone())
+                                .on_press(move |window, cx| {
+                                    let _ = back_root.update(cx, |root, cx| {
+                                        if is_interrupted {
+                                            root.remote_client
+                                                .close_computer_pair(Some(window), cx);
+                                            root.root_focus.focus(window, cx);
+                                        } else {
+                                            root.remote_client.magic_dns_back(window, cx);
+                                        }
+                                    });
+                                }),
+                            )
+                            .child(
+                                Button::new("magic-dns-primary", primary_label)
+                                    .debug_selector("COMPUTER_PAIR_PRIMARY")
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ButtonSize::Md)
+                                    .radius(8.)
+                                    .focus_handle(dialog.primary.clone())
+                                    .disabled(!can_primary)
+                                    .loading(checking || confirming)
+                                    .on_press(move |window, cx| {
+                                        let _ = submit_root.update(cx, |root, cx| {
+                                            if is_revoked || is_interrupted {
+                                                root.remote_client
+                                                    .switch_magic_dns_to_link(window, cx);
+                                            } else if is_review {
+                                                root.remote_client
+                                                    .submit_magic_dns_confirm(window, cx);
+                                            } else {
+                                                root.remote_client
+                                                    .submit_magic_dns_preview(window, cx);
+                                            }
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .map(crate::platform_ui::window_scrim)
+            .into_any_element()
     }
 
     fn render_computer_pin_pair(
@@ -1638,6 +3473,8 @@ impl RemoteClient {
         &self,
         dialog: &PairDialog,
         link_field: &Entity<TextField>,
+        back_to_chooser: bool,
+        back_to_magic_dns: Option<&str>,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let raw_text = link_field.read(cx).text().trim().to_owned();
@@ -1958,18 +3795,44 @@ impl RemoteClient {
                             .justify_end()
                             .gap_2()
                             .child(
-                                Button::new("cancel-computer-pair", crate::i18n::text("ui.cancel"))
-                                    .variant(ButtonVariant::Secondary)
-                                    .size(ButtonSize::Md)
-                                    .radius(8.)
-                                    .focus_handle(dialog.secondary.clone())
-                                    .on_press(move |window, cx| {
+                                Button::new(
+                                    "cancel-computer-pair",
+                                    crate::i18n::text(
+                                        if back_to_magic_dns.is_some() || back_to_chooser {
+                                            "client.back"
+                                        } else {
+                                            "ui.cancel"
+                                        },
+                                    ),
+                                )
+                                .debug_selector("COMPUTER_PAIR_SECONDARY")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Md)
+                                .radius(8.)
+                                .focus_handle(dialog.secondary.clone())
+                                .on_press({
+                                    let back_magic = back_to_magic_dns.map(str::to_owned);
+                                    let purpose = dialog.purpose;
+                                    move |window, cx| {
                                         let _ = close.update(cx, |root, cx| {
-                                            root.remote_client
-                                                .close_computer_pair(Some(window), cx);
-                                            root.root_focus.focus(window, cx);
+                                            if let Some(name) = back_magic.clone() {
+                                                root.remote_client.open_add_computer_magic_dns(
+                                                    purpose,
+                                                    Some(name),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else if back_to_chooser {
+                                                root.remote_client
+                                                    .open_add_computer(purpose, window, cx);
+                                            } else {
+                                                root.remote_client
+                                                    .close_computer_pair(Some(window), cx);
+                                                root.root_focus.focus(window, cx);
+                                            }
                                         });
-                                    }),
+                                    }
+                                }),
                             )
                             .child(
                                 Button::new(

@@ -19,6 +19,7 @@
 - [runner remote pin](#runner-remote-pin)
 - [runner remote devices](#runner-remote-devices)
 - [runner remote revoke](#runner-remote-revoke)
+- [runner remote tailscale](#runner-remote-tailscale)
 - [runner remote reset-identity](#runner-remote-reset-identity)
 - [runner daemon](#runner-daemon)
 - [runner daemon status](#runner-daemon-status)
@@ -110,7 +111,7 @@ runner — operate Runner from a shell or a mission session
 USAGE
   runner status
   runner daemon status|stop
-  runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|reset-identity
+  runner remote computers|pair|forget|overview|login|logout|status|pin|devices|revoke|tailscale|reset-identity
   runner node [list|show]                                            (alias: runner nodes)
   runner project list|show|create|update|rename|delete
   runner worktree create|list|remove
@@ -420,6 +421,7 @@ Commands:
   pin             Set or change the 6-digit relay pairing PIN (interactive terminal required)
   devices         List devices paired with this computer and their active route
   revoke          Revoke a paired device by its fingerprint
+  tailscale       Configure Tailscale MagicDNS name pairing on this computer
   reset-identity  Disconnect, unpair every device and create a new identity (interactive terminal required)
 
 Options:
@@ -580,6 +582,22 @@ Options:
   -q                 Print only result IDs
       --node <NODE>  Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
   -h, --help         Print help
+```
+
+## runner remote tailscale
+
+```text
+Configure Tailscale MagicDNS name pairing on this computer
+
+Usage: runner remote tailscale [OPTIONS] <--allow-my-devices|--disallow-my-devices>
+
+Options:
+      --allow-my-devices     Allow devices owned by your verified Tailscale account to pair by MagicDNS name without a link (interactive terminal required)
+      --json                 Print the tool result as exact JSON
+      --disallow-my-devices  Stop new and pending MagicDNS name pairings without disabling the Tailscale listener or revoking existing devices
+  -q                         Print only result IDs
+      --node <NODE>          Target a paired remote node (or `local`) by name, fingerprint, or unique hex prefix
+  -h, --help                 Print help
 ```
 
 ## runner remote reset-identity

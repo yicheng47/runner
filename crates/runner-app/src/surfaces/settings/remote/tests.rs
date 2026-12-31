@@ -259,6 +259,7 @@ type SaveEndpointRequest = (String, RouteKind, String, u16, Option<u64>);
 type TestEndpointRequest = (String, RouteKind, String, u16, Option<u64>);
 type CancelEndpointTestRequest = (String, RouteKind, u64);
 type RetryRouteRequest = (String, RouteKind);
+type TailscaleAdmissionSetCall = (bool, bool, Option<u16>, bool);
 type ImportRoutesRequest = (
     String,
     String,
@@ -286,6 +287,12 @@ struct RemoteRequests {
     device_matches: std::sync::Mutex<runner_core::remote::RemoteDeviceMatches>,
     revoke_error: std::sync::Mutex<Option<String>>,
     revoke_installation_blocked: std::sync::atomic::AtomicBool,
+    revoke_tailscale_node_blocked: std::sync::atomic::AtomicBool,
+    tailscale_probe_result: std::sync::Mutex<Option<runner_core::remote::TailscaleAdmissionProbe>>,
+    tailscale_admission_set_requests: std::sync::Mutex<Vec<TailscaleAdmissionSetCall>>,
+    tailscale_admission_set_result:
+        std::sync::Mutex<Option<runner_core::remote::TailscaleAdmissionSetResult>>,
+    tailscale_disable_calls: std::sync::atomic::AtomicUsize,
     fail_trust: std::sync::atomic::AtomicBool,
     fail_status: std::sync::atomic::AtomicBool,
     fail_computers: std::sync::atomic::AtomicBool,
@@ -308,6 +315,87 @@ impl runner_core::protocol::Transport for RemoteRequests {
         request: runner_core::protocol::Request,
     ) -> Result<runner_core::protocol::Response, runner_core::protocol::ClientError> {
         use runner_core::protocol::{Request, Response};
+        if let Request::remote_tailscale_probe {} = request {
+            self.calls.lock().unwrap().push("tailscale probe");
+            let probe = self
+                .tailscale_probe_result
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    let s = self.status.lock().unwrap();
+                    runner_core::remote::TailscaleAdmissionProbe {
+                        listener_enabled: !matches!(s.tailscale, TailscaleListenerStatus::Off),
+                        direct_port: s.direct_port,
+                        first_use_suggestion: s.tailscale_admission.first_use_suggestion,
+                        saved_allowed: s.tailscale_admission.saved_allowed,
+                        effective: s.tailscale_admission.clone(),
+                        verified_owner: None,
+                        unavailable_reason: None,
+                        unavailable_message: None,
+                    }
+                });
+            return Ok(Response::remote_tailscale_probe(Ok(probe)));
+        }
+        if let Request::remote_set_tailscale_admission {
+            enable_listener,
+            allow_my_devices,
+            port,
+            probe_ref,
+        } = request
+        {
+            self.calls.lock().unwrap().push("set tailscale admission");
+            self.tailscale_admission_set_requests.lock().unwrap().push((
+                enable_listener,
+                allow_my_devices,
+                port,
+                probe_ref.is_some(),
+            ));
+            let res = self
+                .tailscale_admission_set_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| {
+                    let mut s = self.status.lock().unwrap();
+                    if enable_listener {
+                        s.tailscale = TailscaleListenerStatus::Listening {
+                            interface: "utun4".into(),
+                            magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                            ipv4: "100.84.21.9".into(),
+                            port: port.unwrap_or(s.direct_port),
+                        };
+                    }
+                    s.tailscale_admission.first_use_suggestion = false;
+                    s.tailscale_admission.saved_allowed = allow_my_devices;
+                    s.tailscale_admission.state = if allow_my_devices {
+                        runner_core::remote::TailscaleAdmissionState::Active
+                    } else {
+                        runner_core::remote::TailscaleAdmissionState::Off
+                    };
+                    runner_core::remote::TailscaleAdmissionSetResult {
+                        status: s.clone(),
+                        copyable_name: allow_my_devices
+                            .then(|| "mac-studio.tail1a2b.ts.net".into()),
+                        consent_error: None,
+                    }
+                });
+            *self.status.lock().unwrap() = res.status.clone();
+            return Ok(Response::remote_set_tailscale_admission(Ok(res)));
+        }
+        if let Request::remote_disable_tailscale_admission {} = request {
+            self.calls
+                .lock()
+                .unwrap()
+                .push("disable tailscale admission");
+            self.tailscale_disable_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut s = self.status.lock().unwrap();
+            s.tailscale_admission.saved_allowed = false;
+            s.tailscale_admission.can_disable = false;
+            s.tailscale_admission.state = runner_core::remote::TailscaleAdmissionState::Off;
+            return Ok(Response::remote_disable_tailscale_admission(Ok(s.clone())));
+        }
         if let Request::remote_device_matches {} = request {
             self.calls.lock().unwrap().push("device matches");
             if self
@@ -790,7 +878,9 @@ impl runner_core::protocol::Transport for RemoteRequests {
                         installation_blocked: self
                             .revoke_installation_blocked
                             .load(std::sync::atomic::Ordering::Acquire),
-                        tailscale_node_blocked: false,
+                        tailscale_node_blocked: self
+                            .revoke_tailscale_node_blocked
+                            .load(std::sync::atomic::Ordering::Acquire),
                     },
                 ))
             }
@@ -953,6 +1043,14 @@ fn this_computer_card_shows_fingerprint_copy_and_pair_a_device_state() {
 
                 let add = visual.debug_bounds("REMOTE_TOPOLOGY_ADD_SLOT").unwrap();
                 visual.simulate_click(add.center(), Default::default());
+                cx.run_until_parked();
+                assert!(visual.debug_bounds("COMPUTER_ADD_CHOOSER").is_some());
+                assert!(visual.debug_bounds("COMPUTER_ADD_METHOD_LINK").is_some());
+                assert!(visual
+                    .debug_bounds("COMPUTER_ADD_METHOD_MAGIC_DNS")
+                    .is_some());
+                let use_link = visual.debug_bounds("COMPUTER_ADD_METHOD_LINK").unwrap();
+                visual.simulate_click(use_link.center(), Default::default());
                 cx.run_until_parked();
                 assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
                 visual.simulate_keystrokes("escape");
@@ -8968,4 +9066,385 @@ fn revoke_handlers_guard_delayed_callbacks_show_unverified_coverage_toast_and_tr
             "duplicate reset completion with the same fingerprint must leave a new pairing intact"
         );
     });
+}
+
+#[test]
+fn tailscale_host_first_use_dialog_details_disable_copy_name_and_revoke_matrix() {
+    use runner_core::remote::{
+        TailscaleAdmissionProbe, TailscaleAdmissionSetResult, TailscaleAdmissionState,
+        TailscaleAdmissionStatus, TailscaleOwnerUnavailableReason, TailscaleVerifiedOwnerInfo,
+    };
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let requests = std::sync::Arc::new(RemoteRequests::default());
+            *requests.status.lock().unwrap() = RemoteStatus {
+                host_name: Some("Mac Studio".into()),
+                fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                direct_port: 42920,
+                tailscale: TailscaleListenerStatus::Off,
+                tailscale_admission: TailscaleAdmissionStatus {
+                    first_use_suggestion: true,
+                    saved_allowed: false,
+                    state: TailscaleAdmissionState::Off,
+                    reason: None,
+                    can_disable: false,
+                },
+                ..Default::default()
+            };
+            *requests.tailscale_probe_result.lock().unwrap() = Some(TailscaleAdmissionProbe {
+                listener_enabled: false,
+                direct_port: 42920,
+                first_use_suggestion: true,
+                saved_allowed: false,
+                effective: TailscaleAdmissionStatus::default(),
+                verified_owner: Some(TailscaleVerifiedOwnerInfo {
+                    display_name: "Alex".into(),
+                    login_name: Some("alex@example.com".into()),
+                    magic_dns_name: Some("mac-studio.tail1a2b.ts.net".into()),
+                    probe_ref: Secret("opaque-probe-1".into()),
+                }),
+                unavailable_reason: None,
+                unavailable_message: None,
+            });
+            let window = switch_window(&mut cx, &store, temp.path(), "ts-host-settings");
+            cx.simulate_window_resize(window.into(), size(px(1120.), px(900.)));
+            cx.run_until_parked();
+            store.update(&mut cx, |store, cx| {
+                store.client = DaemonClient::new(requests.clone());
+                store.remote_status = Some(requests.status.lock().unwrap().clone());
+                store.remote_trust = Some(RemoteTrust {
+                    fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = SettingsPane::Remote;
+                    root.focus_settings_page(window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+            // 1. First-use Tailscale toggle opens Turn on Tailscale? dialog; Cancel writes nothing!
+            let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
+            visual.simulate_click(ts_toggle.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_DIALOG")
+                .is_some());
+            window
+                .read_with(&cx, |root, _| {
+                    let dlg = root.settings_page.remote.tailscale_dialog.as_ref().unwrap();
+                    assert!(
+                        dlg.allow_my_devices,
+                        "verified first-use must preselect allow_my_devices"
+                    );
+                })
+                .unwrap();
+            let cancel = visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_CANCEL")
+                .unwrap();
+            visual.simulate_click(cancel.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_DIALOG")
+                .is_none());
+            assert!(requests
+                .tailscale_admission_set_requests
+                .lock()
+                .unwrap()
+                .is_empty());
+
+            // 2. Unavailable owner keeps first-use toggle OFF and allows listener-only setup.
+            *requests.tailscale_probe_result.lock().unwrap() = Some(TailscaleAdmissionProbe {
+                listener_enabled: false,
+                direct_port: 42920,
+                first_use_suggestion: true,
+                saved_allowed: false,
+                effective: TailscaleAdmissionStatus::default(),
+                verified_owner: None,
+                unavailable_reason: Some(TailscaleOwnerUnavailableReason::TaggedDevice),
+                unavailable_message: Some(
+                    "Tagged device cannot use personal owner pairing.".into(),
+                ),
+            });
+            let ts_toggle = visual.debug_bounds("REMOTE_TAILSCALE_TOGGLE").unwrap();
+            visual.simulate_click(ts_toggle.center(), Default::default());
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    let dlg = root.settings_page.remote.tailscale_dialog.as_ref().unwrap();
+                    assert!(
+                        !dlg.allow_my_devices,
+                        "unavailable owner must never preselect allow_my_devices"
+                    );
+                })
+                .unwrap();
+            let submit = visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_SUBMIT")
+                .unwrap();
+            visual.simulate_click(submit.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                *requests.tailscale_admission_set_requests.lock().unwrap(),
+                vec![(true, false, None, false)]
+            );
+
+            // 3. Pair a device shows Copy name ONLY when Listening + Active, keeps it after expiry,
+            //    and copies custom :port!
+            let active_status = RemoteStatus {
+                host_name: Some("Mac Studio".into()),
+                fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                direct_port: 42920,
+                tailscale: TailscaleListenerStatus::Listening {
+                    interface: "utun4".into(),
+                    magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                    ipv4: "100.84.21.9".into(),
+                    port: 42920,
+                },
+                tailscale_admission: TailscaleAdmissionStatus {
+                    first_use_suggestion: false,
+                    saved_allowed: true,
+                    state: TailscaleAdmissionState::Active,
+                    reason: None,
+                    can_disable: true,
+                },
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = active_status.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(active_status.clone());
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_open_pair_device(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_PAIR_MAGIC_DNS_ROW").is_some());
+            let copy_btn = visual.debug_bounds("REMOTE_PAIR_COPY_MAGIC_DNS").unwrap();
+            visual.simulate_click(copy_btn.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("mac-studio.tail1a2b.ts.net:42920")
+            );
+            // Expiring the 5-minute invitation window must keep MagicDNS Copy name visible!
+            window
+                .update(&mut cx, |root, _window, cx| {
+                    if let Some(d) = root.settings_page.remote.pair_device.as_mut() {
+                        d.mark_closed(pair_device::ClosedReason::Expired);
+                    }
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                visual.debug_bounds("REMOTE_PAIR_MAGIC_DNS_ROW").is_some(),
+                "MagicDNS Copy name must stay independent of pairing window expiry"
+            );
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_close_pair_device(Some(window), cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            // 4. Saved grant can be disabled in Listening, Disconnected, NotInstalled, PortConflict, and Error details!
+            let states_and_selectors = [
+                (
+                    TailscaleListenerStatus::Listening {
+                        interface: "utun4".into(),
+                        magic_dns: Some("mac-studio.tail1a2b.ts.net".into()),
+                        ipv4: "100.84.21.9".into(),
+                        port: 42920,
+                    },
+                    "REMOTE_TAILSCALE_LISTENING",
+                ),
+                (
+                    TailscaleListenerStatus::Disconnected,
+                    "REMOTE_TAILSCALE_DISCONNECTED",
+                ),
+                (
+                    TailscaleListenerStatus::NotInstalled,
+                    "REMOTE_TAILSCALE_NOT_INSTALLED",
+                ),
+                (
+                    TailscaleListenerStatus::PortConflict {
+                        port: 42920,
+                        error: "in use".into(),
+                    },
+                    "REMOTE_TAILSCALE_PORT_CONFLICT",
+                ),
+                (
+                    TailscaleListenerStatus::Error {
+                        message: "bind failed".into(),
+                    },
+                    "REMOTE_TAILSCALE_ERROR",
+                ),
+            ];
+            for (ts_listener, status_selector) in states_and_selectors {
+                let s = RemoteStatus {
+                    host_name: Some("Mac Studio".into()),
+                    fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                    direct_port: 42920,
+                    tailscale: ts_listener,
+                    tailscale_admission: TailscaleAdmissionStatus {
+                        first_use_suggestion: false,
+                        saved_allowed: true,
+                        state: TailscaleAdmissionState::Suspended,
+                        reason: Some("Tailscale unavailable".into()),
+                        can_disable: true,
+                    },
+                    ..Default::default()
+                };
+                *requests.status.lock().unwrap() = s.clone();
+                store.update(&mut cx, |store, cx| {
+                    store.remote_status = Some(s);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let before_disable = requests
+                    .tailscale_disable_calls
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let trigger = visual.debug_bounds(status_selector).unwrap();
+                visual.simulate_click(trigger.center(), Default::default());
+                cx.run_until_parked();
+                let toggle = visual
+                    .debug_bounds("REMOTE_TAILSCALE_ADMISSION_TOGGLE")
+                    .unwrap_or_else(|| {
+                        panic!("missing disable toggle in {status_selector} details")
+                    });
+                visual.simulate_click(toggle.center(), Default::default());
+                cx.run_until_parked();
+                assert_eq!(
+                    requests
+                        .tailscale_disable_calls
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    before_disable + 1,
+                    "{status_selector} details must disable saved grant"
+                );
+            }
+
+            // 5. Partial setup consent_error displays error toast while reflecting saved listener!
+            let mut partial_status = active_status.clone();
+            partial_status.tailscale_admission.saved_allowed = false;
+            partial_status.tailscale_admission.state = TailscaleAdmissionState::Off;
+            *requests.tailscale_admission_set_result.lock().unwrap() =
+                Some(TailscaleAdmissionSetResult {
+                    status: partial_status,
+                    copyable_name: None,
+                    consent_error: Some("Could not save Tailscale pairing permission.".into()),
+                });
+            *requests.tailscale_probe_result.lock().unwrap() = Some(TailscaleAdmissionProbe {
+                listener_enabled: true,
+                direct_port: 42920,
+                first_use_suggestion: false,
+                saved_allowed: false,
+                effective: TailscaleAdmissionStatus::default(),
+                verified_owner: Some(TailscaleVerifiedOwnerInfo {
+                    display_name: "Alex".into(),
+                    login_name: Some("alex@example.com".into()),
+                    magic_dns_name: Some("mac-studio.tail1a2b.ts.net".into()),
+                    probe_ref: Secret("opaque-probe-2".into()),
+                }),
+                unavailable_reason: None,
+                unavailable_message: None,
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.open_tailscale_admission_dialog(
+                        routes::TailscaleDialogMode::EnableAdmission,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let submit = visual
+                .debug_bounds("REMOTE_TAILSCALE_ADMISSION_SUBMIT")
+                .unwrap();
+            visual.simulate_click(submit.center(), Default::default());
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, _| {
+                    let toast = root.toasts.active().unwrap();
+                    assert_eq!(toast.tone, crate::toast::ToastTone::Error);
+                    assert!(toast.message.contains("Could not save"));
+                })
+                .unwrap();
+
+            // 6. All 4 revoke coverage combinations produce distinct toasts (or none for both)!
+            for (inst_blk, node_blk, expected_key) in [
+                (true, true, None),
+                (true, false, Some("remote.revoke_install_only_notice")),
+                (false, true, Some("remote.revoke_node_only_notice")),
+                (false, false, Some("remote.revoke_key_only_notice")),
+            ] {
+                let fp = format!(
+                    "aaaa bbbb cccc dddd {:04}",
+                    usize::from(inst_blk) * 2 + usize::from(node_blk)
+                );
+                let device = runner_core::remote::PairedDevice {
+                    fingerprint: fp.clone(),
+                    name: "Peer".into(),
+                    public_key: format!("pub-{fp}"),
+                    paired_at: chrono::Utc::now(),
+                    last_seen_at: chrono::Utc::now(),
+                    connected: false,
+                    connected_route: None,
+                    kind: runner_core::remote::DeviceKind::Computer,
+                };
+                requests
+                    .revoke_installation_blocked
+                    .store(inst_blk, std::sync::atomic::Ordering::Release);
+                requests
+                    .revoke_tailscale_node_blocked
+                    .store(node_blk, std::sync::atomic::Ordering::Release);
+                requests.trust.lock().unwrap().devices = vec![device.clone()];
+                store.update(&mut cx, |store, cx| {
+                    store.remote_trust = Some(RemoteTrust {
+                        fingerprint: Some("630d cd29 66c4 3366 9112".into()),
+                        devices: vec![device],
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+                window
+                    .update(&mut cx, |root, _, cx| {
+                        while root.toasts.dismiss().is_some() {}
+                        let client = root.core(cx).clone();
+                        crate::surfaces::remote_client::spawn_revoke_incoming_device(
+                            store.clone(),
+                            client,
+                            None,
+                            fp,
+                            None,
+                            cx,
+                        );
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+                window
+                    .read_with(&cx, |root, _| match expected_key {
+                        None => assert!(root.toasts.active().is_none()),
+                        Some(key) => {
+                            let toast = root.toasts.active().unwrap();
+                            assert_eq!(toast.tone, crate::toast::ToastTone::Info);
+                            assert_eq!(toast.message, crate::i18n::text(key));
+                        }
+                    })
+                    .unwrap();
+            }
+        });
+    }
 }

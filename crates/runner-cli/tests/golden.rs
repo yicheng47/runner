@@ -825,6 +825,7 @@ offline_goldens! {
     remote_logout => vec!["remote", "logout", "--help"],
     remote_devices => vec!["remote", "devices", "--help"],
     remote_revoke => vec!["remote", "revoke", "--help"],
+    remote_tailscale => vec!["remote", "tailscale", "--help"],
     remote_reset_identity => vec!["remote", "reset-identity", "--help"],
     node => vec!["node", "--help"],
     node_list => vec!["node", "list", "--help"],

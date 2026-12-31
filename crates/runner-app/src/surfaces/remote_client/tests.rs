@@ -130,6 +130,17 @@ pub(crate) struct Fake {
     attachment_save_results: Mutex<std::collections::VecDeque<Result<u64, ClientError>>>,
     attachment_cancels: Mutex<Vec<String>>,
     visibility_reports: Mutex<Vec<RecordedVisibilityReport>>,
+    magicdns_preview_calls: Mutex<Vec<(String, u64)>>,
+    magicdns_preview_results: Mutex<
+        std::collections::VecDeque<Result<runner_core::remote::MagicDnsPreviewResult, ClientError>>,
+    >,
+    magicdns_preview_gates:
+        Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    magicdns_confirm_calls: Mutex<Vec<(String, u64)>>,
+    magicdns_confirm_results: Mutex<
+        std::collections::VecDeque<Result<runner_core::remote::MagicDnsConfirmResult, ClientError>>,
+    >,
+    magicdns_cancel_calls: Mutex<Vec<u64>>,
 }
 type AttachmentFetchKey = (u32, runner_core::remote::RemoteAttachmentVariant);
 type AttachmentFetchGateMap =
@@ -644,6 +655,57 @@ impl Transport for Fake {
                         }
                     });
                 Response::remote_pair_link(result)
+            }
+            Request::remote_tailscale_preview { input, attempt_id } => {
+                self.magicdns_preview_calls
+                    .lock()
+                    .unwrap()
+                    .push((input.0.clone(), attempt_id));
+                let result = self
+                    .magicdns_preview_results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        Err(ClientError::msg("unexpected tailscale preview in Fake"))
+                    });
+                let gate = self.magicdns_preview_gates.lock().unwrap().pop_front();
+                if let Some((entered_tx, release_rx)) = gate {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                Response::remote_tailscale_preview(result)
+            }
+            Request::remote_tailscale_confirm {
+                review_handle,
+                attempt_id,
+            } => {
+                self.magicdns_confirm_calls
+                    .lock()
+                    .unwrap()
+                    .push((review_handle.0.clone(), attempt_id));
+                let result = self
+                    .magicdns_confirm_results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        Err(ClientError::msg("unexpected tailscale confirm in Fake"))
+                    });
+                if let Ok(runner_core::remote::MagicDnsConfirmResult::Paired { computer }) = &result
+                {
+                    let mut computers = self.computers.lock().unwrap();
+                    if let Some(existing) = computers.iter_mut().find(|row| row.id == computer.id) {
+                        *existing = (**computer).clone();
+                    } else {
+                        computers.push((**computer).clone());
+                    }
+                }
+                Response::remote_tailscale_confirm(result)
+            }
+            Request::remote_tailscale_cancel { attempt_id } => {
+                self.magicdns_cancel_calls.lock().unwrap().push(attempt_id);
+                Response::remote_tailscale_cancel(Ok(()))
             }
             Request::remote_forget { computer } => {
                 self.pair_ops.lock().unwrap().push("forget");
@@ -1171,6 +1233,12 @@ pub(crate) fn fixture(
         attachment_save_results: Mutex::new(std::collections::VecDeque::new()),
         attachment_cancels: Mutex::new(Vec::new()),
         visibility_reports: Mutex::new(Vec::new()),
+        magicdns_preview_calls: Mutex::new(Vec::new()),
+        magicdns_preview_results: Mutex::new(std::collections::VecDeque::new()),
+        magicdns_preview_gates: Mutex::new(std::collections::VecDeque::new()),
+        magicdns_confirm_calls: Mutex::new(Vec::new()),
+        magicdns_confirm_results: Mutex::new(std::collections::VecDeque::new()),
+        magicdns_cancel_calls: Mutex::new(Vec::new()),
     });
     let clients = cx.new(|cx| model::ClientState::new(fake.client(), store.downgrade(), cx));
     store.update(cx, |store, _| {
@@ -1585,11 +1653,16 @@ fn one_link_request_per_submit_and_every_refusal_is_rendered_without_exposing_se
             let (store, fake, _) = fixture(&mut cx, temp.path());
             let window = add_window(&mut cx, &store, temp.path(), "pair-link");
 
-            // Standalone Add computer modal previews parsed link and blocks invalid/LAN-only links.
+            // Standalone Add computer modal opens method chooser, then link input previews parsed link.
             window
                 .update(&mut cx, |root, window, cx| {
-                    root.remote_client
-                        .open_add_computer(pairing::Purpose::PairOnly, window, cx);
+                    root.remote_client.open_add_computer_link(
+                        pairing::Purpose::PairOnly,
+                        true,
+                        None,
+                        window,
+                        cx,
+                    );
                     let field = root
                         .remote_client
                         .ui
@@ -5400,8 +5473,13 @@ fn pair_again_rejects_mismatched_self_and_wrong_origin_links_without_forgetting(
             cx.run_until_parked();
             window
                 .update(&mut cx, |root, window, cx| {
-                    root.remote_client
-                        .open_add_computer(pairing::Purpose::PairOnly, window, cx);
+                    root.remote_client.open_add_computer_link(
+                        pairing::Purpose::PairOnly,
+                        true,
+                        None,
+                        window,
+                        cx,
+                    );
                     let field = root
                         .remote_client
                         .ui
@@ -5465,8 +5543,13 @@ fn standalone_add_computer_keeps_input_and_resets_after_offline_4409() {
     *fake.refusal.lock().unwrap() = Some("Remote route closed: offline (4409).".into());
     window
         .update(&mut cx, |root, window, cx| {
-            root.remote_client
-                .open_add_computer(pairing::Purpose::PairOnly, window, cx);
+            root.remote_client.open_add_computer_link(
+                pairing::Purpose::PairOnly,
+                true,
+                None,
+                window,
+                cx,
+            );
             let field = root
                 .remote_client
                 .ui
@@ -25305,4 +25388,562 @@ fn remote_workspace_never_shows_or_consumes_split_files_tip() {
     window
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
+}
+
+#[test]
+fn magicdns_add_computer_chooser_review_cancel_late_reply_already_paired_interrupted_and_pasted_port(
+) {
+    use runner_core::remote::{
+        DirectEndpoint, MagicDnsConfirmResult, MagicDnsErrorKind, MagicDnsPreviewResult, Secret,
+    };
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, clients) = fixture(&mut cx, temp.path());
+            let window = add_window(&mut cx, &store, temp.path(), "magicdns-client-flow");
+
+            // 1. Add computer chooser shows both methods in SIGNED-OUT and SIGNED-IN states.
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(RemoteStatus {
+                    state: RemoteState::Off,
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client
+                        .open_add_computer(pairing::Purpose::PairOnly, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            assert!(visual.debug_bounds("COMPUTER_ADD_CHOOSER").is_some());
+            assert!(visual.debug_bounds("COMPUTER_ADD_METHOD_LINK").is_some());
+            assert!(visual
+                .debug_bounds("COMPUTER_ADD_METHOD_MAGIC_DNS")
+                .is_some());
+            assert!(visual
+                .debug_bounds("COMPUTER_ADD_SIGNED_OUT_CARD")
+                .is_some());
+
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(RemoteStatus {
+                    state: RemoteState::Connected {
+                        since: chrono::Utc::now(),
+                    },
+                    account: Some(RemoteAccount {
+                        username: "alex".into(),
+                        display_name: "Alex".into(),
+                    }),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_ADD_ACCOUNT_LIST").is_some());
+            assert!(visual.debug_bounds("COMPUTER_ADD_METHOD_LINK").is_some());
+            assert!(visual
+                .debug_bounds("COMPUTER_ADD_METHOD_MAGIC_DNS")
+                .is_some());
+
+            // 2. Enter MagicDNS name -> invalid input rejected before RPC; valid name previews;
+            //    Back cancels in-flight attempt and discards late reply!
+            let magic_btn = visual
+                .debug_bounds("COMPUTER_ADD_METHOD_MAGIC_DNS")
+                .unwrap();
+            visual.simulate_click(magic_btn.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual
+                .debug_bounds("COMPUTER_PAIR_MAGIC_DNS_INPUT")
+                .is_some());
+
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .magic_dns_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| f.set_text("100.64.0.10", cx));
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                fake.magicdns_preview_calls.lock().unwrap().is_empty(),
+                "IP literal must be rejected before preview RPC"
+            );
+
+            // Gate an in-flight preview, press Back, verify cancel RPC fires and late reply is ignored!
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            fake.magicdns_preview_gates
+                .lock()
+                .unwrap()
+                .push_back((entered_tx, release_rx));
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Review {
+                    review_handle: Secret("stale-handle".into()),
+                    host_name: "Stale Studio".into(),
+                    destination_host: "stale.tail1a2b.ts.net".into(),
+                    port: 41920,
+                    fingerprint: "1111 2222 3333 4444 5555".into(),
+                    platform: "macos".into(),
+                    runner_version: "0.23.1".into(),
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let field = root
+                        .remote_client
+                        .ui
+                        .pair
+                        .as_ref()
+                        .unwrap()
+                        .magic_dns_field()
+                        .unwrap()
+                        .clone();
+                    field.update(cx, |f, cx| f.set_text("mac-studio:42920", cx));
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while entered_rx.try_recv().is_err() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "preview RPC should start"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            let attempt_id = fake
+                .magicdns_preview_calls
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .1;
+            let back_btn = visual.debug_bounds("COMPUTER_PAIR_SECONDARY").unwrap();
+            visual.simulate_click(back_btn.center(), Default::default());
+            let _ = release_tx.send(());
+            let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !fake
+                .magicdns_cancel_calls
+                .lock()
+                .unwrap()
+                .contains(&attempt_id)
+            {
+                assert!(
+                    std::time::Instant::now() < cancel_deadline,
+                    "cancel RPC should fire for cancelled preview attempt"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            visual.run_until_parked();
+            assert!(
+                visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none(),
+                "late preview reply after Back must be discarded"
+            );
+
+            // 3. HostDeclined shows Already paired? + Use a pairing link + Back preserves typed name!
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Failed {
+                    error: MagicDnsErrorKind::HostDeclined,
+                    message: "This computer declined MagicDNS name pairing.".into(),
+                    attempted_port: Some(42920),
+                    matching_computer_id: Some("aaaa bbbb cccc dddd eeee".into()),
+                    matching_computer_name: Some("Existing Studio".into()),
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let err_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_ERROR").is_none() {
+                assert!(
+                    std::time::Instant::now() < err_deadline,
+                    "HostDeclined error banner should render"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            assert!(visual.debug_bounds("COMPUTER_PAIR_OPEN_MATCHED").is_some());
+            let use_link = visual.debug_bounds("COMPUTER_PAIR_USE_LINK").unwrap();
+            visual.simulate_click(use_link.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+            let back_to_md = visual.debug_bounds("COMPUTER_PAIR_SECONDARY").unwrap();
+            visual.simulate_click(back_to_md.center(), Default::default());
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, cx| {
+                    assert_eq!(
+                        root.remote_client
+                            .ui
+                            .pair
+                            .as_ref()
+                            .unwrap()
+                            .magic_dns_field()
+                            .unwrap()
+                            .read(cx)
+                            .text(),
+                        "mac-studio:42920"
+                    );
+                })
+                .unwrap();
+
+            // 4. AccessRevoked shows dedicated revoked screen!
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Failed {
+                    error: MagicDnsErrorKind::AccessRevoked,
+                    message: "Access was revoked.".into(),
+                    attempted_port: None,
+                    matching_computer_id: None,
+                    matching_computer_name: None,
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let rev_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_REVOKED").is_none() {
+                assert!(
+                    std::time::Instant::now() < rev_deadline,
+                    "AccessRevoked screen should render"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+
+            // 5. Review -> Confirm Interrupted shows exact attempted fingerprint + revoke command copy!
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.magic_dns_back(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Review {
+                    review_handle: Secret("handle-interrupted".into()),
+                    host_name: "Mac Studio".into(),
+                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 42920,
+                    fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
+                    platform: "macos".into(),
+                    runner_version: "0.23.1".into(),
+                },
+            ));
+            fake.magicdns_confirm_results.lock().unwrap().push_back(Ok(
+                MagicDnsConfirmResult::Interrupted {
+                    message: "Reply lost after proof was sent.".into(),
+                    attempted_fingerprint: "9999 8888 7777 6666 5555".into(),
+                    host_name: "Mac Studio".into(),
+                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 42920,
+                    local_save_failed: true,
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let rev_step_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none() {
+                assert!(
+                    std::time::Instant::now() < rev_step_deadline,
+                    "Review preview card should render"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            let confirm_btn = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+            visual.simulate_click(confirm_btn.center(), Default::default());
+            let int_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_INTERRUPTED").is_none() {
+                assert!(
+                    std::time::Instant::now() < int_deadline,
+                    "Interrupted recovery screen should render"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            {
+                let preview_id = fake
+                    .magicdns_preview_calls
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .1;
+                let confirm_id = fake
+                    .magicdns_confirm_calls
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    confirm_id, preview_id,
+                    "UI confirm must pass the exact matching attempt_id from its preview"
+                );
+            }
+            let copy_fp = visual
+                .debug_bounds("COMPUTER_PAIR_COPY_ATTEMPTED_FP")
+                .unwrap();
+            visual.simulate_click(copy_fp.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("9999 8888 7777 6666 5555")
+            );
+            let copy_cmd = visual
+                .debug_bounds("COMPUTER_PAIR_COPY_REVOKE_CMD")
+                .unwrap();
+            visual.simulate_click(copy_cmd.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("runner remote revoke \"9999 8888 7777 6666 5555\"")
+            );
+
+            // 6. Full Review -> Confirm Paired adds one saved computer and closes dialog!
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_add_computer_magic_dns(
+                        pairing::Purpose::PairOnly,
+                        Some("mac-studio".into()),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let paired_comp = Computer {
+                id: "2f4b 9d01 38ac 1232 931f".into(),
+                fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
+                name: "Mac Studio".into(),
+                online: true,
+                paired: true,
+                available_routes: vec![RouteKind::Tailscale],
+                tailscale_endpoint: Some(DirectEndpoint {
+                    address: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 41920,
+                }),
+                ..Default::default()
+            };
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::Review {
+                    review_handle: Secret("handle-ok".into()),
+                    host_name: "Mac Studio".into(),
+                    destination_host: "mac-studio.tail1a2b.ts.net".into(),
+                    port: 41920,
+                    fingerprint: paired_comp.fingerprint.clone(),
+                    platform: "macos".into(),
+                    runner_version: "0.23.1".into(),
+                },
+            ));
+            fake.magicdns_confirm_results.lock().unwrap().push_back(Ok(
+                MagicDnsConfirmResult::Paired {
+                    computer: Box::new(paired_comp.clone()),
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let rev2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visual.debug_bounds("COMPUTER_PAIR_PREVIEW").is_none() {
+                assert!(
+                    std::time::Instant::now() < rev2_deadline,
+                    "Review card should render for paired path"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            let confirm_btn = visual.debug_bounds("COMPUTER_PAIR_PRIMARY").unwrap();
+            visual.simulate_click(confirm_btn.center(), Default::default());
+            let paired_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let closed = window
+                    .read_with(&cx, |root, _| root.remote_client.ui.pair.is_none())
+                    .unwrap();
+                if closed {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < paired_deadline,
+                    "Pair dialog should close after Paired confirm"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            {
+                let preview_id = fake
+                    .magicdns_preview_calls
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .1;
+                let confirm_id = fake
+                    .magicdns_confirm_calls
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    confirm_id, preview_id,
+                    "UI confirm must pass the exact matching attempt_id from its preview"
+                );
+            }
+            assert_eq!(
+                clients.read_with(&cx, |c, _| c
+                    .computers
+                    .iter()
+                    .filter(|row| row.id == paired_comp.id)
+                    .count()),
+                1,
+                "MagicDNS confirm must save exactly one computer row"
+            );
+
+            // 7. AlreadyPaired opens existing computer's settings with prefilled Tailscale address & port,
+            //    and pasting `name:port` splits cleanly while bare IPv6 and name-only keep port intact!
+            fake.magicdns_preview_results.lock().unwrap().push_back(Ok(
+                MagicDnsPreviewResult::AlreadyPaired {
+                    computer_id: paired_comp.id.clone(),
+                    computer_name: paired_comp.name.clone(),
+                    fingerprint: paired_comp.fingerprint.clone(),
+                    tailscale_address: "mac-studio-new.tail1a2b.ts.net".into(),
+                    port: 43123,
+                },
+            ));
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_add_computer_magic_dns(
+                        pairing::Purpose::PairOnly,
+                        Some("mac-studio-new:43123".into()),
+                        window,
+                        cx,
+                    );
+                    root.remote_client.submit_magic_dns_preview(window, cx);
+                })
+                .unwrap();
+            let already_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let opened = window
+                    .read_with(&cx, |root, _| root.remote_client.ui.computer_page.is_some())
+                    .unwrap();
+                if opened {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < already_deadline,
+                    "AlreadyPaired must open existing computer settings"
+                );
+                visual.run_until_parked();
+                std::thread::yield_now();
+            }
+            window
+                .read_with(&cx, |root, cx| {
+                    let page = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .expect("AlreadyPaired must open existing computer settings");
+                    assert_eq!(page.computer_id, paired_comp.id);
+                    let editor = page.editor.as_ref().unwrap();
+                    assert_eq!(editor.route, RouteKind::Tailscale);
+                    assert_eq!(
+                        editor.address_field.read(cx).text(),
+                        "mac-studio-new.tail1a2b.ts.net"
+                    );
+                    assert_eq!(editor.port_field.read(cx).text(), "43123");
+                })
+                .unwrap();
+
+            // Pasting `name:port` splits host and port; name-only leaves port unchanged; bare IPv6 works!
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    let addr_field = editor.address_field.clone();
+                    addr_field.update(cx, |f, cx| f.set_text("studio2.tail1a2b.ts.net:45555", cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(
+                        editor.address_field.read(cx).text(),
+                        "studio2.tail1a2b.ts.net"
+                    );
+                    assert_eq!(editor.port_field.read(cx).text(), "45555");
+                })
+                .unwrap();
+
+            // Name-only input leaves port 45555 unchanged; bare IPv6 stays intact without splitting!
+            window
+                .update(&mut cx, |root, _, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    let addr_field = editor.address_field.clone();
+                    addr_field.update(cx, |f, cx| f.set_text("fd7a:115c:a1e0::1", cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .read_with(&cx, |root, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(editor.address_field.read(cx).text(), "fd7a:115c:a1e0::1");
+                    assert_eq!(editor.port_field.read(cx).text(), "45555");
+                })
+                .unwrap();
+        });
+    }
 }

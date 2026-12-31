@@ -71,11 +71,14 @@ pub(super) struct PairDeviceDialog {
     pub(super) loading: bool,
     pub(super) copied: bool,
     copy_generation: u64,
+    pub(super) magic_dns_copied: bool,
+    magic_dns_copy_generation: u64,
     pub(super) generation: u64,
     pub(super) error: Option<String>,
     seen_open_status: bool,
     pub(super) closed_reason: Option<ClosedReason>,
     pub(super) copy_focus: gpui::FocusHandle,
+    pub(super) copy_magic_dns_focus: gpui::FocusHandle,
     pub(super) regenerate_focus: gpui::FocusHandle,
     pub(super) done_focus: gpui::FocusHandle,
     app_generation: u64,
@@ -299,6 +302,13 @@ impl NativeRoot {
             .as_ref()
             .map(|dialog| dialog.copy_focus.clone())
             .unwrap_or_else(|| cx.focus_handle());
+        let copy_magic_dns_focus = self
+            .settings_page
+            .remote
+            .pair_device
+            .as_ref()
+            .map(|dialog| dialog.copy_magic_dns_focus.clone())
+            .unwrap_or_else(|| cx.focus_handle());
         let regenerate_focus = self
             .settings_page
             .remote
@@ -326,11 +336,14 @@ impl NativeRoot {
             loading: true,
             copied: false,
             copy_generation: 0,
+            magic_dns_copied: false,
+            magic_dns_copy_generation: 0,
             generation,
             error: None,
             seen_open_status: false,
             closed_reason: None,
             copy_focus,
+            copy_magic_dns_focus,
             regenerate_focus,
             done_focus,
             app_generation,
@@ -582,6 +595,34 @@ impl NativeRoot {
         cx.notify();
     }
 
+    fn remote_copy_magic_dns_name(&mut self, value: String, cx: &mut Context<Self>) {
+        let Some(dialog) = self.settings_page.remote.pair_device.as_mut() else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value));
+        dialog.magic_dns_copied = true;
+        dialog.magic_dns_copy_generation += 1;
+        let dialog_gen = dialog.generation;
+        let copy_gen = dialog.magic_dns_copy_generation;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1_500))
+                .await;
+            let _ = weak.update(cx, |root, cx| {
+                if let Some(dialog) = root.settings_page.remote.pair_device.as_mut() {
+                    if dialog.generation == dialog_gen
+                        && dialog.magic_dns_copy_generation == copy_gen
+                    {
+                        dialog.magic_dns_copied = false;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn remote_pair_device_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let dialog = self.settings_page.remote.pair_device.as_ref().unwrap();
         let store = self.app_store.read(cx);
@@ -798,6 +839,24 @@ impl NativeRoot {
                 .into_any_element()
         };
 
+        let magic_dns_copyable = (status.tailscale_admission.state
+            == runner_core::remote::TailscaleAdmissionState::Active)
+            .then(|| match &status.tailscale {
+                TailscaleListenerStatus::Listening {
+                    magic_dns: Some(dns),
+                    port,
+                    ..
+                } if !dns.trim().is_empty() => {
+                    Some(if *port == runner_core::remote::DEFAULT_DIRECT_PORT {
+                        dns.clone()
+                    } else {
+                        format!("{dns}:{port}")
+                    })
+                }
+                _ => None,
+            })
+            .flatten();
+
         let mut stops = Vec::new();
         if is_open {
             stops.push(dialog.copy_focus.clone());
@@ -805,11 +864,15 @@ impl NativeRoot {
         if !dialog.loading {
             stops.push(dialog.regenerate_focus.clone());
         }
+        if magic_dns_copyable.is_some() {
+            stops.push(dialog.copy_magic_dns_focus.clone());
+        }
         stops.push(dialog.done_focus.clone());
 
         let root = cx.entity();
         let scrim_close = root.clone();
         let copy_root = root.clone();
+        let copy_magic_dns_root = root.clone();
         let regen_root = root.clone();
         let done_root = root.clone();
 
@@ -1009,6 +1072,81 @@ impl NativeRoot {
                                 ),
                         ),
                     )
+                    .children(magic_dns_copyable.map(|copyable_name| {
+                        let copy_value = copyable_name.clone();
+                        div()
+                            .debug_selector(|| "REMOTE_PAIR_MAGIC_DNS_ROW".into())
+                            .rounded(rems(8. / 16.))
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::bg())
+                            .px(rems(14. / 16.))
+                            .py(rems(10. / 16.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::faint())
+                                            .child(
+                                                svg()
+                                                    .path("network.svg")
+                                                    .size(rems(12. / 16.))
+                                                    .flex_none()
+                                                    .text_color(theme::accent()),
+                                            )
+                                            .child(crate::i18n::text(
+                                                "remote.pair_magic_dns_label",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "REMOTE_PAIR_MAGIC_DNS_VALUE".into())
+                                            .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                                            .text_size(theme::text_ui())
+                                            .text_color(theme::text())
+                                            .truncate()
+                                            .child(SharedString::from(copyable_name)),
+                                    ),
+                            )
+                            .child(
+                                Button::new(
+                                    "remote-pair-copy-magic-dns",
+                                    crate::i18n::text(if dialog.magic_dns_copied {
+                                        "ui.copied"
+                                    } else {
+                                        "remote.pair_copy_name"
+                                    }),
+                                )
+                                .debug_selector("REMOTE_PAIR_COPY_MAGIC_DNS")
+                                .icon(if dialog.magic_dns_copied {
+                                    "check.svg"
+                                } else {
+                                    "copy.svg"
+                                })
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Sm)
+                                .radius(8.)
+                                .focus_handle(dialog.copy_magic_dns_focus.clone())
+                                .on_press(move |_, cx| {
+                                    copy_magic_dns_root.update(cx, |r, cx| {
+                                        r.remote_copy_magic_dns_name(copy_value.clone(), cx)
+                                    });
+                                }),
+                            )
+                    }))
                     .child(div().h(px(1.)).w_full().bg(theme::border()))
                     .child(
                         div()
