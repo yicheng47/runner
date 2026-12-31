@@ -1731,7 +1731,7 @@
 "remote.tailscale_allow_my_devices_unavailable_hint" = "Saved on, but currently unavailable: {reason}"
 "remote.tailscale_allow_my_devices_unavailable" = "Pairing by name is unavailable right now. {reason} You can still turn on Tailscale for one-time pairing links and QR codes."
 "remote.tailscale_admission_save_failed" = "Could not save the Tailscale name-pairing setting. Pairing by name remains off."
-"remote.tailscale_admission_rpc_uncertain" = "Could not confirm the Tailscale name-pairing change. Runner refreshed your current status—check the setting and reopen this dialog to recheck your Tailscale account before retrying."
+"remote.tailscale_admission_rpc_uncertain" = "Could not confirm the Tailscale name-pairing change. The displayed setting may be out of date. Check the current setting before retrying and review your Tailscale account again."
 "remote.ts_unavail_not_installed" = "Tailscale is not installed on this computer."
 "remote.ts_unavail_not_running" = "Tailscale is not running or connected on this computer."
 "remote.ts_unavail_magic_dns_disabled" = "MagicDNS is disabled for this tailnet."

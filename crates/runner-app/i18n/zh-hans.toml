@@ -1731,7 +1731,7 @@
 "remote.tailscale_allow_my_devices_unavailable_hint" = "已开启，但当前不可用：{reason}"
 "remote.tailscale_allow_my_devices_unavailable" = "当前无法按名称配对。{reason} 你仍可开启 Tailscale 以使用一次性配对链接和二维码。"
 "remote.tailscale_admission_save_failed" = "无法保存 Tailscale 按名称配对设置。按名称配对保持关闭。"
-"remote.tailscale_admission_rpc_uncertain" = "无法确认 Tailscale 按名称配对更改是否已生效。Runner 已刷新当前状态，请核对设置并在重新打开对话框重新检查 Tailscale 账号后再重试。"
+"remote.tailscale_admission_rpc_uncertain" = "无法确认 Tailscale 按名称配对更改是否已生效。当前显示的设置可能已过时，请在重试前确认当前设置并重新核对你的 Tailscale 账号。"
 "remote.ts_unavail_not_installed" = "本机未安装 Tailscale。"
 "remote.ts_unavail_not_running" = "本机上的 Tailscale 未运行或未连接。"
 "remote.ts_unavail_magic_dns_disabled" = "此 tailnet 未启用 MagicDNS。"
