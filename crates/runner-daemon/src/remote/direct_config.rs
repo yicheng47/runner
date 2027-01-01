@@ -46,7 +46,8 @@ impl DirectConfig {
             .filter(|cfg| cfg.version == 1 && cfg.direct_port != 0)
         {
             Some(mut cfg) => {
-                cfg.route_priority = RouteKind::normalize_priority(&cfg.route_priority);
+                // Global route order is fixed to LAN -> Tailscale -> Relay; ignore saved values.
+                cfg.route_priority = RouteKind::default_priority();
                 cfg
             }
             None => Self::default(),
@@ -74,7 +75,8 @@ impl DirectConfig {
             .filter(|cfg| cfg.version == 1 && cfg.direct_port != 0);
         match value {
             Some(mut cfg) => {
-                cfg.route_priority = RouteKind::normalize_priority(&cfg.route_priority);
+                // Global route order is fixed to LAN -> Tailscale -> Relay; ignore saved values.
+                cfg.route_priority = RouteKind::default_priority();
                 let has_bad = bad_path.try_exists().unwrap_or(true);
                 Ok((cfg, has_bad))
             }
@@ -106,7 +108,7 @@ impl DirectConfig {
             .tempfile_in(root)
             .map_err(|_| "Could not create remote direct config file")?;
         let mut normalized = self.clone();
-        normalized.route_priority = RouteKind::normalize_priority(&normalized.route_priority);
+        normalized.route_priority = RouteKind::default_priority();
         serde_json::to_writer(&mut file, &normalized)
             .map_err(|_| "Could not serialize remote direct config")?;
         file.flush()
@@ -155,7 +157,7 @@ impl DirectConfig {
         if order.is_empty() {
             return Err("Route priority must include at least one route.");
         }
-        self.route_priority = RouteKind::normalize_priority(&order);
+        self.route_priority = RouteKind::default_priority();
         Ok(())
     }
 }
@@ -187,10 +189,7 @@ mod tests {
         assert_eq!(cfg.direct_port, 41922);
         cfg.set_route_priority(vec![RouteKind::Relay, RouteKind::Lan])
             .unwrap();
-        assert_eq!(
-            cfg.route_priority,
-            vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale]
-        );
+        assert_eq!(cfg.route_priority, RouteKind::default_priority());
         cfg.save(root.path()).unwrap();
 
         #[cfg(unix)]
@@ -208,6 +207,20 @@ mod tests {
 
         let restored = DirectConfig::load(root.path()).unwrap();
         assert_eq!(restored, cfg);
+
+        // An existing saved Relay-first global preference is ignored on both peek and load while
+        // preserving direct listener switches and port.
+        std::fs::write(
+            root.path().join("remote-direct.json"),
+            r#"{"version":1,"lan_enabled":true,"tailscale_enabled":true,"direct_port":41922,"route_priority":["relay","tailscale","lan"]}"#,
+        )
+        .unwrap();
+        let peeked = DirectConfig::peek(root.path());
+        assert!(peeked.lan_enabled && peeked.tailscale_enabled);
+        assert_eq!(peeked.direct_port, 41922);
+        assert_eq!(peeked.route_priority, RouteKind::default_priority());
+        let loaded = DirectConfig::load(root.path()).unwrap();
+        assert_eq!(loaded, peeked);
 
         for bad in [
             "{",

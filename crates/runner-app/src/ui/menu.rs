@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::theme;
 use crate::ui::app_zoom;
-use crate::ui::button::{IconButton, IconButtonSize};
+use crate::ui::button::{ButtonVariant, IconButton, IconButtonSize};
 use crate::ui::scrollbar::Scrollbar;
 use crate::ui::tooltip::tooltip_view;
 
@@ -402,6 +402,7 @@ pub struct PopoverMenu {
     trigger_tooltip: Option<crate::i18n::Text>,
     trigger_label: Option<MenuTriggerLabel>,
     trigger_highlighted: bool,
+    highlight_trigger_when_open: bool,
     header_renderer: Option<HeaderRenderer>,
     on_trigger_press: Option<DismissHandler>,
     on_trigger_double_click: Option<DismissHandler>,
@@ -439,6 +440,7 @@ impl PopoverMenu {
             trigger_tooltip: Some(crate::i18n::message("ui.more_actions")),
             trigger_label: None,
             trigger_highlighted: false,
+            highlight_trigger_when_open: false,
             header_renderer: None,
             on_trigger_press: None,
             on_trigger_double_click: None,
@@ -550,6 +552,11 @@ impl PopoverMenu {
         self
     }
 
+    pub fn highlight_trigger_when_open(mut self, highlight: bool) -> Self {
+        self.highlight_trigger_when_open = highlight;
+        self
+    }
+
     pub fn align_right(mut self) -> Self {
         self.align_right = true;
         self
@@ -634,6 +641,20 @@ impl PopoverMenu {
     #[cfg(test)]
     pub(crate) fn trigger_icon_name(&self) -> &str {
         &self.trigger_icon
+    }
+
+    #[cfg(test)]
+    pub fn header_entries(&self) -> Vec<(String, Option<String>)> {
+        self.items
+            .iter()
+            .filter(|item| item.header)
+            .map(|item| {
+                (
+                    item.label.to_string(),
+                    item.description.as_ref().map(ToString::to_string),
+                )
+            })
+            .collect()
     }
 
     /// The labels as of the last render, which is when they follow the language.
@@ -781,7 +802,7 @@ impl PopoverMenu {
                                     })
                                     .font_family(theme::UI_MONOSPACE_FONT)
                                     .text_size(rems(12. / 16.))
-                                    .text_color(theme::muted())
+                                    .text_color(theme::text())
                                     .child(value)
                             })),
                     );
@@ -1056,9 +1077,15 @@ impl Render for PopoverMenu {
                 })
                 .into_any_element()
         } else {
+            let open_bg = self.highlight_trigger_when_open && self.state.open;
             let trigger = IconButton::new("popover-trigger", self.trigger_icon.clone())
+                .variant(if open_bg {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
                 .size(self.trigger_size)
-                .highlighted(self.trigger_highlighted && !self.state.open)
+                .highlighted(self.trigger_highlighted && !open_bg)
                 .focus_handle(self.focus_handle.clone())
                 .keyboard_activation(false)
                 .on_press(move |window, cx| {

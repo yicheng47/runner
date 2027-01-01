@@ -4,8 +4,8 @@ use crate::surfaces::settings::page::{settings_section_heading, SettingsPane};
 use crate::{theme, NativeRoot};
 use gpui::prelude::*;
 use gpui::{
-    div, rems, svg, AnyElement, Context, DragMoveEvent, Entity, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, Render, SharedString, Subscription, Window,
+    div, rems, svg, AnyElement, Context, Entity, FocusHandle, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, Subscription, Window,
 };
 use runner_app::ui::{Button, ButtonSize, ButtonVariant, FieldValidation, TextField, Toggle};
 use runner_core::remote::{
@@ -15,39 +15,6 @@ use runner_core::remote::{
 use std::rc::Rc;
 
 const TAILSCALE_WEBSITE_URL: &str = "https://tailscale.com";
-
-#[derive(Clone)]
-pub(super) struct RoutePriorityDrag {
-    pub(super) route: RouteKind,
-    label: &'static str,
-    icon: &'static str,
-}
-
-impl Render for RoutePriorityDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(rems(10. / 16.))
-            .py(rems(5. / 16.))
-            .rounded(rems(6. / 16.))
-            .border_1()
-            .border_color(theme::with_alpha(theme::accent(), 0.45))
-            .bg(theme::panel())
-            .when(!theme::is_glass(), |ghost| ghost.shadow_lg())
-            .flex()
-            .items_center()
-            .gap(rems(6. / 16.))
-            .text_size(theme::text_ui())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::text())
-            .child(
-                svg()
-                    .path(self.icon)
-                    .size(rems(13. / 16.))
-                    .text_color(theme::accent()),
-            )
-            .child(self.label)
-    }
-}
 
 pub(super) struct DirectPortDialog {
     pub(super) field: Entity<TextField>,
@@ -84,35 +51,6 @@ impl HostFirewallHintPlatform {
             Self::MacOs
         }
     }
-}
-
-pub(super) fn reorder_priority_move(
-    priority: &[RouteKind],
-    dragged: RouteKind,
-    target: RouteKind,
-) -> Vec<RouteKind> {
-    let mut order = RouteKind::normalize_priority(priority);
-    if dragged == target {
-        return order;
-    }
-    let Some(from) = order.iter().position(|r| *r == dragged) else {
-        return order;
-    };
-    let Some(to) = order.iter().position(|r| *r == target) else {
-        return order;
-    };
-    let moved = order.remove(from);
-    order.insert(to, moved);
-    order
-}
-
-pub(super) fn promote_priority_route(priority: &[RouteKind], route: RouteKind) -> Vec<RouteKind> {
-    let mut order = RouteKind::normalize_priority(priority);
-    if let Some(pos) = order.iter().position(|r| *r == route) {
-        let moved = order.remove(pos);
-        order.insert(0, moved);
-    }
-    order
 }
 
 pub(super) fn route_display_name(route: RouteKind) -> &'static str {
@@ -1088,190 +1026,6 @@ impl NativeRoot {
             .into_any_element()
     }
 
-    pub(super) fn render_outbound_default_order_bar(
-        &self,
-        status: &RemoteStatus,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let dragged = self.settings_page.remote.route_drag;
-        let drop_target = self.settings_page.remote.route_drop_target;
-        let busy = self.settings_page.remote.busy;
-        let current_priority = RouteKind::normalize_priority(&status.route_priority);
-
-        let chip = |index: usize, route: RouteKind, cx: &mut Context<Self>| -> AnyElement {
-            let primary = index == 0;
-            let label = short_route_text(route);
-            let icon_path = route_icon_path(route);
-            let drag = RoutePriorityDrag {
-                route,
-                label,
-                icon: icon_path,
-            };
-            let drag_root = cx.entity();
-            let click_priority = current_priority.clone();
-            let drop_priority = current_priority.clone();
-            let selector = match route {
-                RouteKind::Lan => "REMOTE_PRIORITY_CHIP_LAN",
-                RouteKind::Relay => "REMOTE_PRIORITY_CHIP_RELAY",
-                RouteKind::Tailscale => "REMOTE_PRIORITY_CHIP_TAILSCALE",
-            };
-            let is_drop = drop_target == Some(route) && dragged.is_some_and(|d| d != route);
-            div()
-                .id(SharedString::from(format!(
-                    "route-priority-chip-{}",
-                    route.as_str()
-                )))
-                .debug_selector(move || selector.into())
-                .px(rems(7. / 16.))
-                .py(rems(2. / 16.))
-                .rounded(rems(6. / 16.))
-                .border_1()
-                .border_color(if is_drop {
-                    theme::accent()
-                } else if primary {
-                    theme::with_alpha(theme::accent(), 0.45)
-                } else {
-                    theme::border()
-                })
-                .bg(if primary {
-                    theme::with_alpha(theme::accent(), 0.12)
-                } else {
-                    theme::raised()
-                })
-                .when(dragged == Some(route), |el| el.opacity(0.45))
-                .flex()
-                .items_center()
-                .gap(rems(4. / 16.))
-                .cursor_grab()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !primary && !busy {
-                        let next = promote_priority_route(&click_priority, route);
-                        this.set_global_route_priority_order(next, cx);
-                    }
-                }))
-                .on_drag(drag, move |drag: &RoutePriorityDrag, _, _, cx| {
-                    drag_root.update(cx, |this, cx| {
-                        this.settings_page.remote.route_drag = Some(drag.route);
-                        this.settings_page.remote.route_drop_target = None;
-                        cx.notify();
-                    });
-                    cx.new(|_| drag.clone())
-                })
-                .on_drag_move::<RoutePriorityDrag>(cx.listener(
-                    move |this, event: &DragMoveEvent<RoutePriorityDrag>, _, cx| {
-                        if !event.bounds.contains(&event.event.position) {
-                            return;
-                        }
-                        let dragged_route = event.drag(cx).route;
-                        let target = (dragged_route != route).then_some(route);
-                        if this.settings_page.remote.route_drop_target != target {
-                            this.settings_page.remote.route_drop_target = target;
-                            cx.notify();
-                        }
-                    },
-                ))
-                .on_drop(cx.listener(move |this, drag: &RoutePriorityDrag, _, cx| {
-                    this.settings_page.remote.route_drag = None;
-                    this.settings_page.remote.route_drop_target = None;
-                    if drag.route != route && !this.settings_page.remote.busy {
-                        let next = reorder_priority_move(&drop_priority, drag.route, route);
-                        this.set_global_route_priority_order(next, cx);
-                    } else {
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    svg()
-                        .path("grip-vertical.svg")
-                        .size(rems(12. / 16.))
-                        .flex_none()
-                        .text_color(theme::faint()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::text_meta())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if primary {
-                            theme::accent()
-                        } else {
-                            theme::muted()
-                        })
-                        .child((index + 1).to_string()),
-                )
-                .child(
-                    svg()
-                        .path(icon_path)
-                        .size(rems(13. / 16.))
-                        .flex_none()
-                        .text_color(if primary {
-                            theme::accent()
-                        } else {
-                            theme::muted()
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(theme::text_meta())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if primary {
-                            theme::text()
-                        } else {
-                            theme::muted()
-                        })
-                        .child(label),
-                )
-                .into_any_element()
-        };
-
-        let mut bar = div()
-            .debug_selector(|| "REMOTE_PRIORITY_BAR".into())
-            .px_3()
-            .py(rems(6. / 16.))
-            .bg(theme::with_alpha(theme::raised(), 0.45))
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_1()
-            .child(
-                div()
-                    .text_size(theme::text_meta())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::muted())
-                    .mr_1()
-                    .child(crate::i18n::text("remote.default_order")),
-            );
-
-        for (index, &route) in current_priority.iter().enumerate() {
-            if index > 0 {
-                bar = bar.child(
-                    svg()
-                        .path("arrow-right.svg")
-                        .size(rems(12. / 16.))
-                        .flex_none()
-                        .text_color(theme::faint()),
-                );
-            }
-            bar = bar.child(chip(index, route, cx));
-        }
-
-        bar.child(div().flex_1())
-            .child(
-                div()
-                    .text_size(theme::text_meta())
-                    .text_color(theme::faint())
-                    .child(crate::i18n::text("remote.drag_to_reorder")),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn set_global_route_priority_order(
-        &mut self,
-        order: Vec<RouteKind>,
-        cx: &mut Context<Self>,
-    ) {
-        self.remote_request(false, move |c| c.remote_set_route_priority(order), cx);
-    }
-
     fn firewall_hint_platform(&self) -> HostFirewallHintPlatform {
         #[cfg(test)]
         if let Some(platform) = self.settings_page.remote.firewall_hint_platform {
@@ -1504,7 +1258,7 @@ impl NativeRoot {
                         ))
                         .child(crate::i18n::text("remote.access_incoming_short"))
                         .child(super::detail(
-                            "remote.fingerprint",
+                            "remote.incoming_fingerprint",
                             fingerprint.clone(),
                             true,
                         ));

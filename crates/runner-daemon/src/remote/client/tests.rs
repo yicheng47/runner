@@ -1762,7 +1762,7 @@ async fn closed_window_replaced_link_and_bad_handshake_are_clear_and_never_retri
     let closed_link = fixture.make_pairing_link(Secret("AAAAAAAAAAAAAAAAAAAAAA".into()));
     assert_eq!(
         fixture.client.pair_link(closed_link).await.unwrap_err(),
-        "Pairing isn't open on host. Choose Pair a device there."
+        "Pairing isn't open on host. Choose Show pairing link there."
     );
     // Replaced link -> wrongPin translated to user message.
     let stale_link = fixture.open_pairing_link();
@@ -1787,7 +1787,7 @@ async fn closed_window_replaced_link_and_bad_handshake_are_clear_and_never_retri
         .await;
     assert_eq!(
         fixture.client.pair_link(link).await.unwrap_err(),
-        "Pairing isn't open on host. Choose Pair a device there."
+        "Pairing isn't open on host. Choose Show pairing link there."
     );
     assert_eq!(fixture.relay.opens.load(Ordering::Relaxed), 4);
 }
@@ -9676,9 +9676,19 @@ mod lan_route_tests {
             .expect("LAN probe should complete and enter the recheck gate");
 
         // Flip priority WHILE the probe recheck is in flight (after higher_route_targets ran!).
-        let _ = fixture
-            .priority_tx
-            .send(vec![RouteKind::Relay, RouteKind::Lan]);
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
         let rejected_wait = rejected.notified();
         recheck_gate.release();
         tokio::time::timeout(Duration::from_secs(5), rejected_wait)
@@ -9702,9 +9712,11 @@ mod lan_route_tests {
             .probe_recheck_rejected
             .lock()
             .unwrap() = Some(rejected2.clone());
-        let _ = fixture
-            .priority_tx
-            .send(vec![RouteKind::Lan, RouteKind::Relay]);
+        fixture
+            .client
+            .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), recheck_gate2.entered())
             .await
             .expect("LAN probe for old endpoint should enter recheck gate");
@@ -10360,8 +10372,17 @@ mod lan_route_tests {
         fixture.drop_client_routes();
         while events.try_recv().is_ok() {}
         fixture
-            .priority_tx
-            .send(vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale])
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![],
+                    turned_off: false,
+                },
+            )
+            .await
             .unwrap();
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Silent;
         *fixture.service.tailscale_behavior.lock().unwrap() = DirectBehavior::Silent;
@@ -13299,8 +13320,8 @@ mod lan_route_tests {
             "computer A policy changes must never wake unrelated computer B"
         );
 
-        // Re-enable LAN (down), hold a fork across 30 s, and flip global priority to [Relay, Lan]:
-        // LAN must not be dialed.
+        // Re-enable LAN (down), hold a fork across 30 s, and flip per-computer priority to
+        // [Relay, Lan]: LAN must not be dialed.
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
         fixture
             .client
@@ -13314,9 +13335,19 @@ mod lan_route_tests {
         advance_both(&wall, 32).await;
 
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Live;
-        let _ = fixture
-            .priority_tx
-            .send(vec![RouteKind::Relay, RouteKind::Lan]);
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
         rel_p.send(()).unwrap();
         assert_eq!(fork_p.await.unwrap().unwrap().result["session"], "forked");
         advance_both(&wall, 4).await;
@@ -13332,9 +13363,11 @@ mod lan_route_tests {
         // LAN endpoint directly WITHOUT publishing policy_epoch: higher_probe_sleep must recheck
         // the current plan itself and dial only the replacement endpoint before policy_epoch runs.
         *fixture.service.direct_behavior.lock().unwrap() = DirectBehavior::Down;
-        let _ = fixture
-            .priority_tx
-            .send(vec![RouteKind::Lan, RouteKind::Relay]);
+        fixture
+            .client
+            .set_computer_routes(fixture.host_fp.clone(), ComputerRoutePolicy::default())
+            .await
+            .unwrap();
         advance_both(&wall, 2).await;
         fixture.service.lan_opened_endpoints.lock().unwrap().clear();
 
@@ -15422,6 +15455,129 @@ mod lan_route_tests {
             lan_only.route_override.as_ref().unwrap().disabled,
             vec![RouteKind::Relay]
         );
+    }
+
+    #[tokio::test]
+    async fn saved_relay_first_global_order_is_ignored_while_explicit_per_computer_override_survives(
+    ) {
+        let fixture = DualFixture::new(true).await;
+        let port = fixture.service.lan_addr.port();
+
+        // Seed a stale Relay-first global preference on disk and in the watch channel BEFORE
+        // pairing so any regression in `pair_link` or `effective_dial_plan` is caught directly.
+        std::fs::write(
+            fixture.root.path().join("remote-direct.json"),
+            r#"{"version":1,"lan_enabled":false,"tailscale_enabled":false,"direct_port":41920,"route_priority":["relay","tailscale","lan"]}"#,
+        )
+        .unwrap();
+        let loaded_cfg =
+            crate::remote::direct_config::DirectConfig::load(fixture.root.path()).unwrap();
+        assert_eq!(loaded_cfg.route_priority, RouteKind::default_priority());
+        fixture.priority_tx.send_replace(vec![
+            RouteKind::Relay,
+            RouteKind::Tailscale,
+            RouteKind::Lan,
+        ]);
+
+        // Pair default computer (A) with LAN + Relay and verify pairing dials LAN first.
+        let lan_before_pair = fixture.service.lan_opens.load(Ordering::Relaxed);
+        let relay_before_pair = fixture.service.relay_opens.load(Ordering::Relaxed);
+        let link = fixture.open_link(true, true);
+        fixture.client.pair_link(link).await.unwrap();
+        assert_eq!(
+            fixture.service.lan_opens.load(Ordering::Relaxed),
+            lan_before_pair + 1,
+            "pair_link must dial LAN first despite Relay-first global priority"
+        );
+        assert_eq!(
+            fixture.service.relay_opens.load(Ordering::Relaxed),
+            relay_before_pair,
+            "pair_link must not dial Relay ahead of healthy LAN"
+        );
+        let default_fp = fixture.host_fp.clone();
+
+        // Add custom-ordered computer (B) with Relay -> LAN -> Tailscale and Tailscale disabled.
+        let custom_fp = fixture.add_paired_computer("3").await;
+        fixture
+            .client
+            .import_computer_routes(
+                custom_fp.clone(),
+                custom_fp.clone(),
+                Some(DirectEndpoint {
+                    address: "127.0.0.1".into(),
+                    port,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        fixture
+            .client
+            .set_computer_routes(
+                custom_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![RouteKind::Tailscale],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let default_plan: Vec<RouteKind> = fixture
+            .client
+            .effective_dial_plan(&default_fp, None)
+            .await
+            .into_iter()
+            .map(|target| target.kind())
+            .collect();
+        assert_eq!(
+            default_plan,
+            vec![RouteKind::Lan, RouteKind::Relay],
+            "default computer must dial LAN first despite saved Relay-first global order"
+        );
+
+        let custom_plan: Vec<RouteKind> = fixture
+            .client
+            .effective_dial_plan(&custom_fp, None)
+            .await
+            .into_iter()
+            .map(|target| target.kind())
+            .collect();
+        assert_eq!(
+            custom_plan,
+            vec![RouteKind::Relay, RouteKind::Lan],
+            "explicit per-computer Relay-first order must survive"
+        );
+
+        // Resetting custom computer back to default restores LAN-first while preserving disabled routes.
+        let reset = fixture
+            .client
+            .set_computer_routes(
+                custom_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: true,
+                    order: vec![],
+                    disabled: vec![RouteKind::Tailscale],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reset.route_override.as_ref().unwrap().use_default);
+        assert_eq!(
+            reset.route_override.as_ref().unwrap().disabled,
+            vec![RouteKind::Tailscale]
+        );
+        let reset_plan: Vec<RouteKind> = fixture
+            .client
+            .effective_dial_plan(&custom_fp, None)
+            .await
+            .into_iter()
+            .map(|target| target.kind())
+            .collect();
+        assert_eq!(reset_plan, vec![RouteKind::Lan, RouteKind::Relay]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -17726,13 +17882,21 @@ mod lan_route_tests {
     async fn direct_startup_relay_first_priority_does_not_immediately_replace_healthy_lan_on_refresh(
     ) {
         let fixture = DualFixture::new(true).await;
-        fixture.priority_tx.send_replace(vec![
-            RouteKind::Relay,
-            RouteKind::Lan,
-            RouteKind::Tailscale,
-        ]);
         let link = fixture.open_link(false, true);
         fixture.client.pair_link(link).await.unwrap();
+        fixture
+            .client
+            .set_computer_routes(
+                fixture.host_fp.clone(),
+                ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![],
+                    turned_off: false,
+                },
+            )
+            .await
+            .unwrap();
         fixture.drop_client_routes();
         fixture.client.clear_directory().await;
 

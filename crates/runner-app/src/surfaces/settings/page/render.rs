@@ -139,7 +139,6 @@ impl NativeRoot {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let cleared = this.settings_page.sidebar.clear_drag()
-                        | this.settings_page.remote.clear_route_drag()
                         | this.settings_page.terminal_fallback_fonts.clear_drag()
                         | this.remote_client.clear_computer_route_drag();
                     if cleared {
@@ -151,7 +150,6 @@ impl NativeRoot {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let cleared = this.settings_page.sidebar.clear_drag()
-                        | this.settings_page.remote.clear_route_drag()
                         | this.settings_page.terminal_fallback_fonts.clear_drag()
                         | this.remote_client.clear_computer_route_drag();
                     if cleared {

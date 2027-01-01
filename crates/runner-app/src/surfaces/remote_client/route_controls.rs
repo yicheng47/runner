@@ -260,7 +260,6 @@ pub(crate) struct ComputerRoutePage {
     pub(crate) active_route: Option<RouteKind>,
     pub(crate) active_rtt_ms: Option<u32>,
     pub(crate) relay_configured: bool,
-    pub(crate) global_priority: Vec<RouteKind>,
     pub(crate) expanded_route: Option<RouteKind>,
     pub(crate) editor: Option<InlineRouteEditor>,
     pub(crate) relay_probe: RelayProbeState,
@@ -556,14 +555,14 @@ fn import_footer_note(
 #[cfg(test)]
 pub(crate) fn import_footer_note_for_test(
     computer: &Computer,
-    global_priority: &[RouteKind],
+    _global_priority: &[RouteKind],
     lan: Option<DirectEndpoint>,
     tailscale: Option<DirectEndpoint>,
 ) -> String {
     let policy = computer.route_override.as_ref();
     let effective_order = match policy {
         Some(p) if !p.use_default && !p.order.is_empty() => order_routes(&p.order),
-        _ => order_routes(global_priority),
+        _ => order_routes(&RouteKind::default_priority()),
     };
     let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
     let parsed = ParsedImportLink {
@@ -773,7 +772,7 @@ impl RemoteClient {
     pub(crate) fn open_computer_route_page(
         &mut self,
         computer: &Computer,
-        status: &RemoteStatus,
+        _status: &RemoteStatus,
         expand_route: Option<RouteKind>,
         window: &mut Window,
         cx: &mut Context<NativeRoot>,
@@ -804,7 +803,6 @@ impl RemoteClient {
             active_route: computer.active_route,
             active_rtt_ms: computer.active_rtt_ms,
             relay_configured: computer.relay_configured || computer.relay_host_id.is_some(),
-            global_priority: status.route_priority.clone(),
             expanded_route: None,
             editor: None,
             relay_probe: RelayProbeState::Idle,
@@ -2365,13 +2363,8 @@ impl RemoteClient {
             })
             .flatten();
 
-        let global_priority = if status.route_priority.is_empty() {
-            &page.global_priority
-        } else {
-            &status.route_priority
-        };
         let effective_order = if policy_snapshot.use_default || policy_snapshot.order.is_empty() {
-            order_routes(global_priority)
+            order_routes(&RouteKind::default_priority())
         } else {
             order_routes(&policy_snapshot.order)
         };
@@ -3074,6 +3067,14 @@ impl RemoteClient {
                             )
                         };
 
+                        let unconfigured_subtitle = match route {
+                            RouteKind::Tailscale => {
+                                crate::i18n::text("remote.tailscale_add_subtitle")
+                            }
+                            RouteKind::Lan | RouteKind::Relay => {
+                                crate::i18n::text("remote.no_address_saved")
+                            }
+                        };
                         let subtitle: Option<AnyElement> = if is_expanded {
                             None
                         } else if let Some(ep) = endpoint {
@@ -3089,10 +3090,15 @@ impl RemoteClient {
                         } else {
                             Some(
                                 div()
+                                    .when(route == RouteKind::Tailscale, |el| {
+                                        el.debug_selector(|| {
+                                            "REMOTE_ROUTE_TAILSCALE_ADD_SUBTITLE".into()
+                                        })
+                                    })
                                     .text_size(theme::text_meta())
                                     .text_color(theme::faint())
                                     .truncate()
-                                    .child(crate::i18n::text("remote.no_address_saved"))
+                                    .child(unconfigured_subtitle)
                                     .into_any_element(),
                             )
                         };
@@ -3206,7 +3212,7 @@ impl RemoteClient {
                             label: full_route_label(route),
                             icon: route_icon(route),
                             subtitle: endpoint.map_or_else(
-                                || crate::i18n::text("remote.no_address_saved").to_owned(),
+                                || unconfigured_subtitle.to_owned(),
                                 |ep| ep.format_host_port(),
                             ),
                             subtitle_mono: endpoint.is_some(),
@@ -3607,74 +3613,94 @@ impl RemoteClient {
             crate::i18n::text("remote.routes_page_footer").to_owned()
         };
 
-        let routes_footer = div()
-            .debug_selector(|| "REMOTE_COMPUTER_ROUTES_FOOTER".into())
-            .text_size(theme::text_meta())
-            .text_color(theme::faint())
-            .child(footer_text);
-
-        // 8. Paste pairing link row card
         let paste_root = cx.weak_entity();
-        let paste_link_card = div()
+        let import_link_action = div()
             .id("computer-paste-pairing-link")
             .debug_selector(|| "REMOTE_COMPUTER_PASTE_LINK".into())
-            .rounded(rems(10. / 16.))
-            .border_1()
-            .border_color(theme::border())
-            .bg(theme::panel())
-            .px_4()
-            .py(rems(12. / 16.))
+            .flex_none()
+            .max_w_full()
             .cursor_pointer()
-            .hover(|el| el.bg(theme::surface_selected()))
+            .rounded(rems(4. / 16.))
+            .px(rems(4. / 16.))
+            .py(rems(2. / 16.))
+            .hover(|el| el.bg(theme::raised()))
             .flex()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .gap(rems(6. / 16.))
+            .text_size(theme::text_meta())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::text())
             .on_click(move |_, window, cx| {
                 let _ = paste_root.update(cx, |root, cx| {
                     root.remote_client.open_import_link_dialog(window, cx);
                 });
             })
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        svg()
-                            .path("link-2.svg")
-                            .size(rems(14. / 16.))
-                            .flex_none()
-                            .text_color(theme::accent()),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::text_ui())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::accent())
-                            .child(crate::i18n::text("remote.paste_pairing_link")),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::text_meta())
-                            .text_color(theme::muted())
-                            .child(crate::i18n::tf(
-                                "remote.update_addresses_from",
-                                &[("computer", computer_name.clone())],
-                            )),
-                    ),
-            )
-            .child(
                 svg()
-                    .path("chevron-right.svg")
-                    .size(rems(14. / 16.))
+                    .path("link-2.svg")
+                    .size(rems(13. / 16.))
                     .flex_none()
                     .text_color(theme::muted()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(crate::i18n::text("remote.import_addresses_from_link")),
             );
 
-        // 9. Pairing section card
+        let routes_footer = div()
+            .debug_selector(|| "REMOTE_COMPUTER_ROUTES_FOOTER".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x_3()
+            .gap_y_1()
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(theme::text_meta())
+                    .text_color(theme::faint())
+                    .child(footer_text),
+            )
+            .child(import_link_action);
+
+        // 8. Pairing section card
+        let render_fingerprint_groups = |fp: &str, selector: &'static str, color: gpui::Hsla| {
+            let groups: Vec<&str> = fp.split_whitespace().collect();
+            if groups.len() <= 1 {
+                return div()
+                    .debug_selector(move || selector.into())
+                    .min_w_0()
+                    .max_w_full()
+                    .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                    .text_size(theme::text_meta())
+                    .text_color(color)
+                    .child(fp.to_owned());
+            }
+            div()
+                .debug_selector(move || selector.into())
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(rems(6. / 16.))
+                .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                .text_size(theme::text_meta())
+                .text_color(color)
+                .children(groups.into_iter().enumerate().map(|(idx, group)| {
+                    let text = group.to_owned();
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || format!("{selector}_GROUP_{idx}"))
+                        })
+                        .child(text)
+                }))
+        };
         let paired_date = format_paired_date(live_computer.paired_at.as_deref());
         let revoke_root = cx.weak_entity();
         let revoking = page.revoking_incoming;
@@ -3700,26 +3726,31 @@ impl RemoteClient {
                     .gap_2()
                     .child(
                         div()
+                            .debug_selector(|| "REMOTE_COMPUTER_FINGERPRINT_LABEL".into())
                             .text_size(theme::text_ui())
                             .text_color(theme::text())
-                            .child(crate::i18n::text("remote.fingerprint")),
+                            .child(crate::i18n::text("remote.computer_fingerprint")),
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .font_family(theme::SYSTEM_MONOSPACE_FONT)
-                                    .text_size(theme::text_meta())
-                                    .text_color(theme::muted())
-                                    .child(if computer_fingerprint.is_empty() {
-                                        "—".to_owned()
-                                    } else {
-                                        computer_fingerprint.clone()
-                                    }),
-                            )
+                            .child(if computer_fingerprint.is_empty() {
+                                render_fingerprint_groups(
+                                    "—",
+                                    "REMOTE_COMPUTER_FINGERPRINT",
+                                    theme::muted(),
+                                )
+                            } else {
+                                render_fingerprint_groups(
+                                    &computer_fingerprint,
+                                    "REMOTE_COMPUTER_FINGERPRINT",
+                                    theme::muted(),
+                                )
+                            })
                             .when(!computer_fingerprint.is_empty(), |el| {
                                 el.child(page.fingerprint_copy.clone())
                             }),
@@ -3749,7 +3780,12 @@ impl RemoteClient {
                     ),
             );
 
-        if incoming_allowed {
+        if let Some(incoming_fp) = incoming_fingerprint {
+            let displayed_fp = incoming_fp.clone();
+            let revoke_id = SharedString::from(format!(
+                "computer-revoke-incoming-{}-{incoming_fp}",
+                live_computer.id
+            ));
             pairing_card = pairing_card.child(
                 div()
                     .border_t_1()
@@ -3763,17 +3799,54 @@ impl RemoteClient {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(theme::text_ui())
-                            .text_color(theme::text())
-                            .child(crate::i18n::tf(
-                                "remote.computer_can_open_this",
-                                &[("computer", computer_name.clone())],
-                            )),
+                            .when(narrow, |el| el.w_full())
+                            .when(!narrow, |el| el.flex_1().min_w_0())
+                            .max_w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(3. / 16.))
+                            .child(
+                                div()
+                                    .text_size(theme::text_ui())
+                                    .text_color(theme::text())
+                                    .child(crate::i18n::tf(
+                                        "remote.computer_can_open_this",
+                                        &[("computer", computer_name.clone())],
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x_2()
+                                    .gap_y_0p5()
+                                    .child(
+                                        div()
+                                            .debug_selector(|| {
+                                                "REMOTE_COMPUTER_INCOMING_FINGERPRINT_LABEL".into()
+                                            })
+                                            .flex_none()
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::muted())
+                                            .child(crate::i18n::text(
+                                                "remote.incoming_fingerprint",
+                                            )),
+                                    )
+                                    .child(render_fingerprint_groups(
+                                        &displayed_fp,
+                                        "REMOTE_COMPUTER_INCOMING_FINGERPRINT",
+                                        theme::text(),
+                                    )),
+                            ),
                     )
                     .child(
                         div()
-                            .id("computer-revoke-incoming")
+                            .id(revoke_id)
                             .debug_selector(|| "REMOTE_COMPUTER_REVOKE_INCOMING".into())
+                            .flex_none()
                             .text_size(theme::text_meta())
                             .text_color(theme::muted())
                             .when(!revoking, |el| {
@@ -3783,11 +3856,9 @@ impl RemoteClient {
                                 if revoking {
                                     return;
                                 }
-                                let Some(fp) = incoming_fingerprint.clone() else {
-                                    return;
-                                };
                                 let _ = revoke_root.update(cx, |root, cx| {
-                                    root.remote_client.revoke_computer_incoming(fp, cx);
+                                    root.remote_client
+                                        .revoke_computer_incoming(incoming_fp.clone(), cx);
                                 });
                             })
                             .child(crate::i18n::text("remote.revoke_incoming")),
@@ -3865,7 +3936,6 @@ impl RemoteClient {
                                 .child(err.clone())
                         })),
                 )
-                .child(paste_link_card)
                 .child(pairing_section)
                 .into_any_element(),
         )
@@ -4633,18 +4703,10 @@ impl RemoteClient {
             &computer,
         );
         let show_input = dialog.parsed.is_none();
-        let global_priority = self
-            .app_store
-            .read(cx)
-            .remote_status
-            .as_ref()
-            .filter(|s| !s.route_priority.is_empty())
-            .map(|s| s.route_priority.as_slice())
-            .unwrap_or(page.global_priority.as_slice());
         let policy = computer.route_override.as_ref();
         let effective_order = match policy {
             Some(p) if !p.use_default && !p.order.is_empty() => order_routes(&p.order),
-            _ => order_routes(global_priority),
+            _ => order_routes(&RouteKind::default_priority()),
         };
         let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
 

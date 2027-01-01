@@ -110,9 +110,8 @@ fn every_status_renders_in_both_languages_and_themes() {
                     assert!(pair.right() < host.left() && host.right() < add.left());
                     assert_eq!(pair.center().y, host.center().y);
                     assert_eq!(add.center().y, host.center().y);
-                    let guidance = visual.debug_bounds("REMOTE_DEVICES_EMPTY").unwrap();
-                    let order = visual.debug_bounds("REMOTE_PRIORITY_BAR").unwrap();
-                    assert!(guidance.top() >= order.bottom());
+                    assert!(visual.debug_bounds("REMOTE_DEVICES_EMPTY").is_some());
+                    assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
                     assert_eq!(
                         visual.debug_bounds("REMOTE_RELAY_SIGNED_OUT").is_some(),
                         !signed_in && !waiting
@@ -2410,12 +2409,9 @@ fn routes_card_covers_lan_states_priority_reorder_port_dialog_and_light_theme() 
                 cx.run_until_parked();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 assert!(visual.debug_bounds("REMOTE_ROUTES_CARD").is_some());
-                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
+                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
                 assert!(visual.debug_bounds("REMOTE_LAN_ADDRESS").is_some());
                 assert!(visual.debug_bounds("REMOTE_RELAY_SIGNED_OUT").is_some());
-                assert!(visual
-                    .debug_bounds("REMOTE_PRIORITY_CHIP_TAILSCALE")
-                    .is_some());
                 let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
                 visual.simulate_click(pair_btn.center(), Default::default());
                 cx.run_until_parked();
@@ -2503,7 +2499,7 @@ fn routes_card_covers_lan_states_priority_reorder_port_dialog_and_light_theme() 
                     Some(&(true, Some(41921)))
                 );
 
-                // Both LAN and Relay active: Priority chain bar appears; promoting Relay calls remote_set_route_priority.
+                // Both LAN and Relay active: global priority bar stays absent; per-computer routes govern order.
                 let both_status = RemoteStatus {
                     state: RemoteState::Connected {
                         since: chrono::Utc::now(),
@@ -2530,19 +2526,8 @@ fn routes_card_covers_lan_states_priority_reorder_port_dialog_and_light_theme() 
                     cx.notify();
                 });
                 cx.run_until_parked();
-                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
-                assert!(visual.debug_bounds("REMOTE_PRIORITY_CHIP_LAN").is_some());
-                let relay_chip = visual.debug_bounds("REMOTE_PRIORITY_CHIP_RELAY").unwrap();
-                visual.simulate_click(relay_chip.center(), Default::default());
-                cx.run_until_parked();
-                assert_eq!(
-                    requests.priority_requests.lock().unwrap().last(),
-                    Some(&vec![
-                        RouteKind::Relay,
-                        RouteKind::Lan,
-                        RouteKind::Tailscale
-                    ])
-                );
+                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
+                assert!(requests.priority_requests.lock().unwrap().is_empty());
             }
         });
     }
@@ -3989,7 +3974,7 @@ fn tailscale_route_states_priority_bar_and_address_edit_work_across_locales_and_
             visual.simulate_keystrokes("escape");
             cx.run_until_parked();
             assert!(visual.debug_bounds("REMOTE_LISTENER_POPOVER").is_none());
-            assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
+            assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
 
             // 2. All 4 non-active Tailscale states render their expected blocks.
             for (ts_state, expected_selector) in [
@@ -4066,8 +4051,7 @@ fn tailscale_route_states_priority_bar_and_address_edit_work_across_locales_and_
                 "Tailscale port change must not enable LAN"
             );
 
-            // 4. All 3 routes active -> 3-chip Priority bar renders; promoting Tailscale calls
-            //    remote_set_route_priority([Tailscale, Lan, Relay]).
+            // 4. All 3 routes active -> global priority bar stays removed; order is per-computer.
             let all_three = RemoteStatus {
                 state: RemoteState::Connected {
                     since: chrono::Utc::now(),
@@ -4100,22 +4084,7 @@ fn tailscale_route_states_priority_bar_and_address_edit_work_across_locales_and_
                 cx.notify();
             });
             cx.run_until_parked();
-            assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
-            assert!(visual.debug_bounds("REMOTE_PRIORITY_CHIP_LAN").is_some());
-            assert!(visual.debug_bounds("REMOTE_PRIORITY_CHIP_RELAY").is_some());
-            let ts_chip = visual
-                .debug_bounds("REMOTE_PRIORITY_CHIP_TAILSCALE")
-                .unwrap();
-            visual.simulate_click(ts_chip.center(), Default::default());
-            cx.run_until_parked();
-            assert_eq!(
-                requests.priority_requests.lock().unwrap().last(),
-                Some(&vec![
-                    RouteKind::Tailscale,
-                    RouteKind::Lan,
-                    RouteKind::Relay
-                ])
-            );
+            assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
 
             // 5. Computer route page edits a Tailscale MagicDNS hostname inline via Test & Save.
             let status_for_page = requests.status.lock().unwrap().clone();
@@ -4225,39 +4194,10 @@ fn incoming_listeners_and_outbound_default_order_stay_decoupled_with_firewall_hi
                 cx.run_until_parked();
                 let mut visual = VisualTestContext::from_window(window.into(), &cx);
                 assert!(visual.debug_bounds("REMOTE_INCOMING_HINT").is_none());
-                let routes_card = visual.debug_bounds("REMOTE_ROUTES_CARD").unwrap();
-                let devices_section = visual.debug_bounds("REMOTE_DEVICES").unwrap();
-                let priority_bar = visual.debug_bounds("REMOTE_PRIORITY_BAR").unwrap();
-                assert!(
-                    priority_bar.top() >= devices_section.top()
-                        && priority_bar.bottom() <= devices_section.bottom(),
-                    "Default order bar must live inside Computers and phones, not incoming listeners"
-                );
-                assert!(
-                    priority_bar.top() > routes_card.bottom(),
-                    "Default order bar must be separated below the incoming listeners card"
-                );
-                assert!(visual.debug_bounds("REMOTE_PRIORITY_CHIP_LAN").is_some());
-                assert!(visual
-                    .debug_bounds("REMOTE_PRIORITY_CHIP_TAILSCALE")
-                    .is_some());
-                assert!(visual.debug_bounds("REMOTE_PRIORITY_CHIP_RELAY").is_some());
+                assert!(visual.debug_bounds("REMOTE_ROUTES_CARD").is_some());
+                assert!(visual.debug_bounds("REMOTE_DEVICES").is_some());
+                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
                 assert!(visual.debug_bounds("REMOTE_LAN_FIREWALL_HINT").is_none());
-
-                let ts_chip = visual
-                    .debug_bounds("REMOTE_PRIORITY_CHIP_TAILSCALE")
-                    .unwrap();
-                visual.simulate_click(ts_chip.center(), Default::default());
-                cx.run_until_parked();
-                assert_eq!(
-                    requests.priority_requests.lock().unwrap().last(),
-                    Some(&vec![
-                        RouteKind::Tailscale,
-                        RouteKind::Lan,
-                        RouteKind::Relay
-                    ]),
-                    "outbound Default order must remain editable even when incoming LAN & Tailscale are off"
-                );
 
                 // Platform firewall hint strip when incoming LAN is Listening.
                 store.update(&mut cx, |store, cx| {
@@ -5323,7 +5263,7 @@ fn compact_tiles_open_close_copy_and_toggle_the_correct_listener() {
                     Some(&(false, None))
                 );
                 assert!(visual.debug_bounds("REMOTE_LAN_FIREWALL_HINT").is_none());
-                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
+                assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
                 for width in [1120., 1440.] {
                     visual.simulate_resize(size(px(width), px(900.)));
                     visual.run_until_parked();
@@ -7192,18 +7132,19 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                     let mut visual = VisualTestContext::from_window(window.into(), &cx);
                     let card = visual.debug_bounds("REMOTE_STATUS_CARD").unwrap();
                     let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                    let add_btn = visual.debug_bounds("REMOTE_ADD_COMPUTER").unwrap();
                     let hint = visual
                         .debug_bounds("REMOTE_PAIR_GUIDANCE")
                         .unwrap_or_else(|| {
                             panic!("missing all-off hint at {width} in {locale:?} {variant:?}")
                         });
                     assert!(
-                        hint.top() >= pair_btn.bottom(),
-                        "hint must sit below Pair a device: {hint:?} vs {pair_btn:?}"
+                        hint.top() >= pair_btn.bottom() && hint.top() >= add_btn.bottom(),
+                        "hint must sit below map actions: {hint:?} vs {pair_btn:?} / {add_btn:?}"
                     );
                     assert!(
-                        (hint.right() - pair_btn.right()).abs() <= px(1.),
-                        "hint must right-align with Pair a device: {hint:?} vs {pair_btn:?}"
+                        (hint.right() - add_btn.right()).abs() <= px(1.),
+                        "hint must right-align with map actions: {hint:?} vs {add_btn:?}"
                     );
                     assert!(
                         hint.left() >= card.left()
@@ -7264,8 +7205,9 @@ fn pairing_guidance_distinguishes_all_off_busy_degraded_and_outbound_maps_across
                 );
                 let hint = visual.debug_bounds("REMOTE_PAIR_GUIDANCE").unwrap();
                 let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
-                assert!(hint.top() >= pair_btn.bottom());
-                assert!((hint.right() - pair_btn.right()).abs() <= px(1.));
+                let add_btn = visual.debug_bounds("REMOTE_ADD_COMPUTER").unwrap();
+                assert!(hint.top() >= pair_btn.bottom() && hint.top() >= add_btn.bottom());
+                assert!((hint.right() - add_btn.right()).abs() <= px(1.));
 
                 // 3. Relay paused (direct routes off) shows hint; Relay available (Connecting,
                 //    Connected, Reconnecting) hides hint and enables pairing.
@@ -7665,7 +7607,10 @@ fn incoming_route_switches_transition_first_and_last_route_via_mouse_and_keyboar
                 })
                 .unwrap();
             cx.run_until_parked();
-            // Tab from Fingerprint copy in AllOffline mode skips disabled Pair a device -> LAN switch.
+            // Tab from Fingerprint copy in AllOffline mode skips disabled Show pairing link,
+            // lands on enabled + Add computer, and the next Tab moves to the LAN switch.
+            visual.simulate_keystrokes("tab");
+            visual.run_until_parked();
             visual.simulate_keystrokes("tab");
             visual.run_until_parked();
             press_key(&mut visual, "space");
@@ -7895,14 +7840,15 @@ fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback
         "failed revoke must keep both rows visible for retry"
     );
 
-    // Step 3: Retry revoking the selected incoming row (K2, the last REMOTE_DEVICE_ROW) when save
-    // succeeds -> K2 removed, match refreshes to K1 -> Both ways!
+    // Step 3: Retry revoking the selected incoming row (K1, the last REMOTE_DEVICE_ROW because
+    // sorting puts Connected K2 ahead of Offline K1) when save succeeds -> K1 removed, match
+    // refreshes to K2 -> Both ways!
     *requests.revoke_error.lock().unwrap() = None;
     *requests.device_matches.lock().unwrap() = runner_core::remote::RemoteDeviceMatches {
         revision: 2,
         matches: vec![runner_core::remote::RemoteDeviceMatch {
             computer_id: studio.id.clone(),
-            device_fingerprint: k1_fp.clone(),
+            device_fingerprint: k2_fp.clone(),
         }],
     };
     let device_row = visual.debug_bounds("REMOTE_DEVICE_ROW").unwrap();
@@ -7912,8 +7858,8 @@ fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback
     cx.run_until_parked();
     assert_eq!(
         requests.revoked_devices.lock().unwrap().as_slice(),
-        std::slice::from_ref(&k2_fp),
-        "menu revoke must revoke only the single selected incoming key K2"
+        std::slice::from_ref(&k1_fp),
+        "menu revoke must revoke only the single selected incoming key K1"
     );
     let after_first = store.read_with(&cx, |store, cx| {
         let clients = store.remote_clients.read(cx);
@@ -7930,11 +7876,11 @@ fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback
     assert_eq!(
         after_first,
         vec![crate::surfaces::remote_client::model::Access::Both],
-        "revoking K2 must leave K1 as a unique 1:1 match showing Both ways"
+        "revoking K1 must leave K2 as a unique 1:1 match showing Both ways"
     );
 
     // Step 4: Open computer detail page for Studio; test failed-save & timeout feedback in
-    // `revoke_computer_incoming`, then succeed revoking K1 -> yields Outgoing (Can open)!
+    // `revoke_computer_incoming`, then succeed revoking K2 -> yields Outgoing (Can open)!
     let comp_row = visual.debug_bounds("REMOTE_COMPUTER_ROW").unwrap();
     visual.simulate_click(comp_row.center(), gpui::Modifiers::default());
     cx.run_until_parked();
@@ -7964,10 +7910,10 @@ fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback
             );
         })
         .unwrap();
-    // Match was refreshed back from daemon so K1 can be retried!
+    // Match was refreshed back from daemon so K2 can be retried!
     assert_eq!(
         store.read_with(&cx, |s, _| s.remote_device_matches.get(&studio.id).cloned()),
-        Some(k1_fp.clone())
+        Some(k2_fp.clone())
     );
 
     // 4b. Timeout in detail handler reports unknown outcome and refreshes trust!
@@ -8005,7 +7951,7 @@ fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback
         "stale revoke target must be rejected before dispatch"
     );
 
-    // 4d. Retry detail revoke cleanly -> K1 revoked, row becomes Outgoing (Can open)!
+    // 4d. Retry detail revoke cleanly -> K2 revoked, row becomes Outgoing (Can open)!
     *requests.revoke_error.lock().unwrap() = None;
     let detail_revoke = visual
         .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
@@ -8014,8 +7960,8 @@ fn verified_matches_three_row_revoke_flow_both_handlers_and_failed_save_feedback
     cx.run_until_parked();
     assert_eq!(
         requests.revoked_devices.lock().unwrap().as_slice(),
-        &[k2_fp, k1_fp],
-        "detail revoke must revoke only the single selected incoming key K1"
+        &[k1_fp, k2_fp],
+        "detail revoke must revoke only the single selected incoming key K2"
     );
     assert!(
         visual
@@ -9561,6 +9507,934 @@ fn route_cards_align_icons_switches_and_relay_pause_resume_keeps_direct_route_ac
                 assert!(visual.debug_bounds("REMOTE_LAN_LISTENING").is_some());
                 assert!(visual.debug_bounds("REMOTE_TAILSCALE_LISTENING").is_some());
             }
+        });
+    }
+}
+
+#[test]
+fn map_header_actions_fit_with_long_name_and_add_computer_stays_available_when_hosting_off() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let requests = std::sync::Arc::new(RemoteRequests::default());
+            let long_name = "Very-Long-Engineering-Workstation-MacBook-Pro-2027-Primary";
+            let status_off = RemoteStatus {
+                state: RemoteState::Off,
+                lan: LanListenerStatus::Off,
+                tailscale: TailscaleListenerStatus::Off,
+                direct_port: 41920,
+                host_name: Some(long_name.into()),
+                fingerprint: Some("2d43 1111 2222 3333 9405".into()),
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = status_off.clone();
+            let window = switch_window(&mut cx, &store, temp.path(), "map-header-1744");
+            cx.run_until_parked();
+            store.update(&mut cx, |store, cx| {
+                store.client = DaemonClient::new(requests.clone());
+                store.remote_status = Some(status_off.clone());
+                store.remote_trust = Some(RemoteTrust {
+                    fingerprint: status_off.fingerprint.clone(),
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, _, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = SettingsPane::Remote;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            // 1. With all incoming routes off, Show pairing link is disabled while + Add computer
+            //    in the map header stays enabled and opens the link dialog.
+            for (width, height) in [(640., 760.), (840., 800.), (1120., 900.)] {
+                cx.simulate_window_resize(window.into(), size(px(width), px(height)));
+                cx.run_until_parked();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                let card = visual.debug_bounds("REMOTE_STATUS_CARD").unwrap();
+                let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                let add_btn = visual.debug_bounds("REMOTE_ADD_COMPUTER").unwrap();
+                let devices = visual.debug_bounds("REMOTE_DEVICES").unwrap();
+                assert!(
+                    card.contains(&pair_btn.center()) && card.contains(&add_btn.center()),
+                    "both pairing actions must live in map header at {width} in {locale:?}"
+                );
+                assert!(
+                    add_btn.bottom() < devices.top(),
+                    "+ Add computer must not live in device list header"
+                );
+                assert!(
+                    pair_btn.right() <= add_btn.left() || pair_btn.bottom() <= add_btn.top(),
+                    "map actions must not overlap at {width} in {locale:?}: {pair_btn:?} vs {add_btn:?}"
+                );
+                assert!(
+                    pair_btn.left() >= card.left()
+                        && add_btn.right() <= card.right()
+                        && add_btn.bottom() <= card.bottom(),
+                    "map actions must stay inside card at {width} in {locale:?}"
+                );
+                // Show pairing link is disabled when hosting is off.
+                visual.simulate_click(pair_btn.center(), Default::default());
+                cx.run_until_parked();
+                assert!(visual.debug_bounds("REMOTE_PAIR_DEVICE_DIALOG").is_none());
+                // + Add computer stays available and opens the link entry dialog.
+                visual.simulate_click(add_btn.center(), Default::default());
+                cx.run_until_parked();
+                assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_some());
+                visual.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                assert!(visual.debug_bounds("COMPUTER_PAIR_LINK_INPUT").is_none());
+            }
+
+            // 2. With LAN listening (hosting fingerprint visible on the left), long host name
+            //    truncates cleanly and fingerprint sits left of both map actions without crowding.
+            let status_lan = RemoteStatus {
+                lan: LanListenerStatus::Listening {
+                    interface: "en0".into(),
+                    ipv4: "192.168.1.42".into(),
+                    port: 41920,
+                },
+                ..status_off
+            };
+            *requests.status.lock().unwrap() = status_lan.clone();
+            store.update(&mut cx, |store, cx| {
+                store.remote_status = Some(status_lan);
+                cx.notify();
+            });
+            for (width, height) in [(640., 760.), (920., 840.), (1160., 900.)] {
+                cx.simulate_window_resize(window.into(), size(px(width), px(height)));
+                cx.run_until_parked();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                let card = visual.debug_bounds("REMOTE_STATUS_CARD").unwrap();
+                let chip = visual.debug_bounds("REMOTE_FINGERPRINT_CHIP").unwrap();
+                let pair_btn = visual.debug_bounds("REMOTE_PAIR_DEVICE").unwrap();
+                let add_btn = visual.debug_bounds("REMOTE_ADD_COMPUTER").unwrap();
+                assert!(card.contains(&chip.center()));
+                assert!(
+                    chip.right() <= pair_btn.left() || chip.bottom() <= pair_btn.top(),
+                    "fingerprint chip must sit left of (or above on wrap) actions at {width} in {locale:?}: {chip:?} vs {pair_btn:?}"
+                );
+                assert!(
+                    pair_btn.right() <= add_btn.left() || pair_btn.bottom() <= add_btn.top(),
+                    "map actions must not overlap at {width} in {locale:?}: {pair_btn:?} vs {add_btn:?}"
+                );
+                if width >= 840. {
+                    assert!(
+                        pair_btn.right() <= add_btn.left(),
+                        "map actions must sit side-by-side at {width} in {locale:?}: {pair_btn:?} vs {add_btn:?}"
+                    );
+                }
+                if width >= 1160. {
+                    assert!(
+                        chip.right() <= pair_btn.left(),
+                        "fingerprint chip and both actions must stay on one header line at {width} in {locale:?}: {chip:?} vs {pair_btn:?}"
+                    );
+                }
+                assert!(add_btn.right() <= card.right());
+            }
+        });
+    }
+}
+
+#[test]
+fn device_list_sorting_duplicate_pairing_times_same_minute_revoke_and_stale_menu_dismissal() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let requests = std::sync::Arc::new(RemoteRequests::default());
+            requests
+                .revoke_installation_blocked
+                .store(true, std::sync::atomic::Ordering::Release);
+
+            let t_base = chrono::DateTime::parse_from_rfc3339("2026-12-12T09:18:10Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+            let same_last_seen = t_base + chrono::Duration::hours(2);
+
+            let fp_old = "28be 91fa 0c58 d37b 60a1".to_owned();
+            let fp_new = "9134 7c2f 4d3e 295e 15fc".to_owned();
+            let fp_phone = "aaaa 1111 2222 3333 4444".to_owned();
+            let comp_thinkpad = runner_core::remote::Computer {
+                id: "cccc 1111 2222 3333 4444".into(),
+                fingerprint: "cccc 1111 2222 3333 4444".into(),
+                name: "ThinkPad".into(),
+                online: true,
+                paired: true,
+                active_route: Some(RouteKind::Tailscale),
+                active_rtt_ms: Some(60),
+                lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                    address: "192.168.1.77".into(),
+                    port: 41920,
+                }),
+                lan_diagnostic: Some(runner_core::remote::DirectRouteDiagnostic {
+                    kind: runner_core::remote::DirectProbeFailureKind::TimedOut,
+                    endpoint: runner_core::remote::DirectEndpoint {
+                        address: "192.168.1.77".into(),
+                        port: 41920,
+                    },
+                    failed_at: "2026-12-12T10:00:00Z".into(),
+                    manual_or_explicit: true,
+                }),
+                tailscale_endpoint: Some(runner_core::remote::DirectEndpoint {
+                    address: "100.88.14.2".into(),
+                    port: 41920,
+                }),
+                available_routes: vec![RouteKind::Lan, RouteKind::Tailscale],
+                ..Default::default()
+            };
+            let comp_office = runner_core::remote::Computer {
+                id: "bbbb 1111 2222 3333 4444".into(),
+                fingerprint: "bbbb 1111 2222 3333 4444".into(),
+                name: "office-ubuntu".into(),
+                online: true,
+                paired: true,
+                relay_host_id: Some("10".into()),
+                available_routes: vec![RouteKind::Relay],
+                ..Default::default()
+            };
+            let trust = RemoteTrust {
+                fingerprint: Some("2d43 1111 2222 3333 9405".into()),
+                devices: vec![
+                    // Intentionally insert older key first to verify newest-first sorting.
+                    runner_core::remote::PairedDevice {
+                        fingerprint: fp_old.clone(),
+                        name: "MacBook Pro".into(),
+                        public_key: "pub-old".into(),
+                        paired_at: t_base, // 09:18:10 (same display minute as fp_new!)
+                        last_seen_at: same_last_seen,
+                        connected: false,
+                        connected_route: None,
+                        kind: runner_core::remote::DeviceKind::Computer,
+                    },
+                    runner_core::remote::PairedDevice {
+                        fingerprint: fp_new.clone(),
+                        name: "MacBook Pro".into(),
+                        public_key: "pub-new".into(),
+                        paired_at: t_base + chrono::Duration::seconds(35), // 09:18:45 (same minute!)
+                        last_seen_at: same_last_seen,
+                        connected: false,
+                        connected_route: None,
+                        kind: runner_core::remote::DeviceKind::Computer,
+                    },
+                    runner_core::remote::PairedDevice {
+                        fingerprint: fp_phone.clone(),
+                        name: "iPhone".into(),
+                        public_key: "pub-phone".into(),
+                        paired_at: t_base - chrono::Duration::days(1),
+                        last_seen_at: same_last_seen,
+                        connected: true,
+                        connected_route: Some(RouteKind::Relay),
+                        kind: runner_core::remote::DeviceKind::Phone,
+                    },
+                ],
+                ..Default::default()
+            };
+            let status = RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                account: Some(runner_core::remote::RemoteAccount {
+                    username: "jason".into(),
+                    display_name: "Jason".into(),
+                }),
+                host_id: Some("1".into()),
+                host_name: Some("Mac-Studio".into()),
+                fingerprint: trust.fingerprint.clone(),
+                lan: LanListenerStatus::Listening {
+                    interface: "en0".into(),
+                    ipv4: "192.168.1.42".into(),
+                    port: 41920,
+                },
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = status.clone();
+            *requests.trust.lock().unwrap() = trust.clone();
+            *requests.computers.lock().unwrap() = vec![comp_thinkpad.clone(), comp_office.clone()];
+
+            let window = switch_window(&mut cx, &store, temp.path(), "list-1744");
+            cx.simulate_window_resize(window.into(), size(px(1160.), px(960.)));
+            cx.run_until_parked();
+            store.update(&mut cx, |store, cx| {
+                store.client = DaemonClient::new(requests.clone());
+                store.remote_status = Some(status.clone());
+                store.remote_trust = Some(trust.clone());
+                store.remote_clients.update(cx, |clients, cx| {
+                    clients.computers = vec![comp_thinkpad.clone(), comp_office.clone()];
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, _, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = SettingsPane::Remote;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            // 1. Verify settings_peers sorting: Connected (iPhone, ThinkPad) -> Online (office-ubuntu)
+            //    -> Offline (MacBook Pro newest first, then older).
+            let sorted_keys: Vec<(String, String)> = store.read_with(&cx, |store, cx| {
+                let clients = store.remote_clients.read(cx);
+                let trust = store.remote_trust.as_ref().unwrap();
+                crate::surfaces::remote_client::settings_peers(
+                    &clients.computers,
+                    trust,
+                    &store.remote_device_matches,
+                    clients,
+                    &gpui::ScrollHandle::new(),
+                )
+                .into_iter()
+                .map(|p| (p.name().to_owned(), p.key().to_owned()))
+                .collect()
+            });
+            assert_eq!(
+                sorted_keys,
+                vec![
+                    ("iPhone".into(), fp_phone.clone()),
+                    ("ThinkPad".into(), comp_thinkpad.id.clone()),
+                    ("office-ubuntu".into(), comp_office.id.clone()),
+                    ("MacBook Pro".into(), fp_new.clone()),
+                    ("MacBook Pro".into(), fp_old.clone()),
+                ],
+                "peers must sort Connected -> Online -> Offline, A-Z case-insensitive, newest paired_at first"
+            );
+
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            // Active route pill holds latency inline (Tailscale · 60 ms).
+            let pill = visual
+                .debug_bounds("REMOTE_COMPUTER_ROUTE_PILL:cccc 1111 2222 3333 4444")
+                .unwrap();
+            let rtt = visual.debug_bounds("REMOTE_COMPUTER_ROUTE_RTT").unwrap();
+            assert!(
+                pill.contains(&rtt.center()),
+                "latency must render inside active route pill: {rtt:?} vs {pill:?}"
+            );
+            // Duplicate rows show inline paired time.
+            assert!(visual.debug_bounds("REMOTE_DEVICE_PAIRED_TIME").is_some());
+            // Chevron and menu trigger align centered in the same 26 px trailing column.
+            let chevron = visual.debug_bounds("REMOTE_COMPUTER_CHEVRON").unwrap();
+            let trigger = visual.debug_bounds("POPOVER_TRIGGER").unwrap();
+            assert!(
+                (chevron.center().x - trigger.center().x).abs() <= px(1.),
+                "chevron and menu trigger must share the same 26 px column: {chevron:?} vs {trigger:?}"
+            );
+
+            // 1b. Narrow window (640px -> ~308px settings content) in both locales:
+            //     names stay visible (even on warning + active pill row), duplicate paired times
+            //     keep full HH:MM untruncated inside the single-line row, and actions stay reachable.
+            cx.simulate_window_resize(window.into(), size(px(640.), px(960.)));
+            cx.run_until_parked();
+            let devices_box = visual.debug_bounds("REMOTE_DEVICES").unwrap();
+            let thinkpad_name = visual
+                .debug_bounds("REMOTE_ROW_NAME:cccc 1111 2222 3333 4444")
+                .unwrap();
+            assert!(
+                thinkpad_name.size.width >= px(40.) && thinkpad_name.right() <= devices_box.right(),
+                "computer name must remain visible at 640px even with warning + active pill ({locale:?}): {thinkpad_name:?} in {devices_box:?}"
+            );
+            for (name_sel, time_sel) in [
+                (
+                    "REMOTE_ROW_NAME:9134 7c2f 4d3e 295e 15fc",
+                    "REMOTE_ROW_PAIRED_TIME:9134 7c2f 4d3e 295e 15fc",
+                ),
+                (
+                    "REMOTE_ROW_NAME:28be 91fa 0c58 d37b 60a1",
+                    "REMOTE_ROW_PAIRED_TIME:28be 91fa 0c58 d37b 60a1",
+                ),
+            ] {
+                let name_b = visual.debug_bounds(name_sel).unwrap();
+                let time_b = visual.debug_bounds(time_sel).unwrap();
+                assert!(
+                    name_b.size.width >= px(40.),
+                    "duplicate row name must remain readable at 640px ({locale:?}): {name_b:?}"
+                );
+                assert!(
+                    time_b.size.width >= px(85.)
+                        && time_b.left() >= name_b.right()
+                        && time_b.right() <= devices_box.right() - px(26.),
+                    "duplicate paired time must keep full HH:MM inside row ahead of 26px action ({locale:?}): time={time_b:?} name={name_b:?} box={devices_box:?}"
+                );
+                assert!(
+                    time_b.size.height <= px(24.),
+                    "duplicate row must stay on one line ({locale:?}): {time_b:?}"
+                );
+            }
+            let narrow_trigger = visual.debug_bounds("POPOVER_TRIGGER").unwrap();
+            assert!(
+                narrow_trigger.right() <= devices_box.right(),
+                "trailing menu trigger must stay reachable inside 640px row ({locale:?}): {narrow_trigger:?} vs {devices_box:?}"
+            );
+            cx.simulate_window_resize(window.into(), size(px(1160.), px(960.)));
+            cx.run_until_parked();
+
+            // 2. Verify every settings device menu uses more-horizontal.svg (...) and shows
+            //    localized "Incoming fingerprint" with the exact full key.
+            let (menu_old, menu_new) = window
+                .read_with(&cx, |root, cx| {
+                    let menus = root.remote_client.cached_computer_menus();
+                    let find = |fp: &str| {
+                        menus
+                            .iter()
+                            .find(|(k, _)| k.contains("settings") && k.contains(fp))
+                            .map(|(_, m)| m.clone())
+                            .unwrap()
+                    };
+                    let old_m = find(&fp_old);
+                    let new_m = find(&fp_new);
+                    assert_eq!(old_m.read(cx).trigger_icon_name(), "more-horizontal.svg");
+                    assert_eq!(new_m.read(cx).trigger_icon_name(), "more-horizontal.svg");
+                    assert_eq!(
+                        old_m.read(cx).header_entries(),
+                        vec![(
+                            crate::i18n::text("remote.incoming_fingerprint").to_owned(),
+                            Some(fp_old.clone())
+                        )]
+                    );
+                    assert_eq!(
+                        new_m.read(cx).header_entries(),
+                        vec![(
+                            crate::i18n::text("remote.incoming_fingerprint").to_owned(),
+                            Some(fp_new.clone())
+                        )]
+                    );
+                    (old_m, new_m)
+                })
+                .unwrap();
+
+            // 3. Open fp_new's menu; a verified match arriving BEFORE its paired computer snapshot
+            //    must still dismiss the incoming-only menu immediately (same predicate as dispatch).
+            window
+                .update(&mut cx, |_, window, cx| {
+                    menu_new.update(cx, |m, cx| m.toggle_open(window, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(menu_new.read_with(&cx, |m, _| m.is_open()));
+            assert!(visual.debug_bounds("POPOVER_MENU_PANEL").is_some());
+
+            store.update(&mut cx, |store, cx| {
+                let tok = store.begin_remote_matches_fetch();
+                store.apply_remote_device_matches(
+                    tok.connection_epoch,
+                    tok.clear_seq,
+                    runner_core::remote::RemoteDeviceMatches {
+                        revision: 4,
+                        matches: vec![runner_core::remote::RemoteDeviceMatch {
+                            computer_id: "9999 8888 7777 6666 5555".into(),
+                            device_fingerprint: fp_new.clone(),
+                        }],
+                    },
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(
+                !menu_new.read_with(&cx, |m, _| m.is_open()),
+                "match arriving ahead of paired computer list must dismiss open incoming-only menu"
+            );
+            assert!(visual.debug_bounds("POPOVER_MENU_PANEL").is_none());
+            // A stale incoming-only revoke (computer_id = None) for now-matched fp_new is rejected!
+            let started_stale = window
+                .update(&mut cx, |root, _, cx| {
+                    crate::surfaces::remote_client::spawn_revoke_incoming_device(
+                        root.app_store.clone(),
+                        root.core(cx).clone(),
+                        None,
+                        fp_new.clone(),
+                        None,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert!(
+                !started_stale,
+                "incoming-only revoke must reject a key that became matched to a computer"
+            );
+
+            // Bind office-ubuntu -> fp_new so step 5 also exercises the Both ways computer switcher.
+            store.update(&mut cx, |store, cx| {
+                let tok = store.begin_remote_matches_fetch();
+                store.apply_remote_device_matches(
+                    tok.connection_epoch,
+                    tok.clear_seq,
+                    runner_core::remote::RemoteDeviceMatches {
+                        revision: 5,
+                        matches: vec![runner_core::remote::RemoteDeviceMatch {
+                            computer_id: comp_office.id.clone(),
+                            device_fingerprint: fp_new.clone(),
+                        }],
+                    },
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            // 4. Open fp_old's menu and revoke it: sends ONLY fp_old even though fp_old and fp_new
+            //    displayed the same minute.
+            window
+                .update(&mut cx, |_, window, cx| {
+                    menu_old.update(cx, |m, cx| m.toggle_open(window, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let revoke_item = visual.debug_bounds("POPOVER_LABEL_1").unwrap();
+            visual.simulate_click(revoke_item.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                requests.revoked_devices.lock().unwrap().as_slice(),
+                std::slice::from_ref(&fp_old)
+            );
+
+            // 5. Computer switcher: Both ways row (office-ubuntu matched to fp_new) shows
+            //    "Incoming fingerprint" + full fp_new, and a match change dismisses the open switcher menu!
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.route = crate::AppRoute::Chat;
+                    root.remote_client.ui.picker_open = true;
+                    root.remote_client.ui.anchor = Some(gpui::Bounds::new(
+                        gpui::point(px(20.), px(600.)),
+                        size(px(32.), px(32.)),
+                    ));
+                    root.remote_client.ui.picker_focus.focus(window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let picker_menu = window
+                .read_with(&cx, |root, cx| {
+                    let menus = root.remote_client.cached_computer_menus();
+                    let m = menus
+                        .iter()
+                        .find(|(k, _)| k.contains("picker") && k.contains(&comp_office.id))
+                        .map(|(_, m)| m.clone())
+                        .expect("picker menu for Both ways computer");
+                    assert_eq!(
+                        m.read(cx).header_entries(),
+                        vec![(
+                            crate::i18n::text("remote.incoming_fingerprint").to_owned(),
+                            Some(fp_new.clone())
+                        )]
+                    );
+                    assert!(m.read(cx).has_label(crate::i18n::text("remote.revoke")));
+                    assert!(m.read(cx).has_label(crate::i18n::text("client.forget")));
+                    m
+                })
+                .unwrap();
+            window
+                .update(&mut cx, |_, window, cx| {
+                    picker_menu.update(cx, |m, cx| m.toggle_open(window, cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(picker_menu.read_with(&cx, |m, _| m.is_open()));
+            // Match disappears -> switcher menu dismissed immediately!
+            store.update(&mut cx, |store, cx| {
+                store.clear_remote_device_match_for_computer(&comp_office.id);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(
+                !picker_menu.read_with(&cx, |m, _| m.is_open()),
+                "match change must dismiss open computer switcher menu"
+            );
+        });
+    }
+}
+
+#[test]
+fn route_order_override_tailscale_magicdns_footer_import_and_both_ways_fingerprints_fit_narrow() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let requests = std::sync::Arc::new(RemoteRequests::default());
+
+            let comp_default = runner_core::remote::Computer {
+                id: "2f4b 9d01 38ac 1232 931f".into(),
+                fingerprint: "2f4b 9d01 38ac 1232 931f".into(),
+                name: "MacBook Pro".into(),
+                online: true,
+                paired: true,
+                paired_at: Some("2026-12-15T10:00:00Z".into()),
+                relay_host_id: Some("11".into()),
+                relay_configured: true,
+                lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                    address: "192.168.1.53".into(),
+                    port: 41920,
+                }),
+                available_routes: vec![RouteKind::Lan, RouteKind::Relay],
+                active_route: Some(RouteKind::Lan),
+                active_rtt_ms: Some(4),
+                ..Default::default()
+            };
+            let comp_custom = runner_core::remote::Computer {
+                id: "aaaa bbbb cccc dddd 0002".into(),
+                fingerprint: "aaaa bbbb cccc dddd 0002".into(),
+                name: "Custom Order Box".into(),
+                online: true,
+                paired: true,
+                paired_at: Some("2026-12-14T10:00:00Z".into()),
+                relay_host_id: Some("12".into()),
+                relay_configured: true,
+                lan_endpoint: Some(runner_core::remote::DirectEndpoint {
+                    address: "192.168.1.54".into(),
+                    port: 41920,
+                }),
+                tailscale_endpoint: Some(runner_core::remote::DirectEndpoint {
+                    address: "100.88.14.9".into(),
+                    port: 41920,
+                }),
+                route_override: Some(runner_core::remote::ComputerRoutePolicy {
+                    use_default: false,
+                    order: vec![RouteKind::Relay, RouteKind::Lan, RouteKind::Tailscale],
+                    disabled: vec![RouteKind::Tailscale],
+                    turned_off: false,
+                }),
+                available_routes: vec![RouteKind::Lan, RouteKind::Tailscale, RouteKind::Relay],
+                ..Default::default()
+            };
+            let incoming_fp = "9134 7c2f 4d3e 295e 15fc".to_owned();
+            let incoming_fp_k2 = "7777 8888 9999 aaaa bbbb".to_owned();
+            let trust = RemoteTrust {
+                fingerprint: Some("2d43 1111 2222 3333 9405".into()),
+                devices: vec![
+                    runner_core::remote::PairedDevice {
+                        fingerprint: incoming_fp.clone(),
+                        name: "MacBook Pro".into(),
+                        public_key: "pub-mbp".into(),
+                        paired_at: chrono::Utc::now(),
+                        last_seen_at: chrono::Utc::now(),
+                        connected: true,
+                        connected_route: Some(RouteKind::Lan),
+                        kind: runner_core::remote::DeviceKind::Computer,
+                    },
+                    runner_core::remote::PairedDevice {
+                        fingerprint: incoming_fp_k2.clone(),
+                        name: "MacBook Pro".into(),
+                        public_key: "pub-mbp-2".into(),
+                        paired_at: chrono::Utc::now() + chrono::Duration::seconds(10),
+                        last_seen_at: chrono::Utc::now(),
+                        connected: false,
+                        connected_route: None,
+                        kind: runner_core::remote::DeviceKind::Computer,
+                    },
+                ],
+                ..Default::default()
+            };
+            // Deliberately seed a stale Relay-first global route_priority in RemoteStatus!
+            let status = RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                account: Some(runner_core::remote::RemoteAccount {
+                    username: "jason".into(),
+                    display_name: "Jason".into(),
+                }),
+                host_id: Some("1".into()),
+                host_name: Some("Mac-Studio".into()),
+                fingerprint: trust.fingerprint.clone(),
+                route_priority: vec![RouteKind::Relay, RouteKind::Tailscale, RouteKind::Lan],
+                ..Default::default()
+            };
+            *requests.status.lock().unwrap() = status.clone();
+            *requests.trust.lock().unwrap() = trust.clone();
+            *requests.computers.lock().unwrap() = vec![comp_default.clone(), comp_custom.clone()];
+
+            let window = switch_window(&mut cx, &store, temp.path(), "details-1744");
+            cx.run_until_parked();
+            store.update(&mut cx, |store, cx| {
+                store.client = DaemonClient::new(requests.clone());
+                store.remote_status = Some(status.clone());
+                store.remote_trust = Some(trust.clone());
+                store
+                    .remote_device_matches
+                    .insert(comp_default.id.clone(), incoming_fp.clone());
+                store.remote_clients.update(cx, |clients, cx| {
+                    clients.computers = vec![comp_default.clone(), comp_custom.clone()];
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.route = crate::AppRoute::Settings;
+                    root.settings_page.pane = SettingsPane::Remote;
+                    root.remote_client.open_computer_route_page(
+                        &comp_default,
+                        &status,
+                        None,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            // 1. Default computer ignores Relay-first status.route_priority -> displays LAN -> Tailscale -> Relay!
+            for width in [640., 1180.] {
+                cx.simulate_window_resize(window.into(), size(px(width), px(960.)));
+                cx.run_until_parked();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                let page = visual.debug_bounds("REMOTE_COMPUTER_PAGE").unwrap();
+                let lan_chip = visual
+                    .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_LAN")
+                    .unwrap();
+                let ts_chip = visual
+                    .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_TAILSCALE")
+                    .unwrap();
+                let relay_chip = visual
+                    .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_RELAY")
+                    .unwrap();
+                let precedes = |a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>| {
+                    a.bottom() <= b.top() || (a.top() < b.bottom() && a.left() < b.left())
+                };
+                assert!(
+                    precedes(lan_chip, ts_chip) && precedes(ts_chip, relay_chip),
+                    "default computer must display LAN -> Tailscale -> Relay even with Relay-first global status ({locale:?}, width={width}): {lan_chip:?} / {ts_chip:?} / {relay_chip:?}"
+                );
+                if width >= 1180. {
+                    assert!(lan_chip.left() < ts_chip.left() && ts_chip.left() < relay_chip.left());
+                }
+                assert!(visual
+                    .debug_bounds("REMOTE_COMPUTER_ROUTES_RESET")
+                    .is_none());
+
+                // Tailscale unconfigured subtitle + Routes footer import link fit inside page.
+                assert!(visual
+                    .debug_bounds("REMOTE_ROUTE_TAILSCALE_ADD_SUBTITLE")
+                    .is_some());
+                let footer = visual
+                    .debug_bounds("REMOTE_COMPUTER_ROUTES_FOOTER")
+                    .unwrap();
+                let import_action = visual.debug_bounds("REMOTE_COMPUTER_PASTE_LINK").unwrap();
+                assert!(
+                    footer.contains(&import_action.center()),
+                    "Import addresses from link must live inside Routes footer ({locale:?}, width={width})"
+                );
+                assert!(
+                    import_action.left() >= page.left() && import_action.right() <= page.right(),
+                    "Routes footer import action must fit at narrow width ({locale:?}, width={width})"
+                );
+
+                // Pairing card shows Computer fingerprint + Incoming fingerprint fitting inside card,
+                // with every 4-char hex group rendered cleanly without ellipsizing.
+                let pairing_card = visual.debug_bounds("REMOTE_COMPUTER_PAIRING_CARD").unwrap();
+                for sel in [
+                    "REMOTE_COMPUTER_FINGERPRINT_LABEL",
+                    "REMOTE_COMPUTER_FINGERPRINT",
+                    "REMOTE_COMPUTER_FINGERPRINT_COPY",
+                    "REMOTE_COMPUTER_INCOMING_FINGERPRINT_LABEL",
+                    "REMOTE_COMPUTER_INCOMING_FINGERPRINT",
+                    "REMOTE_COMPUTER_REVOKE_INCOMING",
+                ] {
+                    let b = visual
+                        .debug_bounds(sel)
+                        .unwrap_or_else(|| panic!("missing {sel} in {locale:?} at {width}"));
+                    assert!(
+                        b.left() >= pairing_card.left() && b.right() <= pairing_card.right(),
+                        "{sel} overflows Pairing card in {locale:?} at {width}: {b:?} vs {pairing_card:?}"
+                    );
+                }
+                for group_sel in [
+                    "REMOTE_COMPUTER_FINGERPRINT_GROUP_0",
+                    "REMOTE_COMPUTER_FINGERPRINT_GROUP_1",
+                    "REMOTE_COMPUTER_FINGERPRINT_GROUP_2",
+                    "REMOTE_COMPUTER_FINGERPRINT_GROUP_3",
+                    "REMOTE_COMPUTER_FINGERPRINT_GROUP_4",
+                    "REMOTE_COMPUTER_INCOMING_FINGERPRINT_GROUP_0",
+                    "REMOTE_COMPUTER_INCOMING_FINGERPRINT_GROUP_1",
+                    "REMOTE_COMPUTER_INCOMING_FINGERPRINT_GROUP_2",
+                    "REMOTE_COMPUTER_INCOMING_FINGERPRINT_GROUP_3",
+                    "REMOTE_COMPUTER_INCOMING_FINGERPRINT_GROUP_4",
+                ] {
+                    let g = visual
+                        .debug_bounds(group_sel)
+                        .unwrap_or_else(|| panic!("missing {group_sel} in {locale:?} at {width}"));
+                    assert!(
+                        g.size.width > px(10.)
+                            && g.left() >= pairing_card.left()
+                            && g.right() <= pairing_card.right(),
+                        "{group_sel} must stay unclipped inside Pairing card ({locale:?}, width={width}): {g:?} vs {pairing_card:?}"
+                    );
+                }
+            }
+
+            // 1b. Even narrower than a single fingerprint line (~440px window): incoming key wraps
+            //     cleanly between hex groups rather than ellipsizing.
+            {
+                cx.simulate_window_resize(window.into(), size(px(440.), px(960.)));
+                cx.run_until_parked();
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                let pairing_card = visual.debug_bounds("REMOTE_COMPUTER_PAIRING_CARD").unwrap();
+                let g0 = visual
+                    .debug_bounds("REMOTE_COMPUTER_INCOMING_FINGERPRINT_GROUP_0")
+                    .unwrap();
+                let g4 = visual
+                    .debug_bounds("REMOTE_COMPUTER_INCOMING_FINGERPRINT_GROUP_4")
+                    .unwrap();
+                assert!(
+                    g4.top() >= g0.bottom() - px(1.),
+                    "incoming fingerprint must wrap between groups at ultra-narrow width ({locale:?}): g0={g0:?} g4={g4:?}"
+                );
+                assert!(
+                    g4.right() <= pairing_card.right(),
+                    "wrapped incoming fingerprint group must stay inside card ({locale:?}): {g4:?} vs {pairing_card:?}"
+                );
+                cx.simulate_window_resize(window.into(), size(px(1180.), px(960.)));
+                cx.run_until_parked();
+            }
+
+            // 1c. GPUI mouse-down -> match refresh K1->K2 + rerender -> mouse-up at same spot
+            //     must NOT inherit the press and must send ZERO revoke requests; a fresh click
+            //     afterwards revokes K2.
+            {
+                let mut visual = VisualTestContext::from_window(window.into(), &cx);
+                let revoke_center = visual
+                    .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+                    .unwrap()
+                    .center();
+                visual.simulate_mouse_down(
+                    revoke_center,
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::default(),
+                );
+                store.update(&mut cx, |store, cx| {
+                    store
+                        .remote_device_matches
+                        .insert(comp_default.id.clone(), incoming_fp_k2.clone());
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                visual.simulate_mouse_up(
+                    revoke_center,
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::default(),
+                );
+                cx.run_until_parked();
+                assert!(
+                    requests.revoked_devices.lock().unwrap().is_empty(),
+                    "mouse-up after match refresh K1->K2 must NOT revoke replacement key K2 ({locale:?})"
+                );
+
+                // Fresh click now explicitly targets K2.
+                let fresh_center = visual
+                    .debug_bounds("REMOTE_COMPUTER_REVOKE_INCOMING")
+                    .unwrap()
+                    .center();
+                visual.simulate_click(fresh_center, gpui::Modifiers::default());
+                cx.run_until_parked();
+                assert_eq!(
+                    requests.revoked_devices.lock().unwrap().as_slice(),
+                    std::slice::from_ref(&incoming_fp_k2),
+                    "fresh click on updated Both ways Revoke must send K2 ({locale:?})"
+                );
+            }
+
+            // 2. Tailscale -> Add opens inline MagicDNS editor and submits Test & Save;
+            //    footer Import addresses from link opens review dialog and Cancel leaves pairing untouched.
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            let add_ts = visual.debug_bounds("REMOTE_ROUTE_ADD_TAILSCALE").unwrap();
+            visual.simulate_click(add_ts.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_INLINE_ROUTE_EDITOR").is_some());
+            assert!(visual.debug_bounds("REMOTE_INLINE_ADDRESS_FIELD").is_some());
+            assert!(visual.debug_bounds("REMOTE_INLINE_PORT_FIELD").is_some());
+            assert!(visual.debug_bounds("REMOTE_INLINE_TEST_SAVE").is_some());
+            window
+                .update(&mut cx, |root, window, cx| {
+                    let editor = root
+                        .remote_client
+                        .ui
+                        .computer_page
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .as_ref()
+                        .unwrap();
+                    editor
+                        .address_field
+                        .update(cx, |f, fcx| f.reset("macbook-pro.tail1a2b.ts.net", fcx));
+                    root.remote_client.submit_inline_route_test(window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let saved = requests
+                .save_endpoint_requests
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap();
+            assert_eq!(
+                (saved.0, saved.1, saved.2, saved.3),
+                (
+                    comp_default.id.clone(),
+                    RouteKind::Tailscale,
+                    "macbook-pro.tail1a2b.ts.net".into(),
+                    41920
+                )
+            );
+
+            let import_btn = visual.debug_bounds("REMOTE_COMPUTER_PASTE_LINK").unwrap();
+            visual.simulate_click(import_btn.center(), Default::default());
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_DIALOG").is_some());
+            visual.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(visual.debug_bounds("REMOTE_IMPORT_LINK_DIALOG").is_none());
+            assert!(requests.import_routes_requests.lock().unwrap().is_empty());
+
+            // 3. Custom-ordered computer preserves Relay -> LAN -> Tailscale and disabled Tailscale;
+            //    Reset to default resets ONLY that computer's order while keeping Tailscale off.
+            window
+                .update(&mut cx, |root, window, cx| {
+                    root.remote_client.open_computer_route_page(
+                        &comp_custom,
+                        &status,
+                        None,
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let relay_chip = visual
+                .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_RELAY")
+                .unwrap();
+            let lan_chip = visual
+                .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_LAN")
+                .unwrap();
+            let ts_chip = visual
+                .debug_bounds("REMOTE_COMPUTER_PRIORITY_CHIP_TAILSCALE")
+                .unwrap();
+            assert!(relay_chip.left() < lan_chip.left() && lan_chip.left() < ts_chip.left());
+            let reset_btn = visual.debug_bounds("REMOTE_COMPUTER_ROUTES_RESET").unwrap();
+            visual.simulate_click(reset_btn.center(), Default::default());
+            cx.run_until_parked();
+            let (reset_cid, reset_policy) = requests
+                .route_policy_requests
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap();
+            assert_eq!(reset_cid, comp_custom.id);
+            assert!(reset_policy.use_default);
+            assert!(reset_policy.order.is_empty());
+            assert_eq!(reset_policy.disabled, vec![RouteKind::Tailscale]);
         });
     }
 }

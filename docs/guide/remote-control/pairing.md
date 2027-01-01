@@ -13,7 +13,7 @@ Each pairing creates a dedicated key and pins the host's identity fingerprint. A
 
 ## Pair over LAN or Tailscale (no account required)
 
-1. **On the host computer:** Open **Settings → Remote access**, turn on **Local network** and/or **Tailscale** under **Allow connections to this computer**, then click **Pair a device**. This opens a single-use, 5-minute pairing window showing a QR code, a one-time `runner://pair` link, and the host fingerprint.
+1. **On the host computer:** Open **Settings → Remote access**, turn on **Local network** and/or **Tailscale** under **Allow connections to this computer**, then click **Show pairing link**. This opens a single-use, 5-minute pairing window showing a QR code, a one-time `runner://pair` link, and the host fingerprint.
 2. **Pair either a phone or another desktop** (the window is single-use, so click **New link** to replace the prior link with a fresh window when pairing another device):
    - **On iPhone or Android:** Open Runner ([iOS TestFlight](https://testflight.apple.com/join/CRdfZzmS) or [Android APK](https://github.com/yicheng47/runner-android/releases/latest)), choose to add a computer, and scan the QR code.
    - **On another desktop:** Open **Settings → Remote access**, click **+ Add computer**, paste the `runner://pair` link, verify the host name and fingerprint, and click **Connect & pair**. Direct links work without a Runner account; while signed out, **Add computer** also offers a **Use Runner relay** sign-in shortcut and a link to [runnersh.dev/beta](https://runnersh.dev/beta/) if you want to pair with a Relay PIN instead.
@@ -21,7 +21,7 @@ Each pairing creates a dedicated key and pins the host's identity fingerprint. A
 Closing the pairing dialog, choosing **New link**, letting the 5-minute window expire, or completing one pairing ends the active window immediately while leaving already-paired devices connected.
 
 > [!TIP]
-> To add or update direct LAN or Tailscale addresses on a computer you already paired, open that computer's page in **Settings → Remote access** and choose **Paste pairing link** (or expand **Local network** / **Tailscale** to enter an address and click **Test & Save**).
+> To add or update direct LAN or Tailscale addresses on a computer you already paired, open that computer's page in **Settings → Remote access** and use **Add** on **Local network** or **Tailscale** (using a MagicDNS name or Tailscale IP) to enter an address and click **Test & Save**, or choose **Import addresses from link** in the **Routes** footer.
 
 ## Pair over Runner Relay (6-digit PIN)
 

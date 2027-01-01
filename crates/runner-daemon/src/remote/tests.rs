@@ -6765,14 +6765,13 @@ async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin
         serde_json::to_vec(&trust_json).unwrap(),
     )
     .unwrap();
-    let mut dcfg = direct_config::DirectConfig::default();
-    dcfg.set_route_priority(vec![
-        remote::RouteKind::Tailscale,
-        remote::RouteKind::Lan,
-        remote::RouteKind::Relay,
-    ])
+    // Write an older saved Relay-first global preference directly on disk to verify startup ignores
+    // it in favor of LAN -> Tailscale -> Relay while keeping explicit per-computer orders intact.
+    std::fs::write(
+        root.path().join("remote-direct.json"),
+        r#"{"version":1,"lan_enabled":false,"tailscale_enabled":false,"direct_port":41920,"route_priority":["relay","tailscale","lan"]}"#,
+    )
     .unwrap();
-    dcfg.save(root.path()).unwrap();
 
     let paired_at_1 = chrono::DateTime::parse_from_rfc3339("2026-10-20T08:00:00Z")
         .unwrap()
@@ -6875,7 +6874,10 @@ async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin
         trust.devices[0].paired_at.to_rfc3339(),
         "2026-10-22T00:00:00+00:00"
     );
-    assert_eq!(handle.status().route_priority, dcfg.route_priority);
+    assert_eq!(
+        handle.status().route_priority,
+        remote::RouteKind::default_priority()
+    );
 
     let loaded_keys = store::ClientKeys::load(store.as_ref()).unwrap();
     assert_eq!(
@@ -6911,7 +6913,11 @@ async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin
         serde_json::to_vec(&computers_json).unwrap(),
     )
     .unwrap();
-    dcfg.save(client_root.path()).unwrap();
+    std::fs::write(
+        client_root.path().join("remote-direct.json"),
+        r#"{"version":1,"lan_enabled":false,"tailscale_enabled":false,"direct_port":41920,"route_priority":["relay","tailscale","lan"]}"#,
+    )
+    .unwrap();
 
     let client_handle = spawn_with_clock(
         client_root.path().into(),
@@ -6945,7 +6951,7 @@ async fn upgrade_baseline_preserves_two_way_client_only_v1_enrollment_locked_pin
     assert!(!client_root.path().join("remote-trust.json").exists());
     assert_eq!(
         direct_config::DirectConfig::load(client_root.path()).unwrap(),
-        dcfg
+        direct_config::DirectConfig::default()
     );
     assert!(client_handle.status().fingerprint.is_none());
     client_handle.shutdown().await;
