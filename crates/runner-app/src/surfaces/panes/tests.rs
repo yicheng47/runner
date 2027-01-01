@@ -3043,7 +3043,6 @@ fn pane_identity_branches_for_chat_terminal_and_empty_panes() {
     assert!(!side_panel_available(&both_off, PanelSurface::Terminal));
     assert!(!side_panel_available(&both_off, PanelSurface::Chat));
     assert!(side_panel_available(&both_off, PanelSurface::Mission));
-    assert!(side_panel_available(&both_off, PanelSurface::Mission));
 
     assert_eq!(pane_identity_icon(None).asset_path(), "plus.svg");
     assert_eq!(pane_close_behavior(None), PaneCloseBehavior::LayoutOnly);

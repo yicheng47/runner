@@ -1064,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_paths_with_marker_disambiguates_matching_rollouts() {
+    fn scan_paths_with_marker_waits_then_disambiguates_matching_rollouts() {
         let dir = tempfile::tempdir().unwrap();
         let started_at = "2026-06-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let marker = prompt_marker("01KVWZN1KWNGC54E4PDRKPVJSG");
@@ -1082,6 +1082,18 @@ mod tests {
             "/repo",
             started_at + chrono::Duration::milliseconds(1),
         );
+
+        assert_eq!(
+            scan_paths_with_marker(
+                vec![a.clone(), b.clone()],
+                "/repo",
+                started_at,
+                &marker,
+                None,
+            ),
+            (CaptureScan::None, ScanSource::Marker),
+        );
+
         append_user_message(&b, &format!("first turn\n\n{marker}"));
 
         let got = scan_paths_with_marker(vec![a, b.clone()], "/repo", started_at, &marker, None);
@@ -1097,31 +1109,6 @@ mod tests {
                 ScanSource::Marker,
             )
         );
-    }
-
-    #[test]
-    fn scan_paths_with_marker_waits_when_siblings_lack_marker() {
-        let dir = tempfile::tempdir().unwrap();
-        let started_at = "2026-06-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let marker = prompt_marker("01KVWZN1KWNGC54E4PDRKPVJSG");
-        let a = write_meta(
-            &dir,
-            "rollout-a.jsonl",
-            "019ee58f-fb81-7d53-ab71-06b471bb4247",
-            "/repo",
-            started_at,
-        );
-        let b = write_meta(
-            &dir,
-            "rollout-b.jsonl",
-            "019ee58f-fb81-7d53-ab71-06b471bb4248",
-            "/repo",
-            started_at + chrono::Duration::milliseconds(1),
-        );
-
-        let got = scan_paths_with_marker(vec![a, b], "/repo", started_at, &marker, None);
-
-        assert_eq!(got, (CaptureScan::None, ScanSource::Marker));
     }
 
     #[test]

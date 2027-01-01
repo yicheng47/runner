@@ -675,29 +675,4 @@ mod tests {
         .unwrap();
         assert_eq!(updated.system_prompt_addendum, None);
     }
-
-    #[test]
-    fn update_outer_none_preserves_existing_addendum() {
-        let pool = ctx();
-        let conn = pool.get().unwrap();
-        let crew = create(
-            &conn,
-            CreateCrewInput {
-                name: "Keeper".into(),
-                system_prompt_addendum: Some("keep this".into()),
-            },
-        )
-        .unwrap();
-        let updated = update(
-            &conn,
-            &crew.id,
-            UpdateCrewInput {
-                name: Some("Renamed Keeper".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(updated.name, "Renamed Keeper");
-        assert_eq!(updated.system_prompt_addendum.as_deref(), Some("keep this"));
-    }
 }

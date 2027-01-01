@@ -871,112 +871,61 @@ mod tests {
     }
 
     #[test]
-    fn read_from_lossy_skips_lines_whose_id_is_not_a_ulid() {
-        // Regression: `Event.id` is just a `String` at the type level, so
-        // serde happily accepts `"id":"zzzz"`. The bus stores ids in a
-        // lex-sorted projection — a junk id like "zzzz" sorts past every
-        // real ULID and would make later legitimate events look already-
-        // read. Demote to SkipReport so this never reaches the bus.
+    fn read_from_lossy_skips_corrupt_lines_and_advances_past_them() {
+        // Regressions for the C7 watcher freeze and inbox watermark safety:
+        // malformed JSON, raw non-UTF-8 bytes, and valid JSON whose `id` is
+        // not a valid ULID must each surface as a SkipReport rather than
+        // aborting `read_from_lossy` or polluting lex-sorted ULID watermarks.
         use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let log = EventLog::open(dir.path()).unwrap();
-        let good_a = log.append(draft_signal("ask_lead")).unwrap();
-        // Hand-write a complete JSON line whose id field is the wrong shape.
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(dir.path().join(EVENTS_FILENAME))
-                .unwrap();
-            f.write_all(
+
+        let cases: [(&str, &[u8], Option<&str>); 3] = [
+            ("malformed json", b"this is not json\n", None),
+            ("non-utf8", b"\xff\xfe garbage\n", None),
+            (
+                "invalid ulid",
                 b"{\"id\":\"zzzz\",\"ts\":\"2026-04-26T00:00:00Z\",\"crew_id\":\"c\",\
                   \"mission_id\":\"m\",\"kind\":\"signal\",\"from\":\"x\",\"to\":null,\
                   \"type\":\"ask_lead\",\"payload\":{}}\n",
-            )
-            .unwrap();
+                Some("not a valid ULID"),
+            ),
+        ];
+
+        for (case, bad_line, expected_error) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let log = EventLog::open(dir.path()).unwrap();
+            let good_a = log.append(draft_signal("ask_lead")).unwrap();
+            {
+                let mut f = OpenOptions::new()
+                    .append(true)
+                    .open(dir.path().join(EVENTS_FILENAME))
+                    .unwrap();
+                f.write_all(bad_line).unwrap();
+            }
+            let good_b = log.append(draft_signal("ask_lead")).unwrap();
+
+            let (entries, skipped) = log.read_from_lossy(0).unwrap();
+            assert_eq!(entries.len(), 2, "{case}: both good events must surface");
+            assert_eq!(entries[0].event.id, good_a.id, "{case}");
+            assert_eq!(entries[1].event.id, good_b.id, "{case}");
+            assert_eq!(skipped.len(), 1, "{case}: exactly one skip report");
+            assert!(
+                skipped[0].next_offset > skipped[0].offset,
+                "{case}: skip must advance past the bad bytes"
+            );
+            if let Some(expected) = expected_error {
+                assert!(
+                    skipped[0].error.contains(expected),
+                    "{case}: skip should explain why; got {:?}",
+                    skipped[0].error
+                );
+            }
+            let (more, more_skipped) = log.read_from_lossy(entries[1].next_offset).unwrap();
+            assert!(more.is_empty(), "{case}: resume past tail must be empty");
+            assert!(
+                more_skipped.is_empty(),
+                "{case}: resume past tail must not re-skip"
+            );
         }
-        let good_b = log.append(draft_signal("ask_lead")).unwrap();
-
-        let (entries, skipped) = log.read_from_lossy(0).unwrap();
-        assert_eq!(entries.len(), 2, "two valid events must come through");
-        assert_eq!(entries[0].event.id, good_a.id);
-        assert_eq!(entries[1].event.id, good_b.id);
-        assert_eq!(skipped.len(), 1, "the malformed-id line must be a skip");
-        assert!(
-            skipped[0].error.contains("not a valid ULID"),
-            "skip should explain why; got {:?}",
-            skipped[0].error
-        );
-    }
-
-    #[test]
-    fn read_from_lossy_skips_non_utf8_lines_too() {
-        // Regression: `read_line` requires UTF-8 and Errs out on the first
-        // non-UTF-8 line, which would propagate up through the bus's tick
-        // and freeze the offset. `read_until` with byte-level parsing
-        // demotes that to a SkipReport.
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let log = EventLog::open(dir.path()).unwrap();
-        let good_a = log.append(draft_signal("ask_lead")).unwrap();
-        // Hand-write a complete-but-invalid-UTF-8 line directly.
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(dir.path().join(EVENTS_FILENAME))
-                .unwrap();
-            f.write_all(b"\xff\xfe garbage\n").unwrap();
-        }
-        let good_b = log.append(draft_signal("ask_lead")).unwrap();
-
-        let (entries, skipped) = log.read_from_lossy(0).unwrap();
-        assert_eq!(entries.len(), 2, "both good events surface");
-        assert_eq!(entries[0].event.id, good_a.id);
-        assert_eq!(entries[1].event.id, good_b.id);
-        assert_eq!(skipped.len(), 1, "exactly one skip report");
-        assert!(
-            skipped[0].next_offset > skipped[0].offset,
-            "skip must advance past the bad bytes"
-        );
-    }
-
-    #[test]
-    fn read_from_lossy_skips_bad_lines_and_advances_past_them() {
-        // Regression for the C7 watcher freeze: `read_from` aborts the whole
-        // call on the first parse error, leaving the consumer's offset stuck
-        // and re-reading the same bad bytes forever. `read_from_lossy` must
-        // skip the bad line, surface a SkipReport, and let later good lines
-        // through.
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let log = EventLog::open(dir.path()).unwrap();
-        let good_a = log.append(draft_signal("ask_lead")).unwrap();
-
-        // Hand-write a malformed-but-newline-terminated line directly into
-        // the file. Append-only writers never produce these in practice, but
-        // a buggy CLI release or a manual edit could.
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(dir.path().join(EVENTS_FILENAME))
-                .unwrap();
-            f.write_all(b"this is not json\n").unwrap();
-        }
-
-        let good_b = log.append(draft_signal("ask_lead")).unwrap();
-
-        let (entries, skipped) = log.read_from_lossy(0).unwrap();
-        assert_eq!(entries.len(), 2, "both good events must be returned");
-        assert_eq!(entries[0].event.id, good_a.id);
-        assert_eq!(entries[1].event.id, good_b.id);
-        assert_eq!(skipped.len(), 1, "exactly one skip report");
-        assert!(
-            skipped[0].next_offset > skipped[0].offset,
-            "skip must advance past the bad line"
-        );
-        // Resuming after the second good entry yields nothing — i.e. the
-        // skip's bytes were truly past us.
-        let (more, _) = log.read_from_lossy(entries[1].next_offset).unwrap();
-        assert!(more.is_empty());
     }
 
     #[test]
