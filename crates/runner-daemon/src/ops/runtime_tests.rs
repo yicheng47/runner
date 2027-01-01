@@ -1782,3 +1782,228 @@ fn runtime_execution_preference_rejects_and_ignores_wsl2_off_windows() {
         "stored Wsl2 preference must not hide native Codex off Windows"
     );
 }
+
+#[test]
+fn antigravity_sign_in_status_follows_usage_snapshot_and_file_backed_fallback() {
+    use runner_core::protocol::usage::{AgentUsage, RuntimeUsage, UsageSnapshot, UsageWindow};
+
+    let state = crate::test_support::test_core();
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = crate::shell_path::LoginShellEnv::default();
+    env.vars
+        .insert("HOME".into(), dir.path().to_string_lossy().into_owned());
+    env.vars.insert(
+        "USERPROFILE".into(),
+        dir.path().to_string_lossy().into_owned(),
+    );
+
+    // 1. Empty usage and no token file -> Unknown (never false SignInNeeded or host leak).
+    let empty_usage = UsageSnapshot::default();
+    assert_eq!(
+        antigravity_sign_in_status(&state, None, &env, &empty_usage, false),
+        RuntimeSignInStatus::Unknown
+    );
+
+    // 2. Malformed token file stays Unknown; valid token file reports SignedIn before usage arrives.
+    let token_path = dir
+        .path()
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    std::fs::write(&token_path, "{broken").unwrap();
+    assert_eq!(
+        antigravity_sign_in_status(&state, None, &env, &empty_usage, false),
+        RuntimeSignInStatus::Unknown
+    );
+    std::fs::write(
+        &token_path,
+        r#"{"token":{"access_token":"tok","refresh_token":"ref"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        antigravity_sign_in_status(&state, None, &env, &empty_usage, false),
+        RuntimeSignInStatus::SignedIn
+    );
+
+    // 3. Confirmed SignIn usage error overrides a stale token file on disk.
+    let mut sign_in_usage = UsageSnapshot::default();
+    sign_in_usage.runtimes.insert(
+        Runtime::Antigravity,
+        RuntimeUsage {
+            value: None,
+            error: Some(UnavailableReason::SignIn),
+        },
+    );
+    assert_eq!(
+        antigravity_sign_in_status(&state, None, &env, &sign_in_usage, false),
+        RuntimeSignInStatus::SignInNeeded
+    );
+
+    // 4. Transient failure without LKG does not report SignInNeeded; valid usage reading reports SignedIn even without a token file.
+    std::fs::remove_file(&token_path).unwrap();
+    let mut transient_usage = UsageSnapshot::default();
+    transient_usage.runtimes.insert(
+        Runtime::Antigravity,
+        RuntimeUsage {
+            value: None,
+            error: Some(UnavailableReason::AntigravityNoAnswer),
+        },
+    );
+    assert_eq!(
+        antigravity_sign_in_status(&state, None, &env, &transient_usage, false),
+        RuntimeSignInStatus::Unknown
+    );
+
+    let mut ok_usage = UsageSnapshot::default();
+    ok_usage.runtimes.insert(
+        Runtime::Antigravity,
+        RuntimeUsage {
+            value: Some(AgentUsage {
+                windows: vec![UsageWindow {
+                    name: "Gemini Models · Week used".into(),
+                    used_percent: 20.0,
+                    resets_at: None,
+                }],
+                credits: None,
+                updated_at: chrono::Utc::now(),
+            }),
+            error: Some(UnavailableReason::AntigravityNoAnswer),
+        },
+    );
+    assert_eq!(
+        antigravity_sign_in_status(&state, None, &env, &ok_usage, false),
+        RuntimeSignInStatus::SignedIn
+    );
+
+    // 5. On Windows, a confirmed SignIn error alongside retained LKG reports
+    //    SignInNeeded; non-Windows preserves existing `usage_sign_in_status` behavior.
+    let mut lkg_signed_out_usage = UsageSnapshot::default();
+    lkg_signed_out_usage.runtimes.insert(
+        Runtime::Antigravity,
+        RuntimeUsage {
+            value: Some(AgentUsage {
+                windows: vec![UsageWindow {
+                    name: "Gemini Models · Week used".into(),
+                    used_percent: 20.0,
+                    resets_at: None,
+                }],
+                credits: None,
+                updated_at: chrono::Utc::now(),
+            }),
+            error: Some(UnavailableReason::SignIn),
+        },
+    );
+    let expected_mixed = if cfg!(windows) {
+        RuntimeSignInStatus::SignInNeeded
+    } else {
+        RuntimeSignInStatus::SignedIn
+    };
+    assert_eq!(
+        antigravity_sign_in_status(&state, None, &env, &lkg_signed_out_usage, false),
+        expected_mixed
+    );
+}
+
+#[test]
+fn runtime_status_list_for_usage_preserves_single_account_claude_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let empty_home = dir.path().join("home");
+    let claude_dir = empty_home.join(".claude");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let count_file = dir.path().join("claude-probes.log");
+    #[cfg(unix)]
+    let claude_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = bin.join("claude");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho 1 >> \"{}\"\necho '{{\"loggedIn\":true}}'\n",
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    #[cfg(windows)]
+    let claude_bin = {
+        let path = bin.join("claude.cmd");
+        std::fs::write(
+            &path,
+            format!(
+                "@echo off\r\n>> \"{}\" echo 1\r\necho {{\"loggedIn\":true}}\r\n",
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    let mut state = crate::test_support::test_core_in(dir.path().join("app-data"));
+    state.claude_accounts =
+        Arc::new(crate::runtimes::claude_code::accounts::AccountService::default());
+    crate::test_support::isolate_runtime_path(&state, Some(&bin));
+    {
+        let mut env = state.runtime_shell_env.write().unwrap();
+        env.vars
+            .insert("HOME".into(), empty_home.to_string_lossy().into_owned());
+        env.vars.insert(
+            "USERPROFILE".into(),
+            empty_home.to_string_lossy().into_owned(),
+        );
+    }
+    crate::db::set_runtime_override(&state.db, "claude-code", claude_bin.to_str()).unwrap();
+    crate::db::app_state_set(
+        &state.db.get().unwrap(),
+        "claude_accounts",
+        &serde_json::json!({
+            "accounts": [{
+                "id": "native",
+                "name": "Personal",
+                "folder": claude_dir.to_string_lossy().into_owned(),
+                "native": true
+            }],
+            "main_id": "native",
+            "active_id": "native"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let status = runtime_status_list_for_usage(&state).unwrap();
+    let claude_row = status
+        .runtimes
+        .iter()
+        .find(|r| r.name == Runtime::ClaudeCode)
+        .unwrap();
+    assert_eq!(
+        claude_row.state,
+        runner_core::protocol::runtime::RuntimeRowState::Override
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !crate::runtimes::claude_code::accounts::snapshot(&state)
+        .unwrap()
+        .statuses
+        .get("native")
+        .is_some_and(|s| s.logged_in)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "runtime_status_list_for_usage must preserve single-account Claude auth refresh"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    #[cfg(unix)]
+    state.claude_accounts.join_test_workers();
+    assert!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count()
+            >= 1
+    );
+}

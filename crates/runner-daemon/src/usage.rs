@@ -43,6 +43,102 @@ pub use runner_core::protocol::usage::RuntimeUsage;
 
 pub use runner_core::protocol::usage::RefreshReason;
 
+#[cfg(windows)]
+#[derive(Default)]
+struct AntigravitySignInCache {
+    command: Option<String>,
+    status: Option<runner_core::protocol::runtime::RuntimeSignInStatus>,
+    /// Sequence of the currently in-flight standalone probe (if any is still
+    /// valid since the last invalidation or forced recheck).
+    in_flight_seq: Option<u64>,
+    /// Monotonic sequence assigned to every invalidation, standalone probe,
+    /// and native Windows Antigravity usage fetch.
+    next_seq: u64,
+    /// Minimum sequence allowed to publish into `command`/`status`. Bumped on
+    /// invalidation, forced recheck, and when a native usage fetch starts so
+    /// older in-flight probes can never overwrite a newer result.
+    min_valid_seq: u64,
+    /// Highest sequence already published into `command`/`status`.
+    published_seq: u64,
+    /// Monotonic epoch bumped whenever the native Windows Antigravity target
+    /// or explicit recheck state is invalidated (override change, WSL switch,
+    /// or `runtime_refresh`), so a fetch that snapshotted an earlier target
+    /// never spawns a stale command or blocks the replacement target's probe.
+    invalidations: u64,
+    /// Set by explicit `runtime_refresh` or override change so native Windows
+    /// Antigravity runs a fresh `agy login --status` check (surviving delayed
+    /// `Checking -> Detected` async discovery).
+    recheck_pending: bool,
+}
+
+#[cfg(windows)]
+impl AntigravitySignInCache {
+    fn invalidate(&mut self) {
+        self.invalidations = self.invalidations.wrapping_add(1);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.min_valid_seq = self.next_seq;
+        self.command = None;
+        self.status = None;
+        self.in_flight_seq = None;
+    }
+
+    fn mark_recheck(&mut self) {
+        // Supersede any older in-flight probes/fetches and queue a forced
+        // recheck without erasing a confirmed `SignInNeeded` verdict while the
+        // recheck runs (so old LKG cannot flip status back to `SignedIn`).
+        self.invalidations = self.invalidations.wrapping_add(1);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.min_valid_seq = self.next_seq;
+        self.in_flight_seq = None;
+        self.recheck_pending = true;
+    }
+
+    fn begin_usage_probe(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.min_valid_seq = self.next_seq;
+        self.recheck_pending = false;
+        self.next_seq
+    }
+
+    fn can_publish(&self, seq: u64) -> bool {
+        seq >= self.min_valid_seq && seq > self.published_seq
+    }
+
+    fn publish(
+        &mut self,
+        seq: u64,
+        command: String,
+        status: runner_core::protocol::runtime::RuntimeSignInStatus,
+    ) -> bool {
+        use runner_core::protocol::runtime::RuntimeSignInStatus;
+        if !self.can_publish(seq) {
+            return false;
+        }
+        self.published_seq = seq;
+        // Preserve confirmed `SignInNeeded` for the same command across
+        // transient `Unknown` failures so retained LKG cannot undo sign-out
+        // without fresh sign-in evidence.
+        if status == RuntimeSignInStatus::Unknown
+            && self.command.as_deref() == Some(command.as_str())
+            && self.status == Some(RuntimeSignInStatus::SignInNeeded)
+        {
+            return true;
+        }
+        self.command = Some(command);
+        self.status = Some(status);
+        true
+    }
+}
+
+#[cfg(windows)]
+type WindowsAntigravitySignIn = (
+    u64,
+    String,
+    runner_core::protocol::runtime::RuntimeSignInStatus,
+);
+#[cfg(not(windows))]
+type WindowsAntigravitySignIn = ();
+
 #[derive(Default)]
 struct UsageState {
     // Native values stay separate even while an older refresh finishes after a switch.
@@ -58,9 +154,37 @@ struct UsageState {
     active_accounts: HashMap<Runtime, String>,
     account_refresh_pending: bool,
     lkg_seq: u64,
+    #[cfg(windows)]
+    antigravity_sign_in: AntigravitySignInCache,
+    #[cfg(windows)]
+    refreshing_native_antigravity_epoch: Option<u64>,
 }
 
 impl UsageState {
+    #[cfg(windows)]
+    fn effective_windows_antigravity_sign_in(
+        &self,
+    ) -> Option<runner_core::protocol::runtime::RuntimeSignInStatus> {
+        use runner_core::protocol::runtime::RuntimeSignInStatus;
+        if self.wsl_runtimes.contains(&Runtime::Antigravity) {
+            return None;
+        }
+        match self.antigravity_sign_in.status {
+            Some(RuntimeSignInStatus::SignedIn) => return Some(RuntimeSignInStatus::SignedIn),
+            Some(RuntimeSignInStatus::SignInNeeded) => {
+                return Some(RuntimeSignInStatus::SignInNeeded);
+            }
+            Some(RuntimeSignInStatus::Unknown) | None => {}
+        }
+        let entry = self.snapshot.runtimes.get(&Runtime::Antigravity)?;
+        if entry.error == Some(UnavailableReason::SignIn) {
+            Some(RuntimeSignInStatus::SignInNeeded)
+        } else if entry.value.is_some() {
+            Some(RuntimeSignInStatus::SignedIn)
+        } else {
+            None
+        }
+    }
     fn visible_snapshot(&self, now: DateTime<Utc>) -> UsageSnapshot {
         let mut snapshot = self.snapshot.clone();
         for &runtime in &self.wsl_runtimes {
@@ -141,6 +265,8 @@ pub struct UsageService {
     discovery_started: std::sync::atomic::AtomicBool,
     isolated: std::sync::atomic::AtomicBool,
     fetch: bool,
+    #[cfg(all(windows, test))]
+    antigravity_sign_in_active_threads: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for UsageService {
@@ -159,6 +285,8 @@ impl Default for UsageService {
             discovery_started: std::sync::atomic::AtomicBool::new(false),
             isolated: std::sync::atomic::AtomicBool::new(false),
             fetch: true,
+            #[cfg(all(windows, test))]
+            antigravity_sign_in_active_threads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -248,6 +376,147 @@ impl UsageService {
 
     pub fn snapshot(&self) -> UsageSnapshot {
         self.state.lock().unwrap().visible_snapshot(Utc::now())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn antigravity_sign_in_cached(
+        &self,
+        command: &str,
+    ) -> Option<runner_core::protocol::runtime::RuntimeSignInStatus> {
+        let state = self.state.lock().unwrap();
+        if state.wsl_runtimes.contains(&Runtime::Antigravity) {
+            return None;
+        }
+        (state.antigravity_sign_in.command.as_deref() == Some(command))
+            .then_some(state.antigravity_sign_in.status)
+            .flatten()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn invalidate_antigravity_sign_in(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.antigravity_sign_in.invalidate();
+        state.refreshing_native_antigravity_epoch = None;
+        if !state.wsl_runtimes.contains(&Runtime::Antigravity) {
+            state.antigravity_sign_in.recheck_pending = true;
+        }
+    }
+
+    /// Marks an explicit Settings/Setup recheck so native Windows Antigravity
+    /// supersedes older probes immediately and forces a fresh
+    /// `agy login --status` probe once async PATH discovery transitions
+    /// `Checking` -> `Detected`, without letting retained LKG undo an existing
+    /// confirmed `SignInNeeded` verdict.
+    #[cfg(windows)]
+    pub(crate) fn mark_antigravity_sign_in_recheck(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.wsl_runtimes.contains(&Runtime::Antigravity) {
+            state.antigravity_sign_in.invalidate();
+            state.antigravity_sign_in.recheck_pending = false;
+        } else {
+            state.antigravity_sign_in.mark_recheck();
+        }
+        state.refreshing_native_antigravity_epoch = None;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn take_antigravity_sign_in_recheck(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.wsl_runtimes.contains(&Runtime::Antigravity) {
+            return false;
+        }
+        std::mem::take(&mut state.antigravity_sign_in.recheck_pending)
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn antigravity_sign_in_active_threads(&self) -> usize {
+        self.antigravity_sign_in_active_threads
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Runs a single background `agy --version` + `agy login --status` probe on
+    /// native Windows so startup/Settings can resolve Credential Manager
+    /// sign-in status when usage checking is disabled or `usage --json` fails
+    /// transiently. Never runs `usage --json` and caches errors to avoid retry
+    /// loops until invalidated or explicitly refreshed.
+    #[cfg(windows)]
+    pub(crate) fn request_antigravity_sign_in_probe(
+        self: &Arc<Self>,
+        core: AppCore,
+        command: String,
+        force: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+        if !self.fetch || self.isolated.load(Ordering::Acquire) {
+            return;
+        }
+        let probe_seq = {
+            let mut state = self.state.lock().unwrap();
+            if state.wsl_runtimes.contains(&Runtime::Antigravity) {
+                return;
+            }
+            if !force
+                && (state.antigravity_sign_in.in_flight_seq.is_some()
+                    || state.refreshing_native_antigravity_epoch
+                        == Some(state.antigravity_sign_in.invalidations)
+                    || (state.antigravity_sign_in.command.as_deref() == Some(command.as_str())
+                        && state.antigravity_sign_in.status.is_some()))
+            {
+                return;
+            }
+            state.antigravity_sign_in.next_seq = state.antigravity_sign_in.next_seq.wrapping_add(1);
+            let seq = state.antigravity_sign_in.next_seq;
+            if force {
+                state.antigravity_sign_in.min_valid_seq = seq;
+                state.antigravity_sign_in.recheck_pending = false;
+            }
+            state.antigravity_sign_in.in_flight_seq = Some(seq);
+            seq
+        };
+        let service = Arc::clone(self);
+        #[cfg(test)]
+        service
+            .antigravity_sign_in_active_threads
+            .fetch_add(1, Ordering::AcqRel);
+        thread::spawn(move || {
+            #[cfg(test)]
+            struct ActiveGuard(Arc<UsageService>);
+            #[cfg(test)]
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0
+                        .antigravity_sign_in_active_threads
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            #[cfg(test)]
+            let _guard = ActiveGuard(Arc::clone(&service));
+
+            let env = core.runtime_shell_env.read().unwrap().clone();
+            let status = crate::runtimes::antigravity::usage::probe_windows_sign_in(&command, &env);
+            let changed = {
+                let mut state = service.state.lock().unwrap();
+                if state.antigravity_sign_in.in_flight_seq == Some(probe_seq) {
+                    state.antigravity_sign_in.in_flight_seq = None;
+                }
+                if state.wsl_runtimes.contains(&Runtime::Antigravity) {
+                    false
+                } else {
+                    let prev = state.effective_windows_antigravity_sign_in();
+                    if state
+                        .antigravity_sign_in
+                        .publish(probe_seq, command, status)
+                    {
+                        state.effective_windows_antigravity_sign_in() != prev
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed {
+                core.events.emit("runtime/changed", &());
+            }
+        });
     }
 
     pub fn account_usage(&self, runtime: Runtime) -> BTreeMap<String, RuntimeUsage> {
@@ -370,6 +639,12 @@ impl UsageService {
                 state.wsl_runtimes.insert(runtime);
                 state.wsl_identity = identity;
             }
+            #[cfg(windows)]
+            if runtime == Runtime::Antigravity {
+                state.antigravity_sign_in.invalidate();
+                state.antigravity_sign_in.recheck_pending = false;
+                state.refreshing_native_antigravity_epoch = None;
+            }
         }
         core.events.emit("usage/updated", &());
         self.request_account_refresh(core.clone());
@@ -416,6 +691,30 @@ impl UsageService {
         self.wake_scheduler.notify_all();
     }
 
+    /// Seeds launch `checked` runtimes on native Windows when Antigravity's
+    /// sidebar badge and near-limit alerts are both off in `ui-settings.json`,
+    /// preventing `RefreshReason::Launch` from fetching Antigravity quota
+    /// before the app's first `usage_set_checked` sync while leaving every
+    /// other provider and WSL2 Antigravity untouched.
+    #[cfg(windows)]
+    pub(crate) fn seed_unmetered_native_antigravity(&self, runtimes: &[Runtime]) {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .wsl_runtimes
+            .contains(&Runtime::Antigravity)
+        {
+            return;
+        }
+        let checked: Vec<Runtime> = runtimes
+            .iter()
+            .copied()
+            .filter(|&runtime| runtime != Runtime::Antigravity)
+            .collect();
+        self.set_checked(checked);
+    }
+
     pub fn set_sidebar(&self, runtimes: Vec<Runtime>) {
         let mut sidebar = self.sidebar.write().unwrap();
         if sidebar.as_ref() == Some(&runtimes) {
@@ -452,7 +751,12 @@ impl UsageService {
             .collect()
     }
 
-    fn begin_refresh(&self, reason: RefreshReason, now: DateTime<Utc>) -> bool {
+    fn begin_refresh(
+        &self,
+        reason: RefreshReason,
+        now: DateTime<Utc>,
+        includes_antigravity: bool,
+    ) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.snapshot.refreshing
             || !refresh_due_with_interval(
@@ -467,6 +771,14 @@ impl UsageService {
         state.last_attempt_at = Some(now);
         state.refresh_started_at = Some(Instant::now());
         state.snapshot.refreshing = true;
+        #[cfg(windows)]
+        {
+            state.refreshing_native_antigravity_epoch = (includes_antigravity
+                && !state.wsl_runtimes.contains(&Runtime::Antigravity))
+            .then_some(state.antigravity_sign_in.invalidations);
+        }
+        #[cfg(not(windows))]
+        let _ = includes_antigravity;
         self.wake_scheduler.notify_one();
         true
     }
@@ -483,16 +795,20 @@ impl UsageService {
 
     pub fn request_refresh(self: &Arc<Self>, core: AppCore, reason: RefreshReason) {
         let force = matches!(reason, RefreshReason::Open | RefreshReason::Button);
-        if (!force && self.fetch_runtimes(false).is_empty())
+        let runtimes = self.fetch_runtimes(force);
+        if (!force && runtimes.is_empty())
             || !self.fetch
-            || !self.begin_refresh(reason, Utc::now())
+            || !self.begin_refresh(reason, Utc::now(), runtimes.contains(&Runtime::Antigravity))
         {
             return;
         }
         core.events.emit("usage/updated", &());
         let service = Arc::clone(self);
         thread::spawn(move || {
-            service.fetch(&core, force);
+            let agy_sign_in_changed = service.fetch(&core, force);
+            if agy_sign_in_changed {
+                core.events.emit("runtime/changed", &());
+            }
             core.events.emit("usage/updated", &());
             let pending =
                 std::mem::take(&mut service.state.lock().unwrap().account_refresh_pending);
@@ -564,6 +880,11 @@ impl UsageService {
         });
     }
 
+    #[cfg(all(windows, test))]
+    pub(crate) fn fetch_runtimes_for_test(&self, force: bool) -> Vec<Runtime> {
+        self.fetch_runtimes(force)
+    }
+
     fn fetch_runtimes(&self, force: bool) -> Vec<Runtime> {
         let mut enabled = self.enabled();
         if !force {
@@ -574,11 +895,17 @@ impl UsageService {
         enabled
     }
 
-    fn fetch(&self, core: &AppCore, force: bool) {
-        let statuses = crate::ops::runtime::runtime_status_list(core);
+    fn fetch(&self, core: &AppCore, force: bool) -> bool {
+        #[cfg(windows)]
+        let agy_invalidation_epoch = self.state.lock().unwrap().antigravity_sign_in.invalidations;
+        let statuses = crate::ops::runtime::runtime_status_list_for_usage(core);
         let env = core.runtime_shell_env.read().unwrap().clone();
         let enabled = self.fetch_runtimes(force);
         let mut results = Vec::new();
+        #[cfg(windows)]
+        let mut windows_antigravity_sign_in: Option<WindowsAntigravitySignIn> = None;
+        #[cfg(not(windows))]
+        let windows_antigravity_sign_in: Option<WindowsAntigravitySignIn> = None;
         let wsl_runtimes = self.state.lock().unwrap().wsl_runtimes.clone();
         let wsl =
             (!wsl_runtimes.is_empty()).then(|| wsl_usage::fetch(core, &wsl_runtimes, &enabled));
@@ -635,6 +962,32 @@ impl UsageService {
                         continue;
                     }
                 }
+                #[cfg(windows)]
+                if status.name == Runtime::Antigravity {
+                    // Revalidate before spawning: if an override change, WSL
+                    // switch, or explicit recheck happened while earlier
+                    // providers ran, skip launching the stale command.
+                    let probe_seq = {
+                        let mut state = self.state.lock().unwrap();
+                        if state.wsl_runtimes.contains(&Runtime::Antigravity)
+                            || state.antigravity_sign_in.invalidations != agy_invalidation_epoch
+                        {
+                            None
+                        } else {
+                            Some(state.antigravity_sign_in.begin_usage_probe())
+                        }
+                    };
+                    let Some(probe_seq) = probe_seq else {
+                        continue;
+                    };
+                    let (result, sign_in) =
+                        crate::runtimes::antigravity::usage::fetch_windows_with_sign_in(
+                            &command, &env,
+                        );
+                    windows_antigravity_sign_in = Some((probe_seq, command, sign_in));
+                    results.push((status.name, result));
+                    continue;
+                }
                 if let Some(source) = crate::runtimes::adapter(status.name).usage() {
                     let denied = self.state.lock().unwrap().keychain_denied;
                     results.push((status.name, (source.fetch)(&command, &env, denied)));
@@ -655,11 +1008,18 @@ impl UsageService {
             .iter()
             .map(|(&runtime, snapshot)| (runtime, snapshot.active_account_id().to_owned()))
             .collect();
-        if let Some((seq, lkg)) =
-            self.finish_fetch_with_wsl(results, account_results, &active_accounts, wsl, Utc::now())
-        {
+        let (saved, agy_sign_in_changed) = self.finish_fetch_with_wsl_and_sign_in(
+            results,
+            account_results,
+            &active_accounts,
+            wsl,
+            windows_antigravity_sign_in,
+            Utc::now(),
+        );
+        if let Some((seq, lkg)) = saved {
             self.save_lkg(&core.db, seq, &lkg);
         }
+        agy_sign_in_changed
     }
 
     /// Writes outside the state lock; a write overtaken by a newer fetch's
@@ -686,6 +1046,7 @@ impl UsageService {
         self.finish_fetch_with_wsl(results, account_results, fetched_accounts, None, now)
     }
 
+    #[cfg(test)]
     fn finish_fetch_with_wsl(
         &self,
         results: Vec<(Runtime, Result<UsageReading, UnavailableReason>)>,
@@ -694,13 +1055,54 @@ impl UsageService {
         wsl: Option<WslReadings>,
         now: DateTime<Utc>,
     ) -> Option<(u64, UsageLkg)> {
+        self.finish_fetch_with_wsl_and_sign_in(
+            results,
+            account_results,
+            fetched_accounts,
+            wsl,
+            None,
+            now,
+        )
+        .0
+    }
+
+    fn finish_fetch_with_wsl_and_sign_in(
+        &self,
+        results: Vec<(Runtime, Result<UsageReading, UnavailableReason>)>,
+        account_results: Vec<(Runtime, String, Result<UsageReading, UnavailableReason>)>,
+        fetched_accounts: &HashMap<Runtime, String>,
+        wsl: Option<WslReadings>,
+        windows_antigravity_sign_in: Option<WindowsAntigravitySignIn>,
+        now: DateTime<Utc>,
+    ) -> (Option<(u64, UsageLkg)>, bool) {
+        let mut state = self.state.lock().unwrap();
+        #[cfg(windows)]
+        let prev_agy_sign_in = state.effective_windows_antigravity_sign_in();
+        // Gate superseded native Windows Antigravity results BEFORE applying
+        // quota/error or computing LKG `good` so a fetch invalidated by an
+        // override change, WSL switch, or newer probe cannot publish stale
+        // quota, error, LKG, or sign-in state for the replacement target.
+        #[cfg(windows)]
+        let (results, publishable_windows_agy) = match windows_antigravity_sign_in {
+            Some((probe_seq, command, sign_in)) => {
+                if !state.wsl_runtimes.contains(&Runtime::Antigravity)
+                    && state.antigravity_sign_in.can_publish(probe_seq)
+                {
+                    (results, Some((probe_seq, command, sign_in)))
+                } else {
+                    let mut results = results;
+                    results.retain(|(runtime, _)| *runtime != Runtime::Antigravity);
+                    (results, None)
+                }
+            }
+            None => (results, None),
+        };
         let good = wsl.as_ref().is_some_and(|w| {
             w.results.iter().any(|(_, result)| {
                 result.is_ok() || matches!(result, Err(UnavailableReason::SignIn))
             })
         }) || results.iter().any(|(_, result)| result.is_ok())
             || account_results.iter().any(|(_, _, result)| result.is_ok());
-        let mut state = self.state.lock().unwrap();
         for (runtime, result) in results {
             if result == Err(UnavailableReason::KeychainDenied) {
                 state.keychain_denied = true;
@@ -767,14 +1169,31 @@ impl UsageService {
                 }
             }
         }
+        #[cfg(windows)]
+        let agy_sign_in_changed = {
+            if let Some((probe_seq, command, sign_in)) = publishable_windows_agy {
+                state
+                    .antigravity_sign_in
+                    .publish(probe_seq, command, sign_in);
+            }
+            state.refreshing_native_antigravity_epoch = None;
+            !state.wsl_runtimes.contains(&Runtime::Antigravity)
+                && state.effective_windows_antigravity_sign_in() != prev_agy_sign_in
+        };
+        #[cfg(not(windows))]
+        let agy_sign_in_changed = {
+            let _ = windows_antigravity_sign_in;
+            false
+        };
         state.snapshot.last_fetch_at = Some(now);
         state.snapshot.refreshing = false;
         state.refresh_started_at = None;
         self.wake_scheduler.notify_one();
-        good.then(|| {
+        let saved = good.then(|| {
             state.lkg_seq += 1;
             (state.lkg_seq, state.lkg())
-        })
+        });
+        (saved, agy_sign_in_changed)
     }
 }
 
@@ -2072,4 +2491,301 @@ fn wsl_claude_config_dir_expands_tilde_and_probe_preserves_lkg_on_distro_stop() 
         snap.get(Runtime::ClaudeCode).is_none(),
         "verified SignIn clears stale WSL reading"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_changed_flag_is_scoped_strictly_to_native_windows_antigravity() {
+    let service = UsageService::without_fetch();
+    let now = Utc::now();
+    let sample_window = || {
+        Ok(vec![UsageWindow {
+            name: "Week".into(),
+            used_percent: 10.0,
+            resets_at: None,
+        }]
+        .into())
+    };
+
+    // Unrelated runtimes (ClaudeCode, Codex) must never signal `runtime/changed`
+    // on either success or SignIn transitions.
+    for runtime in [Runtime::ClaudeCode, Runtime::Codex] {
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(runtime, Err(UnavailableReason::SignIn))],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            None,
+            now,
+        );
+        assert!(
+            !changed,
+            "{runtime} SignIn must not emit runtime/changed from usage refresh"
+        );
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(runtime, sample_window())],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            None,
+            now,
+        );
+        assert!(
+            !changed,
+            "{runtime} reading must not emit runtime/changed from usage refresh"
+        );
+    }
+
+    // WSL2 Antigravity transitions must never signal native `runtime/changed`.
+    service
+        .state
+        .lock()
+        .unwrap()
+        .wsl_runtimes
+        .insert(Runtime::Antigravity);
+    let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+        Vec::new(),
+        Vec::new(),
+        &HashMap::new(),
+        Some(WslReadings {
+            identity: Some(("Ubuntu".into(), "alice".into())),
+            results: vec![(Runtime::Antigravity, sample_window())],
+        }),
+        None,
+        now,
+    );
+    assert!(
+        !changed,
+        "WSL2 Antigravity fetch must not emit native runtime/changed"
+    );
+    let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+        Vec::new(),
+        Vec::new(),
+        &HashMap::new(),
+        Some(WslReadings {
+            identity: Some(("Ubuntu".into(), "alice".into())),
+            results: vec![(Runtime::Antigravity, Err(UnavailableReason::SignIn))],
+        }),
+        None,
+        now,
+    );
+    assert!(
+        !changed,
+        "WSL2 Antigravity SignIn must not emit native runtime/changed"
+    );
+    service
+        .state
+        .lock()
+        .unwrap()
+        .wsl_runtimes
+        .remove(&Runtime::Antigravity);
+
+    // On non-Windows, even native Antigravity usage fetches never set the Windows flag.
+    #[cfg(not(windows))]
+    {
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(Runtime::Antigravity, sample_window())],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            None,
+            now,
+        );
+        assert!(!changed);
+    }
+
+    // On native Windows, Antigravity transitions set the flag once per actual
+    // status change, including when preflight passes but `usage --json` errors.
+    #[cfg(windows)]
+    {
+        use runner_core::protocol::runtime::RuntimeSignInStatus;
+
+        let seq1 = service
+            .state
+            .lock()
+            .unwrap()
+            .antigravity_sign_in
+            .begin_usage_probe();
+        // Transient preflight failure without LKG -> still Unknown, no change.
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(
+                Runtime::Antigravity,
+                Err(UnavailableReason::AntigravityNoAnswer),
+            )],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((seq1, "agy".into(), RuntimeSignInStatus::Unknown)),
+            now,
+        );
+        assert!(!changed);
+
+        // Passing `login --status` followed by transient `usage --json` error ->
+        // Unknown -> SignedIn must signal `runtime/changed` and cache SignedIn.
+        let seq2 = service
+            .state
+            .lock()
+            .unwrap()
+            .antigravity_sign_in
+            .begin_usage_probe();
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(
+                Runtime::Antigravity,
+                Err(UnavailableReason::AntigravityNoAnswer),
+            )],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((seq2, "agy".into(), RuntimeSignInStatus::SignedIn)),
+            now,
+        );
+        assert!(changed);
+        assert_eq!(
+            service.antigravity_sign_in_cached("agy"),
+            Some(RuntimeSignInStatus::SignedIn)
+        );
+
+        // Stale older probe sequence cannot overwrite a newer published status.
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(
+                Runtime::Antigravity,
+                Err(UnavailableReason::AntigravityNoAnswer),
+            )],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((seq1, "agy".into(), RuntimeSignInStatus::SignInNeeded)),
+            now,
+        );
+        assert!(!changed);
+        assert_eq!(
+            service.antigravity_sign_in_cached("agy"),
+            Some(RuntimeSignInStatus::SignedIn)
+        );
+
+        // Subsequent successful usage fetch keeps SignedIn -> no redundant emit.
+        let seq3 = service
+            .state
+            .lock()
+            .unwrap()
+            .antigravity_sign_in
+            .begin_usage_probe();
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(Runtime::Antigravity, sample_window())],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((seq3, "agy".into(), RuntimeSignInStatus::SignedIn)),
+            now,
+        );
+        assert!(!changed);
+
+        // Confirmed sign-out even with LKG present transitions SignedIn -> SignInNeeded.
+        let seq4 = service
+            .state
+            .lock()
+            .unwrap()
+            .antigravity_sign_in
+            .begin_usage_probe();
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(Runtime::Antigravity, Err(UnavailableReason::SignIn))],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((seq4, "agy".into(), RuntimeSignInStatus::SignInNeeded)),
+            now,
+        );
+        assert!(changed);
+        assert_eq!(
+            service.antigravity_sign_in_cached("agy"),
+            Some(RuntimeSignInStatus::SignInNeeded)
+        );
+
+        // Transient failure after confirmed sign-out must NOT undo SignInNeeded
+        // by falling back to the retained LKG value, and must emit no change.
+        let seq5 = service
+            .state
+            .lock()
+            .unwrap()
+            .antigravity_sign_in
+            .begin_usage_probe();
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(
+                Runtime::Antigravity,
+                Err(UnavailableReason::AntigravityNoAnswer),
+            )],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((seq5, "agy".into(), RuntimeSignInStatus::Unknown)),
+            now,
+        );
+        assert!(
+            !changed,
+            "transient error after SignInNeeded with LKG must not emit runtime/changed"
+        );
+        assert_eq!(
+            service.antigravity_sign_in_cached("agy"),
+            Some(RuntimeSignInStatus::SignInNeeded)
+        );
+        assert_eq!(
+            service
+                .state
+                .lock()
+                .unwrap()
+                .effective_windows_antigravity_sign_in(),
+            Some(RuntimeSignInStatus::SignInNeeded)
+        );
+
+        // Real sign-in recovery transitions SignInNeeded -> SignedIn.
+        let seq6 = service
+            .state
+            .lock()
+            .unwrap()
+            .antigravity_sign_in
+            .begin_usage_probe();
+        let (_, changed) = service.finish_fetch_with_wsl_and_sign_in(
+            vec![(Runtime::Antigravity, sample_window())],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((seq6, "agy".into(), RuntimeSignInStatus::SignedIn)),
+            now,
+        );
+        assert!(changed);
+        assert_eq!(
+            service.antigravity_sign_in_cached("agy"),
+            Some(RuntimeSignInStatus::SignedIn)
+        );
+
+        // Superseded fetch after override invalidation must NOT publish quota,
+        // error, LKG, or sign-in state onto the replacement target.
+        let isolated_service = UsageService::without_fetch();
+        let stale_seq = isolated_service
+            .state
+            .lock()
+            .unwrap()
+            .antigravity_sign_in
+            .begin_usage_probe();
+        isolated_service.invalidate_antigravity_sign_in();
+        let (saved, changed) = isolated_service.finish_fetch_with_wsl_and_sign_in(
+            vec![(Runtime::Antigravity, sample_window())],
+            Vec::new(),
+            &HashMap::new(),
+            None,
+            Some((stale_seq, "agy-old".into(), RuntimeSignInStatus::SignedIn)),
+            now,
+        );
+        assert!(
+            saved.is_none(),
+            "superseded native Antigravity fetch must not persist LKG"
+        );
+        assert!(!changed);
+        assert_eq!(isolated_service.snapshot().get(Runtime::Antigravity), None);
+        assert_eq!(
+            isolated_service.snapshot().error(Runtime::Antigravity),
+            None
+        );
+        assert_eq!(isolated_service.antigravity_sign_in_cached("agy-old"), None);
+    }
 }

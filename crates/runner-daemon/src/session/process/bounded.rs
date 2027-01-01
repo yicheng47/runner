@@ -62,7 +62,6 @@ pub(crate) fn run_command_with_timeout(
     run_command_inner(command, None, timeout, false)
 }
 
-#[cfg(any(not(windows), test))]
 pub(crate) fn run_command_with_timeout_cleanup(
     command: Command,
     timeout: Duration,
@@ -112,6 +111,18 @@ pub(crate) fn run_streaming_with_timeout<T: Send + 'static>(
     read_stdout: impl FnOnce(ChildStdout) -> io::Result<(T, bool)> + Send + 'static,
 ) -> Result<StreamedOutput<T>, BoundedCommandError> {
     run_inner(command, None, timeout, stderr_limit, false, move |stdout| {
+        read_stdout(stdout.expect("piped stdout"))
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn run_streaming_with_timeout_cleanup<T: Send + 'static>(
+    command: Command,
+    timeout: Duration,
+    stderr_limit: Option<usize>,
+    read_stdout: impl FnOnce(ChildStdout) -> io::Result<(T, bool)> + Send + 'static,
+) -> Result<StreamedOutput<T>, BoundedCommandError> {
+    run_inner(command, None, timeout, stderr_limit, true, move |stdout| {
         read_stdout(stdout.expect("piped stdout"))
     })
 }
