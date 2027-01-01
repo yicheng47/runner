@@ -864,6 +864,32 @@ impl SessionManager {
         env: &BTreeMap<String, String>,
         target: Option<&crate::runtimes::RuntimeTargetContext>,
     ) -> Result<bool> {
+        self.seed_runtime_project_trust_for_target_with_deadline(
+            session_id,
+            runtime_key,
+            cwd,
+            copilot_home,
+            claude_config_dir,
+            args,
+            env,
+            target,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_runtime_project_trust_for_target_with_deadline(
+        &self,
+        session_id: &str,
+        runtime_key: &str,
+        cwd: Option<&Path>,
+        copilot_home: Option<&str>,
+        claude_config_dir: Option<&str>,
+        args: Option<&[String]>,
+        env: &BTreeMap<String, String>,
+        target: Option<&crate::runtimes::RuntimeTargetContext>,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
         let Some(cwd) = cwd else {
             return Ok(args.is_some_and(|args| {
                 crate::runtimes::for_key(runtime_key)
@@ -880,31 +906,33 @@ impl SessionManager {
             env.clone(),
             target.cloned(),
         );
-        match self.path_lookup().run(cwd, move |_| {
-            let adapter = crate::runtimes::for_key(&rt);
-            if let Err(e) = adapter.seed_trust_for_target(
-                &sid,
-                Some(&cwd_owned),
-                ch.as_deref(),
-                cc.as_deref(),
-                &env_owned,
-                target_owned.as_ref(),
-            ) {
-                log::warn!(
-                    "failed to seed {:?} project trust: session={sid} cwd={} error={e}",
-                    Runtime::parse(&rt),
-                    cwd_owned.display()
-                );
-            }
-            Ok(args_owned.as_deref().is_some_and(|args| {
-                adapter.starts_trusted_for_target(
+        match self
+            .path_lookup()
+            .run_with_deadline(cwd, deadline, move |_| {
+                let adapter = crate::runtimes::for_key(&rt);
+                if let Err(e) = adapter.seed_trust_for_target(
+                    &sid,
                     Some(&cwd_owned),
-                    args,
+                    ch.as_deref(),
+                    cc.as_deref(),
                     &env_owned,
                     target_owned.as_ref(),
-                )
-            }))
-        }) {
+                ) {
+                    log::warn!(
+                        "failed to seed {:?} project trust: session={sid} cwd={} error={e}",
+                        Runtime::parse(&rt),
+                        cwd_owned.display()
+                    );
+                }
+                Ok(args_owned.as_deref().is_some_and(|args| {
+                    adapter.starts_trusted_for_target(
+                        Some(&cwd_owned),
+                        args,
+                        &env_owned,
+                        target_owned.as_ref(),
+                    )
+                }))
+            }) {
             Ok(trusted) => Ok(trusted),
             Err(error) if error.is_path_unavailable() => Err(error),
             Err(error) => {
@@ -1307,7 +1335,6 @@ impl SessionManager {
         } else {
             first_turn
         };
-        adapter.prepare_capture(app_data_dir, &spec.session_id);
         if let Some(hooks) = adapter.status_hooks().filter(|_| {
             options.status_hooks
                 || spec.mission

@@ -68,6 +68,7 @@ pub(crate) mod windows_shutdown;
 pub use direct_spawn::DirectLaunch;
 pub use events::*;
 use events::{drop_streak_is_loggable, emit_role_activity, open_mission_event_log, AppendOutcome};
+pub(crate) use resume::{LaunchResumeOptions, LaunchResumeTimestamps};
 pub(crate) use shell::TerminalLaunch;
 use spawn::delete_session_row;
 use spawn::{AgentAttachment, PreparedProcess, StartedProcess};
@@ -542,6 +543,8 @@ pub struct SessionManager {
     #[cfg(test)]
     agy_capture_exit_count: AtomicU64,
     #[cfg(test)]
+    runtime_capture_start_count: AtomicU64,
+    #[cfg(test)]
     install_checkout_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_install_snapshot_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
@@ -549,6 +552,12 @@ pub struct SessionManager {
     resume_trust_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_claim_finish_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_path_stall_wait_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_path_stall_retry_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_resume_spawn_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_paste_observe_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -569,6 +578,12 @@ pub struct SessionManager {
     windows_argv_test_mode: Mutex<Option<WindowsArgvTestMode>>,
     #[cfg(test)]
     test_deadline_offset: Mutex<Duration>,
+    #[cfg(test)]
+    forwarder_elapsed_offset: Mutex<Duration>,
+    #[cfg(test)]
+    automatic_resume_exit_logs: Mutex<Vec<String>>,
+    #[cfg(test)]
+    early_resume_exit_warnings: Mutex<Vec<String>>,
 }
 
 struct KeyedLockSlot {
@@ -900,9 +915,18 @@ impl SessionManager {
         Arc::clone(&self.wsl.read().unwrap())
     }
 
-    pub(super) fn check_working_dir(&self, cwd: &Path) -> Result<bool> {
+    pub(super) fn check_working_dir_with_deadline(
+        &self,
+        cwd: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
         let path = cwd.to_path_buf();
-        self.path_lookup().run(cwd, move |_| Ok(path.is_dir()))
+        self.path_lookup()
+            .run_with_deadline(cwd, deadline, move |_| Ok(path.is_dir()))
+    }
+
+    pub(super) fn check_working_dir(&self, cwd: &Path) -> Result<bool> {
+        self.check_working_dir_with_deadline(cwd, None)
     }
 
     pub(crate) fn admit_hook(
@@ -954,6 +978,8 @@ impl SessionManager {
             #[cfg(test)]
             agy_capture_exit_count: AtomicU64::new(0),
             #[cfg(test)]
+            runtime_capture_start_count: AtomicU64::new(0),
+            #[cfg(test)]
             install_checkout_hooks: Mutex::default(),
             #[cfg(test)]
             after_install_snapshot_hooks: Mutex::default(),
@@ -961,6 +987,12 @@ impl SessionManager {
             resume_trust_hooks: Mutex::default(),
             #[cfg(test)]
             before_claim_finish_hooks: Mutex::default(),
+            #[cfg(test)]
+            on_path_stall_wait_hooks: Mutex::default(),
+            #[cfg(test)]
+            before_path_stall_retry_hooks: Mutex::default(),
+            #[cfg(test)]
+            before_resume_spawn_hooks: Mutex::default(),
             #[cfg(test)]
             before_paste_observe_hooks: Mutex::default(),
             #[cfg(test)]
@@ -985,18 +1017,35 @@ impl SessionManager {
             windows_argv_test_mode: Mutex::new(None),
             #[cfg(test)]
             test_deadline_offset: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            forwarder_elapsed_offset: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            automatic_resume_exit_logs: Mutex::default(),
+            #[cfg(test)]
+            early_resume_exit_warnings: Mutex::default(),
         })
     }
 
-    pub(super) fn wsl_deadline_expired(&self, deadline: Option<Instant>) -> bool {
+    pub(crate) fn deadline_now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + *self.test_deadline_offset.lock().unwrap()
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    pub(super) fn deadline_expired(&self, deadline: Option<Instant>) -> bool {
         let Some(deadline) = deadline else {
             return false;
         };
-        #[cfg(test)]
-        let now = Instant::now() + *self.test_deadline_offset.lock().unwrap();
-        #[cfg(not(test))]
-        let now = Instant::now();
-        now >= deadline
+        self.deadline_now() >= deadline
+    }
+
+    pub(super) fn wsl_deadline_expired(&self, deadline: Option<Instant>) -> bool {
+        self.deadline_expired(deadline)
     }
 
     #[cfg(test)]
@@ -1008,6 +1057,114 @@ impl SessionManager {
     pub(crate) fn advance_test_deadline_offset(&self, delta: Duration) {
         let mut guard = self.test_deadline_offset.lock().unwrap();
         *guard += delta;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_forwarder_elapsed_offset(&self, offset: Duration) {
+        *self.forwarder_elapsed_offset.lock().unwrap() = offset;
+    }
+
+    #[cfg(test)]
+    pub(super) fn forwarder_elapsed_offset(&self) -> Duration {
+        *self.forwarder_elapsed_offset.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_automatic_resume_exit_log(&self, message: String) {
+        self.automatic_resume_exit_logs
+            .lock()
+            .unwrap()
+            .push(message);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automatic_resume_exit_logs(&self) -> Vec<String> {
+        self.automatic_resume_exit_logs.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_early_resume_exit_warning(&self, message: String) {
+        self.early_resume_exit_warnings
+            .lock()
+            .unwrap()
+            .push(message);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn early_resume_exit_warnings(&self) -> Vec<String> {
+        self.early_resume_exit_warnings.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_path_stall_wait_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.on_path_stall_wait_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_on_path_stall_wait_hook(&self, session_id: &str) {
+        if let Some(hook) = self
+            .on_path_stall_wait_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id)
+        {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_path_stall_retry_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.before_path_stall_retry_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_path_stall_retry_hook(&self, session_id: &str) {
+        if let Some(hook) = self
+            .before_path_stall_retry_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id)
+        {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_resume_spawn_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.before_resume_spawn_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_before_resume_spawn_hook(&self, session_id: &str) {
+        if let Some(hook) = self
+            .before_resume_spawn_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id)
+        {
+            hook();
+        }
     }
 
     pub(crate) fn runtime_adapter(

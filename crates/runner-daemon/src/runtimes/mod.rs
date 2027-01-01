@@ -953,7 +953,21 @@ pub trait RuntimeAdapter: Send + Sync {
     ) -> (Option<String>, Option<String>) {
         (first_turn, None)
     }
-    fn prepare_capture(&self, _app_data_dir: &Path, _session_id: &str) {}
+    fn prepare_capture(&self, _app_data_dir: &Path, _session_id: &str) -> bool {
+        true
+    }
+    /// Removes Runner-owned capture flags from `spec` when `prepare_capture`
+    /// could not isolate the log file. Returns `false` if capture args were
+    /// already baked into an external launcher (such as a WSL2 bootstrap script)
+    /// and cannot be safely removed before fork.
+    fn disable_capture_args(
+        &self,
+        _app_data_dir: &Path,
+        _session_id: &str,
+        _spec: &mut crate::session::runtime::SpawnSpec,
+    ) -> bool {
+        true
+    }
     fn start_capture(&self, _ctx: CaptureContext) {}
     fn start_rollout_capture(&self, _request: RolloutCaptureRequest) {}
     fn cleanup_capture(&self, _app_data_dir: &Path, _pool: &crate::db::DbPool) {}

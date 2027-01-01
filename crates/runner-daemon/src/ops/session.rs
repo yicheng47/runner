@@ -1673,18 +1673,40 @@ pub(crate) fn session_resume_on_launch_with_permit(
     rows: Option<u16>,
     permit: Option<&crate::session::manager::LaunchResumePermit>,
 ) -> Result<SpawnedSession> {
+    let worker_deadline =
+        state.sessions.deadline_now() + crate::daemon::resume::LAUNCH_RESUME_STALL_TIMEOUT;
+    session_resume_on_launch_with_permit_and_worker_deadline(
+        state,
+        session_id,
+        cols,
+        rows,
+        permit,
+        worker_deadline,
+    )
+}
+
+pub(crate) fn session_resume_on_launch_with_permit_and_worker_deadline(
+    state: &AppCore,
+    session_id: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    permit: Option<&crate::session::manager::LaunchResumePermit>,
+    worker_deadline: std::time::Instant,
+) -> Result<SpawnedSession> {
     let launch_deadline =
         std::time::Instant::now() + runner_core::protocol::socket::WSL_LAUNCH_REQUEST_TIMEOUT;
-    session_resume_on_launch_with_permit_and_deadline(
+    session_resume_on_launch_with_permit_and_deadlines(
         state,
         session_id,
         cols,
         rows,
         permit,
         launch_deadline,
+        worker_deadline,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn session_resume_on_launch_with_permit_and_deadline(
     state: &AppCore,
     session_id: &str,
@@ -1693,76 +1715,289 @@ pub(crate) fn session_resume_on_launch_with_permit_and_deadline(
     permit: Option<&crate::session::manager::LaunchResumePermit>,
     launch_deadline: std::time::Instant,
 ) -> Result<SpawnedSession> {
+    let worker_deadline =
+        state.sessions.deadline_now() + crate::daemon::resume::LAUNCH_RESUME_STALL_TIMEOUT;
+    session_resume_on_launch_with_permit_and_deadlines(
+        state,
+        session_id,
+        cols,
+        rows,
+        permit,
+        launch_deadline,
+        worker_deadline,
+    )
+}
+
+struct LaunchResumeEligibility {
+    timestamps: crate::session::manager::LaunchResumeTimestamps,
+    claimed_on_entry: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resume_on_launch_attempt(
+    state: &AppCore,
+    session_id: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    permit: Option<&crate::session::manager::LaunchResumePermit>,
+    launch_deadline: std::time::Instant,
+    worker_deadline: std::time::Instant,
+    initial_eligibility: &mut Option<LaunchResumeEligibility>,
+) -> Result<SpawnedSession> {
+    if state.sessions.is_shutting_down() {
+        return Err(Error::msg("runnerd is stopping"));
+    }
+    if permit.is_some_and(crate::session::manager::LaunchResumePermit::is_revoked)
+        || state.sessions.deadline_now() >= worker_deadline
+    {
+        return Err(Error::msg("launch resume timed out"));
+    }
+    // Release the SQLite connection before touching the workspace filesystem so
+    // a stalled volume cannot starve other resumes or shutdown stamping.
+    let worktree_check = {
+        let conn = state.db.get()?;
+        let claimed = repo::session::is_resume_on_launch_claimed(&conn, session_id)?;
+        if let Some(row) = repo::session::get_row(&conn, session_id)? {
+            let target = row.execution_target();
+            let (cwd, project_id, mission_archived) =
+                effective_session_cwd_and_project(&conn, &row)?;
+            let mission_not_running = match row.mission_id.as_deref() {
+                Some(mid) => repo::mission::get(&conn, mid)?.is_none_or(|mission| {
+                    mission.archived_at.is_some()
+                        || mission.status != crate::model::MissionStatus::Running
+                }),
+                None => false,
+            };
+            if row.status == SessionStatus::Running {
+                return Err(Error::msg(format!(
+                    "session {session_id} is already running — attach instead"
+                )));
+            }
+            if row.archived_at.is_some() {
+                return Err(Error::msg(format!(
+                    "session {session_id} is archived — un-archive before resuming"
+                )));
+            }
+            if mission_archived || mission_not_running {
+                return Err(Error::msg("mission is not running"));
+            }
+            let timestamps = crate::session::manager::LaunchResumeTimestamps {
+                started_at: row.started_at,
+                stopped_at: row.stopped_at,
+            };
+            if let Some(initial) = initial_eligibility.as_ref() {
+                if initial.claimed_on_entry && !claimed {
+                    return Err(Error::msg(format!(
+                        "session {session_id} launch claim was already settled"
+                    )));
+                }
+                if timestamps != initial.timestamps {
+                    return Err(Error::msg(format!(
+                        "session {session_id} changed state before automatic resume retry"
+                    )));
+                }
+            } else {
+                *initial_eligibility = Some(LaunchResumeEligibility {
+                    timestamps,
+                    claimed_on_entry: claimed,
+                });
+            }
+            let project_cwd = match project_id.as_deref() {
+                Some(id) => repo::project::get(&conn, id)?
+                    .and_then(|p| p.cwd)
+                    .map(std::path::PathBuf::from),
+                None => None,
+            };
+            Some((
+                target,
+                cwd.filter(|cwd| !cwd.trim().is_empty()),
+                project_cwd,
+            ))
+        } else if initial_eligibility.is_some() {
+            return Err(Error::msg(format!("session not found: {session_id}")));
+        } else {
+            None
+        }
+    };
+    let (wsl_deadline, missing_worktree_cwd) = match worktree_check {
+        Some((target, cwd, project_cwd)) => {
+            let wsl_deadline = target.is_wsl().then_some(launch_deadline);
+            preflight_session_with_deadline(state, &target, cwd.as_deref(), launch_deadline)?;
+            let missing = match cwd {
+                Some(cwd) => state
+                    .files
+                    .check_missing_worktree_path_with_deadline(
+                        std::path::Path::new(&cwd),
+                        project_cwd.as_deref(),
+                        Some(worker_deadline),
+                    )?
+                    .then_some(cwd),
+                None => None,
+            };
+            (wsl_deadline, missing)
+        }
+        None => (None, None),
+    };
+    if state.sessions.is_shutting_down() {
+        return Err(Error::msg("runnerd is stopping"));
+    }
+    if permit.is_some_and(crate::session::manager::LaunchResumePermit::is_revoked)
+        || state.sessions.deadline_now() >= worker_deadline
+    {
+        return Err(Error::msg("launch resume timed out"));
+    }
+    if let Some(missing_cwd) = missing_worktree_cwd {
+        return Err(Error::msg(format!(
+            "working directory does not exist: {missing_cwd}"
+        )));
+    }
+    let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
+    state.sessions.resume_on_launch_with_options(
+        session_id,
+        cols,
+        rows,
+        &state.app_data_dir,
+        state.db.clone(),
+        emitter,
+        crate::session::manager::LaunchResumeOptions {
+            permit,
+            wsl_deadline,
+            launch_deadline: Some(worker_deadline),
+            expected_timestamps: initial_eligibility.as_ref().map(|i| i.timestamps),
+            require_launch_claim: initial_eligibility
+                .as_ref()
+                .is_some_and(|i| i.claimed_on_entry),
+            automatic_resume: true,
+        },
+    )
+}
+
+pub(crate) fn session_resume_on_launch_with_permit_and_deadlines(
+    state: &AppCore,
+    session_id: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    permit: Option<&crate::session::manager::LaunchResumePermit>,
+    launch_deadline: std::time::Instant,
+    worker_deadline: std::time::Instant,
+) -> Result<SpawnedSession> {
     log::info!("session_resume: session={session_id} cols={cols:?} rows={rows:?} automatic=true");
     if state.sessions.is_shutting_down() {
         return Err(Error::msg("runnerd is stopping").context("session_resume"));
     }
+    let worker_started = state.sessions.deadline_now();
+    let remaining_budget = worker_deadline.saturating_duration_since(worker_started);
+    let retry_reserve = (remaining_budget / 5).min(std::time::Duration::from_secs(2));
+    let retry_wait_deadline = worker_deadline
+        .checked_sub(retry_reserve)
+        .unwrap_or(worker_started);
+
     let result: Result<SpawnedSession> = (|| {
-        if permit.is_some_and(crate::session::manager::LaunchResumePermit::is_revoked) {
-            return Err(Error::msg("launch resume timed out"));
-        }
-        // Release the SQLite connection before touching the workspace filesystem so
-        // a stalled volume cannot starve other resumes or shutdown stamping.
-        let worktree_check = {
-            let conn = state.db.get()?;
-            if let Some(row) = repo::session::get_row(&conn, session_id)? {
-                let target = row.execution_target();
-                let (cwd, project_id, _) = effective_session_cwd_and_project(&conn, &row)?;
-                let project_cwd = match project_id.as_deref() {
-                    Some(id) => repo::project::get(&conn, id)?
-                        .and_then(|p| p.cwd)
-                        .map(std::path::PathBuf::from),
-                    None => None,
-                };
-                Some((
-                    target,
-                    cwd.filter(|cwd| !cwd.trim().is_empty()),
-                    project_cwd,
-                ))
-            } else {
-                None
+        let mut initial_eligibility: Option<LaunchResumeEligibility> = None;
+        let mut retried_after_stall = false;
+        for attempt in 0..=1 {
+            match try_resume_on_launch_attempt(
+                state,
+                session_id,
+                cols,
+                rows,
+                permit,
+                launch_deadline,
+                worker_deadline,
+                &mut initial_eligibility,
+            ) {
+                Ok(spawned) => {
+                    if retried_after_stall {
+                        log::info!(
+                            "session_resume: automatic resume recovered after transient path stall: session={session_id} elapsed_ms={}",
+                            state
+                                .sessions
+                                .deadline_now()
+                                .saturating_duration_since(worker_started)
+                                .as_millis(),
+                        );
+                    }
+                    return Ok(spawned);
+                }
+                Err(error) if attempt == 0 && error.is_path_unavailable() => {
+                    if state.sessions.is_shutting_down() {
+                        return Err(Error::msg("runnerd is stopping"));
+                    }
+                    let now = state.sessions.deadline_now();
+                    if permit.is_some_and(crate::session::manager::LaunchResumePermit::is_revoked)
+                        || now >= worker_deadline
+                    {
+                        return Err(Error::msg("launch resume timed out"));
+                    }
+                    let (stalled_path, stall_reason) = match &error {
+                        Error::PathUnavailable { path, reason } => (path.clone(), *reason),
+                        _ => return Err(error),
+                    };
+                    let wait_started = now;
+                    let wait_budget_ms = retry_wait_deadline
+                        .saturating_duration_since(wait_started)
+                        .as_millis();
+                    log::warn!(
+                        "session_resume: automatic resume transient path stall: session={session_id} reason=\"{stall_reason}\" path={} elapsed_ms={} waiting_ms={wait_budget_ms}",
+                        stalled_path.display(),
+                        now.saturating_duration_since(worker_started).as_millis(),
+                    );
+                    #[cfg(test)]
+                    state.sessions.run_on_path_stall_wait_hook(session_id);
+                    match state.files.path_lookup().wait_until_free(
+                        &stalled_path,
+                        retry_wait_deadline,
+                        || {
+                            state.sessions.is_shutting_down()
+                                || permit.is_some_and(
+                                    crate::session::manager::LaunchResumePermit::is_revoked,
+                                )
+                                || state.sessions.deadline_now() >= worker_deadline
+                        },
+                    ) {
+                        crate::files::path_lookup::PathClearWait::Cleared => {
+                            #[cfg(test)]
+                            state.sessions.run_before_path_stall_retry_hook(session_id);
+                            if state.sessions.is_shutting_down() {
+                                return Err(Error::msg("runnerd is stopping"));
+                            }
+                            let now = state.sessions.deadline_now();
+                            if permit.is_some_and(
+                                crate::session::manager::LaunchResumePermit::is_revoked,
+                            ) || now >= worker_deadline
+                            {
+                                return Err(Error::msg("launch resume timed out"));
+                            }
+                            log::info!(
+                                "session_resume: automatic resume retrying after transient path stall cleared: session={session_id} path={} waited_ms={} elapsed_ms={}",
+                                stalled_path.display(),
+                                now.saturating_duration_since(wait_started).as_millis(),
+                                now.saturating_duration_since(worker_started).as_millis(),
+                            );
+                            retried_after_stall = true;
+                        }
+                        crate::files::path_lookup::PathClearWait::Cancelled => {
+                            if state.sessions.is_shutting_down() {
+                                return Err(Error::msg("runnerd is stopping"));
+                            }
+                            return Err(Error::msg("launch resume timed out"));
+                        }
+                        crate::files::path_lookup::PathClearWait::TimedOut => {
+                            let now = state.sessions.deadline_now();
+                            log::warn!(
+                                "session_resume: automatic resume transient path stall did not clear before retry budget: session={session_id} path={} waited_ms={} elapsed_ms={}",
+                                stalled_path.display(),
+                                now.saturating_duration_since(wait_started).as_millis(),
+                                now.saturating_duration_since(worker_started).as_millis(),
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
             }
-        };
-        let (wsl_deadline, missing_worktree_cwd) = match worktree_check {
-            Some((target, cwd, project_cwd)) => {
-                let wsl_deadline = target.is_wsl().then_some(launch_deadline);
-                preflight_session_with_deadline(state, &target, cwd.as_deref(), launch_deadline)?;
-                let missing = match cwd {
-                    Some(cwd) => state
-                        .files
-                        .check_missing_worktree_path(
-                            std::path::Path::new(&cwd),
-                            project_cwd.as_deref(),
-                        )?
-                        .then_some(cwd),
-                    None => None,
-                };
-                (wsl_deadline, missing)
-            }
-            None => (None, None),
-        };
-        if state.sessions.is_shutting_down() {
-            return Err(Error::msg("runnerd is stopping"));
         }
-        if permit.is_some_and(crate::session::manager::LaunchResumePermit::is_revoked) {
-            return Err(Error::msg("launch resume timed out"));
-        }
-        if let Some(missing_cwd) = missing_worktree_cwd {
-            return Err(Error::msg(format!(
-                "working directory does not exist: {missing_cwd}"
-            )));
-        }
-        let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
-        state.sessions.resume_on_launch_with_permit(
-            session_id,
-            cols,
-            rows,
-            &state.app_data_dir,
-            state.db.clone(),
-            emitter,
-            permit,
-            wsl_deadline,
-        )
+        unreachable!("bounded launch-resume retry loop exits on attempt 0 or 1")
     })();
     settle_launch_resume_claim(state, session_id, result.is_ok());
     let spawned = result.map_err(|error| {

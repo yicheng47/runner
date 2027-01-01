@@ -701,3 +701,318 @@ fn codex_workspace_failure_only_affects_early_direct_exits_and_preserves_history
         }
     }
 }
+
+#[test]
+fn automatic_resume_logs_every_exit_inside_and_beyond_three_seconds_without_terminal_content() {
+    struct Case {
+        name: &'static str,
+        automatic: bool,
+        elapsed_offset: Duration,
+        status_override: std::result::Result<Option<SessionStatus>, String>,
+        killed: bool,
+        shutting_down: bool,
+        conversation: Option<bool>,
+        expect_log: bool,
+        expect_status: &'static str,
+        expect_exit_code: &'static str,
+        expect_reason: &'static str,
+        expect_early_warning: bool,
+        expect_key_kept: bool,
+    }
+
+    let status_with = |alive: bool, exit_code: Option<i32>| {
+        Ok(Some(SessionStatus {
+            alive,
+            exit_code,
+            pid: Some(4242),
+            command: Some("agy".into()),
+        }))
+    };
+
+    let cases = [
+        Case {
+            name: "early-nonzero-present-key",
+            automatic: true,
+            elapsed_offset: Duration::ZERO,
+            status_override: status_with(false, Some(1)),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "crashed",
+            expect_exit_code: "1",
+            expect_reason: "nonzero_exit",
+            expect_early_warning: true,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "early-nonzero-missing-conversation-clears-key",
+            automatic: true,
+            elapsed_offset: Duration::ZERO,
+            status_override: status_with(false, Some(2)),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(false),
+            expect_log: true,
+            expect_status: "crashed",
+            expect_exit_code: "2",
+            expect_reason: "missing_conversation",
+            expect_early_warning: true,
+            expect_key_kept: false,
+        },
+        Case {
+            name: "late-nonzero-beyond-three-seconds-keeps-key-and-logs-exit",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(5),
+            status_override: status_with(false, Some(1)),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(false),
+            expect_log: true,
+            expect_status: "crashed",
+            expect_exit_code: "1",
+            expect_reason: "nonzero_exit",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "late-clean-exit-zero",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(6),
+            status_override: status_with(false, Some(0)),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "stopped",
+            expect_exit_code: "0",
+            expect_reason: "clean_exit",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "stopped-by-kill",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(4),
+            status_override: status_with(false, Some(143)),
+            killed: true,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "stopped",
+            expect_exit_code: "143",
+            expect_reason: "stopped",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "stopped-by-daemon-shutdown",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(4),
+            status_override: status_with(false, Some(143)),
+            killed: true,
+            shutting_down: true,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "stopped",
+            expect_exit_code: "143",
+            expect_reason: "daemon_shutdown",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "unknown-exit-status-dead",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(5),
+            status_override: status_with(false, None),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "crashed",
+            expect_exit_code: "unavailable",
+            expect_reason: "exit_status_unavailable",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "unknown-exit-status-still-alive",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(5),
+            status_override: status_with(true, None),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "crashed",
+            expect_exit_code: "unavailable",
+            expect_reason: "stream_closed_while_alive",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "unknown-exit-status-missing-runtime-session",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(5),
+            status_override: Ok(None),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "crashed",
+            expect_exit_code: "unavailable",
+            expect_reason: "runtime_session_missing",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "unknown-exit-status-query-error",
+            automatic: true,
+            elapsed_offset: Duration::from_secs(5),
+            status_override: Err("runtime status failed".into()),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: true,
+            expect_status: "crashed",
+            expect_exit_code: "unavailable",
+            expect_reason: "status_query_error",
+            expect_early_warning: false,
+            expect_key_kept: true,
+        },
+        Case {
+            name: "manual-resume-does-not-log-automatic-exit",
+            automatic: false,
+            elapsed_offset: Duration::ZERO,
+            status_override: status_with(false, Some(1)),
+            killed: false,
+            shutting_down: false,
+            conversation: Some(true),
+            expect_log: false,
+            expect_status: "",
+            expect_exit_code: "",
+            expect_reason: "",
+            expect_early_warning: true,
+            expect_key_kept: true,
+        },
+    ];
+
+    for case in cases {
+        let pool = pool_with_schema();
+        let id = ulid::Ulid::new().to_string();
+        let key = uuid::Uuid::new_v4().to_string();
+        let mut row = crate::repo::session::SessionRowDb::new_running(id.clone());
+        row.agent_session_key = Some(key.clone());
+        row.started_at = Some(Utc::now());
+        let started_at = row.started_at.unwrap().to_rfc3339();
+        crate::test_support::insert_session_row(&pool.get().unwrap(), &row).unwrap();
+
+        let fake = fake_runtime();
+        fake.set_status_override(Some(case.status_override));
+        let mgr = mgr_with_fake(None, Arc::clone(&fake));
+        mgr.set_forwarder_elapsed_offset(case.elapsed_offset);
+        let (rt_session, output) = fake
+            .spawn(SpawnSpec {
+                session_id: id.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        if case.killed {
+            let state = mgr.session_state_or_insert(&id);
+            let mut state = state.lock().unwrap();
+            state.killed = true;
+            state.killed_generation = Some(output.stop_flag());
+        }
+        if case.shutting_down {
+            mgr.begin_shutdown();
+        }
+        fake.push_output(0, b"SECRET_TERMINAL_TOKEN_DO_NOT_LOG\r\n");
+        fake.close_spawn(0);
+
+        let mut agy = role("agy", &[]);
+        agy.runtime = "antigravity".into();
+        let conversation = case.conversation;
+        mgr.start_forwarder_thread_with_launch_resume(
+            id.clone(),
+            started_at,
+            None,
+            rt_session,
+            output,
+            Arc::clone(&pool),
+            capture(),
+            agy,
+            Some(Box::new(move || conversation)),
+            case.automatic,
+            false,
+            None,
+        )
+        .join()
+        .unwrap();
+
+        let row = crate::repo::session::get_row(&pool.get().unwrap(), &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.agent_session_key.as_deref(),
+            case.expect_key_kept.then_some(key.as_str()),
+            "{}",
+            case.name
+        );
+
+        let early_warnings = mgr.early_resume_exit_warnings();
+        assert_eq!(
+            early_warnings.len(),
+            usize::from(case.expect_early_warning),
+            "{}: {early_warnings:?}",
+            case.name
+        );
+
+        let exit_logs = mgr.automatic_resume_exit_logs();
+        if !case.expect_log {
+            assert!(exit_logs.is_empty(), "{}: {exit_logs:?}", case.name);
+            continue;
+        }
+        assert_eq!(exit_logs.len(), 1, "{}: {exit_logs:?}", case.name);
+        let line = &exit_logs[0];
+        assert!(
+            line.starts_with(&format!(
+                "resume-on-launch exit: session={id} runtime=antigravity status={} elapsed_ms=",
+                case.expect_status
+            )),
+            "{}: {line}",
+            case.name
+        );
+        assert!(
+            line.contains(&format!(" exit_code={} ", case.expect_exit_code)),
+            "{}: {line}",
+            case.name
+        );
+        assert!(
+            line.ends_with(&format!(" reason={}", case.expect_reason)),
+            "{}: {line}",
+            case.name
+        );
+        assert!(
+            !line.contains("SECRET_TERMINAL_TOKEN_DO_NOT_LOG"),
+            "{}: automatic resume exit log must never include terminal output: {line}",
+            case.name
+        );
+        if case.elapsed_offset >= Duration::from_secs(3) {
+            let elapsed_ms: u128 = line
+                .split("elapsed_ms=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                elapsed_ms >= case.elapsed_offset.as_millis(),
+                "{}: expected elapsed_ms >= {}, got {line}",
+                case.name,
+                case.elapsed_offset.as_millis()
+            );
+        }
+    }
+}

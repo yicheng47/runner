@@ -34,6 +34,7 @@ pub(super) struct StartedProcess {
     pub spawn_pid: Option<i32>,
     pub initial_cell_size: Option<(u16, u16)>,
     pub prompt_file: Option<crate::session::system_prompt::PromptFile>,
+    pub capture_isolated: bool,
 }
 
 pub(super) fn delete_session_row(pool: &DbPool, session_id: &str) -> Result<()> {
@@ -53,6 +54,7 @@ impl SessionManager {
         source: StatusSource,
         notice: Option<&[u8]>,
         mut agent: Option<AgentAttachment>,
+        automatic_resume: bool,
         pool: &Arc<DbPool>,
         events: &Arc<dyn SessionEvents>,
     ) {
@@ -107,7 +109,7 @@ impl SessionManager {
             );
         }
         let resume_check = agent.as_mut().and_then(|a| a.resume_check.take());
-        let forwarder = self.start_forwarder_thread(
+        let forwarder = self.start_forwarder_thread_with_launch_resume(
             session_id.clone(),
             started_at,
             mission_id,
@@ -117,6 +119,7 @@ impl SessionManager {
             Arc::clone(events),
             agent.map(|a| a.role),
             resume_check,
+            automatic_resume,
             emit_activity,
             emit_ctx,
         );

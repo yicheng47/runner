@@ -37,13 +37,15 @@ impl SessionManager {
         after_row_insert();
         Self::check_direct_row(&pool, &row.id)?;
 
-        let (started, _spawning) = self.spawn_direct_process(process, None, &pool)?;
+        let (started, _spawning) =
+            self.spawn_direct_process(process, None, Runtime::Shell.key(), app_data_dir, &pool)?;
         self.publish_process(
             started,
             started_at.to_rfc3339(),
             StatusSource::Spawn,
             None,
             None,
+            false,
             &pool,
             &events,
         );
@@ -59,30 +61,33 @@ impl SessionManager {
         app_data_dir: &Path,
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
-        manual: bool,
-        permit: Option<&LaunchResumePermit>,
-        wsl_deadline: Option<Instant>,
+        options: LaunchResumeOptions<'_>,
     ) -> Result<SpawnedSession> {
+        self.check_resume_allowed(options.permit, options.launch_deadline)?;
         let definition = row
             .launch_definition
             .as_ref()
             .ok_or_else(|| Error::msg(format!("session {} has no launch definition", row.id)))?;
         Self::validate_wsl_runtime_allowlist(Runtime::Shell.key(), &definition.execution_target)?;
-        let (cwd, notice) = self.shell_resume_cwd(row, &pool)?;
+        let (cwd, notice) =
+            self.shell_resume_cwd_with_deadline(row, &pool, options.launch_deadline)?;
         let mut process =
             self.terminal_process(&row.id, definition, &cwd, initial_size, app_data_dir)?;
-        process.wsl_deadline = wsl_deadline;
+        process.wsl_deadline = options.wsl_deadline;
         let started_at = Utc::now();
         let (started, _publication) = self.spawn_resumed_process(
             process,
             row,
+            app_data_dir,
             &pool,
             Runtime::Shell.key(),
             size_source,
-            manual,
-            permit,
+            options,
             Some(|| {
                 let conn = pool.get()?;
+                if options.requires_eligibility_recheck() {
+                    Self::verify_resume_eligibility_in_conn(&conn, &row.id, false, options)?;
+                }
                 if crate::repo::session::resume_in_place(
                     &conn,
                     &row.id,
@@ -107,6 +112,7 @@ impl SessionManager {
             StatusSource::Resume,
             notice.as_deref(),
             None,
+            options.automatic_resume,
             &pool,
             &events,
         );
@@ -212,10 +218,11 @@ fn display_terminal_path(path: &Path, home: Option<&Path>) -> String {
 }
 
 impl SessionManager {
-    pub(super) fn shell_resume_cwd(
+    pub(super) fn shell_resume_cwd_with_deadline(
         &self,
         snap: &SessionRowDb,
         pool: &DbPool,
+        deadline: Option<Instant>,
     ) -> Result<(String, Option<Vec<u8>>)> {
         let project_cwd = match snap.project_id.as_deref() {
             Some(project_id) => {
@@ -237,7 +244,9 @@ impl SessionManager {
             resolve_shell_resume_cwd(recorded.as_deref(), project_cwd.as_deref(), home.as_deref())
         };
         match target {
-            Some(target) => self.path_lookup().run(&target, move |_| resolve()),
+            Some(target) => self
+                .path_lookup()
+                .run_with_deadline(&target, deadline, move |_| resolve()),
             None => resolve(),
         }
     }

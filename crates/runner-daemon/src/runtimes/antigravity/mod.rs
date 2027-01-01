@@ -233,8 +233,38 @@ impl RuntimeAdapter for Antigravity {
             ..Default::default()
         }
     }
-    fn prepare_capture(&self, app_data_dir: &Path, session_id: &str) {
-        agy_capture::prepare_log(app_data_dir, session_id);
+    fn prepare_capture(&self, app_data_dir: &Path, session_id: &str) -> bool {
+        agy_capture::prepare_log(app_data_dir, session_id)
+    }
+    fn disable_capture_args(
+        &self,
+        app_data_dir: &Path,
+        session_id: &str,
+        spec: &mut crate::session::runtime::SpawnSpec,
+    ) -> bool {
+        if spec.execution_target.is_wsl() {
+            // Linux argv (including `--log-file`) is already rendered into `bootstrap.sh`.
+            return false;
+        }
+        let host_log = agy_capture::log_path(app_data_dir, session_id);
+        let host_log_str = host_log.to_string_lossy().into_owned();
+        let mut filtered = Vec::with_capacity(spec.args.len());
+        let mut index = 0;
+        while index < spec.args.len() {
+            if spec.args[index] == "--log-file"
+                && spec
+                    .args
+                    .get(index + 1)
+                    .is_some_and(|value| value == &host_log_str)
+            {
+                index += 2;
+                continue;
+            }
+            filtered.push(spec.args[index].clone());
+            index += 1;
+        }
+        spec.args = filtered;
+        true
     }
     fn start_capture(&self, ctx: CaptureContext) {
         agy_capture::spawn_capture(agy_capture::CaptureRequest {

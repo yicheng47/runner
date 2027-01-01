@@ -1058,3 +1058,365 @@ fn antigravity_windows_launch_and_resume_replace_lowercase_auto_update_alias() {
     assert_single_true(&fake.last_spawn_spec().unwrap());
     mgr.kill(&spawned.id).unwrap();
 }
+
+#[test]
+fn antigravity_resume_rotates_prior_log_avoids_stale_capture_and_preserves_on_prefork_failure() {
+    let app_data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = app_data.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let fake = fake_runtime();
+    let core = crate::test_support::test_core_in_with_runtime(
+        app_data.path().to_owned(),
+        Arc::clone(&fake) as Arc<dyn SessionRuntime>,
+    );
+    let direct_role = runtime_direct_role("antigravity", Some("agy"), None, None).unwrap();
+
+    // Launch 1: capture key1 and write failed-launch diagnostics into `<sid>.log`.
+    let spawned = crate::runtimes::with_conversation_home(home.path(), || {
+        core.sessions.spawn_direct(
+            &direct_role,
+            DirectLaunch {
+                cwd: Some(project.to_str().unwrap().into()),
+                runtime_direct: true,
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            Arc::clone(&core.db),
+            capture(),
+        )
+    })
+    .unwrap();
+    let key1 = uuid::Uuid::new_v4().to_string();
+    let log = crate::runtimes::antigravity::agy_capture::log_path(&core.app_data_dir, &spawned.id);
+    let prev = crate::runtimes::antigravity::agy_capture::previous_log_path(
+        &core.app_data_dir,
+        &spawned.id,
+    );
+    append_log(
+        &core.app_data_dir,
+        &spawned.id,
+        &format!(
+            "E1231 14:26:08.000 launch-1 failure detail\n{}",
+            created_line(&key1)
+        ),
+    );
+    wait_for_key(&core.db, &spawned.id, &key1);
+    let first_started_at = crate::repo::session::get_row(&core.db.get().unwrap(), &spawned.id)
+        .unwrap()
+        .unwrap()
+        .started_at
+        .unwrap()
+        .to_rfc3339();
+    core.sessions.kill(&spawned.id).unwrap();
+    std::fs::write(conversation_db(home.path(), &key1), "").unwrap();
+
+    // Pre-fork failure (trust seeding stalled in path_lookup) must NOT rotate or drop `<sid>.log`.
+    core.files
+        .path_lookup
+        .set_timeout(Duration::from_millis(80));
+    core.files.path_lookup.add_hook(&project, || {});
+    let (trust_entered, trust_release) = core.files.path_lookup.hold_path(&project);
+    let prefork_err = crate::runtimes::with_conversation_home(home.path(), || {
+        core.sessions.resume(
+            &spawned.id,
+            None,
+            None,
+            &core.app_data_dir,
+            Arc::clone(&core.db),
+            capture(),
+        )
+    })
+    .expect_err("stalled trust seeding must fail before fork");
+    assert!(prefork_err.is_path_unavailable(), "{prefork_err}");
+    trust_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        log.exists(),
+        "pre-fork failure must not rotate or delete the current launch log"
+    );
+    assert!(std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("launch-1 failure detail"));
+    assert!(!prev.exists(), "pre-fork failure must not create .prev.log");
+    trust_release.send(()).unwrap();
+    assert!(core
+        .files
+        .path_lookup
+        .wait_until_clear(&project, Duration::from_secs(5)));
+    core.files
+        .path_lookup
+        .set_timeout(crate::files::path_lookup::PATH_LOOKUP_DEADLINE);
+
+    // Launch 2 (manual resume): rotates Launch 1 log to `.prev.log` right before fork.
+    crate::runtimes::with_conversation_home(home.path(), || {
+        core.sessions.resume(
+            &spawned.id,
+            None,
+            None,
+            &core.app_data_dir,
+            Arc::clone(&core.db),
+            capture(),
+        )
+    })
+    .unwrap();
+    assert!(
+        !log.exists(),
+        "fresh fork starts with an empty current log path"
+    );
+    assert!(
+        std::fs::read_to_string(&prev)
+            .unwrap()
+            .contains("launch-1 failure detail"),
+        "manual retry must preserve Launch 1 diagnostics in .prev.log"
+    );
+    // Stale generation guard: a delayed report from Launch 1's `started_at` cannot overwrite Launch 2.
+    let stale_key = uuid::Uuid::new_v4().to_string();
+    assert!(
+        !core
+            .sessions
+            .persist_reported_key(
+                &spawned.id,
+                crate::session::state::PersistKey {
+                    key: Some(stale_key.clone()),
+                    generation: first_started_at,
+                    origin: crate::session::state::KeyOrigin::Rekeyed,
+                },
+                &core.db,
+            )
+            .unwrap(),
+        "generation guard must reject stale capture from an older incarnation"
+    );
+    assert_eq!(
+        session_key(&core.db, &spawned.id).as_deref(),
+        Some(key1.as_str())
+    );
+
+    // Write Launch 2 output with a stale conversation line so Launch 3 tests that `.prev.log` is never tailed.
+    let launch2_stale_key = uuid::Uuid::new_v4().to_string();
+    append_log(
+        &core.app_data_dir,
+        &spawned.id,
+        &format!("launch-2 marker\n{}", created_line(&launch2_stale_key)),
+    );
+    wait_for_key(&core.db, &spawned.id, &launch2_stale_key);
+    core.sessions.kill(&spawned.id).unwrap();
+
+    // Launch 3 (fresh resume with missing conversation db -> key cleared to None):
+    // `.prev.log` now holds `launch2_stale_key`, and capture must read ONLY the new `.log`.
+    crate::runtimes::with_conversation_home(home.path(), || {
+        core.sessions.resume(
+            &spawned.id,
+            None,
+            None,
+            &core.app_data_dir,
+            Arc::clone(&core.db),
+            capture(),
+        )
+    })
+    .unwrap();
+    assert!(!log.exists());
+    let prev_body = std::fs::read_to_string(&prev).unwrap();
+    assert!(prev_body.contains("launch-2 marker"));
+    assert!(
+        !prev_body.contains("launch-1 failure detail"),
+        "only one previous log generation must be retained"
+    );
+    assert_eq!(session_key(&core.db, &spawned.id), None);
+
+    let key3 = uuid::Uuid::new_v4().to_string();
+    append_log(&core.app_data_dir, &spawned.id, &created_line(&key3));
+    wait_for_key(&core.db, &spawned.id, &key3);
+    assert_ne!(
+        session_key(&core.db, &spawned.id).as_deref(),
+        Some(launch2_stale_key.as_str())
+    );
+    core.sessions.kill(&spawned.id).unwrap();
+
+    // Deleting the archived session cleans up both current and previous logs.
+    crate::ops::session::session_archive(&core, &spawned.id).unwrap();
+    crate::ops::session::session_delete(&core, &spawned.id).unwrap();
+    assert!(!log.exists(), "session_delete must remove current log");
+    assert!(!prev.exists(), "session_delete must remove previous log");
+}
+
+#[test]
+fn antigravity_resume_rotation_failure_preserves_diagnostics_and_skips_unisolated_capture() {
+    let app_data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = app_data.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let fake = fake_runtime();
+    let core = crate::test_support::test_core_in_with_runtime(
+        app_data.path().to_owned(),
+        Arc::clone(&fake) as Arc<dyn SessionRuntime>,
+    );
+
+    // Seed the stopped Antigravity row and prior log directly so no earlier
+    // background capture thread exists to race with this test.
+    let session_id = "sess-agy-rotation-fail";
+    let old_key = uuid::Uuid::new_v4().to_string();
+    {
+        let conn = core.db.get().unwrap();
+        let mut row =
+            crate::test_support::test_session_row(session_id, crate::model::SessionStatus::Stopped);
+        row.cwd = Some(project.to_string_lossy().into_owned());
+        row.started_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
+        row.agent_runtime = Some("antigravity".into());
+        row.agent_command = Some("agy".into());
+        row.launch_definition = Some(crate::test_support::session_definition(
+            "antigravity",
+            "agy",
+        ));
+        row.agent_session_key = Some(old_key.clone());
+        crate::test_support::insert_session_row(&conn, &row).unwrap();
+    }
+
+    let log = crate::runtimes::antigravity::agy_capture::log_path(&core.app_data_dir, session_id);
+    let prev = crate::runtimes::antigravity::agy_capture::previous_log_path(
+        &core.app_data_dir,
+        session_id,
+    );
+    let old_content = format!(
+        "E1231 14:26:08.000 launch-1 failure detail\n{}",
+        created_line(&old_key)
+    );
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    append_log(&core.app_data_dir, session_id, &old_content);
+
+    // Deterministic rotation failure: a directory sits at `<session_id>.prev.log`.
+    // Omit `<old_key>.db` so resume clears `agent_session_key` to `None`, making any
+    // unisolated tail of `<session_id>.log` immediately observable under the new generation.
+    std::fs::create_dir(&prev).unwrap();
+
+    assert_eq!(core.sessions.runtime_capture_start_count(), 0);
+    crate::runtimes::with_conversation_home(home.path(), || {
+        core.sessions.resume(
+            session_id,
+            None,
+            None,
+            &core.app_data_dir,
+            Arc::clone(&core.db),
+            capture(),
+        )
+    })
+    .unwrap();
+
+    // Synchronous observation: `start_runtime_capture` is invoked synchronously before
+    // `resume` returns, so 0 proves no capture thread was ever spawned for the unisolated file.
+    assert_eq!(
+        core.sessions.runtime_capture_start_count(),
+        0,
+        "rotation failure must never start key capture against an unisolated log"
+    );
+    let spec = fake.last_spawn_spec().unwrap();
+    assert!(
+        !spec.args.iter().any(|arg| arg == "--log-file"),
+        "unisolated native capture must omit --log-file so agy cannot overwrite preserved diagnostics: {:?}",
+        spec.args
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        old_content,
+        "rotation failure must preserve existing diagnostics intact"
+    );
+    assert!(prev.is_dir(), "blocking directory must remain untouched");
+    assert_eq!(
+        session_key(&core.db, session_id),
+        None,
+        "old key in preserved log must not populate the new generation"
+    );
+
+    core.sessions.kill(session_id).unwrap();
+
+    // WSL2 already-staged launch with failed rotation cannot strip `--log-file` from
+    // `bootstrap.sh`, so `spawn_resumed_process` must fail before `spawn_runtime`
+    // while keeping the preserved log untouched.
+    let spawns_before_wsl = fake.spawn_count();
+    let snap = crate::repo::session::get_row(&core.db.get().unwrap(), session_id)
+        .unwrap()
+        .unwrap();
+    let wsl_spec = crate::session::runtime::SpawnSpec {
+        session_id: session_id.to_owned(),
+        command: "wsl.exe".into(),
+        args: vec![
+            "-d".into(),
+            "Ubuntu".into(),
+            "--exec".into(),
+            "/bin/sh".into(),
+            "/tmp/bootstrap.sh".into(),
+        ],
+        initial_size: Some((80, 24)),
+        execution_target: runner_core::wsl_paths::ExecutionTarget::Wsl2 {
+            distro: "Ubuntu".into(),
+            user: "dev".into(),
+        },
+        ..Default::default()
+    };
+    let wsl_err = core
+        .sessions
+        .spawn_resumed_process(
+            crate::session::manager::spawn::PreparedProcess {
+                spec: wsl_spec,
+                command: "agy".into(),
+                prompt_file: None,
+                wsl_deadline: None,
+                wsl_staging_guard: None,
+            },
+            &snap,
+            &core.app_data_dir,
+            &core.db,
+            "antigravity",
+            "caller-supplied",
+            crate::session::manager::LaunchResumeOptions::default(),
+            None::<fn() -> crate::error::Result<()>>,
+        )
+        .err()
+        .expect("already-staged WSL2 Antigravity launch must fail before spawn when log isolation fails");
+    assert!(
+        wsl_err
+            .to_string()
+            .contains("cannot isolate antigravity launch log"),
+        "{wsl_err}"
+    );
+    assert_eq!(
+        fake.spawn_count(),
+        spawns_before_wsl,
+        "failed WSL2 log isolation must never invoke spawn_runtime"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        old_content,
+        "failed WSL2 log isolation must preserve existing diagnostics intact"
+    );
+    assert_eq!(core.sessions.runtime_capture_start_count(), 0);
+
+    // Once the blocking directory is gone, a later resume rotates cleanly and starts capture.
+    std::fs::remove_dir(&prev).unwrap();
+    crate::runtimes::with_conversation_home(home.path(), || {
+        core.sessions.resume(
+            session_id,
+            None,
+            None,
+            &core.app_data_dir,
+            Arc::clone(&core.db),
+            capture(),
+        )
+    })
+    .unwrap();
+    assert_eq!(core.sessions.runtime_capture_start_count(), 1);
+    assert!(
+        fake.last_spawn_spec()
+            .unwrap()
+            .args
+            .iter()
+            .any(|arg| arg == "--log-file"),
+        "isolated resume must re-enable --log-file"
+    );
+    assert_eq!(std::fs::read_to_string(&prev).unwrap(), old_content);
+    let new_key = uuid::Uuid::new_v4().to_string();
+    append_log(&core.app_data_dir, session_id, &created_line(&new_key));
+    wait_for_key(&core.db, session_id, &new_key);
+    core.sessions.kill(session_id).unwrap();
+}

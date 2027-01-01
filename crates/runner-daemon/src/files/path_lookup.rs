@@ -25,6 +25,16 @@ use crate::error::{Error, Result};
 /// and sequential working-folder + trust checks.
 pub const PATH_LOOKUP_DEADLINE: Duration = Duration::from_secs(4);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathClearWait {
+    /// No in-flight lookup holds this path anymore.
+    Cleared,
+    /// Waiting stopped early because cancellation/shutdown was signalled.
+    Cancelled,
+    /// The path remained occupied until the wait deadline expired.
+    TimedOut,
+}
+
 struct LookupEntry {
     generation: u64,
     stuck: bool,
@@ -174,6 +184,40 @@ impl PathLookupGate {
 
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.inner.default_timeout_ms.load(Ordering::Acquire))
+    }
+
+    /// Waits for an active per-path entry to clear without spawning a lookup
+    /// thread or disturbing stuck-volume tracking. Wakes immediately when the
+    /// owning lookup releases the path, or exits promptly when `should_stop()`
+    /// becomes true or `deadline` expires.
+    pub(crate) fn wait_until_free(
+        &self,
+        path: &Path,
+        deadline: Instant,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> PathClearWait {
+        const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(25);
+        let key = runner_core::app_paths::checkout_alias_lookup_key(path);
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if should_stop() {
+                return PathClearWait::Cancelled;
+            }
+            if !state.entries.contains_key(&key) {
+                return PathClearWait::Cleared;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return PathClearWait::TimedOut;
+            }
+            let wait_for = remaining.min(STOP_CHECK_INTERVAL);
+            let (guard, _) = self
+                .inner
+                .wake
+                .wait_timeout(state, wait_for)
+                .unwrap_or_else(|p| p.into_inner());
+            state = guard;
+        }
     }
 
     pub(crate) fn run<T: Send + 'static>(
@@ -1013,6 +1057,67 @@ mod tests {
         assert_eq!(peak.load(Ordering::Acquire), 2);
         assert_eq!(active.load(Ordering::Acquire), 0);
         assert_eq!(gate.spawn_count(), 4);
+        assert_eq!(gate.active_entries(), 0);
+    }
+
+    #[test]
+    fn wait_until_free_wakes_on_release_cancellation_and_timeout() {
+        let gate = PathLookupGate::new(Duration::from_millis(80));
+        let path = PathBuf::from("/tmp/runner-wait-until-free-test");
+        let alias = path.join(".");
+
+        // Already free returns Cleared immediately without spawning a thread.
+        assert_eq!(
+            gate.wait_until_free(&alias, Instant::now() + Duration::from_secs(5), || false),
+            PathClearWait::Cleared
+        );
+        assert_eq!(gate.spawn_count(), 0);
+
+        let (entered, release) = gate.hold_path(&path);
+        let err = gate
+            .run(&path, |_| Ok(()))
+            .expect_err("initial lookup must time out and mark path stuck");
+        assert!(err.is_path_unavailable(), "{err}");
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(gate.spawn_count(), 1);
+        assert_eq!(gate.active_entries(), 1);
+
+        // TimedOut when path stays occupied past deadline without spawning a new thread.
+        assert_eq!(
+            gate.wait_until_free(&alias, Instant::now() + Duration::from_millis(60), || false),
+            PathClearWait::TimedOut
+        );
+        assert_eq!(gate.spawn_count(), 1);
+
+        // Cancelled promptly when stop flag flips while waiting.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_wait = Arc::clone(&stop);
+        let gate_for_cancel = gate.clone();
+        let alias_for_cancel = alias.clone();
+        let cancel_waiter = thread::spawn(move || {
+            gate_for_cancel.wait_until_free(
+                &alias_for_cancel,
+                Instant::now() + Duration::from_secs(10),
+                || stop_for_wait.load(Ordering::Acquire),
+            )
+        });
+        stop.store(true, Ordering::Release);
+        assert_eq!(cancel_waiter.join().unwrap(), PathClearWait::Cancelled);
+        assert_eq!(gate.spawn_count(), 1);
+
+        // Cleared immediately once the stuck lookup releases the path.
+        let gate_for_release = gate.clone();
+        let alias_for_release = alias.clone();
+        let release_waiter = thread::spawn(move || {
+            gate_for_release.wait_until_free(
+                &alias_for_release,
+                Instant::now() + Duration::from_secs(10),
+                || false,
+            )
+        });
+        release.send(()).unwrap();
+        assert_eq!(release_waiter.join().unwrap(), PathClearWait::Cleared);
+        assert_eq!(gate.spawn_count(), 1);
         assert_eq!(gate.active_entries(), 0);
     }
 }

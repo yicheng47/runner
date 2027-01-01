@@ -32,6 +32,9 @@ impl SessionManager {
         pool: &Arc<DbPool>,
         events: &Arc<dyn SessionEvents>,
     ) {
+        #[cfg(test)]
+        self.runtime_capture_start_count
+            .fetch_add(1, Ordering::AcqRel);
         self.runtime_adapter(runtime_key)
             .start_capture(crate::runtimes::CaptureContext {
                 manager: Arc::downgrade(self),

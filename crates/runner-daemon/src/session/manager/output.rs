@@ -125,6 +125,72 @@ pub(super) fn early_resume_exit_warning(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimeStatusOutcome {
+    Exited(i32),
+    StillAlive,
+    Unavailable,
+    MissingSession,
+    QueryError,
+}
+
+fn automatic_resume_exit_reason(
+    was_killed: bool,
+    shutting_down: bool,
+    windows_session_end: bool,
+    resume_failed: bool,
+    wsl_distro_stopped: bool,
+    classified_reason: Option<&'static str>,
+    status_outcome: RuntimeStatusOutcome,
+) -> &'static str {
+    if windows_session_end {
+        "windows_session_end"
+    } else if was_killed {
+        if shutting_down {
+            "daemon_shutdown"
+        } else {
+            "stopped"
+        }
+    } else if shutting_down {
+        "daemon_shutdown"
+    } else if resume_failed {
+        "missing_conversation"
+    } else if wsl_distro_stopped {
+        "wsl_distro_stopped"
+    } else if let Some(reason) = classified_reason {
+        reason
+    } else {
+        match status_outcome {
+            RuntimeStatusOutcome::Exited(0) => "clean_exit",
+            RuntimeStatusOutcome::Exited(_) => "nonzero_exit",
+            RuntimeStatusOutcome::StillAlive => "stream_closed_while_alive",
+            RuntimeStatusOutcome::Unavailable => "exit_status_unavailable",
+            RuntimeStatusOutcome::MissingSession => "runtime_session_missing",
+            RuntimeStatusOutcome::QueryError => "status_query_error",
+        }
+    }
+}
+
+pub(super) fn automatic_resume_exit_log(
+    session_id: &str,
+    runtime: &str,
+    final_status: crate::model::SessionStatus,
+    elapsed: Duration,
+    exit_code: Option<i32>,
+    reason: &str,
+) -> String {
+    let status = match final_status {
+        crate::model::SessionStatus::Running => "running",
+        crate::model::SessionStatus::Stopped => "stopped",
+        crate::model::SessionStatus::Crashed => "crashed",
+    };
+    format!(
+        "resume-on-launch exit: session={session_id} runtime={runtime} status={status} elapsed_ms={} exit_code={} reason={reason}",
+        elapsed.as_millis(),
+        exit_code.map_or_else(|| "unavailable".to_owned(), |code| code.to_string()),
+    )
+}
+
 pub(crate) fn classify_local_input(bytes: &[u8]) -> Option<LocalInputClass> {
     if bytes.is_empty() {
         return None;
@@ -240,6 +306,38 @@ impl SessionManager {
         events: Arc<dyn SessionEvents>,
         role: impl Into<Option<Role>>,
         resume_check: Option<ConversationCheck>,
+        emit_activity: bool,
+        emit_ctx: Option<ForwarderEmitCtx>,
+    ) -> thread::JoinHandle<()> {
+        self.start_forwarder_thread_with_launch_resume(
+            session_id,
+            row_started_at,
+            mission_id,
+            rt_session,
+            output,
+            pool,
+            events,
+            role,
+            resume_check,
+            false,
+            emit_activity,
+            emit_ctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_forwarder_thread_with_launch_resume(
+        self: &Arc<Self>,
+        session_id: String,
+        row_started_at: String,
+        mission_id: Option<String>,
+        rt_session: RuntimeSession,
+        output: OutputStream,
+        pool: Arc<DbPool>,
+        events: Arc<dyn SessionEvents>,
+        role: impl Into<Option<Role>>,
+        resume_check: Option<ConversationCheck>,
+        automatic_resume: bool,
         emit_activity: bool,
         emit_ctx: Option<ForwarderEmitCtx>,
     ) -> thread::JoinHandle<()> {
@@ -504,8 +602,15 @@ impl SessionManager {
             // status to recover an exit code. `Ok(None)` means the
             // runtime session is gone; we still need to flip the DB
             // row, just without an exit code.
-            let status = manager_t.runtime.status(&rt_session).ok().flatten();
-            let exit_code = status.as_ref().and_then(|s| s.exit_code);
+            let (status_outcome, exit_code) = match manager_t.runtime.status(&rt_session) {
+                Ok(Some(status)) => match status.exit_code {
+                    Some(code) => (RuntimeStatusOutcome::Exited(code), Some(code)),
+                    None if status.alive => (RuntimeStatusOutcome::StillAlive, None),
+                    None => (RuntimeStatusOutcome::Unavailable, None),
+                },
+                Ok(None) => (RuntimeStatusOutcome::MissingSession, None),
+                Err(_) => (RuntimeStatusOutcome::QueryError, None),
+            };
             let success = exit_code == Some(0);
 
             // Best-effort: tear down the PTY child now that the
@@ -513,14 +618,21 @@ impl SessionManager {
             let _ = manager_t.runtime.stop(&rt_session);
 
             let was_killed = manager_t.take_killed_for_generation(&session_id, &stop);
+            let shutting_down = manager_t.is_shutting_down();
             manager_t.remove_handle_system_prompt(&session_id, &stop);
+            #[cfg(test)]
+            let elapsed = started_at.elapsed() + manager_t.forwarder_elapsed_offset();
+            #[cfg(not(test))]
             let elapsed = started_at.elapsed();
             let early_resume_exit =
                 resume_check.is_some() && !success && !was_killed && elapsed < EARLY_RESUME_EXIT;
             #[cfg(windows)]
             let mut session_end = manager_t.session_end.exit();
             #[cfg(windows)]
-            let early_resume_exit = early_resume_exit && !session_end.preserve_key();
+            let windows_session_end = session_end.preserve_key();
+            #[cfg(not(windows))]
+            let windows_session_end = false;
+            let early_resume_exit = early_resume_exit && !windows_session_end;
             // An early exit alone does not prove the runtime rejected the
             // conversation, so only a probe that finds it gone drops the key.
             let conversation = if early_resume_exit {
@@ -530,17 +642,17 @@ impl SessionManager {
             };
             let resume_failed = early_resume_exit && conversation == Some(false);
             if early_resume_exit {
-                log::warn!(
-                    "{}",
-                    early_resume_exit_warning(
-                        &session_id,
-                        runtime,
-                        elapsed,
-                        exit_code,
-                        conversation,
-                        &startup_tail,
-                    )
+                let warning = early_resume_exit_warning(
+                    &session_id,
+                    runtime,
+                    elapsed,
+                    exit_code,
+                    conversation,
+                    &startup_tail,
                 );
+                log::warn!("{warning}");
+                #[cfg(test)]
+                manager_t.record_early_resume_exit_warning(warning);
             }
             let final_status = if success || was_killed {
                 crate::model::SessionStatus::Stopped
@@ -624,9 +736,14 @@ impl SessionManager {
             #[cfg(windows)]
             drop(session_end);
             #[cfg(windows)]
+            let mut wsl_distro_stopped = false;
+            #[cfg(not(windows))]
+            let wsl_distro_stopped = false;
+            #[cfg(windows)]
             if let Some(distro) = wsl_crashed_distro
                 && manager_t.wsl().is_distro_confirmed_stopped(&distro)
             {
+                wsl_distro_stopped = true;
                 // Distro confirmed absent from a successful running-list check:
                 // drop stale warm envs, record confirmed stop, invalidate cached
                 // WSL status, and notify the UI so recovery copy reflects the
@@ -666,6 +783,7 @@ impl SessionManager {
                 final_status == crate::model::SessionStatus::Crashed,
             );
             let mut runtime_probe_cleared = false;
+            let mut classified_reason: Option<&'static str> = None;
             if role.is_some()
                 && exit_code.is_some_and(|code| code != 0)
                 && !was_killed
@@ -681,6 +799,7 @@ impl SessionManager {
                 {
                     let mut state = state.lock().unwrap();
                     if state.turn_started == before {
+                        classified_reason = Some("codex_workspace_error");
                         state.model.apply(
                             SessionEvent::CodexWorkspaceError(
                                 runner_core::protocol::CodexWorkspaceError {
@@ -692,6 +811,7 @@ impl SessionManager {
                         );
                     }
                 } else if let Some(error) = adapter.classify_startup_error(&output) {
+                    classified_reason = Some("startup_error");
                     if adapter.catalog().is_some_and(|catalog| {
                         crate::runtime_status::withholds_below_minimum(&catalog)
                     }) {
@@ -715,6 +835,32 @@ impl SessionManager {
                 if let Some(events) = manager_t.runtime_events.read().unwrap().as_ref() {
                     events.emit("runtime/changed", &());
                 }
+            }
+            if automatic_resume {
+                let reason = automatic_resume_exit_reason(
+                    was_killed,
+                    shutting_down,
+                    windows_session_end,
+                    resume_failed,
+                    wsl_distro_stopped,
+                    classified_reason,
+                    status_outcome,
+                );
+                let message = automatic_resume_exit_log(
+                    &session_id,
+                    runtime,
+                    final_status,
+                    elapsed,
+                    exit_code,
+                    reason,
+                );
+                if final_status == crate::model::SessionStatus::Crashed {
+                    log::warn!("{message}");
+                } else {
+                    log::info!("{message}");
+                }
+                #[cfg(test)]
+                manager_t.record_automatic_resume_exit_log(message);
             }
             events.exit(&ExitEvent {
                 session_id: session_id.clone(),
