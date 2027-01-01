@@ -3604,7 +3604,7 @@ impl Client {
             }
         }
         let context_opt = self.context_opt().await?;
-        let global_priority = RouteKind::normalize_priority(&self.0.route_priority.borrow());
+        let global_priority = RouteKind::default_priority();
         let mut targets: Vec<DialTarget> = Vec::new();
         let mut relay_origin_mismatch = false;
         let mut relay_needs_signin = false;
@@ -4038,7 +4038,7 @@ impl Client {
                             match error.reject.as_deref() {
                                 Some("noPin" | "pinLocked") => {
                                     format!(
-                                        "Pairing isn't open on {display_name}. Choose Pair a device there."
+                                        "Pairing isn't open on {display_name}. Choose Show pairing link there."
                                     )
                                 }
                                 Some("wrongPin") => {

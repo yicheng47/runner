@@ -1019,13 +1019,8 @@ impl NativeRoot {
             button.set_value((!fingerprint.is_empty()).then(|| fingerprint.clone()), cx)
         });
         let root = cx.entity();
-        let mut action_row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .justify_end()
-            .gap_2();
-        if !fingerprint.is_empty() {
+        let add_root = cx.weak_entity();
+        let fingerprint_chip = (!fingerprint.is_empty()).then(|| {
             let short = match (
                 fingerprint.split_whitespace().next(),
                 fingerprint.split_whitespace().next_back(),
@@ -1035,49 +1030,68 @@ impl NativeRoot {
                 }
                 _ => fingerprint.clone(),
             };
-            action_row = action_row.child(
-                div()
-                    .id("remote-fingerprint-chip")
-                    .debug_selector(|| "REMOTE_FINGERPRINT_CHIP".into())
-                    .flex()
-                    .items_center()
-                    .pl_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::bg())
-                    .text_color(theme::muted())
-                    .text_size(theme::text_caption())
-                    .font_family(theme::SYSTEM_MONOSPACE_FONT)
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(fingerprint.clone()))
-                    })
-                    .child(short)
-                    .child(remote.fingerprint_copy.clone()),
-            );
-        }
-        action_row = action_row.child(
-            Button::new(
-                "remote-pair-device",
-                crate::i18n::text("remote.pair_device"),
+            div()
+                .id("remote-fingerprint-chip")
+                .debug_selector(|| "REMOTE_FINGERPRINT_CHIP".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .pl_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::bg())
+                .text_color(theme::muted())
+                .text_size(theme::text_caption())
+                .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(fingerprint.clone()))
+                })
+                .child(short)
+                .child(remote.fingerprint_copy.clone())
+        });
+        let action_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .child(
+                Button::new(
+                    "remote-pair-device",
+                    crate::i18n::text("remote.pair_device"),
+                )
+                .debug_selector("REMOTE_PAIR_DEVICE")
+                .icon("qr-code.svg")
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .radius(6.)
+                .disabled(!can_pair)
+                .on_press(move |window, cx| {
+                    root.update(cx, |root, cx| root.remote_open_pair_device(window, cx))
+                }),
             )
-            .debug_selector("REMOTE_PAIR_DEVICE")
-            .icon("qr-code.svg")
-            .variant(PAIRING_CTA)
-            .size(ButtonSize::Sm)
-            .radius(6.)
-            .disabled(!can_pair)
-            .on_press(move |window, cx| {
-                root.update(cx, |root, cx| root.remote_open_pair_device(window, cx))
-            }),
-        );
+            .child(
+                Button::new("add-computer", crate::i18n::text("client.add_computer"))
+                    .debug_selector("REMOTE_ADD_COMPUTER")
+                    .icon("plus.svg")
+                    .variant(PAIRING_CTA)
+                    .size(ButtonSize::Sm)
+                    .radius(6.)
+                    .on_press(move |window, cx| {
+                        let _ = add_root.update(cx, |root, cx| {
+                            root.remote_client.settings_add_computer(window, cx)
+                        });
+                    }),
+            );
         let actions = div()
             .flex()
             .flex_col()
             .items_end()
             .gap(rems(5. / 16.))
             .ml_auto()
+            .flex_none()
             .max_w_full()
             .child(action_row)
             .when(show_all_off_hint, |el| {
@@ -1092,6 +1106,37 @@ impl NativeRoot {
                         .child(crate::i18n::text("remote.pair_requires_route")),
                 )
             });
+        let title_line: AnyElement = if width < 560. {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::text_body())
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{host} · {summary}"))
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_size(theme::text_body())
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().min_w_0().flex_shrink(1.).truncate().child(host))
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(format!(" · {summary}")),
+                )
+                .into_any_element()
+        };
+        let left_min_width: f32 = if fingerprint_chip.is_some() {
+            320.
+        } else {
+            200.
+        };
+        let left_min_width = left_min_width.min((width - 24.).max(160.));
         let header = div()
             .flex()
             .items_center()
@@ -1104,7 +1149,8 @@ impl NativeRoot {
             .child(
                 div()
                     .flex_1()
-                    .min_w(rems(193. / 16.))
+                    .min_w(rems(left_min_width / 16.))
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1129,20 +1175,15 @@ impl NativeRoot {
                     })
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
+                            .flex_shrink(1.)
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(theme::text_body())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{host} · {summary}")),
-                            )
+                            .child(title_line)
                             .child(
                                 div()
                                     .id("remote-summary")
+                                    .min_w_0()
                                     .text_size(theme::text_meta())
                                     .text_color(theme::muted())
                                     .truncate()
@@ -1151,7 +1192,8 @@ impl NativeRoot {
                                     })
                                     .child(subtitle),
                             ),
-                    ),
+                    )
+                    .children(fingerprint_chip),
             )
             .child(actions);
         let tray = (!layout.offline.is_empty()).then(|| self.offline_tray(&layout, peers, cx));

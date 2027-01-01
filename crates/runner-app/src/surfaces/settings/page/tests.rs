@@ -3062,7 +3062,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         let all = filtered_nav_groups("");
         assert_eq!(
             all.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            ["App", "Panes", "Integrations", "Remote", "System"]
+            ["App", "Panes", "Remote", "Integrations", "System"]
         );
         assert_eq!(all.iter().map(|(_, panes)| panes.len()).sum::<usize>(), 15);
         assert_eq!(
@@ -3111,14 +3111,14 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
             "legacy side-panel settings links route to Files"
         );
         assert_eq!(SettingsPane::from_route(Some("files")), SettingsPane::Files);
+        assert_eq!(all[2], ("Remote", vec![SettingsPane::Remote]));
         assert_eq!(
-            all[2],
+            all[3],
             (
                 "Integrations",
                 vec![SettingsPane::Agents, SettingsPane::Usage]
             )
         );
-        assert_eq!(all[3], ("Remote", vec![SettingsPane::Remote]));
         assert_eq!(
             all[4],
             (
@@ -3207,7 +3207,7 @@ fn nav_search_filters_labels_and_removes_empty_groups() {
         let all_zh = filtered_nav_groups("");
         assert_eq!(
             all_zh.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            ["应用", "窗格", "集成", "远程", "系统"]
+            ["应用", "窗格", "远程", "集成", "系统"]
         );
         for row in [
             "窗格",

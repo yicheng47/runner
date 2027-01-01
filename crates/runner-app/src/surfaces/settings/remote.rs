@@ -43,8 +43,6 @@ pub(crate) struct RemotePaneState {
     popover: Option<routes::RemotePopover>,
     port_dialog: Option<DirectPortDialog>,
     port_dialog_generation: u64,
-    route_drag: Option<RouteKind>,
-    route_drop_target: Option<RouteKind>,
     fingerprint_copy: gpui::Entity<CopyValueButton>,
     lan_firewall_copy: gpui::Entity<CopyValueButton>,
     tailscale_magic_dns_copy: gpui::Entity<CopyValueButton>,
@@ -144,8 +142,6 @@ impl RemotePaneState {
             popover: None,
             port_dialog: None,
             port_dialog_generation: 0,
-            route_drag: None,
-            route_drop_target: None,
             fingerprint_copy,
             lan_firewall_copy,
             tailscale_magic_dns_copy,
@@ -155,13 +151,6 @@ impl RemotePaneState {
             focus: cx.focus_handle(),
             generation: 0,
         }
-    }
-
-    pub(crate) fn clear_route_drag(&mut self) -> bool {
-        let had = self.route_drag.is_some() || self.route_drop_target.is_some();
-        self.route_drag = None;
-        self.route_drop_target = None;
-        had
     }
 }
 pub(crate) fn warn_pin_lock(previous: Option<&RemoteTrust>, next: &RemoteTrust) -> bool {
@@ -559,17 +548,15 @@ impl NativeRoot {
             &computers,
             &trust,
             device_matches,
-            &status,
             clients,
             &self.settings_page.content_scroll,
         );
-        let default_order_bar = self.render_outbound_default_order_bar(&status, cx);
         body = body
             .child(self.topology_card(&peers, &status, &trust, width, cx))
             .child(self.render_routes_section(&status, &trust, cx))
             .child(
                 self.remote_client
-                    .render_computers(&peers, &status, default_order_bar, cx),
+                    .render_computers(&peers, &status, width, cx),
             )
             .child(SettingsCard::new(vec![self.remote_reset_row(cx)]))
             .child(account::footer("remote.footer"));

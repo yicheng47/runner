@@ -66,6 +66,7 @@ impl RemoteClient {
                 root.remote_client.observed_reset_epoch = reset_epoch;
                 root.remote_client
                     .close_computer_route_page(Some(window), cx);
+                root.remote_client.clear_computer_menus(cx);
                 if root.remote_client.ui.pair.take().is_some() {
                     root.remote_client.ui.pair_generation += 1;
                 }
@@ -79,6 +80,7 @@ impl RemoteClient {
                 clients.read(cx).connection(&remote.computer.id) == Connection::Forgotten
             });
             root.remote_client.prune_computer_route_page(cx);
+            root.remote_client.prune_stale_computer_menus(cx);
             root.reconcile_all_hosts_availability(window, cx);
             root.sync_all_hosts_follows(cx);
             root.sync_remote_state(cx);
@@ -418,6 +420,13 @@ pub(crate) struct RemoteSelection {
     pub(crate) mission_state: Option<crate::surfaces::mission_workspace::RemoteMissionSnapshot>,
 }
 
+pub(crate) struct CachedComputerMenu {
+    pub(crate) menu: Entity<PopoverMenu>,
+    menu_key: String,
+    computer_id: Option<String>,
+    incoming_target: Option<String>,
+}
+
 pub(crate) struct ClientUi {
     pub(crate) picker_open: bool,
     pub(crate) picker_signed_in: bool,
@@ -429,7 +438,7 @@ pub(crate) struct ClientUi {
     pub(crate) computer_page: Option<route_controls::ComputerRoutePage>,
     pub(crate) route_controls_generation: u64,
     pub(crate) hovered_peer: Option<String>,
-    menus: std::cell::RefCell<HashMap<String, Entity<PopoverMenu>>>,
+    menus: std::cell::RefCell<HashMap<String, CachedComputerMenu>>,
     pub(crate) pair_generation: u64,
     pub(crate) epoch: u64,
     pub(crate) selections: HashMap<String, RemoteSelection>,
@@ -524,15 +533,14 @@ fn route_pill_tint(state: LinkState, outgoing: Option<RouteKind>) -> Option<gpui
     }
 }
 
-fn row_warning_diagnostic<'a>(
-    computer: &'a Computer,
+fn row_warning_diagnostic(
+    computer: &Computer,
     active_route: Option<RouteKind>,
-    global_priority: &[RouteKind],
-) -> Option<(RouteKind, &'a runner_core::remote::DirectRouteDiagnostic)> {
+) -> Option<(RouteKind, &runner_core::remote::DirectRouteDiagnostic)> {
     let policy = computer.route_override.as_ref();
     let order = match policy {
         Some(p) if !p.use_default && !p.order.is_empty() => RouteKind::normalize_priority(&p.order),
-        _ => RouteKind::normalize_priority(global_priority),
+        _ => RouteKind::default_priority(),
     };
     let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
     for route in order {
@@ -556,11 +564,11 @@ fn row_warning_diagnostic<'a>(
     None
 }
 
-fn primary_display_route(computer: &Computer, global_priority: &[RouteKind]) -> RouteKind {
+fn primary_display_route(computer: &Computer) -> RouteKind {
     let policy = computer.route_override.as_ref();
     let order = match policy {
         Some(p) if !p.use_default && !p.order.is_empty() => RouteKind::normalize_priority(&p.order),
-        _ => RouteKind::normalize_priority(global_priority),
+        _ => RouteKind::default_priority(),
     };
     let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
     for route in order {
@@ -636,17 +644,13 @@ impl PeerLink {
     #[cfg(test)]
     pub(crate) fn resolve_for_test(
         row: &model::ComputerRow,
-        priority: &[RouteKind],
+        _priority: &[RouteKind],
         clients: &model::ClientState,
     ) -> Self {
-        Self::resolve(row, priority, clients)
+        Self::resolve(row, clients)
     }
 
-    fn resolve(
-        row: &model::ComputerRow,
-        priority: &[RouteKind],
-        clients: &model::ClientState,
-    ) -> Self {
+    fn resolve(row: &model::ComputerRow, clients: &model::ClientState) -> Self {
         let computer = row.computer;
         let tracked = computer.and_then(|c| clients.tracked_connection(&c.id));
         let revoked = tracked == Some(Connection::Revoked)
@@ -684,7 +688,7 @@ impl PeerLink {
                     } else if c.online && c.relay_host_id.is_some() {
                         RouteKind::Relay
                     } else {
-                        primary_display_route(c, priority)
+                        primary_display_route(c)
                     }
                 })
             });
@@ -700,8 +704,7 @@ impl PeerLink {
             None
         } else {
             computer.filter(|c| c.paired).and_then(|c| {
-                row_warning_diagnostic(c, outgoing, priority)
-                    .map(|(failed, diag)| (failed, diag.kind))
+                row_warning_diagnostic(c, outgoing).map(|(failed, diag)| (failed, diag.kind))
             })
         };
         let quality = computer
@@ -776,6 +779,17 @@ impl SettingsPeer<'_> {
             .unwrap_or_else(|| self.row.devices[0].fingerprint.as_str())
     }
 
+    pub fn paired_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        if let Some(device) = self.row.devices.first() {
+            return Some(device.paired_at);
+        }
+        self.row
+            .computer
+            .and_then(|c| c.paired_at.as_deref())
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+    }
+
     pub fn last_seen(&self) -> Option<String> {
         self.row
             .computer
@@ -789,23 +803,46 @@ impl SettingsPeer<'_> {
     }
 }
 
+fn peer_status_rank(state: LinkState) -> u8 {
+    match state {
+        LinkState::Active | LinkState::Degraded => 0,
+        LinkState::Online | LinkState::Unpaired | LinkState::Reconnecting | LinkState::Revoked => 1,
+        LinkState::Offline | LinkState::TurnedOff => 2,
+    }
+}
+
+fn format_inline_paired_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    let local = at
+        .with_timezone(&chrono::Local)
+        .format(crate::i18n::text("date.recent"))
+        .to_string();
+    crate::i18n::tf("remote.paired_at", &[("time", local)])
+}
+
 pub(crate) fn settings_peers<'a>(
     computers: &'a [Computer],
     trust: &'a RemoteTrust,
     device_matches: &std::collections::HashMap<String, String>,
-    status: &RemoteStatus,
     clients: &model::ClientState,
     scroll: &gpui::ScrollHandle,
 ) -> Vec<SettingsPeer<'a>> {
-    computer_rows(computers, trust, device_matches)
+    let mut peers: Vec<SettingsPeer<'a>> = computer_rows(computers, trust, device_matches)
         .into_iter()
         .filter(|row| row.access != Access::This)
         .map(|row| SettingsPeer {
-            link: PeerLink::resolve(&row, &status.route_priority, clients),
+            link: PeerLink::resolve(&row, clients),
             row,
             anchor: gpui::ScrollAnchor::for_handle(scroll.clone()),
         })
-        .collect()
+        .collect();
+    peers.sort_by(|a, b| {
+        peer_status_rank(a.link.state)
+            .cmp(&peer_status_rank(b.link.state))
+            .then_with(|| a.name().to_lowercase().cmp(&b.name().to_lowercase()))
+            .then_with(|| b.paired_at().cmp(&a.paired_at()))
+            .then_with(|| a.key().cmp(b.key()))
+    });
+    peers
 }
 
 pub(super) fn revoke_error_toast(
@@ -958,8 +995,17 @@ pub(super) fn verify_revoke_target(
             .get(computer_id)
             .map(String::as_str)
             == Some(fingerprint)
+            && store
+                .remote_device_matches
+                .values()
+                .filter(|fp| fp.as_str() == fingerprint)
+                .count()
+                == 1
     } else {
-        true
+        !store
+            .remote_device_matches
+            .values()
+            .any(|fp| fp == fingerprint)
     }
 }
 
@@ -972,6 +1018,90 @@ enum ComputerMenuAction {
 }
 
 impl RemoteClient {
+    pub(crate) fn clear_computer_menus(&mut self, cx: &mut Context<NativeRoot>) {
+        let menus: Vec<Entity<PopoverMenu>> = self
+            .ui
+            .menus
+            .borrow_mut()
+            .drain()
+            .map(|(_, entry)| entry.menu)
+            .collect();
+        let mut closed_any = false;
+        for menu in menus {
+            if menu.read(cx).is_open() {
+                menu.update(cx, |menu, cx| menu.close(cx));
+                closed_any = true;
+            }
+        }
+        if closed_any {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn prune_stale_computer_menus(&mut self, cx: &mut Context<NativeRoot>) {
+        if self.ui.menus.borrow().is_empty() {
+            return;
+        }
+        let store = self.app_store.read(cx);
+        let trust = store.remote_trust.as_ref();
+        let device_matches = &store.remote_device_matches;
+        let clients_entity = store.remote_clients.clone();
+        let computers = &clients_entity.read(cx).computers;
+
+        let stale_keys: Vec<String> = self
+            .ui
+            .menus
+            .borrow()
+            .iter()
+            .filter_map(|(cache_key, entry)| {
+                let still_valid = match (&entry.computer_id, &entry.incoming_target) {
+                    (Some(cid), expected_incoming) => {
+                        let computer = computers.iter().find(|c| c.id == *cid);
+                        let current_incoming = computer.and_then(|c| {
+                            let devices = trust.map_or_else(Vec::new, |trust| {
+                                model::incoming_devices(c, computers, trust, device_matches)
+                            });
+                            (devices.len() == 1).then(|| devices[0].fingerprint.clone())
+                        });
+                        let target_valid = expected_incoming
+                            .as_deref()
+                            .is_none_or(|fp| verify_revoke_target(store, Some(cid), fp));
+                        computer.is_some() && current_incoming == *expected_incoming && target_valid
+                    }
+                    (None, Some(fp)) => verify_revoke_target(store, None, fp),
+                    (None, None) => false,
+                };
+                (!still_valid).then(|| cache_key.clone())
+            })
+            .collect();
+
+        if stale_keys.is_empty() {
+            return;
+        }
+        let mut closed_any = false;
+        for key in stale_keys {
+            if let Some(entry) = self.ui.menus.borrow_mut().remove(&key) {
+                if entry.menu.read(cx).is_open() {
+                    entry.menu.update(cx, |menu, cx| menu.close(cx));
+                    closed_any = true;
+                }
+            }
+        }
+        if closed_any {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_computer_menus(&self) -> Vec<(String, Entity<PopoverMenu>)> {
+        self.ui
+            .menus
+            .borrow()
+            .iter()
+            .map(|(k, entry)| (k.clone(), entry.menu.clone()))
+            .collect()
+    }
+
     pub(crate) fn refresh_computers(&self, cx: &mut Context<NativeRoot>) {
         state(&self.app_store, cx).update(cx, |state, cx| state.refresh(cx));
     }
@@ -1004,11 +1134,17 @@ impl RemoteClient {
             if in_settings { "settings" } else { "picker" }
         );
         let owner = cx.weak_entity();
-        let fingerprint = computer
-            .map(|c| c.fingerprint.clone())
-            .filter(|fp| !fp.is_empty())
-            .or_else(|| incoming_target.clone())
-            .filter(|_| in_settings || computer.is_none());
+        let header_fingerprint: Option<(&'static str, String)> = if let Some(fp) = &incoming_target
+        {
+            Some(("remote.incoming_fingerprint", fp.clone()))
+        } else if in_settings {
+            computer
+                .map(|c| c.fingerprint.clone())
+                .filter(|fp| !fp.is_empty())
+                .map(|fp| ("remote.computer_fingerprint", fp))
+        } else {
+            None
+        };
         let is_custom_routes = outgoing
             .as_ref()
             .and_then(|c| c.route_override.as_ref())
@@ -1026,9 +1162,9 @@ impl RemoteClient {
 
         let mut items = Vec::new();
         let mut actions: Vec<Option<ComputerMenuAction>> = Vec::new();
-        if let Some(fp) = &fingerprint {
+        if let Some((label_key, fp)) = &header_fingerprint {
             items.push(
-                UiMenuItem::new(crate::i18n::message("remote.fingerprint"))
+                UiMenuItem::new(crate::i18n::message(label_key))
                     .description(fp.clone())
                     .header(),
             );
@@ -1040,7 +1176,7 @@ impl RemoteClient {
                 items.push(
                     UiMenuItem::new(crate::i18n::message("client.pair_with_pin"))
                         .icon("key-round.svg")
-                        .separator_before(fingerprint.is_some()),
+                        .separator_before(header_fingerprint.is_some()),
                 );
                 actions.push(Some(ComputerMenuAction::PairPin));
                 items.push(
@@ -1052,7 +1188,7 @@ impl RemoteClient {
                 items.push(
                     UiMenuItem::new(crate::i18n::message("client.use_pairing_link_menu"))
                         .icon("link-2.svg")
-                        .separator_before(fingerprint.is_some()),
+                        .separator_before(header_fingerprint.is_some()),
                 );
                 actions.push(Some(ComputerMenuAction::UsePairingLink));
             }
@@ -1066,7 +1202,7 @@ impl RemoteClient {
                     "remote.revoke"
                 }))
                 .icon("shield-x.svg")
-                .separator_before(had_section || fingerprint.is_some()),
+                .separator_before(had_section || header_fingerprint.is_some()),
             );
             actions.push(Some(ComputerMenuAction::Revoke));
         }
@@ -1084,104 +1220,125 @@ impl RemoteClient {
             actions.push(Some(ComputerMenuAction::Forget));
         }
         let cache_key = format!(
-            "{menu_key}-{}-{}-{}-{}-{}-{}-{}",
+            "{menu_key}-{}-{}-{}-{}-{}-{}-{}-{}",
             incoming_target.as_deref().unwrap_or(""),
             outgoing.is_some(),
             unpaired_relay.is_some(),
             is_custom_routes,
             lan_ep_key,
             ts_ep_key,
-            fingerprint.as_deref().unwrap_or("")
+            header_fingerprint.as_ref().map(|(k, _)| *k).unwrap_or(""),
+            header_fingerprint
+                .as_ref()
+                .map(|(_, fp)| fp.as_str())
+                .unwrap_or("")
         );
+        let cached_computer_id = computer.map(|c| c.id.clone());
+        let cached_incoming_target = incoming_target.clone();
         let target_computer_id = outgoing.as_ref().map(|c| c.id.clone());
-        Some(
-            self.ui
-                .menus
-                .borrow_mut()
-                .entry(cache_key)
-                .or_insert_with(|| {
-                    cx.new(|cx| {
-                        let menu = PopoverMenu::new(
-                            menu_key,
-                            cx.focus_handle(),
-                            items,
-                            Rc::new(move |index, window, cx| {
-                                let Some(action) = actions.get(index).copied().flatten() else {
-                                    return;
-                                };
-                                let _ = owner.update(cx, |root, cx| match action {
-                                    ComputerMenuAction::PairPin => {
-                                        if let Some(target) = &unpaired_relay {
-                                            root.remote_client.open_computer_pin_pair(
-                                                target.clone(),
-                                                pairing::Purpose::PairOnly,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                    ComputerMenuAction::UsePairingLink => {
-                                        if let Some(target) = &unpaired_relay {
-                                            root.remote_client.open_computer_explicit_link_pair(
-                                                target.clone(),
-                                                pairing::Purpose::PairOnly,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                    ComputerMenuAction::Revoke => {
-                                        let Some(target_fp) = incoming_target.clone() else {
-                                            return;
-                                        };
-                                        let store = root.app_store.clone();
-                                        let client = root.core(cx).clone();
-                                        let _ = spawn_revoke_incoming_device(
-                                            store,
-                                            client,
-                                            target_computer_id.as_deref(),
-                                            target_fp,
-                                            None,
-                                            cx,
-                                        );
-                                    }
-                                    ComputerMenuAction::Forget => {
-                                        if let Some(computer) = &outgoing {
-                                            root.app_store.update(cx, |store, cx| {
-                                                store.clear_remote_device_match_for_computer(
-                                                    &computer.id,
-                                                );
-                                                cx.notify();
-                                            });
-                                            state(&root.app_store, cx)
-                                                .read(cx)
-                                                .send(Command::Forget(computer.id.clone()));
-                                        }
-                                    }
-                                });
-                            }),
-                            cx,
-                        )
-                        .trigger_icon(if in_settings {
-                            "pencil.svg"
-                        } else {
-                            "more-horizontal.svg"
-                        })
-                        .trigger_tooltip(crate::i18n::message(if in_settings {
-                            "ui.edit"
-                        } else {
-                            "ui.more_actions"
-                        }))
-                        .trigger_size(IconButtonSize::Sm);
-                        if fingerprint.is_some() || in_settings {
-                            menu.min_width(px(250.))
-                        } else {
-                            menu
+
+        if let Some(existing) = self.ui.menus.borrow().get(&cache_key) {
+            return Some(existing.menu.clone());
+        }
+        let superseded: Vec<Entity<PopoverMenu>> = {
+            let mut menus = self.ui.menus.borrow_mut();
+            let old_keys: Vec<String> = menus
+                .iter()
+                .filter(|(k, entry)| *k != &cache_key && entry.menu_key == menu_key)
+                .map(|(k, _)| k.clone())
+                .collect();
+            old_keys
+                .into_iter()
+                .filter_map(|k| menus.remove(&k).map(|entry| entry.menu))
+                .collect()
+        };
+        for old_menu in superseded {
+            if old_menu.read(cx).is_open() {
+                old_menu.update(cx, |menu, cx| menu.close(cx));
+            }
+        }
+        let created = cx.new(|cx| {
+            let mut menu = PopoverMenu::new(
+                menu_key.clone(),
+                cx.focus_handle(),
+                items,
+                Rc::new(move |index, window, cx| {
+                    let Some(action) = actions.get(index).copied().flatten() else {
+                        return;
+                    };
+                    let _ = owner.update(cx, |root, cx| match action {
+                        ComputerMenuAction::PairPin => {
+                            if let Some(target) = &unpaired_relay {
+                                root.remote_client.open_computer_pin_pair(
+                                    target.clone(),
+                                    pairing::Purpose::PairOnly,
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
-                    })
-                })
-                .clone(),
-        )
+                        ComputerMenuAction::UsePairingLink => {
+                            if let Some(target) = &unpaired_relay {
+                                root.remote_client.open_computer_explicit_link_pair(
+                                    target.clone(),
+                                    pairing::Purpose::PairOnly,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                        ComputerMenuAction::Revoke => {
+                            let Some(target_fp) = incoming_target.clone() else {
+                                return;
+                            };
+                            let store = root.app_store.clone();
+                            let client = root.core(cx).clone();
+                            let _ = spawn_revoke_incoming_device(
+                                store,
+                                client,
+                                target_computer_id.as_deref(),
+                                target_fp,
+                                None,
+                                cx,
+                            );
+                        }
+                        ComputerMenuAction::Forget => {
+                            if let Some(computer) = &outgoing {
+                                root.app_store.update(cx, |store, cx| {
+                                    store.clear_remote_device_match_for_computer(&computer.id);
+                                    cx.notify();
+                                });
+                                state(&root.app_store, cx)
+                                    .read(cx)
+                                    .send(Command::Forget(computer.id.clone()));
+                            }
+                        }
+                    });
+                }),
+                cx,
+            )
+            .trigger_icon("more-horizontal.svg")
+            .trigger_tooltip(crate::i18n::message("ui.more_actions"))
+            .trigger_size(IconButtonSize::Sm)
+            .highlight_trigger_when_open(true);
+            if in_settings {
+                menu = menu.align_right();
+            }
+            if header_fingerprint.is_some() || in_settings {
+                menu = menu.min_width(px(250.));
+            }
+            menu
+        });
+        self.ui.menus.borrow_mut().insert(
+            cache_key,
+            CachedComputerMenu {
+                menu: created.clone(),
+                menu_key,
+                computer_id: cached_computer_id,
+                incoming_target: cached_incoming_target,
+            },
+        );
+        Some(created)
     }
 
     pub(crate) fn peer_surface(
@@ -1275,15 +1432,18 @@ impl RemoteClient {
         &self,
         peer: &SettingsPeer,
         status: &RemoteStatus,
+        width: f32,
+        has_paired_inline: bool,
         cx: &Context<NativeRoot>,
     ) -> AnyElement {
         let link = peer.link;
+        let narrow = width < 560.;
+        let compact = width < 460.;
         let mut controls = div()
             .debug_selector(|| "REMOTE_COMPUTER_ROUTE".into())
             .flex()
             .items_center()
             .justify_end()
-            .flex_wrap()
             .gap(rems(7. / 16.))
             .text_size(theme::text_meta())
             .text_color(theme::muted());
@@ -1314,17 +1474,22 @@ impl RemoteClient {
                         .flex()
                         .items_center()
                         .gap_1()
+                        .whitespace_nowrap()
                         .child(icon("key-round.svg", theme::accent()))
                         .child(crate::i18n::text(label))
                         .on_click(Self::peer_action(peer, true, cx)),
                 )
                 .into_any_element();
         }
-        if link.state == LinkState::TurnedOff {
+        if link.state == LinkState::TurnedOff || (narrow && has_paired_inline) {
             return controls.into_any_element();
         }
         let Some(computer) = peer.row.computer.filter(|c| c.paired && !link.turned_off) else {
+            if compact {
+                return controls.into_any_element();
+            }
             return controls
+                .whitespace_nowrap()
                 .when(link.state == LinkState::Active, |el| {
                     el.text_color(theme::accent())
                 })
@@ -1336,7 +1501,7 @@ impl RemoteClient {
         };
         let route = link
             .outgoing
-            .unwrap_or_else(|| primary_display_route(computer, &status.route_priority));
+            .unwrap_or_else(|| primary_display_route(computer));
         let tint = route_pill_tint(link.state, link.outgoing);
         let pill = |key: &str, expand: Option<RouteKind>| {
             let action = Self::peer_action_with_route(peer, false, expand, cx);
@@ -1352,52 +1517,62 @@ impl RemoteClient {
                 .flex()
                 .items_center()
                 .gap_1()
+                .whitespace_nowrap()
                 .font_weight(FontWeight::MEDIUM)
                 .on_click(move |event, window, cx| {
                     cx.stop_propagation();
                     action(event, window, cx);
                 })
         };
-        if let Some((failed, kind)) = link.warning {
-            controls = controls.child(
-                pill("warning", Some(failed))
-                    .debug_selector(|| "REMOTE_COMPUTER_ROUTE_WARNING".into())
-                    .border_color(theme::surface_border(theme::warning()))
-                    .bg(theme::surface_bg(theme::warning()))
-                    .text_color(theme::warning())
-                    .hover(|el| el.border_color(theme::warning()))
-                    .child(icon("triangle-alert.svg", theme::warning()))
-                    .child(warning_badge_label(failed, kind)),
-            );
-        } else if computer.lan_endpoint.is_none() && computer.tailscale_endpoint.is_none() {
-            controls = controls.child(
-                pill("add", None)
-                    .debug_selector(|| "REMOTE_COMPUTER_ADD_DIRECT".into())
-                    .hover(|el| el.bg(theme::raised()).text_color(theme::text()))
-                    .child(crate::i18n::text("remote.add_lan_ts")),
-            );
+        if !narrow {
+            if let Some((failed, kind)) = link.warning {
+                controls = controls.child(
+                    pill("warning", Some(failed))
+                        .debug_selector(|| "REMOTE_COMPUTER_ROUTE_WARNING".into())
+                        .border_color(theme::surface_border(theme::warning()))
+                        .bg(theme::surface_bg(theme::warning()))
+                        .text_color(theme::warning())
+                        .hover(|el| el.border_color(theme::warning()))
+                        .child(icon("triangle-alert.svg", theme::warning()))
+                        .child(warning_badge_label(failed, kind)),
+                );
+            } else if computer.lan_endpoint.is_none() && computer.tailscale_endpoint.is_none() {
+                controls = controls.child(
+                    pill("add", None)
+                        .debug_selector(|| "REMOTE_COMPUTER_ADD_DIRECT".into())
+                        .hover(|el| el.bg(theme::raised()).text_color(theme::text()))
+                        .child(crate::i18n::text("remote.add_lan_ts")),
+                );
+            }
         }
         let tone = tint.unwrap_or_else(theme::muted);
+        let pill_computer_id = computer.id.clone();
+        let route_pill = pill("pill", None)
+            .debug_selector(|| "REMOTE_COMPUTER_ROUTE_PILL".into())
+            .bg(tint.map_or_else(theme::raised, theme::surface_bg))
+            .border_color(tint.map_or_else(theme::border, theme::surface_border))
+            .text_color(tone)
+            .hover(move |el| el.border_color(tone))
+            .child(icon(route_icon_path(route), tone))
+            .child(short_route_text(route))
+            .when_some(link.outgoing_rtt, |el, ms| {
+                el.child("·").child(
+                    div()
+                        .debug_selector(|| "REMOTE_COMPUTER_ROUTE_RTT".into())
+                        .font_family(theme::SYSTEM_MONOSPACE_FONT)
+                        .child(format!("{ms} ms")),
+                )
+            });
         controls
-            .children(link.outgoing_rtt.map(|ms| {
-                div()
-                    .font_family(theme::SYSTEM_MONOSPACE_FONT)
-                    .text_color(if link.attention() {
-                        theme::warning()
-                    } else {
-                        theme::muted()
-                    })
-                    .child(format!("{ms} ms"))
-            }))
             .child(
-                pill("pill", None)
-                    .debug_selector(|| "REMOTE_COMPUTER_ROUTE_PILL".into())
-                    .bg(tint.map_or_else(theme::raised, theme::surface_bg))
-                    .border_color(tint.map_or_else(theme::border, theme::surface_border))
-                    .text_color(tone)
-                    .hover(move |el| el.border_color(tone))
-                    .child(icon(route_icon_path(route), tone))
-                    .child(short_route_text(route)),
+                div()
+                    .flex_none()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(move || {
+                            format!("REMOTE_COMPUTER_ROUTE_PILL:{pill_computer_id}")
+                        })
+                    })
+                    .child(route_pill),
             )
             .into_any_element()
     }
@@ -1406,11 +1581,24 @@ impl RemoteClient {
         &self,
         peers: &[SettingsPeer],
         status: &RemoteStatus,
-        default_order_bar: AnyElement,
+        width: f32,
         cx: &mut Context<NativeRoot>,
     ) -> AnyElement {
         let clients = state(&self.app_store, cx);
         let count = peers.len();
+        let narrow = width < 560.;
+        let compact = width < 460.;
+        let row_gap = if narrow {
+            rems(6. / 16.)
+        } else {
+            rems(8. / 16.)
+        };
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for peer in peers {
+            *name_counts
+                .entry(peer.name().trim().to_lowercase())
+                .or_default() += 1;
+        }
         let mut table = div()
             .flex()
             .flex_col()
@@ -1419,13 +1607,10 @@ impl RemoteClient {
             .border_color(theme::border())
             .bg(theme::panel())
             .overflow_hidden()
-            .child(default_order_bar)
             .when(peers.is_empty(), |table| {
                 table.child(
                     div()
                         .debug_selector(|| "REMOTE_DEVICES_EMPTY".into())
-                        .border_t_1()
-                        .border_color(theme::border())
                         .px_4()
                         .py_5()
                         .flex()
@@ -1442,9 +1627,17 @@ impl RemoteClient {
                         ),
                 )
             });
-        for peer in peers {
+        for (index, peer) in peers.iter().enumerate() {
             let row = &peer.row;
             let link = peer.link;
+            let duplicate_name = name_counts
+                .get(&peer.name().trim().to_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let paired_inline = duplicate_name
+                .then(|| peer.paired_at().map(format_inline_paired_time))
+                .flatten();
             let opens_page =
                 row.computer.is_some_and(|c| c.paired) && link.state != LinkState::Revoked;
             let menu = (!opens_page)
@@ -1470,20 +1663,34 @@ impl RemoteClient {
                     LinkState::Revoked => crate::i18n::text("remote.revoked").into(),
                     LinkState::Reconnecting => crate::i18n::text("remote.reconnecting").into(),
                     LinkState::TurnedOff => crate::i18n::text("remote.turned_off").into(),
+                    LinkState::Offline if paired_inline.is_some() => {
+                        crate::i18n::text("client.offline").into()
+                    }
                     LinkState::Offline => row
                         .computer
                         .map(|c| status_label(c, false))
                         .unwrap_or_else(|| device_status(row.devices[0], false)),
                 }
             };
-            let access_detail = if link.state == LinkState::TurnedOff {
+            let access_detail = if narrow {
+                None
+            } else if link.state == LinkState::TurnedOff {
                 link.incoming_allowed
                     .then(|| crate::i18n::text("remote.incoming_allowed"))
+            } else if link.state == LinkState::Offline
+                && row.access == Access::Incoming
+                && paired_inline.is_some()
+            {
+                None
             } else if row.access != Access::Unpaired {
                 Some(crate::i18n::text(link.access.key()))
             } else {
                 None
             };
+            let has_paired_inline = paired_inline.is_some();
+            let show_status_text = !compact;
+            let row_key = peer.key().to_owned();
+            let paired_time_key = row_key.clone();
             table = table.child(
                 self.peer_surface(peer, "REMOTE_ROW", cx)
                     .anchor_scroll(Some(peer.anchor.clone()))
@@ -1498,20 +1705,21 @@ impl RemoteClient {
                     })
                     .flex()
                     .items_center()
-                    .flex_wrap()
-                    .gap_2()
+                    .gap(row_gap)
                     .px_3()
                     .py(rems(9. / 16.))
-                    .border_t_1()
-                    .border_color(theme::border())
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(theme::border())
+                    })
                     .text_size(theme::text_ui())
                     .child(
                         div()
                             .flex_1()
-                            .min_w(rems(150. / 16.))
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(row_gap)
                             .child(
                                 div()
                                     .flex_none()
@@ -1530,7 +1738,13 @@ impl RemoteClient {
                             )
                             .child(
                                 div()
+                                    .when(cfg!(test), |el| {
+                                        el.debug_selector(move || {
+                                            format!("REMOTE_ROW_NAME:{row_key}")
+                                        })
+                                    })
                                     .min_w_0()
+                                    .flex_shrink(1.)
                                     .truncate()
                                     .text_color(if link.state == LinkState::Offline {
                                         theme::muted()
@@ -1554,43 +1768,71 @@ impl RemoteClient {
                                     })
                                     .into_any_element()
                             })
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(theme::text_meta())
-                                    .text_color(if link.connected() || link.attention() {
-                                        color
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .child(status_text),
-                            )
-                            .when_some(access_detail, |el, detail| {
+                            .when(show_status_text, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_size(theme::text_meta())
+                                        .text_color(if link.connected() || link.attention() {
+                                            color
+                                        } else {
+                                            theme::muted()
+                                        })
+                                        .child(status_text),
+                                )
+                            })
+                            .when_some(access_detail, |el, access| {
                                 el.child(
                                     div()
                                         .min_w_0()
+                                        .flex_shrink(1.)
                                         .truncate()
                                         .text_color(theme::muted())
                                         .text_size(theme::text_meta())
-                                        .child(format!("·  {detail}")),
+                                        .child(format!("·  {access}")),
+                                )
+                            })
+                            .when_some(paired_inline, |el, paired| {
+                                let paired_text = if show_status_text || access_detail.is_some() {
+                                    format!("·  {paired}")
+                                } else {
+                                    paired
+                                };
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .debug_selector(|| "REMOTE_DEVICE_PAIRED_TIME".into())
+                                        .text_color(theme::muted())
+                                        .text_size(theme::text_meta())
+                                        .child(
+                                            div()
+                                                .when(cfg!(test), |el| {
+                                                    el.debug_selector(move || {
+                                                        format!(
+                                                            "REMOTE_ROW_PAIRED_TIME:{paired_time_key}"
+                                                        )
+                                                    })
+                                                })
+                                                .child(paired_text),
+                                        ),
                                 )
                             }),
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .ml_auto()
-                            .min_w_0()
-                            .child(self.peer_route(peer, status, cx))
+                            .gap(row_gap)
+                            .child(self.peer_route(peer, status, width, has_paired_inline, cx))
                             .when(opens_page, |el| {
                                 el.child(
                                     div()
                                         .debug_selector(|| "REMOTE_COMPUTER_CHEVRON".into())
+                                        .size(rems(26. / 16.))
                                         .flex_none()
-                                        .size(rems(20. / 16.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1604,10 +1846,9 @@ impl RemoteClient {
                                     })
                                     .size(rems(26. / 16.))
                                     .flex_none()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .bg(theme::bg())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .child(menu)
                             })),
                     ),
@@ -1636,21 +1877,6 @@ impl RemoteClient {
                             .child(count.to_string()),
                     )
                     .child(div().flex_1())
-                    .child(
-                        Button::new("add-computer", crate::i18n::text("client.add_computer"))
-                            .debug_selector("REMOTE_ADD_COMPUTER")
-                            .variant(ButtonVariant::Secondary)
-                            .size(ButtonSize::Sm)
-                            .icon("plus.svg")
-                            .on_press({
-                                let root = cx.weak_entity();
-                                move |window, cx| {
-                                    let _ = root.update(cx, |root, cx| {
-                                        root.remote_client.settings_add_computer(window, cx)
-                                    });
-                                }
-                            }),
-                    )
                     .child(
                         Button::new("refresh-computers", crate::i18n::text("ui.refresh"))
                             .debug_selector("REMOTE_COMPUTERS_REFRESH")

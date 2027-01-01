@@ -15,6 +15,7 @@ impl NativeRoot {
             self.remote_finish_sign_in(cx);
         }
         self.sync_pair_device_with_store(cx);
+        self.remote_client.prune_stale_computer_menus(cx);
         if revisions.remote_notice != previous.remote_notice {
             let status = self.app_store.read(cx).remote_warning.clone();
             if let Some(status) = status {

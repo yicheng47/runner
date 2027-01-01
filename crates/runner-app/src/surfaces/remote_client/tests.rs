@@ -1424,7 +1424,7 @@ fn cached_row_menus_follow_a_language_change() {
                         .menus
                         .borrow()
                         .values()
-                        .cloned()
+                        .map(|entry| entry.menu.clone())
                         .collect()
                 })
                 .unwrap();
@@ -1437,9 +1437,12 @@ fn cached_row_menus_follow_a_language_change() {
         })
     };
     let (english_menus, english) = render(&mut cx, Locale::English);
-    assert_eq!(english, [vec!["Fingerprint", "Revoke incoming access"]]);
+    assert_eq!(
+        english,
+        [vec!["Incoming fingerprint", "Revoke incoming access"]]
+    );
     let (chinese_menus, chinese) = render(&mut cx, Locale::SimplifiedChinese);
-    assert_eq!(chinese, [vec!["指纹", "撤销访问权限"]]);
+    assert_eq!(chinese, [vec!["入站指纹", "撤销访问权限"]]);
     let mut kept: Vec<_> = english_menus.iter().map(|menu| menu.entity_id()).collect();
     let mut again: Vec<_> = chinese_menus.iter().map(|menu| menu.entity_id()).collect();
     kept.sort();
@@ -1674,6 +1677,10 @@ fn one_link_request_per_submit_and_every_refusal_is_rendered_without_exposing_se
                 ("wrongPin", pairing::PairState::Expired),
                 ("pinLocked", pairing::PairState::NotOpen),
                 ("noPin", pairing::PairState::NotOpen),
+                (
+                    "Pairing isn't open on Studio. Choose Show pairing link there.",
+                    pairing::PairState::NotOpen,
+                ),
                 (
                     "Pairing isn't open on Studio. Choose Pair a device there.",
                     pairing::PairState::NotOpen,
@@ -21281,7 +21288,6 @@ fn topology_merges_both_directions_and_does_not_borrow_latency_from_another_rout
                 computers,
                 &trust,
                 &matches,
-                &RemoteStatus::default(),
                 clients,
                 &gpui::ScrollHandle::new(),
             );
@@ -21442,7 +21448,7 @@ fn settings_graph_hover_routes_pair_actions_and_narrow_layout_follow_the_same_pe
         cx.run_until_parked();
         assert!(visual.debug_bounds("REMOTE_TOPOLOGY_SUMMARY").is_some());
         assert!(visual.debug_bounds("REMOTE_TOPOLOGY_PEER").is_none());
-        assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_some());
+        assert!(visual.debug_bounds("REMOTE_PRIORITY_BAR").is_none());
     }
 }
 
@@ -21483,8 +21489,14 @@ fn topology_incoming_only_routes_are_read_only_and_overflow_scrolls_to_devices()
             let menus = root.remote_client.ui.menus.borrow();
             assert_eq!(menus.len(), 1);
             assert_eq!(
-                menus.values().next().unwrap().read(cx).trigger_icon_name(),
-                "pencil.svg"
+                menus
+                    .values()
+                    .next()
+                    .unwrap()
+                    .menu
+                    .read(cx)
+                    .trigger_icon_name(),
+                "more-horizontal.svg"
             );
         })
         .unwrap();

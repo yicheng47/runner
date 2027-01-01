@@ -99,8 +99,8 @@ pub(crate) enum PaletteGroup {
     // Settings groups (exact NAV_GROUPS order)
     SettingsApp,
     SettingsPanes,
-    SettingsIntegrations,
     SettingsRemote,
+    SettingsIntegrations,
     SettingsSystem,
 }
 

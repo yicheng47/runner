@@ -292,8 +292,8 @@ const SYSTEM_PANES: &[SettingsPane] = &[
 pub(crate) const NAV_GROUPS: &[(&str, &[SettingsPane])] = &[
     ("ui.app", APP_PANES),
     ("ui.panes", PANES_PANES),
-    ("ui.integrations", INTEGRATION_PANES),
     ("ui.remote", REMOTE_PANES),
+    ("ui.integrations", INTEGRATION_PANES),
     ("ui.system", SYSTEM_PANES),
 ];
 

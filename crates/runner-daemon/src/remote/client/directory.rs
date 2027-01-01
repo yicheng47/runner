@@ -101,7 +101,7 @@ fn disable_route_if_turned_off(policy: &mut Option<ComputerRoutePolicy>, route: 
 pub(super) fn effective_routes(
     local: Option<&LocalComputer>,
     relay_host_id: Option<&str>,
-    global_priority: &[RouteKind],
+    _global_priority: &[RouteKind],
     signed_in: bool,
 ) -> Vec<RouteKind> {
     let policy = local.and_then(|l| l.route_override.as_ref());
@@ -112,7 +112,7 @@ pub(super) fn effective_routes(
         Some(policy) if !policy.use_default && !policy.order.is_empty() => {
             RouteKind::normalize_priority(&policy.order)
         }
-        _ => RouteKind::normalize_priority(global_priority),
+        _ => RouteKind::default_priority(),
     };
     let disabled = policy.map(|p| p.disabled.as_slice()).unwrap_or(&[]);
     base_order
@@ -796,7 +796,7 @@ mod tests {
             effective_routes(Some(&local), Some("42"), &default_prio, false),
             vec![RouteKind::Lan]
         );
-        // Global priority reversed puts Relay ahead of LAN.
+        // Saved Relay-first global priority is ignored: default computers always use LAN -> Tailscale -> Relay.
         assert_eq!(
             effective_routes(
                 Some(&local),
@@ -804,7 +804,7 @@ mod tests {
                 &[RouteKind::Relay, RouteKind::Lan],
                 true
             ),
-            vec![RouteKind::Relay, RouteKind::Lan]
+            vec![RouteKind::Lan, RouteKind::Relay]
         );
         // Per-computer override with use_default=false uses custom order & skips disabled.
         let mut custom = local.clone();
@@ -818,9 +818,11 @@ mod tests {
             effective_routes(Some(&custom), Some("42"), &default_prio, true),
             vec![RouteKind::Relay, RouteKind::Lan]
         );
+        // Explicit use_default=true with a stale custom order still follows fixed LAN -> Tailscale -> Relay
+        // while preserving disabled routes.
         custom.route_override = Some(ComputerRoutePolicy {
             use_default: true,
-            order: vec![],
+            order: vec![RouteKind::Relay, RouteKind::Lan],
             disabled: vec![RouteKind::Relay],
             turned_off: false,
         });

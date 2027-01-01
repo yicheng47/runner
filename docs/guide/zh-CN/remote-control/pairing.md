@@ -13,7 +13,7 @@
 
 ## 通过局域网或 Tailscale 配对（无需账号）
 
-1. **在主机电脑上：** 打开 **设置 → 远程访问（Settings → Remote access）**，在 **允许其他设备访问本机** 下开启 **局域网** 和/或 **Tailscale**，然后点击 **配对设备（Pair a device）**。窗口会打开一个 5 分钟、一次性有效的配对会话，显示二维码、`runner://pair` 链接与主机指纹。
+1. **在主机电脑上：** 打开 **设置 → 远程访问（Settings → Remote access）**，在 **允许其他设备访问本机** 下开启 **局域网** 和/或 **Tailscale**，然后点击 **显示配对链接（Show pairing link）**。窗口会打开一个 5 分钟、一次性有效的配对会话，显示二维码、`runner://pair` 链接与主机指纹。
 2. **配对手机或另一台电脑**（窗口为一次性有效；要继续配对另一台设备时，点击 **重新生成（New link）** 用新窗口替换旧链接）：
    - **在 iPhone 或 Android 手机上：** 打开 Runner（[iOS TestFlight](https://testflight.apple.com/join/CRdfZzmS) 或 [Android APK](https://github.com/yicheng47/runner-android/releases/latest)），选择添加电脑并扫描二维码。
    - **在另一台电脑上：** 打开 **设置 → 远程访问**，点击 **+ 添加电脑（+ Add computer）**，粘贴 `runner://pair` 链接，核对主机名与指纹后点击 **连接并配对（Connect & pair）**。直连链接无需 Runner 账号即可配对；未登录时，**添加电脑** 也会在下方提供 **使用 Runner 中继（Use Runner relay）** 登录入口以及 [runnersh.dev/beta](https://runnersh.dev/beta/) 邀请申请链接。
@@ -21,7 +21,7 @@
 关闭配对弹窗、点击 **重新生成（New link）**、超过 5 分钟或完成一次配对都会立即结束当前配对窗口，不影响已配对设备。
 
 > [!TIP]
-> 要为已配对电脑补充或更新局域网 / Tailscale 直连地址，可在 **设置 → 远程访问** 中点进该电脑页面，点击 **粘贴配对链接（Paste pairing link）**（或展开 **局域网** / **Tailscale** 手动输入地址并点击 **测试并保存**）。
+> 要为已配对电脑补充或更新局域网 / Tailscale 直连地址，可在 **设置 → 远程访问** 中点进该电脑页面，在 **局域网** 或 **Tailscale** 上点击 **添加**（支持 MagicDNS 名称或 Tailscale IP）手动输入地址并点击 **测试并保存**，或在 **连接线路** 底部选择 **从链接导入地址（Import addresses from link）**。
 
 ## 通过 Runner 中继配对（6 位 PIN）
 
