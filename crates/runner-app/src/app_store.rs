@@ -24,8 +24,11 @@ use crate::theme::{DarkTheme, LightTheme};
 mod command_default;
 mod daemon_sync;
 mod mcp_removal;
+mod remote_devices;
 mod skill_defaults;
 mod window_sync;
+use remote_devices::RemoteUpdate;
+pub(crate) use remote_devices::{RemotePairing, RemoteWarning};
 pub(crate) use window_sync::RemoteVisibilityUpdate;
 mod worktrees;
 pub(crate) use command_default::{
@@ -322,61 +325,6 @@ pub(crate) struct TerminalUpdates;
 
 impl EventEmitter<String> for TerminalUpdates {}
 
-#[derive(Clone, serde::Deserialize)]
-pub(crate) struct RemotePairing {
-    pub name: String,
-    pub fingerprint: String,
-    #[serde(default)]
-    pub consumed_window: bool,
-}
-
-impl EventEmitter<RemotePairing> for AppStore {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RemoteMatchesFetchToken {
-    pub(crate) connection_epoch: u64,
-    pub(crate) clear_seq: u64,
-    pub(crate) trust_generation: u64,
-    pub(crate) observed_revision: u64,
-}
-
-enum RemoteUpdate {
-    Status(Box<runner_core::remote::RemoteStatus>),
-    Trust(runner_core::remote::RemoteTrust),
-    IdentityReset(runner_core::remote::RemoteTrust),
-    DeviceMatches {
-        connection_epoch: u64,
-        clear_seq: u64,
-        matches: runner_core::remote::RemoteDeviceMatches,
-    },
-    ClearDeviceMatches {
-        connection_epoch: u64,
-        clear_seq: u64,
-        advance_epoch: bool,
-    },
-    Paired(RemotePairing),
-}
-
-fn retain_live_trust_matches(
-    matches: &mut HashMap<String, String>,
-    trust: &runner_core::remote::RemoteTrust,
-) {
-    if matches.is_empty() {
-        return;
-    }
-    let mut fp_counts: HashMap<&str, usize> = HashMap::new();
-    for device in &trust.devices {
-        *fp_counts.entry(device.fingerprint.as_str()).or_default() += 1;
-    }
-    matches.retain(|_, fp| fp_counts.get(fp.as_str()).copied() == Some(1));
-}
-
-#[derive(Clone)]
-pub(crate) enum RemoteWarning {
-    Stopped(Box<runner_core::remote::RemoteStatus>),
-    PinLocked,
-}
-
 #[cfg(test)]
 type TestGateSlot =
     Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
@@ -405,16 +353,9 @@ pub(crate) struct AppStore {
     pub(crate) enrollment_requests: Arc<crate::surfaces::settings::remote::EnrollmentRequests>,
     pub(crate) pair_window_requests: Arc<crate::surfaces::settings::remote::PairWindowRequests>,
     pub(crate) remote_trust: Option<runner_core::remote::RemoteTrust>,
-    remote_trust_generation: u64,
-    remote_status_generation: u64,
-    remote_reset_seq: u64,
-    last_applied_reset_fingerprint: Option<String>,
     pub(crate) remote_device_matches: HashMap<String, String>,
-    remote_device_matches_revision: u64,
-    remote_device_matches_min_revision: Arc<AtomicU64>,
-    remote_device_matches_connection_epoch: Arc<AtomicU64>,
-    remote_device_matches_clear_seq: Arc<AtomicU64>,
     pub(crate) remote_warning: Option<RemoteWarning>,
+    remote_devices: remote_devices::RemoteDeviceState,
     pub(crate) terminal_updates: Entity<TerminalUpdates>,
     terminal_labels: BTreeMap<String, TerminalLabel>,
     pub(crate) client: DaemonClient,
@@ -539,281 +480,6 @@ impl AppStore {
     ) {
         self.client = client;
         self.watch_connection_pin = pin;
-    }
-
-    pub(crate) fn remote_signed_in(&self) -> bool {
-        self.remote_status
-            .as_ref()
-            .is_some_and(crate::surfaces::settings::remote::account::signed_in)
-    }
-
-    pub(crate) fn apply_remote_status(
-        &mut self,
-        status: runner_core::remote::RemoteStatus,
-        live: bool,
-    ) {
-        self.apply_remote_update(RemoteUpdate::Status(Box::new(status)), live);
-    }
-
-    pub(crate) fn apply_remote_trust(
-        &mut self,
-        trust: runner_core::remote::RemoteTrust,
-        live: bool,
-    ) {
-        self.apply_remote_update(RemoteUpdate::Trust(trust), live);
-    }
-
-    pub(crate) fn remote_reset_seq(&self) -> u64 {
-        self.remote_reset_seq
-    }
-
-    pub(crate) fn remote_status_generation(&self) -> u64 {
-        self.remote_status_generation
-    }
-
-    /// Processes a confirmed remote-identity reset once across both the Settings RPC reply and
-    /// live daemon events. Deduplicates duplicate notifications carrying the same replacement
-    /// fingerprint so a delayed reply or event never clears a newer pairing/workspace.
-    pub(crate) fn apply_remote_identity_reset(
-        &mut self,
-        trust: runner_core::remote::RemoteTrust,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if trust.fingerprint.is_some() && self.last_applied_reset_fingerprint == trust.fingerprint {
-            return false;
-        }
-        self.last_applied_reset_fingerprint = trust.fingerprint.clone();
-        self.remote_reset_seq = self.remote_reset_seq.wrapping_add(1);
-        self.apply_remote_update(RemoteUpdate::Trust(trust), false);
-        self.clear_remote_device_matches(true);
-        self.remote_clients.update(cx, |clients, cx| {
-            clients.clear_for_reset(cx);
-            clients.refresh(cx);
-        });
-        true
-    }
-
-    pub(crate) fn begin_remote_matches_fetch(&self) -> RemoteMatchesFetchToken {
-        RemoteMatchesFetchToken {
-            connection_epoch: self
-                .remote_device_matches_connection_epoch
-                .load(Ordering::Acquire),
-            clear_seq: self.remote_device_matches_clear_seq.load(Ordering::Acquire),
-            trust_generation: self.remote_trust_generation,
-            observed_revision: self.remote_device_matches_revision,
-        }
-    }
-
-    pub(crate) fn apply_remote_device_matches(
-        &mut self,
-        connection_epoch: u64,
-        clear_seq: u64,
-        incoming: runner_core::remote::RemoteDeviceMatches,
-    ) {
-        let current_epoch = self
-            .remote_device_matches_connection_epoch
-            .load(Ordering::Acquire);
-        let current_clear = self.remote_device_matches_clear_seq.load(Ordering::Acquire);
-        if connection_epoch != current_epoch || clear_seq != current_clear {
-            return;
-        }
-        let min_revision = self
-            .remote_device_matches_min_revision
-            .load(Ordering::Acquire);
-        if incoming.revision < self.remote_device_matches_revision
-            || incoming.revision < min_revision
-        {
-            return;
-        }
-        self.remote_device_matches_revision = incoming.revision;
-        let mut by_computer: HashMap<String, usize> = HashMap::new();
-        let mut by_device: HashMap<String, usize> = HashMap::new();
-        for pair in &incoming.matches {
-            *by_computer.entry(pair.computer_id.clone()).or_default() += 1;
-            *by_device
-                .entry(pair.device_fingerprint.clone())
-                .or_default() += 1;
-        }
-        let mut next: HashMap<String, String> = incoming
-            .matches
-            .into_iter()
-            .filter(|pair| {
-                !pair.computer_id.is_empty()
-                    && !pair.device_fingerprint.is_empty()
-                    && by_computer.get(&pair.computer_id).copied() == Some(1)
-                    && by_device.get(&pair.device_fingerprint).copied() == Some(1)
-            })
-            .map(|pair| (pair.computer_id, pair.device_fingerprint))
-            .collect();
-        if let Some(trust) = self.remote_trust.as_ref() {
-            retain_live_trust_matches(&mut next, trust);
-        }
-        self.remote_device_matches = next;
-    }
-
-    pub(crate) fn apply_guarded_remote_refresh(
-        &mut self,
-        token: RemoteMatchesFetchToken,
-        trust: Option<runner_core::remote::RemoteTrust>,
-        matches: Option<runner_core::remote::RemoteDeviceMatches>,
-    ) {
-        let current_epoch = self
-            .remote_device_matches_connection_epoch
-            .load(Ordering::Acquire);
-        let current_clear = self.remote_device_matches_clear_seq.load(Ordering::Acquire);
-        let trust_fresh = token.connection_epoch == current_epoch
-            && token.trust_generation == self.remote_trust_generation;
-        let matches_fresh = trust_fresh
-            && token.clear_seq == current_clear
-            && self.remote_device_matches_revision <= token.observed_revision;
-        if trust_fresh {
-            if let Some(trust) = trust {
-                self.apply_remote_trust(trust, false);
-            }
-        }
-        match matches {
-            Some(incoming) => {
-                self.apply_remote_device_matches(token.connection_epoch, token.clear_seq, incoming);
-            }
-            None if matches_fresh => {
-                self.clear_remote_device_matches(false);
-            }
-            None => {}
-        }
-    }
-
-    pub(crate) fn clear_remote_device_matches(&mut self, advance_epoch: bool) {
-        self.remote_device_matches.clear();
-        self.remote_device_matches_clear_seq
-            .fetch_add(1, Ordering::AcqRel);
-        if advance_epoch {
-            self.remote_device_matches_connection_epoch
-                .fetch_add(1, Ordering::AcqRel);
-            self.remote_device_matches_revision = 0;
-            self.remote_device_matches_min_revision
-                .store(0, Ordering::Release);
-            self.remote_trust_generation = self.remote_trust_generation.wrapping_add(1);
-        }
-    }
-
-    pub(crate) fn clear_remote_device_match_for_device(&mut self, fingerprint: &str) {
-        self.remote_device_matches_clear_seq
-            .fetch_add(1, Ordering::AcqRel);
-        self.remote_device_matches.retain(|_, fp| fp != fingerprint);
-    }
-
-    pub(crate) fn clear_remote_device_match_for_computer(&mut self, computer_id: &str) {
-        self.remote_device_matches_clear_seq
-            .fetch_add(1, Ordering::AcqRel);
-        self.remote_device_matches.remove(computer_id);
-    }
-
-    pub(crate) fn prune_remote_device_matches_for_computers(
-        &mut self,
-        computers: &[runner_core::remote::Computer],
-    ) {
-        if self.remote_device_matches.is_empty() {
-            return;
-        }
-        let mut paired_counts: HashMap<&str, usize> = HashMap::new();
-        for computer in computers.iter().filter(|c| !c.is_self && c.paired) {
-            *paired_counts.entry(computer.id.as_str()).or_default() += 1;
-        }
-        self.remote_device_matches
-            .retain(|computer_id, _| paired_counts.get(computer_id.as_str()).copied() == Some(1));
-    }
-
-    fn apply_remote_update(&mut self, update: RemoteUpdate, live: bool) {
-        let was_signed_in = self.remote_signed_in();
-        let warning = match update {
-            RemoteUpdate::Paired(_) | RemoteUpdate::IdentityReset(_) => return,
-            RemoteUpdate::DeviceMatches {
-                connection_epoch,
-                clear_seq,
-                matches,
-            } => {
-                self.apply_remote_device_matches(connection_epoch, clear_seq, matches);
-                return;
-            }
-            RemoteUpdate::ClearDeviceMatches {
-                connection_epoch,
-                clear_seq,
-                advance_epoch,
-            } => {
-                let current_epoch = self
-                    .remote_device_matches_connection_epoch
-                    .load(Ordering::Acquire);
-                let current_clear = self.remote_device_matches_clear_seq.load(Ordering::Acquire);
-                if connection_epoch == current_epoch
-                    && (advance_epoch || clear_seq == current_clear)
-                {
-                    self.remote_device_matches.clear();
-                    if advance_epoch {
-                        self.remote_device_matches_revision = 0;
-                        self.remote_trust_generation = self.remote_trust_generation.wrapping_add(1);
-                    }
-                }
-                return;
-            }
-            RemoteUpdate::Status(status) => {
-                let status = *status;
-                if live
-                    && self.remote_status.as_ref().is_some_and(|previous| {
-                        matches!(
-                            previous.state,
-                            runner_core::remote::RemoteState::Enrolling { .. }
-                                | runner_core::remote::RemoteState::Confirming { .. }
-                        )
-                    })
-                    && !matches!(
-                        status.state,
-                        runner_core::remote::RemoteState::Enrolling { .. }
-                            | runner_core::remote::RemoteState::Confirming { .. }
-                    )
-                {
-                    self.revisions.remote_enrollment =
-                        self.revisions.remote_enrollment.wrapping_add(1);
-                }
-                let warning = (live
-                    && crate::surfaces::settings::remote::warn_transition(
-                        self.remote_status.as_ref(),
-                        &status,
-                    ))
-                .then(|| RemoteWarning::Stopped(Box::new(status.clone())));
-                self.remote_status_generation = self.remote_status_generation.wrapping_add(1);
-                self.remote_status = Some(status);
-                warning
-            }
-            RemoteUpdate::Trust(trust) => {
-                let prev_fp = self
-                    .remote_trust
-                    .as_ref()
-                    .and_then(|previous| previous.fingerprint.as_deref());
-                let host_identity_changed =
-                    prev_fp.is_some() && trust.fingerprint.as_deref() != prev_fp;
-                let warning = (live
-                    && crate::surfaces::settings::remote::warn_pin_lock(
-                        self.remote_trust.as_ref(),
-                        &trust,
-                    ))
-                .then_some(RemoteWarning::PinLocked);
-                if host_identity_changed {
-                    self.clear_remote_device_matches(true);
-                } else {
-                    retain_live_trust_matches(&mut self.remote_device_matches, &trust);
-                }
-                self.remote_trust_generation = self.remote_trust_generation.wrapping_add(1);
-                self.remote_trust = Some(trust);
-                warning
-            }
-        };
-        if self.remote_signed_in() != was_signed_in {
-            self.revisions.shell_settings = self.revisions.shell_settings.wrapping_add(1);
-        }
-        if let Some(warning) = warning {
-            self.remote_warning = Some(warning);
-            self.revisions.remote_notice = self.revisions.remote_notice.wrapping_add(1);
-        }
     }
 
     /// Pre-subscribes daemon event streams, attaches live terminals, probes the
@@ -1260,22 +926,16 @@ impl AppStore {
 
         let (remote_tx, mut remote_rx) = futures::channel::mpsc::unbounded();
         let remote_client = host.client.clone();
-        let remote_device_matches_connection_epoch = Arc::new(AtomicU64::new(1));
-        let remote_device_matches_clear_seq = Arc::new(AtomicU64::new(1));
-        let remote_device_matches_min_revision = Arc::new(AtomicU64::new(0));
-        let matches_epoch_bg = remote_device_matches_connection_epoch.clone();
-        let matches_clear_bg = remote_device_matches_clear_seq.clone();
-        let matches_min_rev_bg = remote_device_matches_min_revision.clone();
+        let remote_devices = remote_devices::RemoteDeviceState::new();
+        let matches_atomics_bg = remote_devices.shared_atomics();
         let remote_events_task = cx.background_spawn(async move {
             let fetch_matches = |client: &DaemonClient,
-                                 epoch: &Arc<AtomicU64>,
-                                 clear_seq: &Arc<AtomicU64>,
+                                 atomics: &remote_devices::RemoteDeviceMatchAtomics,
                                  tx: &futures::channel::mpsc::UnboundedSender<(
                 RemoteUpdate,
                 bool,
             )>| {
-                let req_epoch = epoch.load(Ordering::Acquire);
-                let req_clear = clear_seq.load(Ordering::Acquire);
+                let (req_epoch, req_clear) = atomics.snapshot_epoch_and_clear();
                 match client.remote_device_matches() {
                     Ok(matches) => tx
                         .unbounded_send((
@@ -1305,12 +965,7 @@ impl AppStore {
             if let Ok(trust) = remote_client.remote_trust() {
                 let _ = remote_tx.unbounded_send((RemoteUpdate::Trust(trust), false));
             }
-            let _ = fetch_matches(
-                &remote_client,
-                &matches_epoch_bg,
-                &matches_clear_bg,
-                &remote_tx,
-            );
+            let _ = fetch_matches(&remote_client, &matches_atomics_bg, &remote_tx);
             loop {
                 match remote_events.recv().await {
                     Ok(event) if event.name == "remote/status" => {
@@ -1359,21 +1014,15 @@ impl AppStore {
                         if let Some(notified_rev) =
                             event.payload.get("revision").and_then(|v| v.as_u64())
                         {
-                            matches_min_rev_bg.fetch_max(notified_rev, Ordering::AcqRel);
+                            matches_atomics_bg.record_min_revision(notified_rev);
                         }
-                        if !fetch_matches(
-                            &remote_client,
-                            &matches_epoch_bg,
-                            &matches_clear_bg,
-                            &remote_tx,
-                        ) {
+                        if !fetch_matches(&remote_client, &matches_atomics_bg, &remote_tx) {
                             break;
                         }
                     }
                     Ok(event) if event.name == "daemon/disconnected" => {
-                        let next_epoch = matches_epoch_bg.fetch_add(1, Ordering::AcqRel) + 1;
-                        let next_clear = matches_clear_bg.fetch_add(1, Ordering::AcqRel) + 1;
-                        matches_min_rev_bg.store(0, Ordering::Release);
+                        let (next_epoch, next_clear) =
+                            matches_atomics_bg.advance_connection_epoch();
                         if remote_tx
                             .unbounded_send((
                                 RemoteUpdate::ClearDeviceMatches {
@@ -1389,9 +1038,8 @@ impl AppStore {
                         }
                     }
                     Ok(event) if event.name == "daemon/reconnected" => {
-                        let next_epoch = matches_epoch_bg.fetch_add(1, Ordering::AcqRel) + 1;
-                        let next_clear = matches_clear_bg.fetch_add(1, Ordering::AcqRel) + 1;
-                        matches_min_rev_bg.store(0, Ordering::Release);
+                        let (next_epoch, next_clear) =
+                            matches_atomics_bg.advance_connection_epoch();
                         if remote_tx
                             .unbounded_send((
                                 RemoteUpdate::ClearDeviceMatches {
@@ -1412,19 +1060,13 @@ impl AppStore {
                             let _ = remote_tx
                                 .unbounded_send((RemoteUpdate::Status(Box::new(status)), false));
                         }
-                        if !fetch_matches(
-                            &remote_client,
-                            &matches_epoch_bg,
-                            &matches_clear_bg,
-                            &remote_tx,
-                        ) {
+                        if !fetch_matches(&remote_client, &matches_atomics_bg, &remote_tx) {
                             break;
                         }
                     }
                     Ok(_) => {}
                     Err(runner_core::protocol::EventError::Lagged(_)) => {
-                        let cur_epoch = matches_epoch_bg.load(Ordering::Acquire);
-                        let next_clear = matches_clear_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                        let (cur_epoch, next_clear) = matches_atomics_bg.advance_clear_seq();
                         if remote_tx
                             .unbounded_send((
                                 RemoteUpdate::ClearDeviceMatches {
@@ -1445,12 +1087,7 @@ impl AppStore {
                             let _ = remote_tx
                                 .unbounded_send((RemoteUpdate::Status(Box::new(status)), false));
                         }
-                        if !fetch_matches(
-                            &remote_client,
-                            &matches_epoch_bg,
-                            &matches_clear_bg,
-                            &remote_tx,
-                        ) {
+                        if !fetch_matches(&remote_client, &matches_atomics_bg, &remote_tx) {
                             break;
                         }
                     }
@@ -1486,16 +1123,9 @@ impl AppStore {
             enrollment_requests: Arc::default(),
             pair_window_requests: Arc::default(),
             remote_trust: None,
-            remote_trust_generation: 0,
-            remote_status_generation: 0,
-            remote_reset_seq: 0,
-            last_applied_reset_fingerprint: None,
             remote_device_matches: HashMap::new(),
-            remote_device_matches_revision: 0,
-            remote_device_matches_min_revision,
-            remote_device_matches_connection_epoch,
-            remote_device_matches_clear_seq,
             remote_warning: None,
+            remote_devices,
             terminal_updates,
             terminal_labels: BTreeMap::new(),
             tab_writes: Default::default(),
