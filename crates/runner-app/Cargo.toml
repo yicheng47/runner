@@ -95,7 +95,8 @@ raw-window-handle = "0.6"
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 # gpui_platform would re-enable windows-manifest alongside Runner's manifest.
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
-windows = { version = "0.62", features = ["UI_Notifications", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["UI_Notifications", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.55"
 
 [target.'cfg(windows)'.dev-dependencies]

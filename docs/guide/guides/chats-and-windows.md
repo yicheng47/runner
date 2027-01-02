@@ -53,7 +53,7 @@ Open **Settings → Panes → Files** to turn **Enable Files** off or on (rememb
 
 Split a chat tab with **⌘D** / **Ctrl+Shift+D** (right), **⇧⌘D** / **Alt+Shift+D** (down), or the header's **Split** menu (which also opens **Files** / **Changes** or a new **Terminal**), then launch another agent, role, shell, or **Files** pane in the new slot. Drag any pane's six-dot grip to rearrange panes, use the layout picker for presets, or maximize the focused pane with **⇧⌘↩** / **Ctrl+Shift+Enter**.
 
-- **Move focus:** **⌘[** / **Ctrl+[** and **⌘]** / **Ctrl+]** cycle panes (or mission feed and member tabs); **⌘1–9** / **Ctrl+1–9** jumps to visible left sidebar rows; **⇧⌘[** / **⇧⌘]** (**Ctrl+Shift+[** / **Ctrl+Shift+]**) moves through recently viewed pages.
+- **Move focus:** **⌘[** / **Ctrl+[** and **⌘]** / **Ctrl+]** cycle panes (or mission feed and member tabs); **⌘1–9** / **Ctrl+1–9** jumps to visible left sidebar rows; **⇧⌘[** / **⇧⌘]** (**Ctrl+Shift+[** / **Ctrl+Shift+]**) moves through recently viewed pages. On Windows, switching from a composing terminal pane to another pane in the same window cancels the pending IME composition and dismisses its candidate list without sending uncommitted text to either pane.
 - **Drag files into prompts:** Drag files from Finder or File Explorer onto any terminal pane to insert their quoted paths at the prompt without executing them.
 - **Clipboard integration:** Terminal programs such as Neovim, Helix, or tmux can copy to your clipboard via OSC 52 from the active pane.
 
