@@ -11,7 +11,8 @@ use super::remote_mission::{
     resolve_remote_session, DEFAULT_REMOTE_COLS, DEFAULT_REMOTE_ROWS, WORKTREE_START_FEATURE,
 };
 use super::remote_overview::{
-    fetch_remote_overview_with_capabilities, RemoteOverviewWithCapabilities,
+    fetch_remote_overview_with_capabilities, interpret_remote_session_status,
+    RemoteOverviewWithCapabilities,
 };
 use super::remote_write::{
     combined_archive_error, ensure_null_reply, malformed_reply, valid_id, write_error,
@@ -460,18 +461,6 @@ fn matches_kind_filter(kind: &companion::SessionKind, filter: SessionKindArg) ->
     )
 }
 
-fn companion_status_and_live(status: &companion::SessionStatus) -> (&'static str, bool) {
-    match &status.status {
-        companion::Status::Starting => ("starting", true),
-        companion::Status::Idle => ("idle", true),
-        companion::Status::Working => ("working", true),
-        companion::Status::NeedsYou => ("needs_you", true),
-        companion::Status::Stopped => ("stopped", false),
-        companion::Status::Error => ("error", false),
-        companion::Status::Unrecognized(_) => ("unknown", false),
-    }
-}
-
 fn non_empty_str(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -625,7 +614,7 @@ fn normalize_remote_session_row(
     session: &companion::Session,
     ownership: &SessionOwnership<'_>,
 ) -> Value {
-    let (status, _) = companion_status_and_live(&session.status);
+    let status = interpret_remote_session_status(&session.status).session_status;
     let title = (!session.title.trim().is_empty()).then_some(session.title.as_str());
     let runtime = non_empty_str(session.runtime.as_deref());
     let role_handle = non_empty_str(session.role_handle.as_deref());
@@ -654,7 +643,7 @@ fn normalize_remote_session_show(
     session: &companion::Session,
 ) -> Value {
     let ownership = index.ownership(session_id, session);
-    let (status, _) = companion_status_and_live(&session.status);
+    let status = interpret_remote_session_status(&session.status).session_status;
     let title = (!session.title.trim().is_empty()).then_some(session.title.as_str());
     let runtime = non_empty_str(session.runtime.as_deref());
     let role_handle = non_empty_str(session.role_handle.as_deref());
@@ -895,8 +884,7 @@ pub(super) async fn run_remote_session_with_stdin(
 
             let mut rows = Vec::new();
             for (session_id, session) in &overview.sessions {
-                let (_, is_live) = companion_status_and_live(&session.status);
-                if *live && !is_live {
+                if *live && !interpret_remote_session_status(&session.status).is_live() {
                     continue;
                 }
                 if let Some(kind_arg) = kind {

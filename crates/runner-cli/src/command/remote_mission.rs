@@ -9,7 +9,8 @@ use runner_core::companion::{
 use runner_core::protocol::WorktreeSpec;
 
 use super::remote_overview::{
-    fetch_remote_overview_with_capabilities, RemoteOverviewWithCapabilities,
+    fetch_remote_overview_with_capabilities, interpret_remote_session_status, RemoteMemberBucket,
+    RemoteMemberStatus, RemoteOverviewWithCapabilities,
 };
 use super::remote_write::{ensure_null_reply, malformed_reply, valid_id, write_error};
 use super::*;
@@ -837,23 +838,6 @@ pub(super) fn resolve_remote_role<'a>(
     Err(CliError::usage(format!("role handle not found: @{clean}")))
 }
 
-fn map_companion_session_status(
-    status: &companion::SessionStatus,
-) -> (&'static str, &'static str, &'static str, bool) {
-    // (list lifecycle, show SessionRow.status, show state, is_live)
-    // `output::render_mission_list` counts only `lifecycle == "running"` toward LIVE, and
-    // `displayed_mission_status` flips `"running"` to `"stopped"` if `running == 0 && total > 0`.
-    match status.status.effective() {
-        companion::Status::Starting => ("running", "running", "starting", true),
-        companion::Status::Working => ("running", "running", "working", true),
-        companion::Status::Idle => ("running", "running", "idle", true),
-        companion::Status::NeedsYou => ("running", "running", "needs_you", true),
-        companion::Status::Stopped => ("stopped", "stopped", "stopped", false),
-        companion::Status::Error => ("error", "crashed", "error", false),
-        companion::Status::Unrecognized(_) => ("running", "running", "idle", true),
-    }
-}
-
 fn map_companion_mission_state(state: &MissionState) -> &'static str {
     match state.effective() {
         MissionState::Running => "running",
@@ -906,18 +890,18 @@ fn normalize_mission_list_item(
     let mut session_statuses = Vec::with_capacity(mission.members.len());
     let mut live_count = 0usize;
     for member in &mission.members {
-        let (lifecycle, _, _, is_live) = overview
+        let interpreted = overview
             .sessions
             .get(&member.session)
-            .map(|session| map_companion_session_status(&session.status))
-            .unwrap_or(("stopped", "stopped", "stopped", false));
-        if is_live {
+            .map(|session| interpret_remote_session_status(&session.status))
+            .unwrap_or(RemoteMemberStatus::MISSING_MEMBER);
+        if interpreted.is_live() {
             live_count += 1;
         }
         session_statuses.push(json!([
             member.session,
             {
-                "lifecycle": lifecycle,
+                "lifecycle": interpreted.mission_list_lifecycle,
             }
         ]));
     }
@@ -968,17 +952,19 @@ fn normalize_mission_show(
 
     for member in &mission.members {
         let session = overview.sessions.get(&member.session);
-        let (_, row_status, state, is_live) = session
-            .map(|s| map_companion_session_status(&s.status))
-            .unwrap_or(("stopped", "stopped", "stopped", false));
-        if is_live {
-            live_session_count += 1;
-        } else if row_status == "crashed" {
-            crashed_session_count += 1;
-        } else {
-            stopped_session_count += 1;
+        let interpreted = session
+            .map(|s| interpret_remote_session_status(&s.status))
+            .unwrap_or(RemoteMemberStatus::MISSING_MEMBER);
+        match interpreted.bucket {
+            RemoteMemberBucket::Live => live_session_count += 1,
+            RemoteMemberBucket::Stopped => stopped_session_count += 1,
+            RemoteMemberBucket::Error => crashed_session_count += 1,
+            RemoteMemberBucket::Unknown => {}
         }
-        latest_by_handle.insert(member.handle.clone(), json!({ "state": state }));
+        latest_by_handle.insert(
+            member.handle.clone(),
+            json!({ "state": interpreted.session_status }),
+        );
         let role_handle = session
             .and_then(|s| s.role_handle.as_deref())
             .map(str::trim)
@@ -994,7 +980,7 @@ fn normalize_mission_show(
             "cwd": session
                 .and_then(|s| s.cwd.as_deref())
                 .or(mission.cwd.as_deref()),
-            "status": row_status,
+            "status": interpreted.mission_show_status,
             "lead": member.lead,
         }));
     }
@@ -5642,14 +5628,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn characterize_remote_session_and_mission_future_member_status_1950() {
+    async fn remote_session_and_mission_status_parity_across_known_future_mixed_absent_and_empty_1950(
+    ) {
         let overview: Overview = serde_json::from_value(serialized_status_parity_overview_json())
             .expect("serialized overview must decode");
         let mut caller = FakeRemoteMissionCaller::new(vec!["overview", "catalog"], true);
         caller.overview = overview;
         let node = studio_node();
 
-        // Session CLI reads raw status: future `paused` is `unknown` and excluded from `--live`.
+        // 1. Session list (all and --live) + session show (JSON and human).
         let session_all = run_remote_session_with_stdin(
             &caller,
             &node,
@@ -5666,14 +5653,59 @@ mod tests {
         )
         .await
         .unwrap();
-        let paused_row = session_all
-            .value
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["session_id"] == "s-paused-only")
-            .unwrap();
-        assert_eq!(paused_row["status"], "unknown");
+        let all_sessions = session_all.value.as_array().unwrap();
+        let status_of = |id: &str| {
+            all_sessions
+                .iter()
+                .find(|r| r["session_id"] == id)
+                .map(|r| r["status"].as_str().unwrap())
+        };
+        assert_eq!(status_of("s-starting"), Some("starting"));
+        assert_eq!(status_of("s-idle"), Some("idle"));
+        assert_eq!(status_of("s-working"), Some("working"));
+        assert_eq!(status_of("s-needs-you"), Some("needs_you"));
+        assert_eq!(status_of("s-stopped-only"), Some("stopped"));
+        assert_eq!(status_of("s-error-only"), Some("error"));
+        assert_eq!(status_of("s-paused-only"), Some("unknown"));
+        assert_eq!(status_of("s-mixed-working"), Some("working"));
+        assert_eq!(status_of("s-mixed-paused"), Some("unknown"));
+        assert_eq!(status_of("s-mixed-stopped"), Some("stopped"));
+        assert_eq!(status_of("s-mixed-paused-2"), Some("unknown"));
+        assert_eq!(status_of("s-paused-future-state"), Some("unknown"));
+        assert_eq!(status_of("s-absent-from-overview"), None);
+
+        let mut session_list_text = Vec::new();
+        output::write_output_for_host(
+            &mut session_list_text,
+            &session_all,
+            false,
+            false,
+            output::View::SessionList,
+            Some(&node.name),
+        )
+        .unwrap();
+        let session_list_text = String::from_utf8(session_list_text).unwrap();
+        for (sid, expected) in [
+            ("s-starting", "starting"),
+            ("s-idle", "idle"),
+            ("s-working", "working"),
+            ("s-needs-you", "needs_you"),
+            ("s-stopped-only", "stopped"),
+            ("s-error-only", "error"),
+            ("s-paused-only", "unknown"),
+        ] {
+            let line = session_list_text
+                .lines()
+                .find(|line| line.starts_with(sid))
+                .unwrap_or_else(|| panic!("missing {sid} in:\n{session_list_text}"));
+            let cols: Vec<&str> = line
+                .split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect();
+            assert_eq!(cols[0], sid, "session list row: {line}");
+            assert_eq!(cols[1], expected, "session list status column: {line}");
+        }
 
         let session_live = run_remote_session_with_stdin(
             &caller,
@@ -5698,58 +5730,73 @@ mod tests {
             .iter()
             .map(|r| r["session_id"].as_str().unwrap())
             .collect();
-        assert!(!live_ids.contains(&"s-paused-only"));
+        for expected_live in [
+            "s-starting",
+            "s-idle",
+            "s-working",
+            "s-needs-you",
+            "s-mixed-working",
+        ] {
+            assert!(
+                live_ids.contains(&expected_live),
+                "expected {expected_live} in --live: {live_ids:?}"
+            );
+        }
+        for expected_non_live in [
+            "s-stopped-only",
+            "s-error-only",
+            "s-paused-only",
+            "s-mixed-paused",
+            "s-mixed-stopped",
+            "s-mixed-paused-2",
+            "s-paused-future-state",
+        ] {
+            assert!(
+                !live_ids.contains(&expected_non_live),
+                "unexpected {expected_non_live} in --live: {live_ids:?}"
+            );
+        }
 
-        let session_show = run_remote_session_with_stdin(
-            &caller,
-            &node,
-            &SessionCommand::Show {
-                session: Some("s-paused-only".into()),
-            },
-            std::io::empty(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(session_show.value["status"], "unknown");
+        for (sid, expected) in [
+            ("s-starting", "starting"),
+            ("s-idle", "idle"),
+            ("s-working", "working"),
+            ("s-needs-you", "needs_you"),
+            ("s-stopped-only", "stopped"),
+            ("s-error-only", "error"),
+            ("s-paused-only", "unknown"),
+        ] {
+            let shown = run_remote_session_with_stdin(
+                &caller,
+                &node,
+                &SessionCommand::Show {
+                    session: Some(sid.into()),
+                },
+                std::io::empty(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(shown.value["status"], expected, "session={sid}");
+            let mut show_text = Vec::new();
+            output::write_output_for_host(
+                &mut show_text,
+                &shown,
+                false,
+                false,
+                output::View::SessionShow,
+                Some(&node.name),
+            )
+            .unwrap();
+            let show_text = String::from_utf8(show_text).unwrap();
+            assert!(
+                show_text
+                    .lines()
+                    .any(|line| line.starts_with("STATUS") && line.trim_end().ends_with(expected)),
+                "session={sid} expected STATUS {expected}:\n{show_text}"
+            );
+        }
 
-        let mut session_list_text = Vec::new();
-        output::write_output_for_host(
-            &mut session_list_text,
-            &session_all,
-            false,
-            false,
-            output::View::SessionList,
-            Some(&node.name),
-        )
-        .unwrap();
-        let session_list_text = String::from_utf8(session_list_text).unwrap();
-        assert!(
-            session_list_text
-                .lines()
-                .any(|line| line.contains("s-paused-only") && line.contains("unknown")),
-            "{session_list_text}"
-        );
-
-        let mut session_show_text = Vec::new();
-        output::write_output_for_host(
-            &mut session_show_text,
-            &session_show,
-            false,
-            false,
-            output::View::SessionShow,
-            Some(&node.name),
-        )
-        .unwrap();
-        let session_show_text = String::from_utf8(session_show_text).unwrap();
-        assert!(
-            session_show_text
-                .lines()
-                .any(|line| line.starts_with("STATUS") && line.trim_end().ends_with("unknown")),
-            "{session_show_text}"
-        );
-
-        // Baseline characterization before #1950 fix: mission CLI currently calls `.effective()`,
-        // turning unrecognized `paused` into `idle` / `running` / live.
+        // 2. Mission list (JSON and human) from the exact same overview.
         let mission_list = run_remote_mission(
             &caller,
             &node,
@@ -5760,19 +5807,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let unknown_only = mission_list
-            .value
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == "01M_UNKNOWN_ONLY")
-            .unwrap();
-        assert_eq!(
-            unknown_only["session_statuses"][0][1]["lifecycle"],
-            "running"
-        );
-        assert_eq!(unknown_only["any_session_live"], true);
-        assert_eq!(unknown_only["all_sessions_live"], true);
+        let mission_rows = mission_list.value.as_array().unwrap();
+        let mission_row = |id: &str| {
+            mission_rows
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("missing mission {id}"))
+        };
 
         let mut mission_list_text = Vec::new();
         output::write_output(
@@ -5784,50 +5825,349 @@ mod tests {
         )
         .unwrap();
         let mission_list_text = String::from_utf8(mission_list_text).unwrap();
-        let unknown_only_line = mission_list_text
-            .lines()
-            .find(|line| line.contains("01M_UNKNOWN_ONLY"))
-            .unwrap();
-        assert!(
-            unknown_only_line.contains("running") && unknown_only_line.contains("1/1"),
-            "{unknown_only_line}"
-        );
-
-        let mission_show = run_remote_mission(
-            &caller,
-            &node,
-            &MissionCommand::Show {
-                mission: Some("01M_UNKNOWN_ONLY".into()),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(mission_show.value["sessions"][0]["status"], "running");
-        assert_eq!(
-            mission_show.value["latest_session_status_by_handle"]["coder"]["state"],
-            "idle"
-        );
-        assert_eq!(mission_show.value["live_session_count"], 1);
-        assert_eq!(mission_show.value["stopped_session_count"], 0);
-        assert_eq!(mission_show.value["crashed_session_count"], 0);
-
-        let mut mission_show_text = Vec::new();
-        output::write_output(
-            &mut mission_show_text,
-            &mission_show,
-            false,
-            false,
-            output::View::MissionShow,
-        )
-        .unwrap();
-        let mission_show_text = String::from_utf8(mission_show_text).unwrap();
-        assert!(
-            mission_show_text
+        let list_line = |id: &str| {
+            mission_list_text
                 .lines()
-                .any(|line| line.contains("s-paused-only")
-                    && line.contains("running")
-                    && line.contains("idle")),
-            "{mission_show_text}"
-        );
+                .find(|line| line.starts_with(id))
+                .unwrap_or_else(|| panic!("missing list line for {id}:\n{mission_list_text}"))
+        };
+
+        struct ListExpectation<'a> {
+            id: &'a str,
+            json_status: &'a str,
+            lifecycles: &'a [&'a str],
+            any_live: bool,
+            all_live: bool,
+            human_status: &'a str,
+            human_live: &'a str,
+        }
+
+        for exp in [
+            ListExpectation {
+                id: "01M_KNOWN_LIVE",
+                json_status: "running",
+                lifecycles: &["running", "running", "running", "running"],
+                any_live: true,
+                all_live: true,
+                human_status: "running",
+                human_live: "4/4",
+            },
+            ListExpectation {
+                id: "01M_UNKNOWN_ONLY",
+                json_status: "running",
+                lifecycles: &["unknown"],
+                any_live: false,
+                all_live: false,
+                human_status: "running",
+                human_live: "0/1",
+            },
+            ListExpectation {
+                id: "01M_MIXED_LIVE_UNKNOWN",
+                json_status: "running",
+                lifecycles: &["running", "unknown"],
+                any_live: true,
+                all_live: false,
+                human_status: "running",
+                human_live: "1/2",
+            },
+            ListExpectation {
+                id: "01M_MIXED_STOPPED_UNKNOWN",
+                json_status: "running",
+                lifecycles: &["stopped", "unknown"],
+                any_live: false,
+                all_live: false,
+                human_status: "running",
+                human_live: "0/2",
+            },
+            ListExpectation {
+                id: "01M_ALL_STOPPED",
+                json_status: "running",
+                lifecycles: &["stopped"],
+                any_live: false,
+                all_live: false,
+                human_status: "stopped",
+                human_live: "0/1",
+            },
+            ListExpectation {
+                id: "01M_ALL_ERROR",
+                json_status: "running",
+                lifecycles: &["error"],
+                any_live: false,
+                all_live: false,
+                human_status: "stopped",
+                human_live: "0/1",
+            },
+            ListExpectation {
+                id: "01M_MISSING_MEMBER",
+                json_status: "running",
+                lifecycles: &["stopped"],
+                any_live: false,
+                all_live: false,
+                human_status: "stopped",
+                human_live: "0/1",
+            },
+            ListExpectation {
+                id: "01M_EMPTY_ROSTER",
+                json_status: "running",
+                lifecycles: &[],
+                any_live: false,
+                all_live: false,
+                human_status: "running",
+                human_live: "0/0",
+            },
+            ListExpectation {
+                id: "01M_FUTURE_MISSION_STATE",
+                json_status: "stopped",
+                lifecycles: &["unknown"],
+                any_live: false,
+                all_live: false,
+                human_status: "stopped",
+                human_live: "0/1",
+            },
+        ] {
+            let row = mission_row(exp.id);
+            assert_eq!(row["status"], exp.json_status, "id={}", exp.id);
+            let actual_lifecycles: Vec<&str> = row["session_statuses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pair| pair[1]["lifecycle"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual_lifecycles, exp.lifecycles, "id={}", exp.id);
+            assert_eq!(row["any_session_live"], exp.any_live, "id={}", exp.id);
+            assert_eq!(row["all_sessions_live"], exp.all_live, "id={}", exp.id);
+
+            let line = list_line(exp.id);
+            let cols: Vec<&str> = line
+                .split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect();
+            assert_eq!(
+                cols[3], exp.human_status,
+                "list human status for {}: {line}",
+                exp.id
+            );
+            assert_eq!(
+                cols[4], exp.human_live,
+                "list human live for {}: {line}",
+                exp.id
+            );
+        }
+
+        // 3. Mission show (JSON and human, with and without optional counts) from the same overview.
+        struct ShowExpectation<'a> {
+            id: &'a str,
+            json_status: &'a str,
+            human_status: &'a str,
+            live: u64,
+            stopped: u64,
+            crashed: u64,
+            rows: &'a [(&'a str, &'a str, &'a str)], // (handle, session row status, detail state)
+        }
+
+        for exp in [
+            ShowExpectation {
+                id: "01M_KNOWN_LIVE",
+                json_status: "running",
+                human_status: "running",
+                live: 4,
+                stopped: 0,
+                crashed: 0,
+                rows: &[
+                    ("h-starting", "running", "starting"),
+                    ("h-idle", "running", "idle"),
+                    ("h-working", "running", "working"),
+                    ("h-needs", "running", "needs_you"),
+                ],
+            },
+            ShowExpectation {
+                id: "01M_UNKNOWN_ONLY",
+                json_status: "running",
+                human_status: "running",
+                live: 0,
+                stopped: 0,
+                crashed: 0,
+                rows: &[("coder", "unknown", "unknown")],
+            },
+            ShowExpectation {
+                id: "01M_MIXED_LIVE_UNKNOWN",
+                json_status: "running",
+                human_status: "running",
+                live: 1,
+                stopped: 0,
+                crashed: 0,
+                rows: &[
+                    ("coder", "running", "working"),
+                    ("reviewer", "unknown", "unknown"),
+                ],
+            },
+            ShowExpectation {
+                id: "01M_MIXED_STOPPED_UNKNOWN",
+                json_status: "running",
+                human_status: "running",
+                live: 0,
+                stopped: 1,
+                crashed: 0,
+                rows: &[
+                    ("coder", "stopped", "stopped"),
+                    ("reviewer", "unknown", "unknown"),
+                ],
+            },
+            ShowExpectation {
+                id: "01M_ALL_STOPPED",
+                json_status: "running",
+                human_status: "stopped",
+                live: 0,
+                stopped: 1,
+                crashed: 0,
+                rows: &[("coder", "stopped", "stopped")],
+            },
+            ShowExpectation {
+                id: "01M_ALL_ERROR",
+                json_status: "running",
+                human_status: "stopped",
+                live: 0,
+                stopped: 0,
+                crashed: 1,
+                rows: &[("coder", "crashed", "error")],
+            },
+            ShowExpectation {
+                id: "01M_MISSING_MEMBER",
+                json_status: "running",
+                human_status: "stopped",
+                live: 0,
+                stopped: 1,
+                crashed: 0,
+                rows: &[("coder", "stopped", "stopped")],
+            },
+            ShowExpectation {
+                id: "01M_EMPTY_ROSTER",
+                json_status: "running",
+                human_status: "running",
+                live: 0,
+                stopped: 0,
+                crashed: 0,
+                rows: &[],
+            },
+            ShowExpectation {
+                id: "01M_FUTURE_MISSION_STATE",
+                json_status: "stopped",
+                human_status: "stopped",
+                live: 0,
+                stopped: 0,
+                crashed: 0,
+                rows: &[("coder", "unknown", "unknown")],
+            },
+        ] {
+            let show = run_remote_mission(
+                &caller,
+                &node,
+                &MissionCommand::Show {
+                    mission: Some(exp.id.into()),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                show.value["mission"]["status"], exp.json_status,
+                "{}",
+                exp.id
+            );
+            assert_eq!(show.value["live_session_count"], exp.live, "{}", exp.id);
+            assert_eq!(
+                show.value["stopped_session_count"], exp.stopped,
+                "{}",
+                exp.id
+            );
+            assert_eq!(
+                show.value["crashed_session_count"], exp.crashed,
+                "{}",
+                exp.id
+            );
+            let sessions = show.value["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), exp.rows.len(), "{}", exp.id);
+            for (idx, (handle, row_status, state)) in exp.rows.iter().enumerate() {
+                assert_eq!(sessions[idx]["handle"], *handle, "{}", exp.id);
+                assert_eq!(sessions[idx]["status"], *row_status, "{}", exp.id);
+                assert_eq!(
+                    show.value["latest_session_status_by_handle"][*handle]["state"], *state,
+                    "{}",
+                    exp.id
+                );
+            }
+
+            let mut full_text = Vec::new();
+            output::write_output(
+                &mut full_text,
+                &show,
+                false,
+                false,
+                output::View::MissionShow,
+            )
+            .unwrap();
+            let full_text = String::from_utf8(full_text).unwrap();
+            assert!(
+                full_text.lines().any(|line| line
+                    .strip_prefix("STATUS")
+                    .is_some_and(|rest| rest.trim() == exp.human_status)),
+                "show human status for {} expected {}:\n{full_text}",
+                exp.id,
+                exp.human_status
+            );
+            for (handle, row_status, state) in exp.rows {
+                let line = full_text
+                    .lines()
+                    .find(|line| line.starts_with(handle))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing show row for {} handle={handle}:\n{full_text}",
+                            exp.id
+                        )
+                    });
+                let cols: Vec<&str> = line
+                    .split("  ")
+                    .map(str::trim)
+                    .filter(|cell| !cell.is_empty())
+                    .collect();
+                assert_eq!(cols[0], *handle, "show row for {}: {line}", exp.id);
+                assert_eq!(
+                    cols[3], *row_status,
+                    "show STATUS column for {} handle={handle}: {line}",
+                    exp.id
+                );
+                assert_eq!(
+                    cols[4], *state,
+                    "show STATE column for {} handle={handle}: {line}",
+                    exp.id
+                );
+            }
+
+            // Show rendering stays identical when optional stopped/crashed counts are omitted.
+            let mut without_optional_counts = show.value.clone();
+            if let Some(obj) = without_optional_counts.as_object_mut() {
+                obj.remove("stopped_session_count");
+                obj.remove("crashed_session_count");
+            }
+            let stripped_resp = ToolResponse {
+                raw_json: without_optional_counts.to_string(),
+                value: without_optional_counts,
+            };
+            let mut stripped_text = Vec::new();
+            output::write_output(
+                &mut stripped_text,
+                &stripped_resp,
+                false,
+                false,
+                output::View::MissionShow,
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(stripped_text).unwrap(),
+                full_text,
+                "omitting stopped/crashed counts changed show rendering for {}",
+                exp.id
+            );
+        }
     }
 }

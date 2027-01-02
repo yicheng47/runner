@@ -1,6 +1,84 @@
-use runner_core::companion::{ClientMessage, Overview, OverviewRequest};
+use runner_core::companion::{self, ClientMessage, Overview, OverviewRequest};
 
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RemoteMemberBucket {
+    Live,
+    Stopped,
+    Error,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RemoteMemberStatus {
+    pub(super) bucket: RemoteMemberBucket,
+    pub(super) session_status: &'static str,
+    pub(super) mission_list_lifecycle: &'static str,
+    pub(super) mission_show_status: &'static str,
+}
+
+impl RemoteMemberStatus {
+    pub(super) const MISSING_MEMBER: Self = Self {
+        bucket: RemoteMemberBucket::Stopped,
+        session_status: "stopped",
+        mission_list_lifecycle: "stopped",
+        mission_show_status: "stopped",
+    };
+
+    pub(super) const fn is_live(self) -> bool {
+        matches!(self.bucket, RemoteMemberBucket::Live)
+    }
+}
+
+pub(super) fn interpret_remote_session_status(
+    status: &companion::SessionStatus,
+) -> RemoteMemberStatus {
+    match &status.status {
+        companion::Status::Starting => RemoteMemberStatus {
+            bucket: RemoteMemberBucket::Live,
+            session_status: "starting",
+            mission_list_lifecycle: "running",
+            mission_show_status: "running",
+        },
+        companion::Status::Idle => RemoteMemberStatus {
+            bucket: RemoteMemberBucket::Live,
+            session_status: "idle",
+            mission_list_lifecycle: "running",
+            mission_show_status: "running",
+        },
+        companion::Status::Working => RemoteMemberStatus {
+            bucket: RemoteMemberBucket::Live,
+            session_status: "working",
+            mission_list_lifecycle: "running",
+            mission_show_status: "running",
+        },
+        companion::Status::NeedsYou => RemoteMemberStatus {
+            bucket: RemoteMemberBucket::Live,
+            session_status: "needs_you",
+            mission_list_lifecycle: "running",
+            mission_show_status: "running",
+        },
+        companion::Status::Stopped => RemoteMemberStatus {
+            bucket: RemoteMemberBucket::Stopped,
+            session_status: "stopped",
+            mission_list_lifecycle: "stopped",
+            mission_show_status: "stopped",
+        },
+        companion::Status::Error => RemoteMemberStatus {
+            bucket: RemoteMemberBucket::Error,
+            session_status: "error",
+            mission_list_lifecycle: "error",
+            mission_show_status: "crashed",
+        },
+        companion::Status::Unrecognized(_) => RemoteMemberStatus {
+            bucket: RemoteMemberBucket::Unknown,
+            session_status: "unknown",
+            mission_list_lifecycle: "unknown",
+            mission_show_status: "unknown",
+        },
+    }
+}
 
 pub(super) struct RemoteOverviewWithCapabilities {
     pub(super) overview: Overview,
