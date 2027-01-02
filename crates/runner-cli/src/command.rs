@@ -24,6 +24,7 @@ mod msg;
 mod node;
 mod project;
 mod remote_mission;
+mod remote_overview;
 mod remote_session;
 mod remote_write;
 mod role;

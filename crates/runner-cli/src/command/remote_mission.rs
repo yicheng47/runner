@@ -3,11 +3,14 @@ use std::collections::BTreeMap;
 use runner_core::companion::{
     self, ActionKind, ActionRequest, ActionTarget, AnswerRequest, Catalog, CatalogCrew,
     CatalogProject, CatalogRole, ClientMessage, FeedContent, FeedEntry, FeedPage, FeedRequest,
-    MissionPhase, MissionState, Overview, OverviewRequest, ANSWER_NOTE_FEATURE,
-    CREWLESS_MISSION_START_FEATURE, FEED_INCLUDE_ALL_FEATURE,
+    MissionPhase, MissionState, Overview, ANSWER_NOTE_FEATURE, CREWLESS_MISSION_START_FEATURE,
+    FEED_INCLUDE_ALL_FEATURE,
 };
 use runner_core::protocol::WorktreeSpec;
 
+use super::remote_overview::{
+    fetch_remote_overview_with_capabilities, RemoteOverviewWithCapabilities,
+};
 use super::remote_write::{ensure_null_reply, malformed_reply, valid_id, write_error};
 use super::*;
 
@@ -331,38 +334,6 @@ fn find_chat_tab<'a>(overview: &'a Overview, session_id: &str) -> Option<&'a com
         .tabs
         .iter()
         .find(|tab| pane_contains_session(&tab.panes, session_id))
-}
-
-struct RemoteOverviewWithCapabilities {
-    overview: Overview,
-    features: Vec<String>,
-    supports_remote_mission_extensions: bool,
-}
-
-async fn fetch_remote_overview_with_capabilities(
-    client: &impl Caller,
-    node: &NodeSummary,
-) -> Result<RemoteOverviewWithCapabilities, CliError> {
-    let remote = client
-        .remote_request(&node.id, ClientMessage::Overview(OverviewRequest { id: 0 }))
-        .await?;
-    let overview: Overview = serde_json::from_value(remote.result).map_err(|error| CliError {
-        code: 1,
-        message: format!("invalid remote overview from {}: {error}", node.name),
-    })?;
-    Ok(RemoteOverviewWithCapabilities {
-        overview,
-        features: remote.features,
-        supports_remote_mission_extensions: remote.supports_remote_mission_extensions,
-    })
-}
-
-pub(super) async fn fetch_remote_overview_with_features(
-    client: &impl Caller,
-    node: &NodeSummary,
-) -> Result<(Overview, Vec<String>), CliError> {
-    let caps = fetch_remote_overview_with_capabilities(client, node).await?;
-    Ok((caps.overview, caps.features))
 }
 
 fn require_remote_feature(
@@ -1505,7 +1476,9 @@ pub(super) async fn run_remote_mission_with_stdin(
             let chat_target = chat
                 .as_deref()
                 .expect("validate_remote_mission_command requires --chat");
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             if !features.iter().any(|f| f == LINK_MISSION_FEATURE) {
                 return Err(CliError {
                     code: 1,
@@ -1598,7 +1571,9 @@ pub(super) async fn run_remote_mission_with_stdin(
             }
         }
         MissionCommand::Unlink { mission } => {
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             if !features.iter().any(|f| f == UNLINK_MISSION_FEATURE) {
                 return Err(CliError {
                     code: 1,

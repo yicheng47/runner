@@ -7,9 +7,11 @@ use runner_core::companion::{
 use runner_core::protocol::WorktreeSpec;
 
 use super::remote_mission::{
-    fetch_remote_overview_with_features, format_cli_arg, resolve_remote_mission,
-    resolve_remote_project, resolve_remote_role, resolve_remote_session, DEFAULT_REMOTE_COLS,
-    DEFAULT_REMOTE_ROWS, WORKTREE_START_FEATURE,
+    format_cli_arg, resolve_remote_mission, resolve_remote_project, resolve_remote_role,
+    resolve_remote_session, DEFAULT_REMOTE_COLS, DEFAULT_REMOTE_ROWS, WORKTREE_START_FEATURE,
+};
+use super::remote_overview::{
+    fetch_remote_overview_with_capabilities, RemoteOverviewWithCapabilities,
 };
 use super::remote_write::{
     combined_archive_error, ensure_null_reply, malformed_reply, valid_id, write_error,
@@ -551,27 +553,6 @@ async fn fetch_remote_catalog_with_support(
     })?;
     Ok((
         catalog,
-        remote.features,
-        remote.supports_remote_session_launch,
-    ))
-}
-
-async fn fetch_remote_overview_with_support(
-    client: &impl Caller,
-    node: &NodeSummary,
-) -> Result<(Overview, Vec<String>, bool), CliError> {
-    let remote = client
-        .remote_request(
-            &node.id,
-            ClientMessage::Overview(companion::OverviewRequest { id: 0 }),
-        )
-        .await?;
-    let overview: Overview = serde_json::from_value(remote.result).map_err(|error| CliError {
-        code: 1,
-        message: format!("invalid remote overview from {}: {error}", node.name),
-    })?;
-    Ok((
-        overview,
         remote.features,
         remote.supports_remote_session_launch,
     ))
@@ -1236,7 +1217,9 @@ pub(super) async fn run_remote_session_with_stdin(
             }))
         }
         SessionCommand::Stop { session } => {
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             let (resolved_id, resolved_session) = resolve_remote_session(&overview, session)?;
             let target_id = resolved_id.to_owned();
             match &resolved_session.kind {
@@ -1287,7 +1270,9 @@ pub(super) async fn run_remote_session_with_stdin(
             }))
         }
         SessionCommand::Resume { session } => {
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             let (resolved_id, resolved_session) = resolve_remote_session(&overview, session)?;
             let target_id = resolved_id.to_owned();
             match &resolved_session.kind {
@@ -1333,7 +1318,9 @@ pub(super) async fn run_remote_session_with_stdin(
             }))
         }
         SessionCommand::Restart { session } => {
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             let (resolved_id, resolved_session) = resolve_remote_session(&overview, session)?;
             let target_id = resolved_id.to_owned();
             match &resolved_session.kind {
@@ -1371,7 +1358,9 @@ pub(super) async fn run_remote_session_with_stdin(
         }
         SessionCommand::Rename { session, title } => {
             let trimmed_title = title.trim().to_owned();
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             let (resolved_id, resolved_session) = resolve_remote_session(&overview, session)?;
             let target_id = resolved_id.to_owned();
             ensure_direct_chat_for_mutation(&target_id, resolved_session, "renamed")?;
@@ -1403,7 +1392,9 @@ pub(super) async fn run_remote_session_with_stdin(
             let pinned = matches!(command, SessionCommand::Pin { .. });
             let verb_past = if pinned { "pinned" } else { "unpinned" };
             let verb_inf = if pinned { "pin" } else { "unpin" };
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             let (resolved_id, resolved_session) = resolve_remote_session(&overview, session)?;
             let target_id = resolved_id.to_owned();
             ensure_direct_chat_for_mutation(&target_id, resolved_session, verb_past)?;
@@ -1447,8 +1438,12 @@ pub(super) async fn run_remote_session_with_stdin(
         }
         SessionCommand::Fork { session, title } => {
             let normalized_title = title.as_deref().map(|t| t.trim().to_owned());
-            let (overview, features, local_launch_supported) =
-                fetch_remote_overview_with_support(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview,
+                features,
+                supports_remote_session_launch: local_launch_supported,
+                ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             let (resolved_id, resolved_session) = resolve_remote_session(&overview, session)?;
             let target_id = resolved_id.to_owned();
             ensure_direct_chat_for_mutation(&target_id, resolved_session, "forked")?;
@@ -1489,7 +1484,9 @@ pub(super) async fn run_remote_session_with_stdin(
             session,
             with_missions,
         } => {
-            let (overview, features) = fetch_remote_overview_with_features(client, node).await?;
+            let RemoteOverviewWithCapabilities {
+                overview, features, ..
+            } = fetch_remote_overview_with_capabilities(client, node).await?;
             let (resolved_id, resolved_session) = resolve_remote_session(&overview, session)?;
             let target_id = resolved_id.to_owned();
             match &resolved_session.kind {
