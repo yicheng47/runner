@@ -44,10 +44,18 @@ pub(crate) struct AskProjection {
     pub(crate) resolved_asks: HashMap<String, QuestionOutcome>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ASK_PROJECTION_BLOCKS_SCANNED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn project_asks(blocks: &[FeedBlock]) -> AskProjection {
     let mut askers_by_question = HashMap::new();
     let mut resolved_asks = HashMap::new();
     for block in blocks {
+        #[cfg(test)]
+        ASK_PROJECTION_BLOCKS_SCANNED.with(|count| count.set(count.get() + 1));
         match block {
             FeedBlock::AskCard {
                 event,

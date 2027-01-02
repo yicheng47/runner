@@ -310,10 +310,10 @@ impl MissionWorkspace {
                     .child(
                         gpui::list(self.feed_list.clone(), move |index, _, cx| {
                             root.update(cx, |this, cx| {
-                                let entry = this.feed_rows.get(index).copied();
+                                let entry = this.feed_projection.feed_rows.get(index).copied();
                                 let row = if let Some(entry) = entry {
                                     this.render_mission_feed_row(entry, cx)
-                                } else if this.feed_rows.is_empty() && index == 0 {
+                                } else if this.feed_projection.feed_rows.is_empty() && index == 0 {
                                     if this.show_empty_feed_notice(cx) {
                                         div()
                                             .debug_selector(|| "MISSION_NO_EVENTS".into())
@@ -332,7 +332,7 @@ impl MissionWorkspace {
                                     .w_full()
                                     .flex()
                                     .flex_col()
-                                    .when(index >= this.feed_rows.len().max(1), |row| {
+                                    .when(index >= this.feed_projection.feed_rows.len().max(1), |row| {
                                         row.min_h(this.feed_empty_panel_min_height.get())
                                     })
                                     .when(index > 0 && !matches!(entry, Some(FeedRow::Message { event, part, .. }) if event > 0 || part > 0), |row| row.pt(rems(18. / 16.)))
@@ -452,7 +452,7 @@ impl MissionWorkspace {
                             .child(self.feed_scrollbar.clone())
                     }),
             )
-            .children((count > self.feed_rows.len().max(1)).then(|| {
+            .children((count > self.feed_projection.feed_rows.len().max(1)).then(|| {
                 gpui::canvas(
                     |_, _, _| {},
                     move |_, _, window, cx| {
@@ -460,7 +460,9 @@ impl MissionWorkspace {
                         let padding = window.rem_size() * 3.;
                         window.defer(cx, move |_, cx| {
                             let _ = root.update(cx, |this, cx| {
-                                if this.feed_item_count() <= this.feed_rows.len().max(1) {
+                                if this.feed_item_count()
+                                    <= this.feed_projection.feed_rows.len().max(1)
+                                {
                                     return;
                                 }
                                 let panel = this.feed_item_count() - 1;
@@ -572,7 +574,7 @@ impl MissionWorkspace {
     }
 
     pub(super) fn feed_item_count(&self) -> usize {
-        self.feed_rows.len().max(1)
+        self.feed_projection.feed_rows.len().max(1)
             + usize::from(
                 self.mission_composer_roster().is_empty()
                     && !self.loading
@@ -645,18 +647,20 @@ impl MissionWorkspace {
     pub(super) fn remeasure_feed_doc(&self, event_id: &str) {
         let mut start = None;
         let mut end = 0;
-        for (index, row) in self.feed_rows.iter().enumerate() {
+        for (index, row) in self.feed_projection.feed_rows.iter().enumerate() {
             let matches = match *row {
-                FeedRow::Block(group) => match &self.feed_blocks[group] {
+                FeedRow::Block(group) => match &self.feed_projection.feed_blocks[group] {
                     FeedBlock::PendingAsk(question) => {
                         question.markdown_id == event_id || question.id == event_id
                     }
                     other => other.id() == event_id,
                 },
-                FeedRow::Message { group, event, .. } => match &self.feed_blocks[group] {
-                    FeedBlock::MessageGroup { events, .. } => events[event].id == event_id,
-                    _ => false,
-                },
+                FeedRow::Message { group, event, .. } => {
+                    match &self.feed_projection.feed_blocks[group] {
+                        FeedBlock::MessageGroup { events, .. } => events[event].id == event_id,
+                        _ => false,
+                    }
+                }
             };
             if matches {
                 start.get_or_insert(index);
@@ -737,16 +741,25 @@ impl MissionWorkspace {
         })
     }
 
+    pub(super) fn cached_feed_markdown_in(
+        cache: &RefCell<HashMap<String, Rc<FeedMarkdown>>>,
+        mode: crate::ui::markdown::CompactImageMode,
+        event_id: &str,
+        text: &str,
+    ) -> Rc<FeedMarkdown> {
+        cache
+            .borrow_mut()
+            .entry(event_id.to_owned())
+            .or_insert_with(|| Rc::new(FeedMarkdown::new_with_images(text, mode)))
+            .clone()
+    }
+
     pub(super) fn cached_feed_markdown(&self, event_id: &str, text: &str) -> Rc<FeedMarkdown> {
         let mode = self.feed_image_mode();
         if self.feed_markdown_image_mode.replace(mode) != mode {
             self.feed_markdown.borrow_mut().clear();
         }
-        self.feed_markdown
-            .borrow_mut()
-            .entry(event_id.to_owned())
-            .or_insert_with(|| Rc::new(FeedMarkdown::new_with_images(text, mode)))
-            .clone()
+        Self::cached_feed_markdown_in(&self.feed_markdown, mode, event_id, text)
     }
 
     fn render_feed_markdown(
@@ -808,10 +821,12 @@ impl MissionWorkspace {
         self.feed_block_builds.set(self.feed_block_builds.get() + 1);
         match row {
             FeedRow::Block(group) => {
-                self.render_mission_feed_block(self.feed_blocks[group].clone(), cx)
+                self.render_mission_feed_block(self.feed_projection.feed_blocks[group].clone(), cx)
             }
             FeedRow::Message { group, event, part } => {
-                let FeedBlock::MessageGroup { author, events } = &self.feed_blocks[group] else {
+                let FeedBlock::MessageGroup { author, events } =
+                    &self.feed_projection.feed_blocks[group]
+                else {
                     unreachable!()
                 };
                 self.render_mission_message_row(
@@ -942,7 +957,7 @@ impl MissionWorkspace {
         let human = author == "human";
         let system = author == "runner";
         let author = if system { "system".to_owned() } else { author };
-        let target = message_target(first, &self.askers_by_question);
+        let target = message_target(first, &self.feed_projection.askers_by_question);
         div()
             .id(SharedString::from(if header {
                 format!("mission-message-group-{}", first.id)
@@ -1212,6 +1227,7 @@ impl MissionWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let asker = self
+            .feed_projection
             .askers_by_question
             .get(&question_id)
             .cloned()
@@ -1277,7 +1293,7 @@ impl MissionWorkspace {
             chain,
             time,
         } = question;
-        let outcome = self.resolved_asks.get(&question_id);
+        let outcome = self.feed_projection.resolved_asks.get(&question_id);
         let pending = outcome.is_none();
         if !pending || !self.remote_supports(&["answer"]) {
             choices.clear();
@@ -1566,14 +1582,18 @@ impl MissionWorkspace {
     }
 
     fn scroll_to_question(&self, target: &str, cx: &mut Context<Self>) {
-        let index = self.feed_blocks.iter().position(|block| match block {
-            FeedBlock::AskCard { question_id, .. } => question_id == target,
-            FeedBlock::PendingAsk(ask) => ask.id == target,
-            _ => false,
-        });
+        let index = self
+            .feed_projection
+            .feed_blocks
+            .iter()
+            .position(|block| match block {
+                FeedBlock::AskCard { question_id, .. } => question_id == target,
+                FeedBlock::PendingAsk(ask) => ask.id == target,
+                _ => false,
+            });
         if let Some(index) = index {
             self.feed_list.scroll_to(gpui::ListOffset {
-                item_ix: self.feed_block_starts[index],
+                item_ix: self.feed_projection.feed_block_starts[index],
                 offset_in_item: px(0.),
             });
             cx.notify();
@@ -1613,11 +1633,14 @@ impl MissionWorkspace {
         };
         let valid = match action {
             QuestionAction::Reopen => matches!(
-                self.resolved_asks.get(&question_id),
+                self.feed_projection.resolved_asks.get(&question_id),
                 Some(QuestionOutcome::Dismissed)
             ),
             _ => {
-                !self.resolved_asks.contains_key(&question_id)
+                !self
+                    .feed_projection
+                    .resolved_asks
+                    .contains_key(&question_id)
                     && (!self.client.is_remote()
                         || self.remote_summary().is_some_and(|mission| {
                             mission.asks.iter().any(|ask| ask.question == question_id)

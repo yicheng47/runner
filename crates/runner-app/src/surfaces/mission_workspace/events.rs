@@ -309,19 +309,13 @@ impl MissionWorkspace {
                 }
                 match result {
                     Ok(replayed) => {
-                        let old_tail = this.events.last().map(|event| event.id.clone());
-                        let mut seen = this
+                        let old_tail = this
+                            .feed_projection
                             .events
-                            .iter()
-                            .map(|event| event.id.clone())
-                            .collect::<HashSet<_>>();
-                        for event in replayed {
-                            if seen.insert(event.id.clone()) {
-                                this.events.push(event);
-                            }
-                        }
-                        this.events.sort_by(|a, b| a.id.cmp(&b.id));
-                        let new_tail = this.events.last().cloned();
+                            .last()
+                            .map(|event| event.id.clone());
+                        this.feed_projection.merge_local_events(replayed, false);
+                        let new_tail = this.feed_projection.events.last().cloned();
                         if new_tail.as_ref().map(|event| &event.id) != old_tail.as_ref() {
                             if let Some(tail) = new_tail.as_ref() {
                                 this.handle_feed_append(tail);

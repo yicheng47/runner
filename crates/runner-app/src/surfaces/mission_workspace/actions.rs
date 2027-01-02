@@ -397,6 +397,7 @@ impl MissionWorkspace {
             current.extend(self.roster.iter().map(|slot| slot.slot.slot_handle.clone()));
         }
         let mut removed: HashSet<String> = self
+            .feed_projection
             .events
             .iter()
             .filter(|event| {

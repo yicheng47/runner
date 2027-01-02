@@ -492,8 +492,16 @@ fn remote_feed_is_shared_pages_opaque_cursors_and_releases_only_after_last_windo
         assert_eq!(feed.entries.first().unwrap().id, "older")
     });
     ws1.read_with(&cx, |workspace, _| {
-        assert!(workspace.events.iter().any(|event| event.id == "oversized"));
-        assert!(workspace.events.iter().any(|event| event.id == "unknown"));
+        assert!(workspace
+            .feed_projection
+            .events
+            .iter()
+            .any(|event| event.id == "oversized"));
+        assert!(workspace
+            .feed_projection
+            .events
+            .iter()
+            .any(|event| event.id == "unknown"));
     });
     drop(feed);
     first
@@ -526,8 +534,8 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
         "q2"
     );
     workspace.read_with(&cx, |workspace, _| {
-        assert!(workspace.resolved_asks.is_empty());
-        assert!(workspace.events.is_empty());
+        assert!(workspace.feed_projection.resolved_asks.is_empty());
+        assert!(workspace.feed_projection.events.is_empty());
         assert_eq!(workspace.pending_ask_choices.get("q2").unwrap(), "yes");
     });
     let mut pushed = overview();
@@ -543,7 +551,7 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(
-            workspace.resolved_asks["q2"],
+            workspace.feed_projection.resolved_asks["q2"],
             runner_core::model::QuestionOutcome::Answered {
                 choice: "yes".into(),
                 note: Some("Friday".into())
@@ -574,7 +582,7 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, cx| {
         assert_eq!(workspace.composer_input.read(cx).text(), "Keep draft");
-        assert_eq!(workspace.events.len(), 1);
+        assert_eq!(workspace.feed_projection.events.len(), 1);
     });
     window
         .read_with(&cx, |root, _| {
@@ -605,7 +613,7 @@ fn remote_answers_use_question_ids_and_posts_preserve_failed_drafts_without_synt
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, cx| {
         assert_eq!(workspace.composer_input.read(cx).text(), "");
-        assert_eq!(workspace.events.len(), 1);
+        assert_eq!(workspace.feed_projection.events.len(), 1);
     });
 }
 
@@ -4528,6 +4536,7 @@ fn mission_attachment_remote_count_and_local_input_rejection() {
         .update(&mut cx, |_, window, cx| {
             ws.update(cx, |workspace, cx| {
                 let post = workspace
+                    .feed_projection
                     .events
                     .iter()
                     .find(|event| event.id == "shot")
@@ -4679,34 +4688,41 @@ fn remote_feed_preserves_host_cards_and_refreshes_goal_across_pages() {
         cx.run_until_parked();
         workspace.read_with(&cx, |ws, _| {
             assert_eq!(ws.goal().as_deref(), Some(goal));
-            assert_eq!(ws.resolved_asks.len(), 1);
+            assert_eq!(ws.feed_projection.resolved_asks.len(), 1);
             assert_eq!(
-                ws.resolved_asks["old"],
+                ws.feed_projection.resolved_asks["old"],
                 runner_core::model::QuestionOutcome::Answered {
                     choice: "yes".into(),
                     note: Some("Friday".into())
                 }
             );
-            assert_eq!(ws.askers_by_question["q1"], "coder");
-            assert!(!ws.askers_by_question.contains_key("closed"));
-            assert!(ws.feed_blocks.iter().any(|block| {
+            assert_eq!(ws.feed_projection.askers_by_question["q1"], "coder");
+            assert!(!ws.feed_projection.askers_by_question.contains_key("closed"));
+            assert!(ws.feed_projection.feed_blocks.iter().any(|block| {
                 matches!(block, FeedBlock::AskCard { question_id, event,.. }
                     if question_id == "q1" && event.id == "older-host")
             }));
             assert_eq!(
-                ws.feed_blocks
+                ws.feed_projection
+                    .feed_blocks
                     .iter()
                     .filter(|b| matches!(b, FeedBlock::Signal(_)))
                     .count(),
                 6
             );
-            let answer = ws.events.iter().find(|e| e.id == "answer").unwrap();
+            let answer = ws
+                .feed_projection
+                .events
+                .iter()
+                .find(|e| e.id == "answer")
+                .unwrap();
             assert_eq!(
-                feed_model::message_target(answer, &ws.askers_by_question),
+                feed_model::message_target(answer, &ws.feed_projection.askers_by_question),
                 None
             );
             assert_eq!(feed_model::message_text(answer), "yes — Friday");
             assert!(!ws
+                .feed_projection
                 .feed_blocks
                 .iter()
                 .any(|b| matches!(b, FeedBlock::Goal { .. })));
@@ -4721,17 +4737,18 @@ fn remote_feed_preserves_host_cards_and_refreshes_goal_across_pages() {
     workspace.read_with(&cx, |ws, _| {
         assert_eq!(ws.goal().as_deref(), Some("Updated"));
         assert!(matches!(
-            &ws.feed_blocks[..2],
+            &ws.feed_projection.feed_blocks[..2],
             [FeedBlock::Divider(_), FeedBlock::Goal { text, .. }] if text == "Updated"
         ));
         assert_eq!(
-            ws.feed_blocks
+            ws.feed_projection
+                .feed_blocks
                 .iter()
                 .filter(|block| matches!(block, FeedBlock::Goal { .. }))
                 .count(),
             1
         );
-        assert_eq!(ws.askers_by_question["old"], "reviewer");
+        assert_eq!(ws.feed_projection.askers_by_question["old"], "reviewer");
     });
     window
         .update(&mut cx, |_, window, _| window.remove_window())
@@ -4876,8 +4893,9 @@ fn remote_question_actions_require_host_support_and_exclude_concurrent_answers()
     );
     cx.run_until_parked();
     workspace.read_with(&cx, |ws, _| {
-        assert!(ws.resolved_asks.contains_key("q2"));
+        assert!(ws.feed_projection.resolved_asks.contains_key("q2"));
         assert!(!ws
+            .feed_projection
             .feed_blocks
             .iter()
             .any(|block| matches!(block, FeedBlock::PendingAsk(q) if q.id == "q2")));
@@ -6882,5 +6900,308 @@ fn remote_mission_file_chips_fit_subtitles_untruncated_in_both_themes_and_zooms(
 
     window
         .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_feed_projection_parity_covers_answers_before_older_pages_same_id_edits_reconnect_and_trailing_pending_cards(
+) {
+    use runner_core::model::QuestionOutcome;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, window, _, fake) = setup();
+    let ws = workspace(window, &cx);
+    let feed = ws.read_with(&cx, |ws, _| {
+        ws.presentation
+            .remote_for_test()
+            .unwrap()
+            .feed
+            .clone()
+            .unwrap()
+    });
+    let expected_remote_events = |entries: &[FeedEntry]| -> Vec<Event> {
+        entries
+            .iter()
+            .filter_map(|item| remote::remote_event("remote-mission", item))
+            .collect()
+    };
+
+    // 1. Initial page carries a remote answer before the older page containing its ask,
+    // a host-rejected generic question signal, and an open ask card for q1 (leaving q2
+    // as a trailing overview PendingAsk).
+    let ans_old = entry(
+        "ans-old",
+        serde_json::json!({
+            "ts": "2026-10-24T05:03:00Z",
+            "kind": "answer",
+            "from": "human",
+            "question": "q-older",
+            "text": "ship",
+            "note": "Now"
+        }),
+    );
+    let raw_ask = entry(
+        "raw-ask",
+        serde_json::json!({
+            "ts": "2026-10-24T05:02:30Z",
+            "kind": "signal",
+            "signal": "ask",
+            "from": "coder",
+            "payload": { "question_id": "q1" }
+        }),
+    );
+    let ask_edit = entry(
+        "ask-edit",
+        serde_json::json!({
+            "ts": "2026-10-24T05:02:00Z",
+            "kind": "ask",
+            "from": "coder",
+            "question": "q1",
+            "prompt": "Original prompt"
+        }),
+    );
+    let initial_page = vec![ans_old.clone(), raw_ask.clone(), ask_edit.clone()];
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({
+            "entries": initial_page,
+            "before": "page-1",
+            "goal": "Remote goal"
+        })),
+    );
+    feed.update(&mut cx, |feed, cx| feed.refresh(cx));
+    cx.run_until_parked();
+    let expected_step_1 = expected_remote_events(&[ask_edit, raw_ask.clone(), ans_old.clone()]);
+    ws.read_with(&cx, |ws, _| {
+        super::tests::assert_feed_projection(ws, &expected_step_1);
+        assert_eq!(
+            ws.feed_projection.resolved_asks.get("q-older"),
+            Some(&QuestionOutcome::Answered {
+                choice: "ship".into(),
+                note: Some("Now".into()),
+            })
+        );
+        assert!(!ws
+            .feed_projection
+            .askers_by_question
+            .contains_key("q-older"));
+        // Host-rejected ask stays a generic Signal rather than turning into an AskCard.
+        assert!(ws
+            .feed_projection
+            .feed_blocks
+            .iter()
+            .any(|b| matches!(b, FeedBlock::Signal(e) if e.id == "raw-ask")));
+        assert!(matches!(
+            ws.feed_projection.feed_blocks.last(),
+            Some(FeedBlock::PendingAsk(q)) if q.id == "q2"
+        ));
+    });
+
+    // 2. Two groupable messages arrive while q2 is a trailing overview PendingAsk.
+    // Both must stay grouped in one MessageGroup ahead of the trailing PendingAsk,
+    // preserving host order even when the second ID sorts before the first.
+    let m1 = entry(
+        "z-msg-1",
+        serde_json::json!({
+            "ts": "2026-10-24T05:04:00Z",
+            "kind": "message",
+            "from": "coder",
+            "text": "First groupable line"
+        }),
+    );
+    let m2 = entry(
+        "a-msg-2",
+        serde_json::json!({
+            "ts": "2026-10-24T05:04:30Z",
+            "kind": "message",
+            "from": "coder",
+            "text": "Second groupable line"
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [m1.clone()] }
+        }),
+    );
+    cx.run_until_parked();
+    let mut expected_step_2a = expected_step_1;
+    expected_step_2a.extend(expected_remote_events(std::slice::from_ref(&m1)));
+    ws.read_with(&cx, |ws, _| {
+        super::tests::assert_feed_projection(ws, &expected_step_2a);
+    });
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [m2.clone()] }
+        }),
+    );
+    cx.run_until_parked();
+    let mut expected_step_2b = expected_step_2a;
+    expected_step_2b.extend(expected_remote_events(std::slice::from_ref(&m2)));
+    ws.read_with(&cx, |ws, _| {
+        super::tests::assert_feed_projection(ws, &expected_step_2b);
+        let len = ws.feed_projection.feed_blocks.len();
+        assert!(matches!(
+            &ws.feed_projection.feed_blocks[len - 2..],
+            [
+                FeedBlock::MessageGroup { events, .. },
+                FeedBlock::PendingAsk(q2),
+            ] if events.len() == 2
+                && events[0].id == "z-msg-1"
+                && events[1].id == "a-msg-2"
+                && q2.id == "q2"
+        ));
+    });
+
+    // 3. Same-ID edit on "z-msg-1" must never be discarded by local dedup and must
+    // update blocks and Markdown row counts in place while preserving host order.
+    let m1_edited = entry(
+        "z-msg-1",
+        serde_json::json!({
+            "ts": "2026-10-24T05:04:00Z",
+            "kind": "message",
+            "from": "coder",
+            "text": "Para 1\n\nPara 2\n\nPara 3\n\nPara 4\n\nPara 5"
+        }),
+    );
+    fake.emit(
+        "remote/feed",
+        serde_json::json!({
+            "computer": "host",
+            "feed": { "mission": "remote-mission", "entries": [m1_edited.clone()] }
+        }),
+    );
+    cx.run_until_parked();
+    let mut expected_step_3 = expected_step_2b;
+    expected_step_3[3] = remote::remote_event("remote-mission", &m1_edited).unwrap();
+    ws.read_with(&cx, |ws, _| {
+        super::tests::assert_feed_projection(ws, &expected_step_3);
+        let msg_block = ws.feed_projection.feed_blocks.len() - 2;
+        let start_row = ws.feed_projection.feed_block_starts[msg_block];
+        assert_eq!(ws.feed_row_key(start_row), Some(("z-msg-1", 0)));
+        assert_eq!(ws.feed_row_key(start_row + 1), Some(("z-msg-1", 1)));
+        assert_eq!(ws.feed_row_key(start_row + 2), Some(("a-msg-2", 0)));
+    });
+
+    // 4. Older page arrives with the original ask for "q-older" and mission_start.
+    let ask_old = entry(
+        "ask-old",
+        serde_json::json!({
+            "ts": "2026-10-24T04:59:00Z",
+            "kind": "ask",
+            "from": "reviewer",
+            "question": "q-older",
+            "prompt": "Ship it?"
+        }),
+    );
+    let start_0 = entry(
+        "start-0",
+        serde_json::json!({
+            "ts": "2026-10-24T04:58:00Z",
+            "kind": "signal",
+            "signal": "mission_start",
+            "from": "system",
+            "payload": {}
+        }),
+    );
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({
+            "entries": [ask_old.clone(), start_0.clone()],
+            "before": null
+        })),
+    );
+    feed.update(&mut cx, |feed, cx| feed.older(cx));
+    cx.run_until_parked();
+    let mut expected_step_4 = expected_remote_events(&[start_0.clone(), ask_old.clone()]);
+    expected_step_4.extend(expected_step_3);
+    ws.read_with(&cx, |ws, _| {
+        super::tests::assert_feed_projection(ws, &expected_step_4);
+        assert_eq!(
+            ws.feed_projection
+                .askers_by_question
+                .get("q-older")
+                .map(String::as_str),
+            Some("reviewer")
+        );
+        assert!(ws.feed_projection.feed_blocks.iter().any(|b| {
+            matches!(
+                b,
+                FeedBlock::AskCard {
+                    question_id,
+                    outcome: Some(QuestionOutcome::Answered { choice, .. }),
+                    ..
+                } if question_id == "q-older" && choice == "ship"
+            )
+        }));
+    });
+
+    // 5. Reconnect / catch-up refresh edits "ask-edit" in place with a resolved outcome and
+    // appends a new message while preserving prior host order and overlap.
+    let after_reconnect = entry(
+        "after-reconnect",
+        serde_json::json!({
+            "ts": "2026-10-24T05:05:00Z",
+            "kind": "message",
+            "from": "reviewer",
+            "text": "Caught up after reconnect"
+        }),
+    );
+    let ask_edit_dismissed = entry(
+        "ask-edit",
+        serde_json::json!({
+            "ts": "2026-10-24T05:02:00Z",
+            "kind": "ask",
+            "from": "coder",
+            "question": "q1",
+            "prompt": "Edited prompt",
+            "outcome": { "kind": "dismissed" }
+        }),
+    );
+    fake.queue_result(
+        "feed",
+        Ok(serde_json::json!({
+            "entries": [after_reconnect.clone(), ask_edit_dismissed.clone()],
+            "before": "page-1",
+            "goal": "Remote goal"
+        })),
+    );
+    feed.update(&mut cx, |feed, cx| feed.refresh(cx));
+    cx.run_until_parked();
+    let expected_step_5 = expected_remote_events(&[
+        start_0,
+        ask_old,
+        ask_edit_dismissed,
+        after_reconnect,
+        raw_ask,
+        ans_old,
+        m1_edited,
+        m2,
+    ]);
+    ws.read_with(&cx, |ws, _| {
+        super::tests::assert_feed_projection(ws, &expected_step_5);
+        assert_eq!(
+            ws.feed_projection.resolved_asks.get("q1"),
+            Some(&QuestionOutcome::Dismissed)
+        );
+        assert!(ws
+            .feed_projection
+            .events
+            .iter()
+            .any(|e| e.id == "after-reconnect"));
+        assert!(ws.feed_projection.feed_blocks.iter().any(|b| {
+            matches!(
+                b,
+                FeedBlock::AskCard { question_id, event, outcome: Some(QuestionOutcome::Dismissed) }
+                    if question_id == "q1" && event.payload["prompt"] == "Edited prompt"
+            )
+        }));
+    });
+
+    window
+        .update(&mut cx, |_, window, _| window.remove_window())
         .unwrap();
 }
