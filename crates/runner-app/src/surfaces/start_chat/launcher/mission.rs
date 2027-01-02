@@ -878,11 +878,10 @@ impl NativeRoot {
     /// every tab is open elsewhere, and then the most recent wins.
     pub(crate) fn recently_viewed_tab_id(&self, cx: &App) -> Option<String> {
         let tabs = self.tabs.tabs();
-        let viewed = self.runtime_navigation_index.map_or(0, |index| index + 1);
         let recent = self
-            .runtime_navigation_history
+            .navigation
+            .viewed_history()
             .iter()
-            .take(viewed)
             .rev()
             .filter_map(|location| match location {
                 RuntimeLocation::Chat(session_id) => {

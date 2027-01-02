@@ -23,13 +23,7 @@ impl NativeRoot {
 
     pub(crate) fn page_navigation_state(&self) -> (bool, bool) {
         let in_settings = self.route == AppRoute::Settings || self.remote_client.is_active();
-        let can_go_back =
-            !in_settings && self.runtime_navigation_index.is_some_and(|index| index > 0);
-        let can_go_forward = !in_settings
-            && self
-                .runtime_navigation_index
-                .is_some_and(|index| index + 1 < self.runtime_navigation_history.len());
-        (can_go_back, can_go_forward)
+        self.navigation.page_navigation_state(in_settings)
     }
 
     pub(crate) fn workspace_titlebar_padding(&self, window: &Window, cx: &App) -> f32 {
@@ -172,7 +166,7 @@ impl NativeRoot {
     }
 
     pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let return_drawer_shell = self.settings_return_remote_drawer_shell.take();
+        let return_drawer_shell = self.navigation.settings_return_remote_drawer_shell.take();
         self.settings_page.sidebar.close_menus();
         self.dismiss_remote_dialog(cx);
         if self.shortcut_recording_active() {
@@ -180,7 +174,7 @@ impl NativeRoot {
         }
         self.save_settings(cx);
         if self.remote_client.is_active() {
-            self.route = match self.settings_return_route.clone() {
+            self.route = match self.navigation.settings_return_route.clone() {
                 AppRoute::Settings => AppRoute::Chat,
                 route => route,
             };
@@ -216,7 +210,7 @@ impl NativeRoot {
             self.sync_window_activation(window, cx);
             return;
         }
-        match self.settings_return_route.clone() {
+        match self.navigation.settings_return_route.clone() {
             AppRoute::Chat | AppRoute::Settings => {
                 self.set_route(AppRoute::Chat, cx);
                 match self.ensure_active_tab_attached(window, cx) {

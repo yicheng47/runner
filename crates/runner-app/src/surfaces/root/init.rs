@@ -383,19 +383,12 @@ impl NativeRoot {
             CommandPaletteState::new(palette_shell, palette_store, palette_cx)
         });
         let settings_page = SettingsState::new(cx.entity(), &settings, window, cx);
-        let runtime_navigation_history = match &initial_route {
-            AppRoute::Chat => active_chat_detail
+        let navigation = WindowNavigationState::new(
+            initial_route.clone(),
+            active_chat_detail
                 .as_ref()
-                .map(|session| vec![RuntimeLocation::Chat(session.session_id.clone())])
-                .unwrap_or_default(),
-            AppRoute::Mission(mission_id) => vec![RuntimeLocation::Mission(mission_id.clone())],
-            AppRoute::NewRole
-            | AppRoute::RoleDetail(_)
-            | AppRoute::NewCrew
-            | AppRoute::CrewEditor(_) => vec![RuntimeLocation::Entity(initial_route.clone())],
-            _ => Vec::new(),
-        };
-        let runtime_navigation_index = (!runtime_navigation_history.is_empty()).then_some(0);
+                .map(|session| session.session_id.clone()),
+        );
         let updater = global_updater(cx);
         let root_entity = cx.entity().downgrade();
         let composition = cx.new(|_| surfaces::render_cache::ShellComposition::new(root_entity));
@@ -467,8 +460,6 @@ impl NativeRoot {
             project_delete_keep_members: false,
             chat_lifecycle: surfaces::chat::ChatLifecycleState::default(),
             last_chat_attach_error: None,
-            chat_restore_fallback: None,
-            restore_fallback_seq: 0,
             daemon_retrying: false,
             chat_warning: None,
             active_chat_detail,
@@ -490,7 +481,6 @@ impl NativeRoot {
             runtime_changed_gates: Arc::new(std::sync::Mutex::new(
                 std::collections::VecDeque::new(),
             )),
-            tab_landed_at: None,
             update_popover: crate::surfaces::update_ui::UpdatePopoverState::new(cx),
             quit_dialog: None,
             agent_tasks: surfaces::background_tasks::BackgroundTasks {
@@ -506,16 +496,13 @@ impl NativeRoot {
             chat_secondaries: HashMap::new(),
             error: startup_error,
             settings_page,
-            route: initial_route.clone(),
-            settings_return_route: initial_route,
-            settings_return_remote_drawer_shell: None,
+            route: initial_route,
+            navigation,
             usage: surfaces::app_shell::UsageState {
                 claude_wsl,
                 ..surfaces::app_shell::UsageState::new(initial_usage_installed)
             },
             agent_updates: initial_agent_updates,
-            runtime_navigation_history,
-            runtime_navigation_index,
             sidebar_collapsed,
             sidebar_visibility,
             side_panel: surfaces::side_panel::SidePanelState::new(

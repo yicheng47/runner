@@ -1184,7 +1184,7 @@ mod tests {
                             root.reload_tabs(cx).unwrap();
                             assert_eq!(root.tabs.active_tab_id(), Some(other), "{variant}");
                             assert_eq!(
-                                root.runtime_navigation_history.last(),
+                                root.navigation.runtime_navigation_history.last(),
                                 Some(&crate::RuntimeLocation::Chat("other-tab-shell".into()))
                             );
                             assert!(root.tab_close_guarded());

@@ -551,7 +551,7 @@ impl NativeRoot {
         match self.ensure_owned_active_tab_attached(window, cx) {
             Ok(()) => {
                 self.reclaim_active_tab_if_free(cx);
-                self.chat_restore_fallback = None;
+                self.navigation.chat_restore_fallback = None;
                 self.remember_active_role(cx);
                 self.sync_active_chat_detail(cx);
                 self.mark_active_tab_viewed(window, cx);
@@ -791,7 +791,7 @@ impl NativeRoot {
             cx,
         ) {
             Ok(true) => {
-                self.chat_restore_fallback = None;
+                self.navigation.chat_restore_fallback = None;
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -959,12 +959,8 @@ impl NativeRoot {
         {
             return;
         }
-        if self.chat_restore_fallback.as_ref().is_some_and(|fallback| {
-            fallback.target == crate::surfaces::front_page::FrontPageTarget::Local
-                && fallback.session_id == session_id
-        }) {
-            self.chat_restore_fallback = None;
-        }
+        self.navigation
+            .clear_local_restore_fallback_for_session(session_id);
         self.begin_chat_transition(
             session_id,
             chat_lifecycle::TransitionKind::Resuming,
@@ -1017,12 +1013,8 @@ impl NativeRoot {
                 );
                 match result {
                     Ok(()) => {
-                        if this.chat_restore_fallback.as_ref().is_some_and(|fallback| {
-                            fallback.target == crate::surfaces::front_page::FrontPageTarget::Local
-                                && fallback.session_id == target
-                        }) {
-                            this.chat_restore_fallback = None;
-                        }
+                        this.navigation
+                            .clear_local_restore_fallback_for_session(&target);
                         this.refresh_sessions(cx);
                         this.refresh_store(StoreRefreshKind::All, cx);
                         if this.remote_client.is_local()
@@ -1070,14 +1062,9 @@ impl NativeRoot {
         cx.notify();
     }
 
-    pub(crate) fn next_restore_offer_id(&mut self) -> u64 {
-        self.restore_fallback_seq = self.restore_fallback_seq.wrapping_add(1);
-        self.restore_fallback_seq
-    }
-
     #[cfg(test)]
     pub(crate) fn dismiss_chat_restore_fallback(&mut self, cx: &mut Context<Self>) {
-        if self.chat_restore_fallback.take().is_some() {
+        if self.navigation.chat_restore_fallback.take().is_some() {
             cx.notify();
         }
     }
@@ -1087,12 +1074,7 @@ impl NativeRoot {
         offer_id: u64,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .chat_restore_fallback
-            .as_ref()
-            .is_some_and(|fallback| fallback.offer_id == offer_id)
-        {
-            self.chat_restore_fallback = None;
+        if self.navigation.dismiss_restore_fallback_offer(offer_id) {
             cx.notify();
         }
     }
@@ -1106,16 +1088,15 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matches_offer = self.chat_restore_fallback.as_ref().is_some_and(|fallback| {
-            fallback.offer_id == offer_id
-                && fallback.target == target
-                && fallback.pane_id == pane_id
-                && fallback.session_id == session_id
-        });
-        if !matches_offer || self.front_page_client(cx).target != target {
+        if self.front_page_client(cx).target != target {
             return;
         }
-        let Some(fallback) = self.chat_restore_fallback.take() else {
+        let Some(fallback) = self.navigation.take_matching_restore_fallback(
+            offer_id,
+            &target,
+            &pane_id,
+            &session_id,
+        ) else {
             return;
         };
         self.resume_chat_with_restore(&fallback.pane_id, &fallback.session_id, true, window, cx);
@@ -1127,7 +1108,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(fallback) = self.chat_restore_fallback.clone() else {
+        let Some(fallback) = self.navigation.chat_restore_fallback.clone() else {
             return;
         };
         self.confirm_chat_restore_in_main_offer(
@@ -1185,13 +1166,8 @@ impl NativeRoot {
                 .front_page_client(cx)
                 .supports(&["resume", "worktreeRestore"])
         {
-            if self
-                .chat_restore_fallback
-                .as_ref()
-                .is_some_and(|fallback| fallback.session_id == session_id)
-            {
-                self.chat_restore_fallback = None;
-            }
+            self.navigation
+                .clear_restore_fallback_for_session(session_id);
             self.show_toast(
                 crate::i18n::message("launcher.worktree_host_unsupported"),
                 crate::toast::ToastTone::Error,
@@ -1200,13 +1176,8 @@ impl NativeRoot {
             cx.notify();
             return;
         }
-        if self
-            .chat_restore_fallback
-            .as_ref()
-            .is_some_and(|fallback| fallback.session_id == session_id)
-        {
-            self.chat_restore_fallback = None;
-        }
+        self.navigation
+            .clear_restore_fallback_for_session(session_id);
         if !remote {
             self.begin_chat_transition(
                 session_id,
@@ -1310,13 +1281,7 @@ impl NativeRoot {
                             && root.front_page_client(cx).target == client.target
                         {
                             if succeeded {
-                                if root
-                                    .chat_restore_fallback
-                                    .as_ref()
-                                    .is_some_and(|fb| fb.session_id == target)
-                                {
-                                    root.chat_restore_fallback = None;
-                                }
+                                root.navigation.clear_restore_fallback_for_session(&target);
                                 if restore_in_main
                                     && let Some(computer_id) = client.target.computer_id()
                                 {
@@ -1324,26 +1289,17 @@ impl NativeRoot {
                                         .refresh_overview(computer_id.to_owned(), cx);
                                 }
                             } else if let Some(prompt) = remote_fallback {
-                                let offer_id = root.next_restore_offer_id();
-                                root.chat_restore_fallback =
-                                    Some(crate::surfaces::root::ChatRestoreFallback {
-                                        offer_id,
-                                        target: client.target.clone(),
-                                        pane_id: observe_pane,
-                                        session_id: target.clone(),
-                                        prompt,
-                                    });
+                                root.navigation.set_restore_fallback(
+                                    client.target.clone(),
+                                    observe_pane,
+                                    target.clone(),
+                                    prompt,
+                                );
                             } else if worktree_error.as_ref().is_some_and(|err| {
                                 err.kind
                                     == runner_core::protocol::WorktreeErrorKind::CheckoutReappeared
                             }) {
-                                if root
-                                    .chat_restore_fallback
-                                    .as_ref()
-                                    .is_some_and(|fb| fb.session_id == target)
-                                {
-                                    root.chat_restore_fallback = None;
-                                }
+                                root.navigation.clear_restore_fallback_for_session(&target);
                                 if let Some(computer_id) = client.target.computer_id() {
                                     root.remote_client
                                         .refresh_overview(computer_id.to_owned(), cx);
@@ -1351,13 +1307,7 @@ impl NativeRoot {
                             } else if worktree_error.as_ref().is_some_and(|err| {
                                 err.kind == runner_core::protocol::WorktreeErrorKind::SiblingBusy
                             }) {
-                                if root
-                                    .chat_restore_fallback
-                                    .as_ref()
-                                    .is_some_and(|fb| fb.session_id == target)
-                                {
-                                    root.chat_restore_fallback = None;
-                                }
+                                root.navigation.clear_restore_fallback_for_session(&target);
                             }
                         }
                     },
@@ -1374,7 +1324,7 @@ impl NativeRoot {
                 }
                 match result {
                     Ok(()) => {
-                        this.chat_restore_fallback = None;
+                        this.navigation.chat_restore_fallback = None;
                         this.refresh_sessions(cx);
                         if restore_in_main {
                             this.app_store.update(cx, |store, cx| {
@@ -1391,15 +1341,12 @@ impl NativeRoot {
                     Err(error) => {
                         this.chat_lifecycle.clear_transition(&target);
                         if let Some(prompt) = fallback {
-                            let offer_id = this.next_restore_offer_id();
-                            this.chat_restore_fallback =
-                                Some(crate::surfaces::root::ChatRestoreFallback {
-                                    offer_id,
-                                    target: crate::surfaces::front_page::FrontPageTarget::Local,
-                                    pane_id: pane_owned,
-                                    session_id: target.clone(),
-                                    prompt,
-                                });
+                            this.navigation.set_restore_fallback(
+                                crate::surfaces::front_page::FrontPageTarget::Local,
+                                pane_owned,
+                                target.clone(),
+                                prompt,
+                            );
                         } else {
                             this.show_chat_error(error, cx);
                         }
@@ -1465,7 +1412,7 @@ impl NativeRoot {
                 window,
                 cx,
             );
-            self.chat_restore_fallback = None;
+            self.navigation.chat_restore_fallback = None;
             self.chat_lifecycle.clear_exit_code(session_id);
         }
         let Some(operation) =

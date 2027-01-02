@@ -11727,7 +11727,7 @@ fn peer_files_and_session_drag_drop_matrix_preserves_identity_focus_guards_and_m
     // 10. Tab-landing close guard blocks close on both Files and session panes;
     //     once unguarded, running chat close opens confirmation while Files close removes only Files.
     host.update(&mut visual, |root, _, cx| {
-        root.tab_landed_at = Some(Instant::now());
+        root.navigation.tab_landed_at = Some(Instant::now());
         cx.notify();
     })
     .unwrap();
@@ -11744,7 +11744,7 @@ fn peer_files_and_session_drag_drop_matrix_preserves_identity_focus_guards_and_m
 
     host.update(&mut visual, |root, _, cx| {
         root.focus_pane("p1", cx);
-        root.tab_landed_at = Some(Instant::now());
+        root.navigation.tab_landed_at = Some(Instant::now());
         cx.notify();
     })
     .unwrap();
@@ -11760,7 +11760,7 @@ fn peer_files_and_session_drag_drop_matrix_preserves_identity_focus_guards_and_m
 
     // Unguarded running chat close opens confirmation; dismissing preserves both panes.
     host.update(&mut visual, |root, _, cx| {
-        root.tab_landed_at = None;
+        root.navigation.tab_landed_at = None;
         cx.notify();
     })
     .unwrap();
@@ -11978,7 +11978,7 @@ fn passive_local_mixed_tab_characterizes_session_and_files_drag_directions() {
     // Passive Files close click is also ignored by `close_peer_files_pane`.
     passive_win
         .update(&mut visual_passive, |root, _, cx| {
-            root.tab_landed_at = None;
+            root.navigation.tab_landed_at = None;
             cx.notify();
         })
         .unwrap();

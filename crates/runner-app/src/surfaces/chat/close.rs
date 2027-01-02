@@ -542,7 +542,7 @@ impl NativeRoot {
         let landed = if self.remote_client.is_active() {
             self.remote_client.landed_at()
         } else {
-            self.tab_landed_at
+            self.navigation.tab_landed_at
         };
         landed.is_some_and(|at| at.elapsed() < TAB_LANDING_CLOSE_GUARD)
     }

@@ -100,21 +100,7 @@ impl NativeRoot {
         let Some(location) = location else {
             return;
         };
-        if self
-            .runtime_navigation_index
-            .and_then(|index| self.runtime_navigation_history.get(index))
-            == Some(&location)
-        {
-            return;
-        }
-        let keep = self.runtime_navigation_index.map_or(0, |index| index + 1);
-        self.runtime_navigation_history.truncate(keep);
-        self.runtime_navigation_history.push(location);
-        if self.runtime_navigation_history.len() > RUNTIME_NAVIGATION_HISTORY_LIMIT {
-            let excess = self.runtime_navigation_history.len() - RUNTIME_NAVIGATION_HISTORY_LIMIT;
-            self.runtime_navigation_history.drain(..excess);
-        }
-        self.runtime_navigation_index = self.runtime_navigation_history.len().checked_sub(1);
+        self.navigation.record_location(location);
     }
 
     pub(crate) fn navigate_runtime_page(
@@ -125,17 +111,19 @@ impl NativeRoot {
     ) {
         if self.remote_client.is_active()
             || self.route == AppRoute::Settings
-            || self.runtime_navigation_history.len() < 2
+            || self.navigation.runtime_navigation_history.len() < 2
         {
             return;
         }
-        let Some(index) = self.runtime_navigation_index else {
+        let Some(index) = self.navigation.runtime_navigation_index else {
             return;
         };
         let mut candidate = index as isize + direction;
-        while candidate >= 0 && (candidate as usize) < self.runtime_navigation_history.len() {
+        while candidate >= 0
+            && (candidate as usize) < self.navigation.runtime_navigation_history.len()
+        {
             let next_index = candidate as usize;
-            let location = self.runtime_navigation_history[next_index].clone();
+            let location = self.navigation.runtime_navigation_history[next_index].clone();
             let available = match &location {
                 RuntimeLocation::Entity(_) => true,
                 RuntimeLocation::Chat(session_id) => self
@@ -152,7 +140,7 @@ impl NativeRoot {
                     .any(|mission| &mission.mission.id == mission_id),
             };
             if available {
-                self.runtime_navigation_index = Some(next_index);
+                self.navigation.runtime_navigation_index = Some(next_index);
                 let navigated = match location {
                     RuntimeLocation::Entity(route) => {
                         self.open_page_route(route, window, cx);
@@ -169,7 +157,7 @@ impl NativeRoot {
                 if navigated {
                     return;
                 }
-                self.runtime_navigation_index = Some(index);
+                self.navigation.runtime_navigation_index = Some(index);
             }
             candidate += direction;
         }

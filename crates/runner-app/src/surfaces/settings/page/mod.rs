@@ -1050,12 +1050,13 @@ impl NativeRoot {
                 store.refresh_runner_command_status();
                 store.refresh_runner_skill_status();
             });
-            self.settings_return_route = self.route.clone();
-            self.settings_return_remote_drawer_shell = self
+            let remote_drawer_shell = self
                 .remote_client
                 .remote_mission_workspace()
                 .filter(|_| self.remote_client.is_active())
                 .and_then(|workspace| workspace.read(cx).active_remote_drawer_shell(window, cx));
+            self.navigation
+                .enter_settings(self.route.clone(), remote_drawer_shell);
             self.settings_page.search_query.clear();
             self.settings_page
                 .search

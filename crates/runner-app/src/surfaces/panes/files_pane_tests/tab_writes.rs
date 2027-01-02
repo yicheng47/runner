@@ -861,7 +861,7 @@ fn tab_write_close_and_empty_tab_delete_land_after_window_deactivation() {
             .update(v, |root, window, cx| {
                 assert!(window.is_window_active());
                 assert!(!root.attached.contains_key("local-write"));
-                root.tab_landed_at = None;
+                root.navigation.tab_landed_at = None;
                 root.request_close_single_pane_tab(window, cx);
             })
             .unwrap();
@@ -882,7 +882,7 @@ fn tab_write_close_and_empty_tab_delete_land_after_window_deactivation() {
             f.host
                 .read_with(v, |root, _| {
                     root.tabs.active_tab_id() == Some(f.a.as_str())
-                        && root.tab_landed_at.is_some()
+                        && root.navigation.tab_landed_at.is_some()
                         && root.attached.contains_key("local-write")
                 })
                 .unwrap()

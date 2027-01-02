@@ -87,7 +87,8 @@ impl NativeRoot {
     fn render_conventions_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let editor = &self.crew_surfaces.editor;
         let conventions = if self.route == AppRoute::NewCrew
-            || (self.route == AppRoute::Settings && self.settings_return_route == AppRoute::NewCrew)
+            || (self.route == AppRoute::Settings
+                && self.navigation.settings_return_route == AppRoute::NewCrew)
         {
             &self
                 .crew_surfaces

@@ -56,7 +56,7 @@ impl NativeRoot {
         let back_root = cx.entity();
         let creating = self.route == AppRoute::NewRole
             || (self.route == AppRoute::Settings
-                && self.settings_return_route == AppRoute::NewRole);
+                && self.navigation.settings_return_route == AppRoute::NewRole);
         let detail = &self.role_surfaces.detail;
         let handle = detail.handle.clone();
         let editing = self
@@ -778,7 +778,8 @@ impl NativeRoot {
 
     fn render_prompt_editor_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let form = if self.route == AppRoute::NewRole
-            || (self.route == AppRoute::Settings && self.settings_return_route == AppRoute::NewRole)
+            || (self.route == AppRoute::Settings
+                && self.navigation.settings_return_route == AppRoute::NewRole)
         {
             &self
                 .role_surfaces

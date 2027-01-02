@@ -241,7 +241,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let route = if self.route == AppRoute::Settings {
-            self.settings_return_route.clone()
+            self.navigation.settings_return_route.clone()
         } else {
             self.route.clone()
         };
