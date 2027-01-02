@@ -4154,9 +4154,9 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     visual.simulate_click(projects_pinned_toggle.center(), Default::default());
     visual.run_until_parked();
 
-    // Selecting Active moves the Editing tag, shows Roles section on by default, and keeps all
-    // Rei chats (including sample-ship, individually pinned in Projects) grouped under ROLES
-    // with runtime icons, chat counts, and no whole-role or individual pin marks.
+    // Selecting Active moves the Editing tag, shows Roles section off by default (keeping
+    // sample-ship in PINNED with its pin mark and role avatar and unpinned role chats in
+    // Sessions), and exposes the Roles section toggle.
     let active_row = visual.debug_bounds("SETTINGS_SIDEBAR_VIEW:active").unwrap();
     visual.simulate_click(active_row.center(), Default::default());
     visual.run_until_parked();
@@ -4169,6 +4169,49 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
         .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+        .is_none());
+    assert!(visual.debug_bounds("SETTINGS_PREVIEW_ROLE:rei").is_none());
+    let default_ship = visual
+        .debug_bounds("SETTINGS_PREVIEW_ROW:sample-ship")
+        .expect("default Active keeps sample-ship in PINNED when Roles is off");
+    let default_sessions = visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:sessions")
+        .expect("default Active renders Sessions heading");
+    assert!(
+        default_ship.bottom() <= default_sessions.top()
+            && visual.debug_bounds("SETTINGS_PREVIEW_PIN:sample-ship").is_some()
+            && visual.debug_bounds("CHAT_ROLE_AVATAR:rei").is_some(),
+        "Default Active (Roles off) keeps individually pinned role chat in PINNED with role avatar and pin mark"
+    );
+    store.read_with(&visual, |store, _| {
+        assert!(
+            !store
+                .settings
+                .sidebar
+                .view(PresetKind::Active)
+                .roles_section
+        );
+    });
+
+    // Turning Roles section on groups all Rei chats (including sample-ship, individually pinned
+    // in Projects) under ROLES with runtime icons, chat counts, and no whole-role or individual
+    // pin marks.
+    let roles_toggle = visual
+        .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
+        .unwrap();
+    visual.simulate_click(roles_toggle.center(), Default::default());
+    visual.run_until_parked();
+    store.read_with(&visual, |store, _| {
+        assert!(
+            store
+                .settings
+                .sidebar
+                .view(PresetKind::Active)
+                .roles_section
+        );
+    });
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
         .is_some());
@@ -4382,12 +4425,6 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
                 .is_none(),
         "Turning Pinned off with Roles on keeps Rei under ROLES with no pin marks"
     );
-    // Restore Roles off so subsequent assertions see the expected state.
-    let roles_toggle = visual
-        .debug_bounds("SETTINGS_SIDEBAR_ROLES_TOGGLE")
-        .unwrap();
-    visual.simulate_click(roles_toggle.center(), Default::default());
-    visual.run_until_parked();
 
     // Opening Status menu allows toggling Stopped without closing the menu.
     // Status trigger and unchecked checkbox use solid theme::bg() (matching StyledSelect),
@@ -4458,7 +4495,7 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     })
     .unwrap();
 
-    // Reset defaults restores Active's Pinned section and Status defaults.
+    // Reset defaults restores Active's Pinned section (on), Roles section (off), and Status defaults.
     let reset = visual
         .debug_bounds("SETTINGS_SIDEBAR_RESET_DEFAULTS")
         .unwrap();
@@ -4467,12 +4504,15 @@ fn settings_sidebar_edits_views_enforces_guardrail_and_updates_live_preview() {
     store.read_with(&visual, |store, _| {
         let active = store.settings.sidebar.view(PresetKind::Active);
         assert!(active.pinned_section);
-        assert!(active.roles_section);
+        assert!(!active.roles_section);
         assert_eq!(active.statuses, StatusFlags::active());
     });
     assert!(visual
         .debug_bounds("SETTINGS_PREVIEW_SECTION:pinned")
         .is_some());
+    assert!(visual
+        .debug_bounds("SETTINGS_PREVIEW_SECTION:roles")
+        .is_none());
 
     // Reordering Views via real mouse drag (Active -> upper half of Projects, then Active ->
     // lower half of Projects, plus cancelling by dragging outside the Views card) must update

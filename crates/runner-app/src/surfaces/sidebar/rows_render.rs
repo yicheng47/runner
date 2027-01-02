@@ -23,48 +23,19 @@ use runner_app::ui::Tooltip;
 
 use runner_core::protocol::node::NodeType;
 
-/// A tab row heading a linked group (#748): collapsed, it shows its most urgent
-/// mission instead of the chat's own status and the group's summary under its
-/// title; expanded, how many missions it links. Its box spans the group's inner
-/// width, with the chevron inside its own left padding and no border of its own.
+/// A tab row heading a linked group (#1966): its trailing count button sits
+/// immediately before the chat's own status while the chat keeps its own
+/// alignment, subtitle and status.
 #[derive(Default)]
 pub(super) struct GroupHead {
-    pub(super) attention: Option<AttentionState>,
-    pub(super) links: Option<usize>,
-    pub(super) summary: Option<AnyElement>,
-    pub(super) in_group: bool,
-    /// A pinned group lies flush with the pinned rows (#1649).
-    pub(super) flush: bool,
+    pub(super) toggle: Option<AnyElement>,
+    pub(super) collapsed: bool,
 }
 
-/// A group head's count of linked missions, shown while the group is expanded.
-pub(super) fn link_count(node_id: &str, count: usize) -> gpui::Div {
-    let id = node_id.to_owned();
-    div()
-        .when(cfg!(test), |el| {
-            el.debug_selector(move || format!("LINK_GROUP_COUNT {id} {count}"))
-        })
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(rems(3. / 16.))
-        .text_size(theme::text_caption())
-        .text_color(theme::faint())
-        .child(
-            svg()
-                .path("link.svg")
-                .size(rems(10. / 16.))
-                .text_color(theme::faint()),
-        )
-        .child(count.to_string())
-}
-
-/// A collapsed group head's glyph for its most urgent mission.
-pub(super) fn group_state_glyph(id: &str, attention: AttentionState) -> gpui::Div {
-    let id = id.to_owned();
-    div()
-        .debug_selector(move || format!("LINK_GROUP_STATE {id} {attention:?}"))
-        .child(super::link::mission_attention_indicator(attention))
+impl GroupHead {
+    pub(super) fn in_group(&self) -> bool {
+        self.toggle.is_some()
+    }
 }
 
 /// The accent label a drop shows: inside a chat row, in an Active section
@@ -217,12 +188,23 @@ impl Sidebar {
     pub(super) fn set_row_hovered(&mut self, id: &str, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
             self.hovered_row = Some(id.to_owned());
+            if self.hovered_link_toggle.as_deref() != Some(id) {
+                self.hovered_link_toggle = None;
+            }
         } else if self.hovered_row.as_deref() == Some(id) {
             self.hovered_row = None;
+            if self.hovered_link_toggle.as_deref() == Some(id) {
+                self.hovered_link_toggle = None;
+            }
         } else {
             return;
         }
         cx.notify();
+    }
+
+    pub(super) fn row_shows_hover_actions(&self, id: &str, in_group: bool) -> bool {
+        self.hovered_row.as_deref() == Some(id)
+            && !(in_group && self.hovered_link_toggle.as_deref() == Some(id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -247,7 +229,7 @@ impl Sidebar {
         #[cfg(test)]
         crate::render_counts::record_selected_row(&node.id, active, cx);
         // An expanded group's head drops after the whole group, so the group draws that line.
-        let after_group = group.in_group && group.links.is_some();
+        let after_group = group.in_group() && !group.collapsed;
         let files_only = layout.is_app_only();
         let live = files_only
             || members
@@ -305,8 +287,9 @@ impl Sidebar {
                 cx,
             )
         } else {
+            let in_group = group.in_group();
             let shortcut = self.visible_tab_shortcut(shortcut_index, cx);
-            let hovered = self.hovered_row.as_deref() == Some(node.id.as_str());
+            let hovered = self.row_shows_hover_actions(&node.id, in_group);
             let trailing = if let Some((index, hint)) = shortcut {
                 sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active))
             } else if hovered {
@@ -332,9 +315,6 @@ impl Sidebar {
                         });
                     }),
                 )
-            } else if let Some(attention) = group.attention {
-                // A collapsed group shows its most urgent mission, not the chat's own status.
-                sidebar_row_trailing_slot().child(group_state_glyph(&node.id, attention))
             } else {
                 sidebar_row_trailing_slot().child(
                     self.render_rollup_attention(
@@ -349,11 +329,8 @@ impl Sidebar {
                     ),
                 )
             };
-            let collapsed_head = group.summary.is_some();
-            let subtitle = group
-                .summary
-                .or_else(|| super::location::render_branch_subtitle(&node.id, &location));
-            let tooltip = (!collapsed_head).then_some(location.tooltip).flatten();
+            let subtitle = super::location::render_branch_subtitle(&node.id, &location);
+            let tooltip = location.tooltip;
             super::elements::sidebar_item_row_with(
                 SharedString::from(format!("sidebar-tab-{}", node.id)),
                 &SidebarItemView {
@@ -364,14 +341,14 @@ impl Sidebar {
                     pinned: node.pinned_position.is_some(),
                 },
                 subtitle,
-                !group.in_group,
+                !in_group,
                 self.hairline,
             )
             .when_some(tooltip, |row, tip| {
                 row.tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tip.clone(), cx))
             })
-            .when(group.in_group, |row| {
-                super::link::head_shape(row, collapsed_head, group.flush)
+            .when(in_group, |row| {
+                super::link::head_shape(row, group.collapsed)
             })
             .when(self.front_page.is_remote(), |row| {
                 row.debug_selector(|| "REMOTE_SIDEBAR_ROW".into())
@@ -386,7 +363,7 @@ impl Sidebar {
                 };
                 row
             })
-            .children(group.links.map(|count| link_count(&node.id, count)))
+            .children(group.toggle)
             .child(trailing)
             .on_hover({
                 let id = node.id.clone();
@@ -1221,12 +1198,12 @@ impl Sidebar {
         };
         let input = rename.input.clone();
         let row_id = SharedString::from(format!("sidebar-rename-{id}"));
-        let collapsed_head = group.summary.is_some();
+        let in_group = group.in_group();
         let field = div().min_w(px(0.)).flex_1().child(input);
-        let bordered = !group.in_group && shape.is_none();
+        let bordered = !in_group && shape.is_none();
         sidebar_row_shell(row_id.clone(), true, false, bordered, self.hairline)
-            .when(group.in_group, |row| {
-                super::link::head_shape(row, collapsed_head, group.flush)
+            .when(in_group, |row| {
+                super::link::head_shape(row, group.collapsed)
             })
             .when_some(shape, |row, shape| shape.apply(row))
             .children(disclosure_icon.map(|icon| {
@@ -1239,15 +1216,9 @@ impl Sidebar {
             .children(
                 icon.map(|(icon, live)| super::elements::sidebar_mark(row_id.clone(), &icon, live)),
             )
-            .map(|row| match group.summary {
-                Some(summary) => row.child(field.flex().flex_col().child(summary)),
-                None => row.child(field),
-            })
-            .children(group.links.map(|count| link_count(id, count)))
-            .child(match group.attention {
-                Some(attention) => group_state_glyph(id, attention).into_any_element(),
-                None => attention_indicator(attention).into_any_element(),
-            })
+            .child(field)
+            .children(group.toggle)
+            .child(attention_indicator(attention))
             .children(
                 self.visible_tab_shortcut(shortcut_index, cx)
                     .map(|(index, hint)| {

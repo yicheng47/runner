@@ -248,8 +248,14 @@ impl Sidebar {
     }
 
     pub(crate) fn handle_shortcut_interaction(&mut self, cx: &mut Context<Self>) {
+        let was_shown = self.shortcut_pills.is_shown();
         self.shortcut_pill_timer = None;
         if self.shortcut_pills.on_interaction() {
+            if was_shown {
+                // Hiding shortcut pills on mouse-down shifts the count button right before
+                // mouse-up; cleared on the next Sidebar render after the current event dispatch.
+                self.shortcut_pills_just_suppressed = true;
+            }
             cx.notify();
         }
     }

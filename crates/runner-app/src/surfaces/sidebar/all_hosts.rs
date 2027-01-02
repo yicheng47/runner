@@ -1688,24 +1688,32 @@ impl Sidebar {
             .settings(cx)
             .sidebar_collapsed_link_groups
             .contains(&collapse_key);
-        let state = self.group_state(item.missions.iter().filter_map(|row| match &row.source {
-            SidebarRow::Mission { summary, .. } => Some(summary),
-            SidebarRow::Tab { .. } => None,
+        let state = self.group_state_with_archiving(item.missions.iter().filter_map(|row| {
+            let SidebarRow::Mission { summary, .. } = &row.source else {
+                return None;
+            };
+            let archiving = match &row.host {
+                AllHostsKey::Local => self.archiving_missions.contains(&summary.mission.id),
+                AllHostsKey::Remote(computer_id) => render_ctx
+                    .snapshot
+                    .remote_mission_archiving(computer_id, &summary.mission.id),
+            };
+            Some((summary, archiving))
         }));
-        let head_attention = head.effective_attention();
+        let toggle = self.linked_mission_toggle_button(
+            &head.row_key,
+            &collapse_key,
+            &state,
+            group_collapsed,
+            cx,
+        );
         let head_el = self.render_all_hosts_row(
             head,
             head_pinned,
             in_pinned_section,
             GroupHead {
-                attention: group_collapsed.then_some(super::link::linked_group_urgent_attention(
-                    state.attention,
-                    head_attention,
-                )),
-                links: None,
-                summary: group_collapsed.then(|| state.summary(&head.row_key, theme::text_meta())),
-                in_group: true,
-                flush: true,
+                toggle: Some(toggle),
+                collapsed: group_collapsed,
             },
             None,
             host_pinned_visible,
@@ -1725,7 +1733,7 @@ impl Sidebar {
                 .iter()
                 .enumerate()
                 .map(|(position, mission)| {
-                    let shape = super::link::MissionShape::active(head_pinned, position == last);
+                    let shape = super::link::MissionShape::linked(head_pinned, position == last);
                     self.render_all_hosts_row(
                         mission,
                         false,
@@ -1739,15 +1747,12 @@ impl Sidebar {
                 })
                 .collect()
         };
-        let toggle = self.link_group_toggle(&collapse_key, group_collapsed, true, cx);
         super::link::active_link_group(
             &head.row_key,
             head_el,
-            toggle,
             missions,
             selected,
             head_pinned,
-            true,
             None,
             self.hairline,
         )
@@ -1774,23 +1779,19 @@ impl Sidebar {
         let (label, icon) =
             row.title_and_icon(|id| render_ctx.snapshot.live_title_for_host(&row.host, id));
         let live = row.source.is_live();
+        let in_group = group.in_group();
         let index = self.tab_index_by_node.get(&row.row_key).copied();
         let row_id = SharedString::from(format!("all-hosts-row-{}", row.row_key));
-        let collapsed_head = group.summary.is_some();
-        let tooltip = (!collapsed_head)
-            .then(|| row.location.tooltip.clone())
-            .flatten();
-        let second_line = match group.summary {
-            Some(summary) => summary,
-            None => super::location::render_active_location_line(&row.row_key, &row.location),
-        };
+        let tooltip = row.location.tooltip.clone();
+        let second_line = super::location::render_active_location_line(&row.row_key, &row.location);
         let show_host_tag = in_pinned_section && shape.is_none() && row.host != AllHostsKey::Local;
         let host_tag = show_host_tag.then(|| {
             let tag_key = row.row_key.clone();
-            div()
+            let chip = div()
                 .debug_selector(move || format!("ALL_HOSTS_PINNED_TAG:{tag_key}"))
                 .flex_shrink(1.)
-                .min_w(rems(28. / 16.))
+                .when(!in_group, |el| el.min_w(rems(28. / 16.)))
+                .when(in_group, |el| el.min_w(px(0.)))
                 .max_w(rems(52. / 16.))
                 .px(rems(4. / 16.))
                 .py(rems(1. / 16.))
@@ -1799,7 +1800,18 @@ impl Sidebar {
                 .truncate()
                 .text_size(theme::text_caption())
                 .text_color(theme::faint())
-                .child(row.host_name.clone())
+                .child(row.host_name.clone());
+            if in_group {
+                div()
+                    .flex_shrink(1.)
+                    .min_w(px(0.))
+                    .max_w(gpui::relative(0.40))
+                    .overflow_hidden()
+                    .child(chip)
+                    .into_any_element()
+            } else {
+                chip.into_any_element()
+            }
         });
 
         let drag_label = label.clone();
@@ -1817,7 +1829,7 @@ impl Sidebar {
         let trailing: Option<gpui::Div> =
             if let Some((index, hint)) = self.visible_tab_shortcut(index, cx) {
                 Some(sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active)))
-            } else if !renaming && self.hovered_row.as_deref() == Some(row.row_key.as_str()) {
+            } else if !renaming && self.row_shows_hover_actions(&row.row_key, in_group) {
                 let owner = cx.entity();
                 let menu_row = row.clone();
                 let actions_key = row.row_key.clone();
@@ -1844,13 +1856,6 @@ impl Sidebar {
                             }),
                         ),
                 )
-            } else if let Some(attention) = group.attention {
-                Some(
-                    sidebar_row_trailing_slot().child(super::rows_render::group_state_glyph(
-                        &row.row_key,
-                        attention,
-                    )),
-                )
             } else if let SidebarRow::Mission { summary, .. } = &row.source {
                 let archiving = match &row.host {
                     AllHostsKey::Local => self.archiving_missions.contains(&summary.mission.id),
@@ -1866,7 +1871,7 @@ impl Sidebar {
                         cx,
                     ),
                 ))
-            } else if !show_host_tag || row.rollup.priority_value() > 0 {
+            } else if !show_host_tag || in_group || row.rollup.priority_value() > 0 {
                 Some(
                     sidebar_row_trailing_slot().child(row.rollup.render_pane_with_elapsed(
                         SharedString::from(format!("all-hosts-status-{}", row.row_key)),
@@ -1877,7 +1882,7 @@ impl Sidebar {
                 None
             };
 
-        let bordered = !group.in_group && shape.is_none();
+        let bordered = !in_group && shape.is_none();
         let pin_id = row_id.clone();
         let leading = if show_pin {
             div()
@@ -1907,9 +1912,7 @@ impl Sidebar {
                 el.tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tip.clone(), cx))
             })
             .when(!show_host_tag, |el| el.gap_2())
-            .when(group.in_group, |el| {
-                super::link::head_shape(el, collapsed_head, group.flush)
-            })
+            .when(in_group, |el| super::link::head_shape(el, group.collapsed))
             .when_some(shape, |el, shape| shape.apply(el))
             .when(!live, |el| el.text_color(theme::faint()))
             .map(|el| {
@@ -1941,7 +1944,8 @@ impl Sidebar {
                                 div()
                                     .debug_selector(move || format!("ALL_HOSTS_TITLE:{title_key}"))
                                     .flex_1()
-                                    .min_w(rems(56. / 16.))
+                                    .when(!in_group, |el| el.min_w(rems(56. / 16.)))
+                                    .when(in_group, |el| el.min_w(px(0.)))
                                     .flex()
                                     .overflow_hidden()
                                     .child(title_el),
@@ -1957,6 +1961,7 @@ impl Sidebar {
                     })
                     .child(second_line),
             )
+            .children(group.toggle)
             .children(trailing)
             .when(renaming, |el| {
                 el.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {

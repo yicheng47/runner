@@ -10,6 +10,7 @@ File an issue first. When development starts, write `<issue>-<slug>.md` on the f
 | [#1548](https://github.com/yicheng47/runner/issues/1548) | [Kitty graphics streaming](./1548-kitty-streaming.md) | Finish [image persistence across reopen](./1548-kitty-streaming.md#follow-up-image-persistence) and native Kitty checks. Step 1 shipped in [0.22.0](https://github.com/yicheng47/runner/pull/1700). |
 | [#1947](https://github.com/yicheng47/runner/issues/1947) | [Layout controls on the focused pane](./1947-focused-pane-actions.md) | Show layout controls only on the focused pane and keep Stop beside a stable status slot. |
 | [#1949](https://github.com/yicheng47/runner/issues/1949) | [Runner ownership boundaries](./1949-architecture-boundaries.md) | Track the seven changes to remote CLI status, mission feeds, pane controls, remote routing, UI state, PTY publication and terminal modules in the linked issues. |
+| [#1966](https://github.com/yicheng47/runner/issues/1966) | [Linked mission count button](./1966-linked-mission-toggle.md) | Toggle linked missions beside the chat status in Projects, Active and All Hosts. |
 
 ## Awaiting the release sweep
 

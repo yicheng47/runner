@@ -3070,6 +3070,11 @@ fn remote_staged_placement_retry_scopes_to_original_choice_for_shell_and_chat() 
                     settings.sidebar.current = crate::app_settings::SidebarSelection::View(
                         crate::app_settings::PresetKind::Active,
                     );
+                    settings
+                        .sidebar
+                        .view_mut(crate::app_settings::PresetKind::Active)
+                        .unwrap()
+                        .roles_section = true;
                     settings.sidebar_collapsed_roles.insert("coder-b".into());
                     cx.notify();
                 });

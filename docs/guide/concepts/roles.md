@@ -31,7 +31,7 @@ Editing a role never changes already-running, resumed, or forked sessions, becau
 
 In the **Projects** sidebar view, direct role chats appear alongside your other tabs under **PINNED**, their project, or **RECENTS** with their role avatar.
 
-In the **Active** sidebar view, direct role chats—and split tabs whose non-archived direct role chats all belong to one saved role—group automatically under **ROLES** across projects so you can jump straight to a role's active conversations or click **+** on the role header to start a new chat in that role. Split tabs keep the split icon while grouped; adding a chat for a second saved role moves the tab to **SESSIONS** (or **PINNED** if individually pinned), and removing the second role returns it to its role group. Turn **Roles section** off in **Settings → Left sidebar** if you prefer ungrouped chats in **Active**.
+In the **Active** sidebar view, **Roles section** is off by default, so direct role chats appear alongside your other tabs in **PINNED** or **SESSIONS** with their role avatar. Turn **Roles section** on in **Settings → Left sidebar** to group direct role chats—and split tabs whose non-archived direct role chats all belong to one saved role—under **ROLES** across projects so you can jump straight to a role's active conversations or click **+** on the role header to start a new chat in that role. Split tabs keep the split icon while grouped; adding a chat for a second saved role moves the tab to **SESSIONS** (or **PINNED** if individually pinned), and removing the second role returns it to its role group.
 
 ## Portable templates
 

@@ -35,6 +35,44 @@ impl Render for RefreshingTooltipView {
     }
 }
 
+struct TitledTooltipView {
+    title: SharedString,
+    detail: SharedString,
+}
+
+impl Render for TitledTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(rems(320. / 16.))
+            .px(rems(10. / 16.))
+            .py(rems(7. / 16.))
+            .rounded(rems(6. / 16.))
+            .border_1()
+            .border_color(theme::border_strong())
+            .bg(theme::raised())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(rems(3. / 16.))
+            .child(
+                div()
+                    .text_size(theme::text_ui())
+                    .line_height(rems(15. / 16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(theme::text_meta())
+                    .line_height(rems(14. / 16.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(theme::muted())
+                    .child(self.detail.clone()),
+            )
+    }
+}
+
 /// A standalone tooltip view for elements that drive `Window::set_tooltip`
 /// themselves instead of going through `Tooltip`.
 pub fn tooltip_view(content: impl Into<SharedString>, cx: &mut App) -> AnyView {
@@ -44,6 +82,17 @@ pub fn tooltip_view(content: impl Into<SharedString>, cx: &mut App) -> AnyView {
         shortcut: None,
     })
     .into()
+}
+
+/// A two-line tooltip with an action heading and secondary summary detail.
+pub fn titled_tooltip_view(
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    cx: &mut App,
+) -> AnyView {
+    let title = title.into();
+    let detail = detail.into();
+    cx.new(|_| TitledTooltipView { title, detail }).into()
 }
 
 #[derive(IntoElement)]

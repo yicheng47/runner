@@ -7723,6 +7723,14 @@ fn role_chat_renders_role_avatar_in_sidebar_pane_header_and_archived_header() {
 
     // Switching to Active (Roles on) groups the pinned role chat under Roles with its runtime icon.
     host.update(&mut visual, |root, window, cx| {
+        root.update_app_settings(cx, false, |settings| {
+            settings
+                .sidebar
+                .view_mut(crate::app_settings::PresetKind::Active)
+                .unwrap()
+                .roles_section = true;
+            true
+        });
         root.select_sidebar_view(
             crate::app_settings::SidebarSelection::View(crate::app_settings::PresetKind::Active),
             window,

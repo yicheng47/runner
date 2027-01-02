@@ -1269,8 +1269,7 @@ impl Sidebar {
                 cx,
             );
         }
-        // One collapse state per group, shared with Workspace.
-        let flush = !ctx.in_role_group;
+        // One collapse state per group, shared with Projects.
         let group_collapsed = self
             .settings(cx)
             .sidebar_collapsed_link_groups
@@ -1280,10 +1279,8 @@ impl Sidebar {
             SidebarRow::Tab { .. } => None,
         }));
         let after_group = ctx.in_pinned_section && !group_collapsed;
-        let head_attention = row
-            .source
-            .attention()
-            .max(super::rows::status_attention(row.rollup.priority_value()));
+        let toggle =
+            self.linked_mission_toggle_button(&head_id, &head_id, &state, group_collapsed, cx);
         let head = self.render_active_row(
             row,
             self.tab_index_by_node.get(&head_id).copied(),
@@ -1291,14 +1288,8 @@ impl Sidebar {
             head_pinned,
             ctx.in_role_group,
             GroupHead {
-                attention: group_collapsed.then_some(super::link::linked_group_urgent_attention(
-                    state.attention,
-                    head_attention,
-                )),
-                links: (ctx.in_role_group && !group_collapsed).then_some(missions.len()),
-                summary: group_collapsed.then(|| state.summary(&head_id, theme::text_meta())),
-                in_group: true,
-                flush,
+                toggle: Some(toggle),
+                collapsed: group_collapsed,
             },
             None,
             ActiveRowDrag {
@@ -1330,11 +1321,7 @@ impl Sidebar {
                 .iter()
                 .enumerate()
                 .map(|(position, row)| {
-                    let shape = if flush {
-                        super::link::MissionShape::active(head_pinned, position == last)
-                    } else {
-                        super::link::MissionShape::role_active(head_pinned, position == last)
-                    };
+                    let shape = super::link::MissionShape::linked(head_pinned, position == last);
                     self.render_active_row(
                         row,
                         self.tab_index_by_node.get(&row.source.node().id).copied(),
@@ -1364,11 +1351,9 @@ impl Sidebar {
         let group_el = super::link::active_link_group(
             &head_id,
             head,
-            self.link_group_toggle(&head_id, group_collapsed, flush, cx),
             missions,
             selected,
             head_pinned,
-            flush,
             line_after,
             self.hairline,
         );
@@ -1419,7 +1404,7 @@ impl Sidebar {
     }
 
     /// `group`: set for the chat row heading a linked group, whose outline is its
-    /// border; collapsed, its summary replaces the place line.
+    /// border and whose count button sits immediately before the chat status (#1966).
     #[allow(clippy::too_many_arguments)]
     fn render_active_row(
         &self,
@@ -1455,6 +1440,7 @@ impl Sidebar {
             }
         };
         let live = row.source.is_live();
+        let in_group = group.in_group();
         let drag_label = label.clone();
         let title = if renaming {
             div()
@@ -1467,7 +1453,7 @@ impl Sidebar {
         };
         let trailing = if let Some((index, hint)) = self.visible_tab_shortcut(index, cx) {
             sidebar_row_trailing_slot().child(tab_shortcut_pill(index, hint, active))
-        } else if !renaming && self.hovered_row.as_deref() == Some(shortcut.node_id.as_str()) {
+        } else if !renaming && self.row_shows_hover_actions(&shortcut.node_id, in_group) {
             let owner = cx.entity();
             let menu_row = row.clone();
             sidebar_row_trailing_slot().child(
@@ -1484,11 +1470,6 @@ impl Sidebar {
                     });
                 }),
             )
-        } else if let Some(attention) = group.attention {
-            sidebar_row_trailing_slot().child(super::rows_render::group_state_glyph(
-                &shortcut.node_id,
-                attention,
-            ))
         } else if let SidebarRow::Mission { summary, node, .. } = row.source.clone() {
             sidebar_row_trailing_slot().child(self.render_mission_attention(&summary, &node.id, cx))
         } else {
@@ -1501,7 +1482,6 @@ impl Sidebar {
         let target = shortcut.target;
         let menu_row = row.clone();
         let row_id = SharedString::from(format!("active-{}", shortcut.node_id));
-        let collapsed_head = group.summary.is_some();
         let tooltip = if in_role_group {
             match &row.source {
                 SidebarRow::Tab {
@@ -1512,20 +1492,14 @@ impl Sidebar {
                 } if layout.root.leaves().len() == 1 => {
                     self.role_chat_tooltip_in(node, members, &location, projection_index)
                 }
-                SidebarRow::Tab { .. } | SidebarRow::Mission { .. } => (!collapsed_head)
-                    .then(|| location.tooltip.clone())
-                    .flatten(),
+                SidebarRow::Tab { .. } | SidebarRow::Mission { .. } => location.tooltip.clone(),
             }
         } else {
-            (!collapsed_head)
-                .then(|| location.tooltip.clone())
-                .flatten()
+            location.tooltip.clone()
         };
-        let second_line = match group.summary {
-            Some(summary) => summary,
-            None => super::location::render_active_location_line(&shortcut.node_id, &location),
-        };
-        let bordered = !group.in_group && shape.is_none();
+        let second_line =
+            super::location::render_active_location_line(&shortcut.node_id, &location);
+        let bordered = !in_group && shape.is_none();
         let pin_id = row_id.clone();
         let leading = if show_pin {
             div()
@@ -1555,8 +1529,8 @@ impl Sidebar {
             row.tooltip(move |_, cx| runner_app::ui::tooltip::tooltip_view(tip.clone(), cx))
         })
         .gap_2()
-        .when(group.in_group, |row| {
-            super::link::head_shape(row, collapsed_head, group.flush)
+        .when(in_group, |row| {
+            super::link::head_shape(row, group.collapsed)
         })
         .when_some(shape, |row, shape| shape.apply(row))
         .when(!live, |row| row.text_color(theme::faint()))
@@ -1585,11 +1559,7 @@ impl Sidebar {
                 )
                 .child(second_line),
         )
-        .children(
-            group
-                .links
-                .map(|count| super::rows_render::link_count(&shortcut.node_id, count)),
-        )
+        .children(group.toggle)
         .child(trailing)
         .when(renaming, |row| {
             row.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {

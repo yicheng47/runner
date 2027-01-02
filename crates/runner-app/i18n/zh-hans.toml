@@ -158,6 +158,7 @@
 "format.link_group_interrupted" = "{count} 个已中断"
 "format.link_group_needs_you" = "{count} 个需要你"
 "format.link_group_settled" = "{count} 个已空闲"
+"format.link_group_unread" = "{count} 个未读"
 "format.link_group_working" = "{count} 个工作中"
 "format.link_to_chat_named" = "关联到 {chat}"
 "format.linked_mission_running_stops_first_all" = "1 个关联任务仍在运行。归档 {label} 会先将其停止，并同时归档其关联任务。"
@@ -2812,3 +2813,5 @@
 "ui.show_whole_checkout" = "显示整个检出"
 "ui.split" = "拆分"
 "tip.split_files.title" = "在右侧打开文件窗格"
+"ui.expand_missions" = "展开任务"
+"ui.collapse_missions" = "折叠任务"

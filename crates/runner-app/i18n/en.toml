@@ -158,6 +158,7 @@
 "format.link_group_interrupted" = "{count} interrupted"
 "format.link_group_needs_you" = "{count} needs you"
 "format.link_group_settled" = "{count} settled"
+"format.link_group_unread" = "{count} unread"
 "format.link_group_working" = "{count} working"
 "format.link_to_chat_named" = "Link to {chat}"
 "format.linked_mission_running_stops_first_all" = "1 linked mission is still running. Archiving {label} stops it first and also archives its linked missions."
@@ -2812,3 +2813,5 @@
 "ui.show_whole_checkout" = "Show whole checkout"
 "ui.split" = "Split"
 "tip.split_files.title" = "Open files beside your work"
+"ui.expand_missions" = "Expand missions"
+"ui.collapse_missions" = "Collapse missions"

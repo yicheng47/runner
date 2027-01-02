@@ -555,8 +555,8 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
         assert!(
             active.enabled
                 && active.pinned_section
-                && active.roles_section
-                && active.shows_roles_section()
+                && !active.roles_section
+                && !active.shows_roles_section()
                 && active.statuses == StatusFlags::active()
         );
         loaded.save(&path).unwrap();
@@ -566,14 +566,23 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
         assert!(saved.get("sidebar").is_some());
     }
 
-    // Order, enable flags, pinned_section, statuses and team selection survive restart.
+    // Fresh defaults open on Projects with Active's Roles section off.
+    let fresh = AppSettings::default();
+    assert_eq!(
+        fresh.sidebar.current,
+        SidebarSelection::View(PresetKind::Projects)
+    );
+    assert!(!fresh.sidebar.view(PresetKind::Active).roles_section);
+    assert!(!fresh.sidebar.view(PresetKind::Active).shows_roles_section());
+
+    // Order, enable flags, pinned_section, roles_section, statuses and team selection survive restart.
     let mut custom = AppSettings::default();
     assert!(custom.sidebar.move_view(PresetKind::Active, 0));
     custom
         .sidebar
         .view_mut(PresetKind::Active)
         .unwrap()
-        .roles_section = false;
+        .roles_section = true;
     custom
         .sidebar
         .view_mut(PresetKind::Projects)
@@ -607,7 +616,7 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
     let projects = reloaded.sidebar.view(PresetKind::Projects);
     assert!(!projects.pinned_section);
     assert!(!projects.roles_section);
-    assert!(!reloaded.sidebar.view(PresetKind::Active).roles_section);
+    assert!(reloaded.sidebar.view(PresetKind::Active).roles_section);
     assert_eq!(
         projects.statuses,
         StatusFlags {
@@ -636,7 +645,7 @@ fn sidebar_settings_migrate_legacy_active_only_and_enforce_guardrails() {
     assert!(guarded.reset_view_defaults(PresetKind::Active));
     let reset_active = guarded.view(PresetKind::Active);
     assert!(reset_active.pinned_section);
-    assert!(reset_active.roles_section);
+    assert!(!reset_active.roles_section);
     assert_eq!(reset_active.statuses, StatusFlags::active());
 }
 
@@ -645,7 +654,7 @@ fn saved_projects_and_active_roles_preferences_migrate_and_preserve_opt_outs() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("ui-settings.json");
 
-    // 1. Pre-#1753 settings without rolesSection default Active to on and Projects to off.
+    // 1. Settings without rolesSection default both Active and Projects to off.
     std::fs::write(
         &path,
         r#"{
@@ -705,15 +714,14 @@ fn saved_projects_and_active_roles_preferences_migrate_and_preserve_opt_outs() {
         }
     );
     let active = loaded.sidebar.view(PresetKind::Active);
-    assert!(active.roles_section);
-    assert!(active.shows_roles_section());
+    assert!(!active.roles_section);
+    assert!(!active.shows_roles_section());
     assert!(loaded.sidebar_collapsed_projects.contains("proj-folded"));
     // Old Agents/Terminals folds never collapse the new Sessions/Missions headings.
     assert!(!loaded.sidebar_collapsed_active_groups.contains("sessions"));
     assert!(!loaded.sidebar_collapsed_active_groups.contains("missions"));
 
-    // 2. Older #1753/#1768 settings with projects.rolesSection=true and explicit active.rolesSection=false
-    // ignore/clear Projects' rolesSection while preserving Active's explicit opt-out.
+    // 2. Explicit saved active.rolesSection=false is preserved while projects.rolesSection=true is cleared.
     std::fs::write(
         &path,
         r#"{
@@ -755,6 +763,55 @@ fn saved_projects_and_active_roles_preferences_migrate_and_preserve_opt_outs() {
     let resaved = AppSettings::load(&path).unwrap();
     assert!(!resaved.sidebar.view(PresetKind::Projects).roles_section);
     assert!(!resaved.sidebar.view(PresetKind::Active).roles_section);
+
+    // 3. Explicit saved active.rolesSection=true (including a previously saved default of true)
+    // is preserved verbatim across load and save while projects.rolesSection=true stays cleared.
+    std::fs::write(
+        &path,
+        r#"{
+            "sidebar": {
+                "current": {"view": "active"},
+                "lastView": "active",
+                "views": [
+                    {
+                        "preset": "projects",
+                        "enabled": true,
+                        "pinnedSection": true,
+                        "rolesSection": true,
+                        "statuses": {"running": true, "attention": true, "stopped": true}
+                    },
+                    {
+                        "preset": "active",
+                        "enabled": true,
+                        "pinnedSection": true,
+                        "rolesSection": true,
+                        "statuses": {"running": true, "attention": true, "stopped": false}
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    let kept_true = AppSettings::load(&path).unwrap();
+    assert!(!kept_true.sidebar.view(PresetKind::Projects).roles_section);
+    assert!(kept_true.sidebar.view(PresetKind::Active).roles_section);
+    assert!(kept_true
+        .sidebar
+        .view(PresetKind::Active)
+        .shows_roles_section());
+    kept_true.save(&path).unwrap();
+    let resaved_true = AppSettings::load(&path).unwrap();
+    assert!(
+        !resaved_true
+            .sidebar
+            .view(PresetKind::Projects)
+            .roles_section
+    );
+    assert!(resaved_true.sidebar.view(PresetKind::Active).roles_section);
+    assert!(resaved_true
+        .sidebar
+        .view(PresetKind::Active)
+        .shows_roles_section());
 }
 
 #[test]
