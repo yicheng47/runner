@@ -1,4 +1,5 @@
 //! Chat-surface rendering: the active tab, its split menus, and the pane tree.
+mod controls;
 mod dialogs;
 mod drawer;
 pub(crate) mod files_pane;
@@ -13,6 +14,8 @@ mod tips;
 mod transition;
 mod tree;
 
+pub(crate) use controls::drop_allowed;
+use controls::*;
 #[cfg(test)]
 pub(crate) use dialogs::{single_chat_with_missions_confirm_copy, tab_with_missions_confirm_copy};
 pub(crate) use drawer::*;
@@ -58,17 +61,6 @@ use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelSurface
 const CHAT_PANEL_TRANSITION_MS: u64 = 200;
 
 pub(crate) const UNFOCUSED_PANE_OPACITY: f32 = 0.85;
-
-/// Width in logical pt reserved for `action_count` 24 pt Sm layout buttons
-/// separated by 4 pt gaps, so hiding unfocused layout actions never shifts
-/// sibling header elements.
-pub(super) fn trailing_actions_width(action_count: usize) -> f32 {
-    if action_count == 0 {
-        0.
-    } else {
-        action_count as f32 * 24. + (action_count - 1) as f32 * 4.
-    }
-}
 
 /// The smallest pane a split may leave behind, at 1× zoom.
 pub(crate) const MIN_SPLIT_PANE_WIDTH: f32 = 240.;
@@ -171,47 +163,6 @@ fn split_allowed(pane: Option<Size<Pixels>>, orientation: SplitOrientation, zoom
         SplitOrientation::Row => f32::from(pane.width) >= 2. * MIN_SPLIT_PANE_WIDTH * zoom,
         SplitOrientation::Column => f32::from(pane.height) >= 2. * MIN_SPLIT_PANE_HEIGHT * zoom,
     }
-}
-
-fn drop_side(pane: Bounds<Pixels>, pointer: Point<Pixels>) -> DropSide {
-    [
-        (DropSide::Left, (pointer.x - pane.left()) / pane.size.width),
-        (DropSide::Up, (pointer.y - pane.top()) / pane.size.height),
-        (
-            DropSide::Right,
-            (pane.right() - pointer.x) / pane.size.width,
-        ),
-        (
-            DropSide::Down,
-            (pane.bottom() - pointer.y) / pane.size.height,
-        ),
-    ]
-    .into_iter()
-    .min_by(|(_, a), (_, b)| a.total_cmp(b))
-    .expect("the four sides are a non-empty array")
-    .0
-}
-
-fn drop_preview(mut pane: Bounds<Pixels>, side: DropSide) -> Bounds<Pixels> {
-    match side {
-        DropSide::Left | DropSide::Right => {
-            pane.size.width /= 2.;
-            if side == DropSide::Right {
-                pane.origin.x += pane.size.width;
-            }
-        }
-        DropSide::Up | DropSide::Down => {
-            pane.size.height /= 2.;
-            if side == DropSide::Down {
-                pane.origin.y += pane.size.height;
-            }
-        }
-    }
-    pane
-}
-
-pub(crate) fn drop_allowed(pane: Option<Size<Pixels>>, side: DropSide, zoom: f32) -> bool {
-    split_allowed(pane, side.orientation(), zoom)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

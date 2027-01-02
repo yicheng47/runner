@@ -53,35 +53,47 @@ impl NativeRoot {
             .as_ref()
             .map(|entry| self.cached_chat_secondary_state(&entry.session_id));
         let pane_session_for_focus = entry.as_ref().map(|entry| entry.session_id.clone());
-        let close_root = cx.entity();
         let header = {
-            let show_layout_actions = !grouped || focused;
-            let split_supported =
-                self.front_page_client(cx)
-                    .supports(if self.active_tab_is_terminal(cx) {
-                        &["layout", "startShell"]
-                    } else {
-                        &["layout"]
-                    });
             let close_pane_id = pane_id.clone();
             let close_behavior =
                 pane_close_behavior(entry.as_ref().map(|entry| entry.identity.runtime.as_str()));
-            let close_supported = self.front_page_client(cx).supports(match close_behavior {
-                PaneCloseBehavior::CloseTerminal => &["close", "layout"],
-                PaneCloseBehavior::ArchiveChat => &["archive", "layout"],
-                PaneCloseBehavior::LayoutOnly => &["layout"],
-            });
-            let layout_action_count =
-                usize::from(split_supported) + usize::from(grouped) + usize::from(close_supported);
-            let split_menu = if show_layout_actions {
-                split_supported.then(|| {
-                    self.split_menu(SplitMenuSurface::Pane, &layout.id, &pane_id, window, cx)
-                })
-            } else {
-                self.close_and_drop_split_menu(&layout.id, &pane_id, cx);
-                None
+            let layout_caps = PaneLayoutCapabilities {
+                grouped,
+                focused,
+                maximized,
+                split_supported: self.front_page_client(cx).supports(
+                    if self.active_tab_is_terminal(cx) {
+                        &["layout", "startShell"]
+                    } else {
+                        &["layout"]
+                    },
+                ),
+                close_supported: self.front_page_client(cx).supports(match close_behavior {
+                    PaneCloseBehavior::CloseTerminal => &["close", "layout"],
+                    PaneCloseBehavior::ArchiveChat => &["archive", "layout"],
+                    PaneCloseBehavior::LayoutOnly => &["layout"],
+                }),
             };
             let close_session_id = entry.as_ref().map(|entry| entry.session_id.clone());
+            let layout_controls = self.render_pane_layout_controls(
+                &layout.id,
+                &pane_id,
+                layout_caps,
+                move |this, window, cx| match (close_behavior, close_session_id.as_deref()) {
+                    (PaneCloseBehavior::CloseTerminal, Some(session_id)) => {
+                        this.request_close_terminal_pane(&close_pane_id, session_id, window, cx);
+                    }
+                    (PaneCloseBehavior::ArchiveChat, Some(session_id)) => {
+                        this.request_close_chat_pane(&close_pane_id, session_id, window, cx);
+                    }
+                    (PaneCloseBehavior::LayoutOnly, _) => {
+                        this.close_pane(&close_pane_id, window, cx);
+                    }
+                    (PaneCloseBehavior::CloseTerminal | PaneCloseBehavior::ArchiveChat, None) => {}
+                },
+                window,
+                cx,
+            );
             let rename_input = entry
                 .as_ref()
                 .and_then(|entry| self.panes.rename_input_for(&entry.session_id));
@@ -95,66 +107,32 @@ impl NativeRoot {
                 .unwrap_or_else(|| crate::i18n::text("launcher.new").into());
             let drag_pane = pane_id.clone();
             let drag_session = entry.as_ref().map(|entry| entry.session_id.clone());
+            let remote_layout_locked = self.remote_tab_layout_locked(&layout.id, cx);
             let grip = grouped.then(|| {
-                div()
-                    .id(SharedString::from(format!("pane-grip-{pane_id}")))
-                    .debug_selector({
-                        let pane_id = pane_id.clone();
-                        move || format!("PANE_DRAG_GRIP:{pane_id}")
-                    })
-                    .flex_none()
-                    .mr(rems(4. / 16.))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            if let Some(session_id) = drag_session.as_deref() {
-                                this.focus_terminal(&drag_pane, session_id, window, cx);
-                            } else {
-                                this.focus_pane(&drag_pane, cx);
-                                this.focus_visible_launcher_if_idle(window, cx);
-                            }
-                        }),
-                    )
-                    .child(
-                        svg()
-                            .path("grip-vertical.svg")
-                            .size(rems(14. / 16.))
-                            .text_color(theme::faint())
-                            .group_hover("pane-header", |grip| grip.text_color(theme::muted()))
-                            .hover(|grip| grip.text_color(theme::text())),
-                    )
-                    .when(
-                        self.front_page_client(cx).supports(&["layout"])
-                            && !self.remote_tab_layout_locked(&layout.id, cx),
-                        |grip| {
-                            grip.cursor(CursorStyle::OpenHand).on_drag(
-                                PaneDrag {
-                                    tab_id: layout.id.clone(),
-                                    pane_id: pane_id.clone(),
-                                    label: mark_label,
-                                    icon: mark_icon.clone(),
-                                    live: mark_live,
-                                },
-                                |drag: &PaneDrag, _, _, cx: &mut App| cx.new(|_| drag.clone()),
-                            )
+                self.render_pane_drag_grip(
+                    &pane_id,
+                    PaneDragGripOptions {
+                        draggable: self.front_page_client(cx).supports(&["layout"])
+                            && !remote_layout_locked,
+                        locked: remote_layout_locked,
+                        drag: PaneDrag {
+                            tab_id: layout.id.clone(),
+                            pane_id: pane_id.clone(),
+                            label: mark_label,
+                            icon: mark_icon.clone(),
+                            live: mark_live,
                         },
-                    )
-                    .when(self.remote_tab_layout_locked(&layout.id, cx), |grip| {
-                        let locked_pane = pane_id.clone();
-                        grip.when(cfg!(test), |el| {
-                            el.debug_selector(move || {
-                                format!("PANE_DRAG_GRIP_LOCKED:{locked_pane}")
-                            })
-                        })
-                        .opacity(0.4)
-                        .tooltip(|_, cx| {
-                            runner_app::ui::tooltip::tooltip_view(
-                                crate::i18n::t("ui.remote_mixed_tab_layout_locked"),
-                                cx,
-                            )
-                        })
-                    })
+                    },
+                    move |this, window, cx| {
+                        if let Some(session_id) = drag_session.as_deref() {
+                            this.focus_terminal(&drag_pane, session_id, window, cx);
+                        } else {
+                            this.focus_pane(&drag_pane, cx);
+                            this.focus_visible_launcher_if_idle(window, cx);
+                        }
+                    },
+                    cx,
+                )
             });
             let mark = div()
                 .id(SharedString::from(format!("pane-mark-{pane_id}")))
@@ -539,164 +517,24 @@ impl NativeRoot {
                     false,
                 )
             };
-            let trailing_controls: Option<AnyElement> = if show_layout_actions {
-                let split_el = split_menu.map(|menu| {
-                    let selector_pane = pane_id.clone();
-                    div()
-                        .flex_none()
-                        .when(cfg!(test), |el| {
-                            el.debug_selector(move || format!("PANE_SPLIT:{selector_pane}"))
-                        })
-                        .child(menu)
-                });
-                Some(
+            let trailing_controls: Option<AnyElement> = match lifecycle_control {
+                Some(lifecycle) => Some(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
-                        .children(lifecycle_control)
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_1()
-                                .when(cfg!(test), |actions| {
-                                    actions.debug_selector(|| "PANE_HEADER_ACTIONS".into())
-                                })
-                                .children(split_el)
-                                .children(grouped.then(|| {
-                                    let root = cx.entity();
-                                    let target = pane_id.clone();
-                                    let label = crate::i18n::text(if maximized {
-                                        "ui.restore_split"
-                                    } else {
-                                        "ui.maximize_pane"
-                                    });
-                                    let tooltip = keymap::effective_binding(
-                                        "toggle-maximize-pane",
-                                        &self.settings(cx).keymap_overrides,
-                                    )
-                                    .map_or_else(
-                                        || label.to_owned(),
-                                        |combo| {
-                                            format!("{label} · {}", keymap::format_combo(&combo))
-                                        },
-                                    );
-                                    div()
-                                        .flex_none()
-                                        .debug_selector({
-                                            let pane_id = pane_id.clone();
-                                            move || format!("PANE_MAXIMIZE:{pane_id}")
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .child(
-                                            IconButton::new(
-                                                SharedString::from(format!(
-                                                    "maximize-pane-{pane_id}"
-                                                )),
-                                                if maximized {
-                                                    "minimize-2.svg"
-                                                } else {
-                                                    "maximize-2.svg"
-                                                },
-                                            )
-                                            .size(IconButtonSize::Sm)
-                                            .when(maximized, |button| {
-                                                button.variant(ButtonVariant::Secondary)
-                                            })
-                                            .tooltip(tooltip)
-                                            .on_press(
-                                                move |window, cx| {
-                                                    root.update(cx, |this, cx| {
-                                                        this.toggle_maximize_pane(
-                                                            &target, window, cx,
-                                                        )
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                }))
-                                .children(close_supported.then(|| {
-                                    let selector_pane_id = close_pane_id.clone();
-                                    div()
-                                        .debug_selector(move || {
-                                            format!("PANE_CLOSE:{selector_pane_id}")
-                                        })
-                                        .flex_none()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .child(
-                                            IconButton::new(
-                                                SharedString::from(format!(
-                                                    "close-pane-{close_pane_id}"
-                                                )),
-                                                "close.svg",
-                                            )
-                                            .size(IconButtonSize::Sm)
-                                            .tooltip(crate::i18n::text("ui.close_pane"))
-                                            .on_press(
-                                                move |window, cx| {
-                                                    let pane_id = close_pane_id.clone();
-                                                    let session_id = close_session_id.clone();
-                                                    close_root.update(cx, |this, cx| {
-                                                        if this.tab_close_guarded() {
-                                                            return;
-                                                        }
-                                                        match (close_behavior, session_id) {
-                                                            (
-                                                                PaneCloseBehavior::CloseTerminal,
-                                                                Some(session_id),
-                                                            ) => {
-                                                                this.request_close_terminal_pane(
-                                                                    &pane_id,
-                                                                    &session_id,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            (
-                                                                PaneCloseBehavior::ArchiveChat,
-                                                                Some(session_id),
-                                                            ) => {
-                                                                this.request_close_chat_pane(
-                                                                    &pane_id,
-                                                                    &session_id,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            (PaneCloseBehavior::LayoutOnly, _) => {
-                                                                this.close_pane(
-                                                                    &pane_id, window, cx,
-                                                                );
-                                                            }
-                                                            (
-                                                                PaneCloseBehavior::CloseTerminal
-                                                                | PaneCloseBehavior::ArchiveChat,
-                                                                None,
-                                                            ) => {}
-                                                        }
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                })),
-                        )
+                        .child(lifecycle)
+                        .children(layout_controls)
                         .into_any_element(),
-                )
-            } else {
-                let reserved = trailing_actions_width(layout_action_count);
-                (reserved > 0.)
-                    .then(|| div().flex_none().w(rems(reserved / 16.)).into_any_element())
+                ),
+                None => layout_controls,
             };
-            let needs_macos_inset = (maximized || layout.root.leaves()[0].id == pane_id)
-                && self.front_page_sidebar_collapsed()
-                && cfg!(target_os = "macos");
+            let needs_macos_inset = pane_needs_macos_inset(
+                layout,
+                &pane_id,
+                maximized,
+                self.front_page_sidebar_collapsed(),
+            );
             // When the macOS collapsed-sidebar titlebar reserve leaves too little room
             // on a narrow split pane for an operable title, status/Stop and layout
             // controls without colliding, place the controls row below the titlebar row.
@@ -724,7 +562,7 @@ impl NativeRoot {
                     )
                 } / zoom;
                 let macos_reserve = self.workspace_titlebar_padding(window, cx) / zoom + 92.;
-                let trailing_reserve = trailing_actions_width(layout_action_count) + 8.;
+                let trailing_reserve = layout_caps.reserved_width() + 8.;
                 let min_identity = if has_status { 128. } else { 85. };
                 pane_w - macos_reserve - trailing_reserve < min_identity
             } else {
@@ -1222,7 +1060,6 @@ impl NativeRoot {
         let measure_root = cx.entity();
         let measured = PaneKey::new(&layout.id, &pane_id);
         let drop_key = measured.clone();
-        let preview = self.panes.drop_preview_for(&drop_key);
         let measure_canvas = allow_resize.then(|| {
             canvas(
                 |_, _, _| {},
@@ -1303,50 +1140,8 @@ impl NativeRoot {
                 .children(single_pane_control_bar)
                 .child(body_wrap),
         };
-        let element = card
-            .children(preview.map(|side| {
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        window.paint_quad(quad(
-                            drop_preview(bounds, side),
-                            px(0.),
-                            theme::with_alpha(theme::accent(), 0.12),
-                            px(1.),
-                            theme::accent(),
-                            BorderStyle::Solid,
-                        ));
-                    },
-                )
-                .absolute()
-                .inset_0()
-            }))
-            .on_drag_move::<PaneDrag>(cx.listener(
-                move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                    let drag = event.drag(cx);
-                    let next = if event.bounds.contains(&event.event.position) {
-                        let side = drop_side(event.bounds, event.event.position);
-                        (drag.tab_id == drop_key.tab_id
-                            && drag.pane_id != drop_key.pane_id
-                            && drop_allowed(
-                                Some(event.bounds.size),
-                                side,
-                                this.settings(cx).app_zoom,
-                            ))
-                        .then(|| (drop_key.clone(), side))
-                    } else if this.panes.is_drop_target(&drop_key) {
-                        None
-                    } else {
-                        return;
-                    };
-                    if this.panes.update_drop_target(next) {
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_drop(cx.listener(|this, drag: &PaneDrag, window, cx| {
-                this.apply_pane_drop(drag, window, cx);
-            }))
+        let element = self
+            .attach_pane_drop_target(card, drop_key, cx)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
