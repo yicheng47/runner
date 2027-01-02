@@ -1,29 +1,36 @@
 # Feature specs
 
-Specs of features in development. A feature is filed as an issue only; its spec is written when development starts, on the feature's branch, and lands in the same pull request as the code. At a release sweep, default to deleting completed specs. Retain only major features or consequential migration/compatibility records under the [archive policy](../README.md#archive-policy), preserving unique current decisions and fixing references before pruning. Priorities and milestones live on the issues; [`../roadmap.md`](../roadmap.md) mirrors them.
-
-Since 2026-09-01 a spec's number **is** its tracking issue number: file the issue first, then name the spec after it, so gaps in the sequence belong to bugs and PRs. Specs 01–64 predate the alignment and keep their numbers in `archive/`; the then-active ones were renumbered to their issues (05→73, 58→393, 61→403), and 60 (fork a chat) kept its number and shipped 2026-09-01.
+File an issue first. When development starts, write `<issue>-<slug>.md` on the feature branch and include it in the code PR. Keep priorities and milestones on the issue. The [roadmap](../roadmap.md) summarizes the plan.
 
 ## Active
 
-- [1216 — Deliver waiting reports and inbox notices from the receiving pane](./1216-pane-delivery.md) — show a pending report in the linked chat and let people retry one delivery in either pane when Runner infers a draft ([#1216](https://github.com/yicheng47/runner/issues/1216)). Pane delivery shipped in 0.22.0 ([#1703](https://github.com/yicheng47/runner/pull/1703)); #1216 remains open for stalled missions.
-- [1436 — Filter model suggestions and show runtime logos](./1436-model-suggestions.md) — filter by model ID or label in roles, crews and chats, using compact rows when descriptions are unavailable ([#1436](https://github.com/yicheng47/runner/issues/1436)).
-- [1482 — Right sidebar and Remote access shortcuts](./1482-panel-and-host-shortcuts.md) — keys and palette commands for the right sidebar (formerly the side panel: toggle, Show Files, Show Changes, Show Sessions), Pin tab, and Remote access (a Switch computer palette scope, Return to this computer, Reconnect), plus the product-wide rename to left sidebar / right sidebar ([#1482](https://github.com/yicheng47/runner/issues/1482)). Shortcuts, Pin tab, Switch computer and the left/right sidebar rename shipped in 0.21.2 ([#1589](https://github.com/yicheng47/runner/pull/1589)); unified finder and command-palette placement remains open.
-- [1548 — Kitty graphics streaming performance](./1548-kitty-streaming.md) — viewer-owned graphics for local sessions, browser performance measurements and a [follow-up for image persistence](./1548-kitty-streaming.md#follow-up-image-persistence) ([#1548](https://github.com/yicheng47/runner/issues/1548)). Step 1 shipped in 0.22.0 ([#1700](https://github.com/yicheng47/runner/pull/1700)); persistence across reopen and native Kitty follow-ups remain open.
-- [1575 — Remote computer names in window titles](./1575-remote-window-title.md) — identify each window by the computer it shows, including in All Hosts ([#1575](https://github.com/yicheng47/runner/issues/1575)).
-- [1744 — Distinguish incoming pairing keys before revoking access](./1744-incoming-device-identity.md) — identify same-name grants and show the selected incoming fingerprint in desktop Revoke actions using [#1924](https://github.com/yicheng47/runner/issues/1924)’s verified matches ([#1744](https://github.com/yicheng47/runner/issues/1744)).
-- [1816 — Background Antigravity usage checks on Windows](./1816-windows-agy-usage.md) — use the official quota command without opening a terminal or prompting for sign-in ([#1816](https://github.com/yicheng47/runner/issues/1816)).
-- [1829 — Keep Codex chat names across resume](./1829-codex-resume-titles.md) — preserve manual names across startup and updates from older title formats while keeping native `/rename` working ([#1829](https://github.com/yicheng47/runner/issues/1829)).
-- [1924 — Recognize a Runner installation in both directions](./1924-persistent-device-identity.md) — reuse the existing host identity, preserve working pairings on upgrade and remember revocation across fresh pairing keys ([#1924](https://github.com/yicheng47/runner/issues/1924)).
-- [1933 — Resume a restored chat](./1933-resume-restored-chat.md) — continue the saved conversation directly from **Settings → Archived** without finding it in Projects ([#1933](https://github.com/yicheng47/runner/issues/1933)).
-- [1942 — Add computer and Runner relay](./1942-remote-access-ux.md) — offer Relay sign-in beside link entry and a visible switch to pause or resume Relay ([#1942](https://github.com/yicheng47/runner/issues/1942)).
+| Issue | Spec | Remaining work |
+| --- | --- | --- |
+| [#1482](https://github.com/yicheng47/runner/issues/1482) | [Right sidebar and remote access shortcuts](./1482-panel-and-host-shortcuts.md) | Open the file finder and command palette in the same position. Shortcuts, Pin tab and Switch computer shipped in [0.21.2](https://github.com/yicheng47/runner/pull/1589). |
+| [#1548](https://github.com/yicheng47/runner/issues/1548) | [Kitty graphics streaming](./1548-kitty-streaming.md) | Finish [image persistence across reopen](./1548-kitty-streaming.md#follow-up-image-persistence) and native Kitty checks. Step 1 shipped in [0.22.0](https://github.com/yicheng47/runner/pull/1700). |
 
-Shipped release summaries live in the [roadmap](../roadmap.md#releases), current behavior lives in the [guide](../guide/README.md) and [architecture](../arch/arch.md), retained major specs live in the [archive index](archive/README.md), and validation records live in [tests](../tests/README.md) and the [regression suite](../tests/regression/README.md). For the original 0.19.0–0.23.1 release-sweep recaps, decisions and deleted-spec commit citations (including the 0.18.2 Linux beta note), see [the prior recap block at `af2aa3513854ba8683c5999d09c5a55d7695040c`](https://github.com/yicheng47/runner/blob/af2aa3513854ba8683c5999d09c5a55d7695040c/docs/features/README.md#active).
+## Awaiting the release sweep
 
-Current caveats carried from shipped specs stay in their owning records: Linux support ([#823](https://github.com/yicheng47/runner/issues/823)) shipped as a beta in 0.18.2 with native acceptance gaps tracked in [the Linux architecture](../arch/linux.md) and validation records; the update flow's signed-install checks on Windows and Linux remain open in [#1204's test record](../tests/archive/1204-update-experience.md), and unverified native live checks (including `#1165` and `#1266`) remain recorded in [tests](../tests/README.md); `#1103`'s open Settings override for mid-turn delivery is tracked in [#1108](https://github.com/yicheng47/runner/issues/1108); and the `#1773` coder measurements preserved from the pruned `#1770` spec live in [1773-app-store-updates-mac.md](../tests/runs/1773-app-store-updates-mac.md#coder-measurements-for-1773).
+These issues are closed. The [archive policy](../README.md#archive-policy) determines which specs to keep at the next release.
 
-Future work, including [iOS follow-through](https://github.com/yicheng47/runner/issues/912) and [pi MCP management](https://github.com/yicheng47/runner/issues/764), stays in its issue until development starts. Milestones and priorities are listed in the [roadmap](../roadmap.md), not duplicated in this index.
+| Issue | Spec |
+| --- | --- |
+| [#1216](https://github.com/yicheng47/runner/issues/1216) | [Pane delivery](./1216-pane-delivery.md) shipped in [0.22.0](https://github.com/yicheng47/runner/pull/1703). The issue [closed without stall alerts or CLI report details](https://github.com/yicheng47/runner/issues/1216#issuecomment-8241455139). |
+| [#1436](https://github.com/yicheng47/runner/issues/1436) | [Filter model suggestions and show runtime logos](./1436-model-suggestions.md) |
+| [#1575](https://github.com/yicheng47/runner/issues/1575) | [Show remote computer names in window titles](./1575-remote-window-title.md) |
+| [#1744](https://github.com/yicheng47/runner/issues/1744) | [Distinguish incoming pairing keys before revoking access](./1744-incoming-device-identity.md) |
+| [#1816](https://github.com/yicheng47/runner/issues/1816) | [Check Antigravity usage in the background on Windows](./1816-windows-agy-usage.md) |
+| [#1829](https://github.com/yicheng47/runner/issues/1829) | [Keep Codex chat names across resume](./1829-codex-resume-titles.md) |
+| [#1924](https://github.com/yicheng47/runner/issues/1924) | [Recognize a Runner installation in both pairing directions](./1924-persistent-device-identity.md) |
+| [#1933](https://github.com/yicheng47/runner/issues/1933) | [Resume a restored chat](./1933-resume-restored-chat.md) |
+| [#1942](https://github.com/yicheng47/runner/issues/1942) | [Add computer and Runner relay](./1942-remote-access-ux.md) |
 
 ## Archive
 
-The [archive README](archive/README.md) indexes only important features and consequential decisions, with a retention reason for each topic. Completed small-feature and bug-fix specs are deleted under the [archive policy](../README.md#archive-policy); git history keeps their original text. Release contents and dates belong in the [roadmap](../roadmap.md), and validation evidence remains in [tests](../tests/README.md).
+The [archive index](archive/README.md) explains which decisions were retained. For current behavior, see the [guide](../guide/README.md) and [architecture](../arch/arch.md). For shipped work, see the [release history](../roadmap.md#releases) and [original recaps with links to removed specs](https://github.com/yicheng47/runner/blob/af2aa3513854ba8683c5999d09c5a55d7695040c/docs/features/README.md?plain=1#L21-L71).
+
+Runner began using issue numbers on 2026-09-01. Earlier specs (01–64) kept their numbers, including “Fork a chat” (60), with three exceptions (05→73, 58→393, 61→403).
+
+- [#1108](https://github.com/yicheng47/runner/issues/1108) tracks the setting for delivering messages to working agents after #1103.
+- [Test records](../tests/README.md) document gaps in [Linux beta acceptance](../arch/linux.md), [signed updates on Windows and Linux](../tests/archive/1204-update-experience.md#blocked-and-skipped), remote-host and native Windows and Linux checks for agent updates (#1165) and [Windows sidebar shortcuts](../tests/archive/1266-switch-sidebar-view.md#results). The [regression suite](../tests/regression/README.md) lists current checks.
+- The [#1773 test record](../tests/runs/1773-app-store-updates-mac.md#coder-measurements-for-1773) preserves the AppStore measurements from the removed #1770 spec.
