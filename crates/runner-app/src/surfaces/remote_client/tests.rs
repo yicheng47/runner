@@ -25322,3 +25322,507 @@ fn remote_workspace_never_shows_or_consumes_split_files_tip() {
         .update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
 }
+
+#[test]
+fn remote_pane_controls_and_apply_pane_drop_characterize_tab_id_mismatch_and_locks() {
+    use gpui::{point, Modifiers, MouseButton};
+    use runner_core::pane_layout::{DropSide, PaneLayout};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _clients) = fixture(&mut cx, temp.path());
+    fake.set_features(&[
+        "overview",
+        "ping",
+        "layout",
+        "archive",
+        "close",
+        "startShell",
+        "stop",
+        "resume",
+        "rename",
+    ]);
+
+    // Build an unlocked remote split tab `"remote-split"` with two sessions.
+    let mut data = overview();
+    let mut chat_a = data.sessions["s"].clone();
+    chat_a.runtime = Some("codex".into());
+    chat_a.title = "Remote A".into();
+    let mut chat_b = chat_a.clone();
+    chat_b.title = "Remote B".into();
+    data.sessions.insert("remote-a".into(), chat_a);
+    data.sessions.insert("remote-b".into(), chat_b);
+    data.tabs[0].id = "remote-split".into();
+    data.tabs[0].has_local_files = false;
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "remote-a"},
+        "b": {"session": "remote-b"}
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+
+    // Seed a local tab with a DIFFERENT ID from `"remote-split"`.
+    let local_tab_id = store.update(&mut cx, |store, cx| {
+        let core = store.test_core.clone();
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command)
+             VALUES ('local-chat-for-remote-test', 'Local', 'stopped', 'codex', 'codex')",
+            [],
+        )
+        .unwrap();
+        let layout = PaneLayout::single(
+            Some("local-chat-for-remote-test"),
+            &["local-chat-for-remote-test".into()],
+        );
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Local",
+            0,
+            &layout.serialize().unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        row.id
+    });
+    cx.run_until_parked();
+    assert_ne!(local_tab_id, "remote-split");
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-drop-characterize");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.update(|window, _| window.activate_window());
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.apply_tab_rows(cx);
+            assert!(root.tabs.activate(&local_tab_id));
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let (pane_a, pane_b) = window
+        .read_with(&visual, |root, _| {
+            let layout = root.front_page_layout().unwrap();
+            assert_eq!(layout.id, "remote-split");
+            let a = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some("remote-a"))
+                .unwrap()
+                .id
+                .clone();
+            let b = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some("remote-b"))
+                .unwrap()
+                .id
+                .clone();
+            (a, b)
+        })
+        .unwrap();
+    let a_grip_sel: &'static str = Box::leak(format!("PANE_DRAG_GRIP:{pane_a}").into_boxed_str());
+    let a_locked_sel: &'static str =
+        Box::leak(format!("PANE_DRAG_GRIP_LOCKED:{pane_a}").into_boxed_str());
+    let a_split_sel: &'static str = Box::leak(format!("PANE_SPLIT:{pane_a}").into_boxed_str());
+    let a_max_sel: &'static str = Box::leak(format!("PANE_MAXIMIZE:{pane_a}").into_boxed_str());
+    let a_close_sel: &'static str = Box::leak(format!("PANE_CLOSE:{pane_a}").into_boxed_str());
+    let b_island_sel: &'static str = Box::leak(format!("PANE_ISLAND:{pane_b}").into_boxed_str());
+    let b_split_sel: &'static str = Box::leak(format!("PANE_SPLIT:{pane_b}").into_boxed_str());
+    let b_max_sel: &'static str = Box::leak(format!("PANE_MAXIMIZE:{pane_b}").into_boxed_str());
+    let b_close_sel: &'static str = Box::leak(format!("PANE_CLOSE:{pane_b}").into_boxed_str());
+
+    // Focus pane_a and verify unlocked remote split button eligibility (#1947 preserved).
+    window
+        .update(&mut visual, |root, _, cx| root.focus_pane(&pane_a, cx))
+        .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds(a_grip_sel).is_some());
+    assert!(visual.debug_bounds(a_locked_sel).is_none());
+    assert!(visual.debug_bounds(a_split_sel).is_some());
+    assert!(visual.debug_bounds(a_max_sel).is_some());
+    assert!(visual.debug_bounds(a_close_sel).is_some());
+    assert!(visual.debug_bounds(b_split_sel).is_none());
+    assert!(visual.debug_bounds(b_max_sel).is_none());
+    assert!(visual.debug_bounds(b_close_sel).is_none());
+
+    // Helper: pointer drag from pane_a grip to pane_b right edge, returning preview before release.
+    let drag_a_to_b =
+        |v: &mut VisualTestContext| -> Option<(crate::surfaces::panes::PaneKey, DropSide)> {
+            let grip = v
+                .debug_bounds(a_grip_sel)
+                .or_else(|| v.debug_bounds(a_locked_sel))
+                .unwrap();
+            let target = v.debug_bounds(b_island_sel).unwrap();
+            let dest = point(target.right() - px(16.), target.center().y);
+            v.simulate_mouse_down(grip.center(), MouseButton::Left, Modifiers::default());
+            v.simulate_mouse_move(
+                grip.center() + point(px(12.), px(12.)),
+                Some(MouseButton::Left),
+                Modifiers::default(),
+            );
+            v.simulate_mouse_move(dest, Some(MouseButton::Left), Modifiers::default());
+            v.run_until_parked();
+            let preview = window
+                .read_with(v, |root, _| root.panes.drop_target.clone())
+                .unwrap();
+            v.simulate_mouse_up(dest, MouseButton::Left, Modifiers::default());
+            v.run_until_parked();
+            preview
+        };
+
+    // Case 1 (#1957 baseline): local active tab ID differs from `"remote-split"`.
+    // Preview DOES appear on pane_b, then `apply_pane_drop` clears drop_target and returns
+    // early without sending a `layout` request because `self.tabs.active().id != drag.tab_id`.
+    let preview_mismatch = drag_a_to_b(&mut visual);
+    assert_eq!(
+        preview_mismatch,
+        Some((
+            crate::surfaces::panes::PaneKey::new("remote-split", &pane_b),
+            DropSide::Right,
+        )),
+        "unlocked remote split drag must arm the drop preview"
+    );
+    assert_eq!(
+        fake.request_count("layout"),
+        0,
+        "baseline #1957: mismatched local active tab ID stops apply_pane_drop before move_pane"
+    );
+    window
+        .read_with(&visual, |root, _| assert_eq!(root.panes.drop_target, None))
+        .unwrap();
+
+    // Case 2 (#1957 baseline): NO local active tab (`self.tabs.active().is_none()`).
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.tabs.clear_active();
+            assert!(root.tabs.active().is_none());
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let preview_no_local = drag_a_to_b(&mut visual);
+    assert_eq!(
+        preview_no_local,
+        Some((
+            crate::surfaces::panes::PaneKey::new("remote-split", &pane_b),
+            DropSide::Right,
+        )),
+    );
+    assert_eq!(
+        fake.request_count("layout"),
+        0,
+        "baseline #1957: absent local active tab stops apply_pane_drop before move_pane"
+    );
+
+    // Case 3: when local active tab happens to share `"remote-split"`, `apply_pane_drop`
+    // passes its local-tab guard and dispatches one remote `layout` request via `move_pane`.
+    window
+        .update(&mut visual, |root, _, cx| {
+            let matching = runner_core::protocol::node::NodeRow {
+                id: "remote-split".into(),
+                parent_id: None,
+                position: 0,
+                node_type: runner_core::protocol::node::NodeType::Tab,
+                name: Some("Matching".into()),
+                ref_id: None,
+                layout: Some(PaneLayout::single(None, &[]).serialize().unwrap()),
+                pinned_position: None,
+                last_completed_at: None,
+                last_viewed_at: None,
+                created_at: String::new(),
+            };
+            root.tabs.replace_rows(&[matching]);
+            assert!(root.tabs.activate("remote-split"));
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let preview_matching = drag_a_to_b(&mut visual);
+    assert_eq!(
+        preview_matching,
+        Some((
+            crate::surfaces::panes::PaneKey::new("remote-split", &pane_b),
+            DropSide::Right,
+        )),
+    );
+    wait_until(
+        &mut visual,
+        "matching-id unlocked remote layout RPC sent",
+        |_| fake.request_count("layout") == 1,
+    );
+
+    // Host applies the move and locks the tab (`has_local_files: true`) for Case 4 (REMOTE-WS-01):
+    // locked remote mixed tab locks the grip and blocks even a matching-ID drop through
+    // `apply_pane_drop` -> `move_pane`.
+    let mut locked = data.clone();
+    locked.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": {"session": "remote-b"},
+        "b": {"session": "remote-a"}
+    }))
+    .unwrap();
+    locked.tabs[0].has_local_files = true;
+    fake.set_overview(locked);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.choose_computer(computers()[1].clone(), false, window, cx);
+        })
+        .unwrap();
+    wait_until(&mut visual, "locked remote grip rendered", |v| {
+        window
+            .read_with(v, |root, _| {
+                !root.remote_client.layout_pending("remote-split")
+            })
+            .unwrap()
+            && v.debug_bounds(a_locked_sel).is_some()
+    });
+    let (locked_pane_a, locked_pane_b) = window
+        .read_with(&visual, |root, _| {
+            let layout = root.front_page_layout().unwrap();
+            let a = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some("remote-a"))
+                .unwrap()
+                .id
+                .clone();
+            let b = layout
+                .root
+                .leaves()
+                .into_iter()
+                .find(|l| l.session_id.as_deref() == Some("remote-b"))
+                .unwrap()
+                .id
+                .clone();
+            (a, b)
+        })
+        .unwrap();
+    let locked_preview = drag_a_to_b(&mut visual);
+    assert_eq!(
+        locked_preview, None,
+        "locked remote mixed tab grip must not start a PaneDrag or preview"
+    );
+    assert_eq!(fake.request_count("layout"), 1);
+
+    // Even if `apply_pane_drop` is invoked directly with a synthetic drop target while
+    // locked, `move_pane` blocks it with `ui.remote_mixed_tab_layout_locked`.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.panes.update_drop_target(Some((
+                crate::surfaces::panes::PaneKey::new("remote-split", &locked_pane_b),
+                DropSide::Right,
+            )));
+            root.apply_pane_drop(
+                &crate::surfaces::root::PaneDrag {
+                    tab_id: "remote-split".into(),
+                    pane_id: locked_pane_a.clone(),
+                    label: "Remote A".into(),
+                    icon: crate::chat_icon::ChatIcon::generic("terminal.svg"),
+                    live: false,
+                },
+                window,
+                cx,
+            );
+            assert!(root.toasts.active().is_some());
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("layout"), 1);
+
+    window
+        .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn remote_pane_controls_capability_matrix() {
+    use gpui::{point, Modifiers, MouseButton};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    struct CapabilityCase<'a> {
+        name: &'a str,
+        is_shell_tab: bool,
+        features: &'a [&'a str],
+        expect_split: bool,
+        expect_close: bool,
+        expect_draggable: bool,
+    }
+
+    let cases = [
+        CapabilityCase {
+            name: "no-layout-chat",
+            is_shell_tab: false,
+            features: &["overview", "ping"],
+            expect_split: false,
+            expect_close: false,
+            expect_draggable: false,
+        },
+        CapabilityCase {
+            name: "layout-only-chat",
+            is_shell_tab: false,
+            features: &["overview", "ping", "layout"],
+            expect_split: true,
+            expect_close: false,
+            expect_draggable: true,
+        },
+        CapabilityCase {
+            name: "layout-only-shell",
+            is_shell_tab: true,
+            features: &["overview", "ping", "layout"],
+            expect_split: false,
+            expect_close: false,
+            expect_draggable: true,
+        },
+        CapabilityCase {
+            name: "shell-with-startShell-and-close",
+            is_shell_tab: true,
+            features: &["overview", "ping", "layout", "startShell", "close"],
+            expect_split: true,
+            expect_close: true,
+            expect_draggable: true,
+        },
+    ];
+
+    for CapabilityCase {
+        name,
+        is_shell_tab,
+        features,
+        expect_split,
+        expect_close,
+        expect_draggable,
+    } in cases
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, _clients) = fixture(&mut cx, temp.path());
+        fake.set_features(features);
+
+        let mut data = overview();
+        let runtime = if is_shell_tab { "shell" } else { "codex" };
+        let mut sess_a = data.sessions["s"].clone();
+        sess_a.runtime = Some(runtime.into());
+        sess_a.title = "Remote A".into();
+        let mut sess_b = sess_a.clone();
+        sess_b.title = "Remote B".into();
+        data.sessions.insert("remote-a".into(), sess_a);
+        data.sessions.insert("remote-b".into(), sess_b);
+        data.tabs[0].id = "remote-caps".into();
+        data.tabs[0].has_local_files = false;
+        data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+            "split": "row",
+            "sizes": [0.5, 0.5],
+            "a": {"session": "remote-a"},
+            "b": {"session": "remote-b"}
+        }))
+        .unwrap();
+        fake.set_overview(data);
+
+        let window = add_window(&mut cx, &store, temp.path(), name);
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(size(px(1600.), px(900.)));
+        visual.update(|window, _| window.activate_window());
+        window
+            .update(&mut visual, |root, window, cx| {
+                root.choose_computer(computers()[1].clone(), false, window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+
+        let (pane_a, pane_b) = window
+            .read_with(&visual, |root, _| {
+                let layout = root.front_page_layout().unwrap();
+                let a = layout
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| l.session_id.as_deref() == Some("remote-a"))
+                    .unwrap()
+                    .id
+                    .clone();
+                let b = layout
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|l| l.session_id.as_deref() == Some("remote-b"))
+                    .unwrap()
+                    .id
+                    .clone();
+                (a, b)
+            })
+            .unwrap();
+        window
+            .update(&mut visual, |root, _, cx| root.focus_pane(&pane_a, cx))
+            .unwrap();
+        visual.run_until_parked();
+
+        let a_grip_sel: &'static str =
+            Box::leak(format!("PANE_DRAG_GRIP:{pane_a}").into_boxed_str());
+        let a_split_sel: &'static str = Box::leak(format!("PANE_SPLIT:{pane_a}").into_boxed_str());
+        let a_max_sel: &'static str = Box::leak(format!("PANE_MAXIMIZE:{pane_a}").into_boxed_str());
+        let a_close_sel: &'static str = Box::leak(format!("PANE_CLOSE:{pane_a}").into_boxed_str());
+        let b_island_sel: &'static str =
+            Box::leak(format!("PANE_ISLAND:{pane_b}").into_boxed_str());
+        let b_max_sel: &'static str = Box::leak(format!("PANE_MAXIMIZE:{pane_b}").into_boxed_str());
+
+        assert_eq!(
+            visual.debug_bounds(a_split_sel).is_some(),
+            expect_split,
+            "{name}: split button availability"
+        );
+        assert!(
+            visual.debug_bounds(a_max_sel).is_some(),
+            "{name}: maximize always appears on focused split pane"
+        );
+        assert_eq!(
+            visual.debug_bounds(a_close_sel).is_some(),
+            expect_close,
+            "{name}: close button availability"
+        );
+        assert!(
+            visual.debug_bounds(b_max_sel).is_none(),
+            "{name}: unfocused split pane hides layout controls"
+        );
+
+        let grip = visual.debug_bounds(a_grip_sel).unwrap();
+        let target = visual.debug_bounds(b_island_sel).unwrap();
+        let dest = point(target.right() - px(16.), target.center().y);
+        visual.simulate_mouse_down(grip.center(), MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(
+            grip.center() + point(px(12.), px(12.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_move(dest, Some(MouseButton::Left), Modifiers::default());
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |root, _| {
+                assert_eq!(
+                    root.panes.drop_target.is_some(),
+                    expect_draggable,
+                    "{name}: drag grip preview eligibility"
+                );
+            })
+            .unwrap();
+        visual.simulate_mouse_up(dest, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+
+        window
+            .update(&mut visual, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+}

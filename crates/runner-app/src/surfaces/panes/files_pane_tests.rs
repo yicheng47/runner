@@ -11327,4 +11327,800 @@ fn split_peer_files_header_hides_inactive_layout_actions_and_guards_first_click(
         .unwrap();
 }
 
+#[test]
+fn peer_files_and_session_drag_drop_matrix_preserves_identity_focus_guards_and_modes() {
+    use gpui::{point, MouseButton};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let mut long_body = String::new();
+    for line in 1..=120 {
+        long_body.push_str(&format!("pub fn line_{line}() {{ let _ = {line}; }}\n"));
+    }
+    init_git_repo(&repo, &[("lib.rs", &long_body)]);
+    // Dirty working-tree modification so PEER_FILES_CHANGES_DOT renders.
+    std::fs::write(
+        repo.join("lib.rs"),
+        format!("{long_body}pub fn dirty() {{}}\n"),
+    )
+    .unwrap();
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (split_tab_id, files_pane) = store.update(&mut cx, |store, cx| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        let conn = store.test_core.db.get().unwrap();
+        conn.execute(
+            "UPDATE sessions SET status = 'running', cwd = ?1, files_root = ?1 WHERE id = 'direct-agent'",
+            [repo.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        let mut split = PaneLayout::single(Some("direct-agent"), &[]);
+        let files_pane = split.split("p1", SplitOrientation::Row).unwrap();
+        split
+            .assign_app(
+                &files_pane,
+                PaneApp::Files(FilesPaneState {
+                    root: repo.clone(),
+                    tree_filter: None,
+                    navigator: FilesPaneNavigator::Files,
+                }),
+            )
+            .unwrap();
+        assert!(split.focus_pane("p1"));
+        let split_tab_id = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "",
+            0,
+            &split.serialize().unwrap(),
+        )
+        .unwrap()
+        .id;
+        drop(conn);
+        store.settings.sidebar_collapsed = false;
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (split_tab_id, files_pane)
+    });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "pane-controls-drop-matrix".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        assert!(root.tabs.activate(&split_tab_id));
+        root.route = crate::AppRoute::Chat;
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let files_grip_sel: &'static str =
+        Box::leak(format!("PANE_DRAG_GRIP:{files_pane}").into_boxed_str());
+    let files_island_sel: &'static str =
+        Box::leak(format!("PEER_FILES_PANE:{files_pane}").into_boxed_str());
+    let files_split_sel: &'static str =
+        Box::leak(format!("PANE_SPLIT:{files_pane}").into_boxed_str());
+    let files_max_sel: &'static str =
+        Box::leak(format!("PANE_MAXIMIZE:{files_pane}").into_boxed_str());
+    let files_close_sel: &'static str =
+        Box::leak(format!("PANE_CLOSE:{files_pane}").into_boxed_str());
+
+    wait_until(&mut visual, "Files tree and dirty dot ready", |v| {
+        v.debug_bounds("FILES_ROW lib.rs").is_some()
+            && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
+    });
+
+    // Open lib.rs so we verify viewer tabs survive pane moves and header modes.
+    click(&mut visual, "FILES_ROW lib.rs");
+    wait_until(&mut visual, "lib.rs opened in viewer", |v| {
+        v.debug_bounds("FILE_TAB_STRIP").is_some()
+    });
+
+    // 1. Two-column mode splits grip into viewer leading (`peer_leading`) and layout
+    //    controls into the right navigator column, keeping the dirty dot visible.
+    let grip_bounds = visual.debug_bounds(files_grip_sel).unwrap();
+    let nav_col = visual
+        .debug_bounds(Box::leak(
+            format!("PEER_FILES_NAV_COLUMN:{files_pane}").into_boxed_str(),
+        ))
+        .unwrap();
+    let close_bounds = visual.debug_bounds(files_close_sel).unwrap();
+    assert!(grip_bounds.right() <= nav_col.left());
+    assert!(close_bounds.left() >= nav_col.left());
+    assert!(visual.debug_bounds("PEER_FILES_CHANGES_DOT").is_some());
+
+    // 2. Disabled Files mode (both settings off) still keeps grip and focused layout controls.
+    host.update(&mut visual, |root, _, cx| {
+        root.app_store.update(cx, |store, _| {
+            store.settings.files_view = false;
+            store.settings.changes_view = false;
+        });
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("FILES_PANE_DISABLED").is_some());
+    assert!(visual.debug_bounds(files_grip_sel).is_some());
+    assert!(visual.debug_bounds(files_split_sel).is_some());
+    assert!(visual.debug_bounds(files_max_sel).is_some());
+    assert!(visual.debug_bounds(files_close_sel).is_some());
+    host.update(&mut visual, |root, _, cx| {
+        root.app_store.update(cx, |store, _| {
+            store.settings.files_view = true;
+            store.settings.changes_view = true;
+        });
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    wait_until(&mut visual, "re-enabled Files viewer ready", |v| {
+        v.debug_bounds("FILE_TAB_STRIP").is_some()
+            && v.debug_bounds("PEER_FILES_CHANGES_DOT").is_some()
+    });
+
+    // Helper: pointer drag from grip to destination, returning preview observed at midpoint.
+    let drag_between = |v: &mut VisualTestContext,
+                        from: gpui::Point<gpui::Pixels>,
+                        mid: gpui::Point<gpui::Pixels>,
+                        release: gpui::Point<gpui::Pixels>|
+     -> Option<(PaneKey, DropSide)> {
+        v.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        v.simulate_mouse_move(
+            from + point(px(12.), px(12.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        v.simulate_mouse_move(mid, Some(MouseButton::Left), Modifiers::default());
+        v.run_until_parked();
+        let preview_at_mid = host
+            .read_with(v, |root, _| root.panes.drop_target.clone())
+            .unwrap();
+        if release != mid {
+            v.simulate_mouse_move(release, Some(MouseButton::Left), Modifiers::default());
+            v.run_until_parked();
+        }
+        v.simulate_mouse_up(release, MouseButton::Left, Modifiers::default());
+        v.run_until_parked();
+        preview_at_mid
+    };
+
+    // 3. Self-drop on p1 produces no preview and leaves pane order intact.
+    let p1_grip = visual.debug_bounds("PANE_DRAG_GRIP:p1").unwrap();
+    let p1_island = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let p2_island = visual.debug_bounds(files_island_sel).unwrap();
+    let self_preview = drag_between(
+        &mut visual,
+        p1_grip.center(),
+        point(p1_island.right() - px(16.), p1_island.center().y),
+        point(p1_island.right() - px(16.), p1_island.center().y),
+    );
+    assert_eq!(self_preview, None, "self-drop must not arm a drop preview");
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.panes.drop_target, None);
+        let leaves: Vec<_> = root
+            .tabs
+            .active()
+            .unwrap()
+            .root
+            .leaves()
+            .into_iter()
+            .map(|l| l.id.clone())
+            .collect();
+        assert_eq!(leaves, vec!["p1", files_pane.as_str()]);
+    })
+    .unwrap();
+
+    // 4. Canceled drop: drag p1 over Files right edge (preview arms), move outside both
+    //    panes (preview clears), and release without changing layout.
+    let p2_right = point(p2_island.right() - px(16.), p2_island.center().y);
+    let outside = point(px(4.), px(4.));
+    let canceled_preview = drag_between(&mut visual, p1_grip.center(), p2_right, outside);
+    assert_eq!(
+        canceled_preview,
+        Some((PaneKey::new(&split_tab_id, &files_pane), DropSide::Right))
+    );
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.panes.drop_target, None);
+        let leaves: Vec<_> = root
+            .tabs
+            .active()
+            .unwrap()
+            .root
+            .leaves()
+            .into_iter()
+            .map(|l| l.id.clone())
+            .collect();
+        assert_eq!(leaves, vec!["p1", files_pane.as_str()]);
+    })
+    .unwrap();
+
+    // 5. Cross-tab PaneDrag sent through apply_pane_drop clears preview and does not mutate.
+    host.update(&mut visual, |root, window, cx| {
+        root.panes.update_drop_target(Some((
+            PaneKey::new(&split_tab_id, &files_pane),
+            DropSide::Right,
+        )));
+        root.apply_pane_drop(
+            &PaneDrag {
+                tab_id: "other-tab".into(),
+                pane_id: "p1".into(),
+                label: "Other".into(),
+                icon: ChatIcon::generic("terminal.svg"),
+                live: false,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(root.panes.drop_target, None);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    host.read_with(&visual, |root, _| {
+        let leaves: Vec<_> = root
+            .tabs
+            .active()
+            .unwrap()
+            .root
+            .leaves()
+            .into_iter()
+            .map(|l| l.id.clone())
+            .collect();
+        assert_eq!(leaves, vec!["p1", files_pane.as_str()]);
+    })
+    .unwrap();
+
+    // 6. Pending write guard rejects drop with `ui.tab_change_pending` and leaves layout intact.
+    host.update(&mut visual, |root, _, cx| {
+        root.app_store
+            .read(cx)
+            .launcher_tabs_pending
+            .lock()
+            .unwrap()
+            .insert(format!("local:{split_tab_id}"), None);
+    })
+    .unwrap();
+    let pending_preview = drag_between(&mut visual, p1_grip.center(), p2_right, p2_right);
+    assert_eq!(
+        pending_preview,
+        Some((PaneKey::new(&split_tab_id, &files_pane), DropSide::Right))
+    );
+    host.update(&mut visual, |root, _, cx| {
+        assert!(
+            root.toasts.active().is_some(),
+            "pending tab write must surface an error toast on drop"
+        );
+        let leaves: Vec<_> = root
+            .tabs
+            .active()
+            .unwrap()
+            .root
+            .leaves()
+            .into_iter()
+            .map(|l| l.id.clone())
+            .collect();
+        assert_eq!(leaves, vec!["p1", files_pane.as_str()]);
+        root.app_store
+            .read(cx)
+            .launcher_tabs_pending
+            .lock()
+            .unwrap()
+            .remove(&format!("local:{split_tab_id}"));
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 7. Too-small drop target: narrow window so each pane is < 2 * MIN_SPLIT_PANE_WIDTH
+    //    horizontally -> left/right drag-move produces no preview and no move.
+    visual.simulate_resize(size(px(820.), px(900.)));
+    visual.run_until_parked();
+    let small_p1_grip = visual.debug_bounds("PANE_DRAG_GRIP:p1").unwrap();
+    let small_p2_island = visual.debug_bounds(files_island_sel).unwrap();
+    assert!(f32::from(small_p2_island.size.width) < 2. * MIN_SPLIT_PANE_WIDTH);
+    let small_p2_right = point(
+        small_p2_island.right() - px(12.),
+        small_p2_island.center().y,
+    );
+    let too_small_preview = drag_between(
+        &mut visual,
+        small_p1_grip.center(),
+        small_p2_right,
+        small_p2_right,
+    );
+    assert_eq!(
+        too_small_preview, None,
+        "too-small target pane must not allow a horizontal drop preview"
+    );
+    host.read_with(&visual, |root, _| {
+        let leaves: Vec<_> = root
+            .tabs
+            .active()
+            .unwrap()
+            .root
+            .leaves()
+            .into_iter()
+            .map(|l| l.id.clone())
+            .collect();
+        assert_eq!(leaves, vec!["p1", files_pane.as_str()]);
+    })
+    .unwrap();
+
+    // 8. Valid session -> Files drop at wide size preserves pane IDs, focus on p1,
+    //    chat session identity, open viewer tab and dirty dot.
+    visual.simulate_resize(size(px(1600.), px(900.)));
+    visual.run_until_parked();
+    let p1_grip = visual.debug_bounds("PANE_DRAG_GRIP:p1").unwrap();
+    let p2_island = visual.debug_bounds(files_island_sel).unwrap();
+    let p2_right = point(p2_island.right() - px(16.), p2_island.center().y);
+    let valid_preview = drag_between(&mut visual, p1_grip.center(), p2_right, p2_right);
+    assert_eq!(
+        valid_preview,
+        Some((PaneKey::new(&split_tab_id, &files_pane), DropSide::Right))
+    );
+    wait_until(&mut visual, "session -> Files drop commits", |v| {
+        host.read_with(v, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            let leaves: Vec<_> = layout
+                .root
+                .leaves()
+                .into_iter()
+                .map(|l| l.id.as_str())
+                .collect();
+            leaves == vec![files_pane.as_str(), "p1"] && layout.focused_pane_id == "p1"
+        })
+        .unwrap()
+    });
+    host.read_with(&visual, |root, cx| {
+        let layout = root.tabs.active().unwrap();
+        assert_eq!(
+            layout.leaf("p1").unwrap().session_id.as_deref(),
+            Some("direct-agent")
+        );
+        assert!(layout.leaf(&files_pane).unwrap().files_app().is_some());
+        let viewer = root.peer_files.viewer(&split_tab_id, &files_pane).unwrap();
+        assert!(
+            viewer.read(cx).has_tabs(),
+            "Files viewer tabs must survive pane reorder"
+        );
+    })
+    .unwrap();
+    assert!(visual.debug_bounds("PEER_FILES_CHANGES_DOT").is_some());
+
+    // 9. Valid Files -> session drop moves Files back to the right, keeping focus on Files.
+    let p2_grip = visual.debug_bounds(files_grip_sel).unwrap();
+    let p1_island = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let p1_right = point(p1_island.right() - px(16.), p1_island.center().y);
+    let files_drop_preview = drag_between(&mut visual, p2_grip.center(), p1_right, p1_right);
+    assert_eq!(
+        files_drop_preview,
+        Some((PaneKey::new(&split_tab_id, "p1"), DropSide::Right))
+    );
+    wait_until(&mut visual, "Files -> session drop commits", |v| {
+        host.read_with(v, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            let leaves: Vec<_> = layout
+                .root
+                .leaves()
+                .into_iter()
+                .map(|l| l.id.as_str())
+                .collect();
+            leaves == vec!["p1", files_pane.as_str()] && layout.focused_pane_id == files_pane
+        })
+        .unwrap()
+    });
+    assert!(visual.debug_bounds(files_split_sel).is_some());
+    assert!(visual.debug_bounds(files_max_sel).is_some());
+    assert!(visual.debug_bounds(files_close_sel).is_some());
+    assert!(visual.debug_bounds("PANE_CLOSE:p1").is_none());
+
+    // 10. Tab-landing close guard blocks close on both Files and session panes;
+    //     once unguarded, running chat close opens confirmation while Files close removes only Files.
+    host.update(&mut visual, |root, _, cx| {
+        root.tab_landed_at = Some(Instant::now());
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    click(&mut visual, files_close_sel);
+    host.read_with(&visual, |root, _| {
+        assert_eq!(
+            root.tabs.active().unwrap().root.leaves().len(),
+            2,
+            "tab_close_guarded must block Files pane close right after landing"
+        );
+    })
+    .unwrap();
+
+    host.update(&mut visual, |root, _, cx| {
+        root.focus_pane("p1", cx);
+        root.tab_landed_at = Some(Instant::now());
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    click(&mut visual, "PANE_CLOSE:p1");
+    host.read_with(&visual, |root, _| {
+        assert!(
+            !root.panes.has_close_confirm(),
+            "tab_close_guarded must block chat close confirmation right after landing"
+        );
+    })
+    .unwrap();
+
+    // Unguarded running chat close opens confirmation; dismissing preserves both panes.
+    host.update(&mut visual, |root, _, cx| {
+        root.tab_landed_at = None;
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    click(&mut visual, "PANE_CLOSE:p1");
+    host.read_with(&visual, |root, _| {
+        assert!(
+            root.panes.has_close_confirm(),
+            "unguarded running chat close must open confirmation dialog"
+        );
+    })
+    .unwrap();
+    host.update(&mut visual, |root, _, cx| {
+        root.panes.clear_close_confirm();
+        root.focus_pane(&files_pane, cx);
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // Unguarded Files close removes only the Files pane and restores focus to p1.
+    click(&mut visual, files_close_sel);
+    wait_until(&mut visual, "Files pane closed", |v| {
+        host.read_with(v, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            layout.root.leaves().len() == 1 && layout.focused_pane_id == "p1"
+        })
+        .unwrap()
+    });
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn passive_local_mixed_tab_characterizes_session_and_files_drag_directions() {
+    use gpui::{point, MouseButton};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo, &[("lib.rs", "fn main() {}\n")]);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (tab_id, files_pane) = store.update(&mut cx, |store, cx| {
+        let core = store.test_core.clone();
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root)
+             VALUES ('passive-mixed-chat', 'Passive Mixed Chat', 'running', 'codex', 'codex', ?1, ?1)",
+            [repo.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let mut split = PaneLayout::single(Some("passive-mixed-chat"), &["passive-mixed-chat".into()]);
+        let files_pane = split.split("p1", SplitOrientation::Row).unwrap();
+        split
+            .assign_app(
+                &files_pane,
+                PaneApp::Files(FilesPaneState {
+                    root: repo.clone(),
+                    tree_filter: None,
+                    navigator: FilesPaneNavigator::Files,
+                }),
+            )
+            .unwrap();
+        assert!(split.focus_pane("p1"));
+        let row = runner_daemon::repo::node::create_tab(
+            &conn,
+            None,
+            "Passive Mixed",
+            0,
+            &split.serialize().unwrap(),
+        )
+        .unwrap();
+        drop(conn);
+        let events: std::sync::Arc<dyn runner_daemon::session::manager::SessionEvents> =
+            std::sync::Arc::new(core.session_events());
+        core.sessions
+            .prepare_unlisted_terminal("passive-mixed-chat", (80, 24), &core.db, &events)
+            .unwrap();
+        store.bridge.attach("passive-mixed-chat").unwrap();
+        store.replace_nodes(
+            runner_daemon::repo::node::list(&core.db.get().unwrap()).unwrap(),
+            cx,
+        );
+        store.settings.sidebar_collapsed = false;
+        store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        (row.id, files_pane)
+    });
+    cx.run_until_parked();
+
+    let owner_win = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "owner-mixed".into(),
+            temp.path().join("logs-owner"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.activate_tab(&tab_id, window, cx);
+        root
+    });
+    let passive_win = cx.add_window(|window, cx| {
+        let mut root = NativeRoot::new(
+            "passive-mixed".into(),
+            temp.path().join("logs-passive"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        root.route = AppRoute::Chat;
+        root.activate_tab(&tab_id, window, cx);
+        root
+    });
+    let mut visual_owner = VisualTestContext::from_window(owner_win.into(), &cx);
+    visual_owner.simulate_resize(size(px(1600.), px(900.)));
+    let mut visual_passive = VisualTestContext::from_window(passive_win.into(), &cx);
+    visual_passive.simulate_resize(size(px(1600.), px(900.)));
+    visual_owner.run_until_parked();
+    visual_passive.run_until_parked();
+
+    assert!(
+        !owner_win
+            .read_with(&visual_owner, |root, cx| {
+                root.is_passive_local_tab(root.tabs.active().unwrap(), cx)
+            })
+            .unwrap(),
+        "owner window holds terminal control"
+    );
+    assert!(
+        passive_win
+            .read_with(&visual_passive, |root, cx| {
+                root.is_passive_local_tab(root.tabs.active().unwrap(), cx)
+            })
+            .unwrap(),
+        "second window viewing the mixed split tab must be passive"
+    );
+
+    let files_grip_sel: &'static str =
+        Box::leak(format!("PANE_DRAG_GRIP:{files_pane}").into_boxed_str());
+    let files_island_sel: &'static str =
+        Box::leak(format!("PEER_FILES_PANE:{files_pane}").into_boxed_str());
+    let files_close_sel: &'static str =
+        Box::leak(format!("PANE_CLOSE:{files_pane}").into_boxed_str());
+
+    // Baseline eligibility on passive mixed tab: focused p1 shows layout controls,
+    // unfocused Files hides them, and both grips render.
+    assert!(visual_passive.debug_bounds("PANE_DRAG_GRIP:p1").is_some());
+    assert!(visual_passive.debug_bounds(files_grip_sel).is_some());
+    assert!(visual_passive.debug_bounds("PANE_SPLIT:p1").is_some());
+    assert!(visual_passive.debug_bounds("PANE_MAXIMIZE:p1").is_some());
+    assert!(visual_passive.debug_bounds("PANE_CLOSE:p1").is_some());
+    assert!(visual_passive.debug_bounds(files_close_sel).is_none());
+
+    // Direction 1 (Files -> session on passive tab — baseline #1958):
+    // Files grip checks `!passive`, so clicking focuses Files without taking control,
+    // dragging starts no PaneDrag, sets no preview, and leaves pane order unchanged.
+    let passive_files_grip = visual_passive.debug_bounds(files_grip_sel).unwrap();
+    let passive_p1_island = visual_passive.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let p1_left = point(
+        passive_p1_island.left() + px(16.),
+        passive_p1_island.center().y,
+    );
+    visual_passive.simulate_mouse_down(
+        passive_files_grip.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual_passive.simulate_mouse_move(
+        passive_files_grip.center() + point(px(12.), px(12.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual_passive.simulate_mouse_move(p1_left, Some(MouseButton::Left), Modifiers::default());
+    visual_passive.run_until_parked();
+    passive_win
+        .read_with(&visual_passive, |root, cx| {
+            assert!(
+                !cx.has_active_drag(),
+                "passive Files grip must not start a PaneDrag"
+            );
+            assert_eq!(root.panes.drop_target, None);
+            assert_eq!(root.tabs.active().unwrap().focused_pane_id, files_pane);
+            assert!(
+                root.is_passive_local_tab(root.tabs.active().unwrap(), cx),
+                "Files grip interaction must not take terminal control"
+            );
+        })
+        .unwrap();
+    visual_passive.simulate_mouse_up(p1_left, MouseButton::Left, Modifiers::default());
+    visual_passive.run_until_parked();
+    passive_win
+        .read_with(&visual_passive, |root, _| {
+            let leaves: Vec<_> = root
+                .tabs
+                .active()
+                .unwrap()
+                .root
+                .leaves()
+                .into_iter()
+                .map(|l| l.id.clone())
+                .collect();
+            assert_eq!(leaves, vec!["p1", files_pane.as_str()]);
+        })
+        .unwrap();
+
+    // Passive Files close click is also ignored by `close_peer_files_pane`.
+    passive_win
+        .update(&mut visual_passive, |root, _, cx| {
+            root.tab_landed_at = None;
+            cx.notify();
+        })
+        .unwrap();
+    visual_passive.run_until_parked();
+    click(&mut visual_passive, files_close_sel);
+    passive_win
+        .read_with(&visual_passive, |root, _| {
+            assert_eq!(root.tabs.active().unwrap().root.leaves().len(), 2);
+        })
+        .unwrap();
+
+    // Direction 2 (session -> Files on passive tab — baseline #1958):
+    // Session grip checks layout support and remote lock (not local passivity), so dragging
+    // p1 onto Files arms the drop preview and commits via `apply_pane_drop` without taking
+    // terminal control from Window 1.
+    let passive_p1_grip = visual_passive.debug_bounds("PANE_DRAG_GRIP:p1").unwrap();
+    let passive_files_island = visual_passive.debug_bounds(files_island_sel).unwrap();
+    let p2_right = point(
+        passive_files_island.right() - px(16.),
+        passive_files_island.center().y,
+    );
+    visual_passive.simulate_mouse_down(
+        passive_p1_grip.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual_passive.simulate_mouse_move(
+        passive_p1_grip.center() + point(px(12.), px(12.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual_passive.simulate_mouse_move(p2_right, Some(MouseButton::Left), Modifiers::default());
+    visual_passive.run_until_parked();
+    passive_win
+        .read_with(&visual_passive, |root, cx| {
+            assert!(
+                cx.has_active_drag(),
+                "baseline #1958: session grip starts PaneDrag even on a passive local tab"
+            );
+            assert_eq!(
+                root.panes.drop_target,
+                Some((PaneKey::new(&tab_id, &files_pane), DropSide::Right))
+            );
+            assert!(
+                root.is_passive_local_tab(root.tabs.active().unwrap(), cx),
+                "dragging session grip must not take terminal control"
+            );
+        })
+        .unwrap();
+    visual_passive.simulate_mouse_up(p2_right, MouseButton::Left, Modifiers::default());
+    wait_until(
+        &mut visual_passive,
+        "passive session -> Files drop commits",
+        |v| {
+            passive_win
+                .read_with(v, |root, _| {
+                    let layout = root.tabs.active().unwrap();
+                    let leaves: Vec<_> = layout
+                        .root
+                        .leaves()
+                        .into_iter()
+                        .map(|l| l.id.as_str())
+                        .collect();
+                    leaves == vec![files_pane.as_str(), "p1"] && layout.focused_pane_id == "p1"
+                })
+                .unwrap()
+        },
+    );
+    passive_win
+        .read_with(&visual_passive, |root, cx| {
+            assert!(
+                root.is_passive_local_tab(root.tabs.active().unwrap(), cx),
+                "session drag commit must leave terminal control with the owner window"
+            );
+        })
+        .unwrap();
+
+    // Active-owner contrast: in Window 1 (non-passive), dragging Files onto session DOES work.
+    wait_until(&mut visual_owner, "owner sees updated order", |v| {
+        owner_win
+            .read_with(v, |root, _| {
+                root.tabs.active().unwrap().root.leaves()[0].id == files_pane
+            })
+            .unwrap()
+    });
+    let owner_files_grip = visual_owner.debug_bounds(files_grip_sel).unwrap();
+    let owner_p1_island = visual_owner.debug_bounds("PANE_ISLAND:p1").unwrap();
+    let owner_p1_right = point(
+        owner_p1_island.right() - px(16.),
+        owner_p1_island.center().y,
+    );
+    visual_owner.simulate_mouse_down(
+        owner_files_grip.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual_owner.simulate_mouse_move(
+        owner_files_grip.center() + point(px(12.), px(12.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual_owner.simulate_mouse_move(
+        owner_p1_right,
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual_owner.run_until_parked();
+    owner_win
+        .read_with(&visual_owner, |root, _| {
+            assert_eq!(
+                root.panes.drop_target,
+                Some((PaneKey::new(&tab_id, "p1"), DropSide::Right))
+            );
+        })
+        .unwrap();
+    visual_owner.simulate_mouse_up(owner_p1_right, MouseButton::Left, Modifiers::default());
+    wait_until(
+        &mut visual_owner,
+        "owner Files -> session drop commits",
+        |v| {
+            owner_win
+                .read_with(v, |root, _| {
+                    let layout = root.tabs.active().unwrap();
+                    let leaves: Vec<_> = layout
+                        .root
+                        .leaves()
+                        .into_iter()
+                        .map(|l| l.id.as_str())
+                        .collect();
+                    leaves == vec!["p1", files_pane.as_str()]
+                        && layout.focused_pane_id == files_pane
+                })
+                .unwrap()
+        },
+    );
+
+    passive_win
+        .update(&mut visual_passive, |_, window, _| window.remove_window())
+        .unwrap();
+    owner_win
+        .update(&mut visual_owner, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
 mod tab_writes;
