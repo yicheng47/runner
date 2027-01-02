@@ -470,7 +470,7 @@ pub(super) fn targets_changed(next: &[DialTarget], current: &[DialTarget]) -> bo
 pub(super) fn higher_probe_delay(
     higher_targets: &[DialTarget],
     backoff_idx: usize,
-    relay_cooldown: Option<Duration>,
+    relay_cooldown: impl FnOnce() -> Option<Duration>,
 ) -> (Duration, usize) {
     let idx = backoff_idx.min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
     let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[idx];
@@ -479,7 +479,7 @@ pub(super) fn higher_probe_delay(
             .iter()
             .all(|target| matches!(target, DialTarget::Relay { .. }))
     {
-        if let Some(remaining) = relay_cooldown {
+        if let Some(remaining) = relay_cooldown() {
             delay = delay.max(remaining);
         }
     }
@@ -497,19 +497,27 @@ pub(super) enum HigherProbePlan {
 
 pub(super) fn select_higher_probe_plan(
     higher_targets: &[DialTarget],
-    relay_cooldown: Option<Duration>,
+    relay_cooldown: impl FnOnce() -> Option<Duration>,
     backoff_idx: usize,
 ) -> Option<HigherProbePlan> {
     if higher_targets.is_empty() {
         return None;
     }
+    let relay_cd = if higher_targets
+        .iter()
+        .any(|target| matches!(target, DialTarget::Relay { .. }))
+    {
+        relay_cooldown()
+    } else {
+        None
+    };
     let targets: Vec<DialTarget> = higher_targets
         .iter()
-        .filter(|target| relay_cooldown.is_none() || !matches!(target, DialTarget::Relay { .. }))
+        .filter(|target| relay_cd.is_none() || !matches!(target, DialTarget::Relay { .. }))
         .cloned()
         .collect();
     if targets.is_empty() {
-        relay_cooldown.map(HigherProbePlan::WaitCooldown)
+        relay_cd.map(HigherProbePlan::WaitCooldown)
     } else {
         let retry_idx = backoff_idx.min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
         Some(HigherProbePlan::Probe {

@@ -561,31 +561,31 @@ fn race_winner_higher_targets_probes_and_failure_normalization_preserve_priority
     assert_eq!(higher.len(), 1);
     assert!(higher[0].same_target(&lan));
 
-    // Relay cooldown clamps probe delay only when ALL higher targets are relay.
-    let (delay, next_idx) = higher_probe_delay(
-        std::slice::from_ref(&relay),
-        0,
-        Some(Duration::from_secs(90)),
-    );
+    // Relay cooldown clamps probe delay only when ALL higher targets are relay, and stays lazy
+    // whenever any direct target is present.
+    let (delay, next_idx) = higher_probe_delay(std::slice::from_ref(&relay), 0, || {
+        Some(Duration::from_secs(90))
+    });
     assert_eq!(delay, Duration::from_secs(90));
     assert_eq!(next_idx, 1);
 
-    let (delay, next_idx) = higher_probe_delay(
-        &[lan.clone(), relay.clone()],
-        0,
-        Some(Duration::from_secs(90)),
-    );
+    let (delay, next_idx) = higher_probe_delay(&[lan.clone(), relay.clone()], 0, || {
+        panic!("relay cooldown must not be queried when direct targets are present")
+    });
     assert_eq!(delay, HIGHER_ROUTE_PROBE_BACKOFF[0]);
     assert_eq!(next_idx, 1);
 
-    let (delay, next_idx) = higher_probe_delay(std::slice::from_ref(&lan), 2, None);
+    let (delay, next_idx) = higher_probe_delay(std::slice::from_ref(&lan), 2, || {
+        panic!("relay cooldown must not be queried for direct-only targets")
+    });
     assert_eq!(delay, HIGHER_ROUTE_PROBE_BACKOFF[2]);
     assert_eq!(next_idx, 2);
 
-    // Probe plan filters relay under cooldown and falls back to WaitCooldown if none remain.
+    // Probe plan filters relay under cooldown, falls back to WaitCooldown if none remain,
+    // and avoids querying cooldown when no relay target is present.
     match select_higher_probe_plan(
         &[lan.clone(), relay.clone()],
-        Some(Duration::from_secs(40)),
+        || Some(Duration::from_secs(40)),
         1,
     ) {
         Some(HigherProbePlan::Probe {
@@ -599,14 +599,29 @@ fn race_winner_higher_targets_probes_and_failure_normalization_preserve_priority
         _ => panic!("expected direct-only probe plan"),
     }
     match select_higher_probe_plan(
+        std::slice::from_ref(&lan),
+        || panic!("relay cooldown must not be queried for direct-only probe plan"),
+        0,
+    ) {
+        Some(HigherProbePlan::Probe {
+            targets,
+            next_retry_s,
+        }) => {
+            assert_eq!(targets.len(), 1);
+            assert!(targets[0].same_target(&lan));
+            assert_eq!(next_retry_s, HIGHER_ROUTE_PROBE_BACKOFF[0].as_secs());
+        }
+        _ => panic!("expected direct-only probe plan"),
+    }
+    match select_higher_probe_plan(
         std::slice::from_ref(&relay),
-        Some(Duration::from_secs(40)),
+        || Some(Duration::from_secs(40)),
         0,
     ) {
         Some(HigherProbePlan::WaitCooldown(rem)) => assert_eq!(rem, Duration::from_secs(40)),
         _ => panic!("expected WaitCooldown when only relay is higher during cooldown"),
     }
-    assert!(select_higher_probe_plan(&[], None, 0).is_none());
+    assert!(select_higher_probe_plan(&[], || None, 0).is_none());
 
     // Probed route acceptance requires no mid-recheck policy change and target still higher.
     assert!(should_accept_probed_route(
