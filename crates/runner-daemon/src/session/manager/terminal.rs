@@ -1492,6 +1492,7 @@ impl SessionManager {
         };
         let reservation = (expected == Some(input)).then(|| {
             delivery.in_flight = true;
+            delivery.codex_revision = session.codex_input.revision;
             (delivery.generation, mid_turn)
         });
         (A::Offer(input), reservation)

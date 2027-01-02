@@ -124,6 +124,35 @@ impl StartupFixture {
         output
     }
 
+    fn attach_codex_terminal(&self) {
+        let pool = pool_with_schema();
+        pool.get().unwrap().execute(
+            "INSERT INTO sessions(id, status, agent_runtime) VALUES ('session', 'running', 'codex')",
+            [],
+        ).unwrap();
+        let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
+        let terminal = self
+            .manager
+            .create_terminal("session", 90, 24, &pool, &events)
+            .unwrap();
+        self.manager
+            .session_state("session")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .terminal = Some(terminal);
+    }
+
+    fn ingest(&self, bytes: &[u8]) {
+        self.manager
+            .ingest_output_chunk("session", Some("mission"), bytes, &Capture::default());
+    }
+
+    fn advance(&self, duration: Duration) {
+        *self.now.lock().unwrap() += duration;
+        self.drive();
+    }
+
     fn event(&self, runtime: Runtime, event: AgentEvent) {
         self.manager.publish_agent_event(
             "session",
@@ -231,6 +260,244 @@ impl Drop for StartupFixture {
     fn drop(&mut self) {
         self.manager.kill("session").unwrap();
     }
+}
+
+const CODEX_LOCK: &str =
+    "  🔒  This conversation is open in another app               r to retry\r\n\
+    Close it there and press R to continue here.\r\n\r\n\
+    r retry   f fork   ←/esc command center   ctrl+c/q exit   ctrl+t transcript";
+
+#[test]
+fn codex_dialogs_hold_inbox_and_reports_past_deadline_until_the_chat_returns() {
+    use crate::session::status::WaitReason;
+
+    for (id, kind, reason) in [
+        ("trust", "permission", WaitReason::Approval),
+        ("hooks", "permission", WaitReason::Approval),
+        ("update", "question", WaitReason::Answer),
+    ] {
+        let f = StartupFixture::new();
+        f.queue("queued before startup");
+        let now = Instant::now();
+        let output = f.launch("codex", true, now);
+        let launch = output.stop_flag();
+        f.attach_codex_terminal();
+        f.manager.startup_output("session", &launch, b"Codex", now);
+        let blocked =
+            format!("\x1b]7501;state=blocked:app=codex:kind={kind}:id=startup/{id}\x1b\\");
+        for chunk in blocked.as_bytes().chunks(7) {
+            f.ingest(chunk);
+        }
+        f.ingest(b"\x1b]7501;state=idle:app=codex\x07\x1b]7501;id=job:state=working:app=codex\x07");
+        f.ingest(b"\x1b]7501;state=clear:id=unrelated\x07");
+        f.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramIdentityUnavailable,
+            &Capture::default(),
+        );
+        let status = f.manager.agent_status("session").observation;
+        assert_eq!(status.interactions[0].reason, reason);
+        assert_eq!(status.program_status.unwrap().background_tasks, 1);
+        f.manager
+            .release_settled_startup("session", &launch, now + Duration::from_secs(180));
+        f.advance(Duration::from_secs(180));
+        assert!(f.manager.reserve_report("session").unwrap().is_none());
+        assert_eq!(
+            f.manager.reserve_delivery("session").unwrap(),
+            DeliveryReservation::HumanInteraction
+        );
+        assert!(f.fake.inputs.lock().unwrap().is_empty());
+        assert!(mission_warnings(&f.log).is_empty());
+
+        f.ingest(format!("\x1b]7501;state=clear:id=startup/{id}\x07").as_bytes());
+        f.ingest(b"Agent Command Center\x1b]7501;state=idle:app=codex\x07");
+        f.advance(Duration::from_secs(150));
+        assert!(f.fake.inputs.lock().unwrap().is_empty());
+        f.ingest(b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07");
+        f.submitted();
+        assert_eq!(f.fake.inputs.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn codex_dialog_holds_a_timed_out_first_turn_paste() {
+    let f = StartupFixture::new();
+    let now = Instant::now();
+    let _output = f.launch("codex", true, now);
+    f.attach_codex_terminal();
+    let session = f.manager.session_state("session").unwrap();
+    let pending = PendingFirstTurn {
+        body: "one\ntwo".into(),
+        deadline: now,
+        readiness: Default::default(),
+        uses_authoritative_turn_start: true,
+        generic_paste: false,
+        start_revision: (0, 0),
+        in_flight: false,
+    };
+    session
+        .lock()
+        .unwrap()
+        .handle
+        .as_mut()
+        .unwrap()
+        .pending_first_turn = Some(pending);
+    for chunk in [
+        b"\x1b[?1049h\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x07\x1b[?20".as_slice(),
+        b"04hFolder access",
+    ] {
+        f.ingest(chunk);
+        assert!(f.manager.deliver_pending_first_turn("session", chunk));
+    }
+    assert!(f.manager.deliver_pending_first_turn("session", b""));
+    assert_eq!(f.manager.pending_first_turn_worker_count(), 0);
+    assert!(f.fake.inputs.lock().unwrap().is_empty());
+
+    let clear = "\x1b]7501;state=clear:id=startup/trust\x07\r\n› Ask Codex\r\n← for agents";
+    f.ingest(clear.as_bytes());
+    assert!(
+        session
+            .lock()
+            .unwrap()
+            .handle
+            .as_ref()
+            .unwrap()
+            .pending_first_turn
+            .as_ref()
+            .unwrap()
+            .deadline
+            > now
+    );
+    assert!(!f
+        .manager
+        .deliver_pending_first_turn("session", clear.as_bytes()));
+    super::pty_paste::wait_until(Duration::from_secs(5), || !f.fake.bytes_writes().is_empty());
+    assert_eq!(f.fake.bytes_writes()[0].1, b"\x1b[200~one\ntwo\x1b[201~");
+    f.ingest(b"\x1b]7501;state=working:app=codex\x07");
+    super::pty_paste::wait_until(Duration::from_secs(5), || {
+        f.manager.pending_first_turn_worker_count() == 0
+    });
+}
+
+#[test]
+fn codex_dialog_invalidates_delayed_enter_even_after_clear() {
+    let f = StartupFixture::new();
+    let _output = f.launch("codex", false, Instant::now());
+    f.attach_codex_terminal();
+    f.ingest(b"\x1b]7501;state=idle:app=codex\x07");
+    f.queue("one pending notice");
+    let body = match &f.fake.inputs.lock().unwrap()[0] {
+        FakeInput::Bytes { bytes, .. } => String::from_utf8(bytes.clone()).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    f.ingest(format!("› {body}").as_bytes());
+    f.ingest(b"\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/hooks\x07");
+    f.ingest(b"\x1b]7501;state=clear:id=startup/hooks\x07\r\n? for shortcuts");
+    assert!(!f.manager.agent_status("session").observation.needs_you());
+    f.advance(Duration::from_millis(300));
+    f.advance(crate::router::dispatch::CONFIRM_WINDOW);
+    assert_eq!(f.fake.inputs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn codex_writer_lock_holds_retries_but_transcript_and_background_jobs_do_not() {
+    let f = StartupFixture::new();
+    let _output = f.launch("codex", false, Instant::now());
+    f.attach_codex_terminal();
+    f.ingest(b"\x1b]7501;state=idle:app=codex\x07\x1b]7501;state=blocked:id=job:app=codex\x07");
+    f.ingest(b"\x1b]7501;state=blocked:id=startup/trust:app=other\x07");
+    f.ingest(format!("{CODEX_LOCK}\r\n› Ask Codex to do anything\r\n? for shortcuts").as_bytes());
+    let token = f.manager.reserve_report("session").unwrap().unwrap();
+    f.ingest(b"\x1b[2J\x1b[H");
+    for chunk in CODEX_LOCK.as_bytes().chunks(11) {
+        f.ingest(chunk);
+    }
+    assert!(!f
+        .manager
+        .inject_reserved("session", token, b"[runner] report")
+        .unwrap());
+    f.manager.finish_delivery("session", token);
+    f.queue("still unread");
+    for _ in 0..3 {
+        f.ingest(b"\x1b]7501;state=idle:app=codex\x07");
+        f.advance(Duration::from_secs(125));
+        assert!(f.manager.agent_status("session").observation.needs_you());
+        assert!(f.manager.reserve_report("session").unwrap().is_none());
+        assert!(f.fake.inputs.lock().unwrap().is_empty());
+    }
+    let warnings = mission_warnings(&f.log);
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|s| s.contains("open in another app"))
+            .count(),
+        1
+    );
+    f.ingest(b"\x1b[2J\x1b[HAgent Command Center");
+    f.advance(Duration::from_secs(125));
+    assert!(f.fake.inputs.lock().unwrap().is_empty());
+    f.ingest("\x1b[2J\x1b[H› Ask Codex to do anything\r\n? for shortcuts".as_bytes());
+    f.submitted();
+}
+
+#[test]
+fn codex_writer_lock_recovery_accepts_a_draft_after_attach_in_either_order() {
+    for hook_first in [true, false] {
+        let f = StartupFixture::new();
+        let _output = f.launch("codex", false, Instant::now());
+        f.attach_codex_terminal();
+        f.ingest(CODEX_LOCK.as_bytes());
+        let hook = || {
+            f.manager.publish_agent_event(
+                "session",
+                AgentEvent::ProgramSessionStarted {
+                    conversation_changed: false,
+                    compacted: false,
+                },
+                &Capture::default(),
+            );
+        };
+        let redraw = || {
+            f.ingest("\x1b[2J\x1b[H› restored draft\x1b]7501;state=idle:app=codex\x07".as_bytes())
+        };
+        if hook_first {
+            hook();
+        } else {
+            redraw();
+        }
+        assert!(f.manager.agent_status("session").observation.needs_you());
+        if hook_first {
+            redraw();
+        } else {
+            hook();
+        }
+        assert!(!f.manager.agent_status("session").observation.needs_you());
+        assert!(f.fake.inputs.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn codex_writer_lock_retained_on_restart_is_not_a_new_conflict() {
+    let f = StartupFixture::new();
+    let _first = f.launch("codex", false, Instant::now());
+    f.attach_codex_terminal();
+    f.ingest(CODEX_LOCK.as_bytes());
+    assert!(f.manager.agent_status("session").observation.needs_you());
+    f.manager.kill("session").unwrap();
+    let second = f.launch("codex", false, Instant::now());
+    f.ingest(b"\x1b[?2004h");
+    assert!(!f.manager.agent_status("session").observation.needs_you());
+    assert_eq!(mission_warnings(&f.log).len(), 1);
+    f.manager.release_settled_startup(
+        "session",
+        &second.stop_flag(),
+        Instant::now() + Duration::from_secs(180),
+    );
+    f.held();
+    f.ingest(b"\x1b[2J\x1b[H");
+    f.ingest(CODEX_LOCK.as_bytes());
+    assert!(f.manager.agent_status("session").observation.needs_you());
+    assert_eq!(mission_warnings(&f.log).len(), 2);
 }
 
 #[test]
@@ -2250,7 +2517,7 @@ fn a_codex_chat_takes_reports_once_its_startup_output_settles_only_where_no_trus
         codex_home.path().join("config.toml"),
         format!(
             "[projects.{:?}]\ntrust_level = \"trusted\"\n",
-            std::fs::canonicalize(app_data.path()).unwrap()
+            dunce::canonicalize(app_data.path()).unwrap()
         ),
     )
     .unwrap();
@@ -3106,7 +3373,7 @@ fn codex_no_osc_startup_releases_queued_delivery_after_trust_and_first_turn_whil
         codex_home.path().join("config.toml"),
         format!(
             "[projects.{:?}]\ntrust_level = \"trusted\"\n",
-            std::fs::canonicalize(app_data.path()).unwrap()
+            dunce::canonicalize(app_data.path()).unwrap()
         ),
     )
     .unwrap();
@@ -3174,7 +3441,7 @@ fn codex_trusted_direct_first_turn_with_disabled_hooks_emits_unavailable_and_set
         codex_home.path().join("config.toml"),
         format!(
             "[projects.{:?}]\ntrust_level = \"trusted\"\n",
-            std::fs::canonicalize(app_data.path()).unwrap()
+            dunce::canonicalize(app_data.path()).unwrap()
         ),
     )
     .unwrap();
@@ -3511,7 +3778,7 @@ fn pending_first_turn_deadline_releases_at_60s_after_first_output_with_one_warni
             trusted_codex_home.path().join("config.toml"),
             format!(
                 "[projects.{:?}]\ntrust_level = \"trusted\"\n",
-                std::fs::canonicalize(app_data.path()).unwrap()
+                dunce::canonicalize(app_data.path()).unwrap()
             ),
         )
         .unwrap();

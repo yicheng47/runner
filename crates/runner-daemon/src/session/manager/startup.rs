@@ -303,6 +303,10 @@ impl StartupDelivery {
         false
     }
 
+    pub(super) fn restart_deadline(&mut self) {
+        self.first_turn_deadline_start = None;
+    }
+
     pub(super) fn output(&mut self, bytes: &[u8], now: Instant) {
         if !bytes.is_empty() {
             self.first_output.get_or_insert(now);
@@ -387,7 +391,10 @@ impl SessionManager {
         };
         let (ready, timed_out, sink) = {
             let mut session = session.lock().unwrap();
-            if session.killed || launch.load(Ordering::Acquire) {
+            if session.killed
+                || launch.load(Ordering::Acquire)
+                || session.codex_input.blocks_input()
+            {
                 return;
             }
             let Some(handle) = session
@@ -445,7 +452,10 @@ impl SessionManager {
         };
         let (timed_out, sink) = {
             let mut session = session.lock().unwrap();
-            if session.killed || launch.load(Ordering::Acquire) {
+            if session.killed
+                || launch.load(Ordering::Acquire)
+                || session.codex_input.blocks_input()
+            {
                 return false;
             }
             let Some(handle) = session

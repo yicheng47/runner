@@ -238,6 +238,14 @@ impl SessionManager {
             } else {
                 state_guard.model.set_program_pending_first_turn(false);
             }
+            state_guard.codex_input = state_guard
+                .terminal
+                .as_ref()
+                .filter(|_| state_guard.model.is_codex())
+                .map(|terminal| {
+                    terminal.with_active_lines(crate::runtimes::codex::CodexInputGuard::attached)
+                })
+                .unwrap_or_default();
             state_guard.handle = Some(handle);
             state_guard
                 .model

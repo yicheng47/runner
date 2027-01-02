@@ -101,7 +101,7 @@ pub(super) static FILE_FLAG_SPEC: DeclarativeRuntimeSpec = DeclarativeRuntimeSpe
 };
 static FILE_FLAG_ADAPTER: GenericAdapter = GenericAdapter(&FILE_FLAG_SPEC);
 
-fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
+pub(super) fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + ci_scaled_budget(timeout);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for condition");

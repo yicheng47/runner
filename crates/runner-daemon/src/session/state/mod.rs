@@ -127,6 +127,10 @@ pub(crate) struct PersistKey {
 }
 
 pub(crate) enum SessionEvent {
+    CodexDialog {
+        reason: Option<WaitReason>,
+        live: bool,
+    },
     ProgramStatus {
         seq: u64,
         subseq: usize,
@@ -401,6 +405,10 @@ pub(crate) struct SessionModel {
 }
 
 impl SessionModel {
+    pub fn is_codex(&self) -> bool {
+        !self.shell && self.program_status_root_filter.fixed_app() == Some("codex")
+    }
+
     #[cfg(test)]
     pub fn program_status_authority(&self) -> bool {
         self.program_status_authority
@@ -721,6 +729,11 @@ impl SessionModel {
     pub fn apply(&mut self, event: SessionEvent, now: Now) -> Effects {
         let mut effects = Effects::default();
         match event {
+            SessionEvent::CodexDialog { reason, live } => {
+                if self.is_codex() && live {
+                    return self.set_codex_attention(reason, live, now);
+                }
+            }
             SessionEvent::ProgramStatus {
                 seq,
                 subseq,
@@ -1653,6 +1666,10 @@ impl SessionModel {
             match update.trigger {
                 Some(trigger) => {
                     if !trigger.id.is_empty() {
+                        if app == "codex" && crate::runtimes::codex::is_startup_dialog(&trigger.id)
+                        {
+                            return effects;
+                        }
                         if trigger.state == State::Clear {
                             if trigger.app.is_some() && trigger.app.as_deref() != Some(app) {
                                 return effects;
@@ -2051,6 +2068,10 @@ impl SessionModel {
             }
             (trigger.state == State::Blocked).then(|| Self::wait_reason(trigger.kind.as_deref()))
         };
+        self.set_codex_attention(reason, live, now)
+    }
+
+    fn set_codex_attention(&mut self, reason: Option<WaitReason>, live: bool, now: Now) -> Effects {
         if self.codex_attention.as_ref().map(|wait| wait.reason) == reason {
             return Effects::default();
         }
@@ -2058,7 +2079,10 @@ impl SessionModel {
         if let Some(wait) = self.codex_attention.take() {
             observation.interactions.retain(|entry| entry.id != wait.id);
         }
-        if reason.is_none() && observation.source != ObservationSource::Hook {
+        if reason.is_none()
+            && observation.source != ObservationSource::Hook
+            && observation.program_status.is_none()
+        {
             observation.activity = match self.baseline_activity {
                 Some(SessionActivityState::Busy) => Activity::Working,
                 Some(SessionActivityState::Idle) => Activity::Idle,

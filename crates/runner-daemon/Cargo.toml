@@ -17,6 +17,7 @@ test-support = ["runner-core/test-support"]
 
 [dependencies]
 anyhow = "1"
+dunce = "1"
 fs2 = { workspace = true }
 runner-terminal = { path = "../runner-terminal" }
 runner-core = { path = "../runner-core", features = ["schemars"] }

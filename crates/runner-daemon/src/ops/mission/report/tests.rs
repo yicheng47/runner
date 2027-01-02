@@ -1486,7 +1486,7 @@ impl crate::router::StdinInjector for ControlledInjector {
         Some(crate::router::DeliverySnapshot {
             rows: vec!["output".into(), format!("› {line}")],
             generation: 1,
-            input_revision: (0, 0),
+            input_revision: (0, 0, 0),
             turn_started: 0,
             prompted: false,
             runtime: "fake".into(),

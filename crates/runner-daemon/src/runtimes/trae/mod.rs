@@ -123,7 +123,7 @@ fn seed_project_trust(
     let home = effective_home(env, None);
     let config_dir = trae_home(env, Some(cwd), home.as_deref())
         .ok_or_else(|| crate::error::Error::msg("TRAE home directory is not available"))?;
-    super::codex::codex_trust::seed_project_trust_at_with_home(
+    super::codex::codex_trust::seed_trae_project_trust(
         cwd,
         &config_dir.join("traecli.toml"),
         home.as_deref(),
@@ -152,7 +152,7 @@ fn seed_project_trust(
         },
     };
     let broad_root_home = isolated_home.or_else(runner_core::app_paths::home_dir);
-    super::codex::codex_trust::seed_project_trust_at_with_home(
+    super::codex::codex_trust::seed_trae_project_trust(
         cwd,
         &config_dir.join("traecli.toml"),
         broad_root_home.as_deref(),
@@ -244,7 +244,7 @@ impl RuntimeAdapter for Trae {
             && cwd
                 .zip(trae_home(env, cwd, None))
                 .is_some_and(|(cwd, home)| {
-                    super::codex::codex_trust::trust_decided(cwd, &home.join("traecli.toml"))
+                    super::codex::codex_trust::trae_trust_decided(cwd, &home.join("traecli.toml"))
                 })
     }
     fn seed_trust(
