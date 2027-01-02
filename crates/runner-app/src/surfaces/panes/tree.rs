@@ -37,6 +37,25 @@ impl NativeRoot {
             .retain(|key, _| key.tab_id == tab_id && panes.contains(key.pane_id.as_str()));
     }
 
+    pub(super) fn close_and_drop_split_menu(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(menu) = self.panes.split_menus.remove(&SplitMenuKey {
+            surface: SplitMenuSurface::Pane,
+            tab_id: tab_id.to_owned(),
+            pane_id: pane_id.to_owned(),
+        }) {
+            menu.update(cx, |menu, menu_cx| {
+                if menu.is_open() {
+                    menu.close(menu_cx);
+                }
+            });
+        }
+    }
+
     /// The split menu for one pane. The header and an identity line differ
     /// only in trigger size, so each keeps its own entity rather than
     /// resizing a shared one when a tab is split or collapsed.

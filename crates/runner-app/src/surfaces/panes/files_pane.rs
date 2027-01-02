@@ -4297,96 +4297,110 @@ impl NativeRoot {
                 .into_any_element()
         });
 
-        let split_menu = self
-            .front_page_client(cx)
-            .supports(&["layout"])
-            .then(|| self.split_menu(SplitMenuSurface::Pane, &tab_id, &pane_id, window, cx));
-
-        let maximize_btn = grouped.then(|| {
-            let root = cx.entity();
-            let target = pane_id.clone();
-            let label = crate::i18n::text(if maximized {
-                "ui.restore_split"
-            } else {
-                "ui.maximize_pane"
+        let show_layout_actions = !grouped || focused;
+        let split_supported = self.front_page_client(cx).supports(&["layout"]);
+        let layout_action_count = usize::from(split_supported) + usize::from(grouped) + 1;
+        let mut trailing_controls: Option<AnyElement> = if show_layout_actions {
+            let split_menu = split_supported.then(|| {
+                let selector_pane = pane_id.clone();
+                let menu = self.split_menu(SplitMenuSurface::Pane, &tab_id, &pane_id, window, cx);
+                div()
+                    .flex_none()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(move || format!("PANE_SPLIT:{selector_pane}"))
+                    })
+                    .child(menu)
             });
-            let tooltip =
-                keymap::effective_binding("toggle-maximize-pane", &settings.keymap_overrides)
-                    .map_or_else(
-                        || label.to_owned(),
-                        |combo| format!("{label} · {}", keymap::format_combo(&combo)),
-                    );
-            div()
-                .flex_none()
-                .debug_selector({
-                    let pane_id = pane_id.clone();
-                    move || format!("PANE_MAXIMIZE:{pane_id}")
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    IconButton::new(
-                        SharedString::from(format!("maximize-pane-{pane_id}")),
-                        if maximized {
-                            "minimize-2.svg"
-                        } else {
-                            "maximize-2.svg"
-                        },
-                    )
-                    .size(IconButtonSize::Sm)
-                    .when(maximized, |button| button.variant(ButtonVariant::Secondary))
-                    .tooltip(tooltip)
-                    .on_press(move |window, cx| {
-                        root.update(cx, |this, cx| {
-                            this.toggle_maximize_pane(&target, window, cx)
-                        });
-                    }),
-                )
-        });
 
-        let close_btn = {
-            let close_root = cx.entity();
-            let close_tab = tab_id.clone();
-            let close_pane = pane_id.clone();
-            let selector_pane = pane_id.clone();
-            div()
-                .debug_selector(move || format!("PANE_CLOSE:{selector_pane}"))
-                .flex_none()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    IconButton::new(
-                        SharedString::from(format!("close-pane-{pane_id}")),
-                        "close.svg",
+            let maximize_btn = grouped.then(|| {
+                let root = cx.entity();
+                let target = pane_id.clone();
+                let label = crate::i18n::text(if maximized {
+                    "ui.restore_split"
+                } else {
+                    "ui.maximize_pane"
+                });
+                let tooltip =
+                    keymap::effective_binding("toggle-maximize-pane", &settings.keymap_overrides)
+                        .map_or_else(
+                            || label.to_owned(),
+                            |combo| format!("{label} · {}", keymap::format_combo(&combo)),
+                        );
+                div()
+                    .flex_none()
+                    .debug_selector({
+                        let pane_id = pane_id.clone();
+                        move || format!("PANE_MAXIMIZE:{pane_id}")
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("maximize-pane-{pane_id}")),
+                            if maximized {
+                                "minimize-2.svg"
+                            } else {
+                                "maximize-2.svg"
+                            },
+                        )
+                        .size(IconButtonSize::Sm)
+                        .when(maximized, |button| button.variant(ButtonVariant::Secondary))
+                        .tooltip(tooltip)
+                        .on_press(move |window, cx| {
+                            root.update(cx, |this, cx| {
+                                this.toggle_maximize_pane(&target, window, cx)
+                            });
+                        }),
                     )
-                    .size(IconButtonSize::Sm)
-                    .tooltip(crate::i18n::text("ui.close_pane"))
-                    .on_press(move |window, cx| {
-                        let tab_id = close_tab.clone();
-                        let pane_id = close_pane.clone();
-                        close_root.update(cx, |this, cx| {
-                            if this.tab_close_guarded() {
-                                return;
-                            }
-                            this.close_peer_files_pane(&tab_id, &pane_id, window, cx);
-                        });
-                    }),
-                )
+            });
+
+            let close_btn = {
+                let close_root = cx.entity();
+                let close_tab = tab_id.clone();
+                let close_pane = pane_id.clone();
+                let selector_pane = pane_id.clone();
+                div()
+                    .debug_selector(move || format!("PANE_CLOSE:{selector_pane}"))
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("close-pane-{pane_id}")),
+                            "close.svg",
+                        )
+                        .size(IconButtonSize::Sm)
+                        .tooltip(crate::i18n::text("ui.close_pane"))
+                        .on_press(move |window, cx| {
+                            let tab_id = close_tab.clone();
+                            let pane_id = close_pane.clone();
+                            close_root.update(cx, |this, cx| {
+                                if this.tab_close_guarded() {
+                                    return;
+                                }
+                                this.close_peer_files_pane(&tab_id, &pane_id, window, cx);
+                            });
+                        }),
+                    )
+            };
+
+            Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(cfg!(test), |actions| {
+                        actions.debug_selector(|| "PANE_HEADER_ACTIONS".into())
+                    })
+                    .children(split_menu)
+                    .children(maximize_btn)
+                    .child(close_btn)
+                    .into_any_element(),
+            )
+        } else {
+            self.close_and_drop_split_menu(&tab_id, &pane_id, cx);
+            let reserved = trailing_actions_width(layout_action_count);
+            (reserved > 0.).then(|| div().flex_none().w(rems(reserved / 16.)).into_any_element())
         };
-
-        let mut trailing_controls = Some(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .when(grouped && !focused, |controls| {
-                    controls
-                        .opacity(UNFOCUSED_HEADER_ACTIONS_OPACITY)
-                        .group_hover("pane-header", |controls| controls.opacity(1.))
-                })
-                .children(split_menu)
-                .children(maximize_btn)
-                .child(close_btn),
-        );
 
         let needs_macos_inset = (maximized || layout.root.leaves()[0].id == pane_id)
             && self.front_page_sidebar_collapsed()

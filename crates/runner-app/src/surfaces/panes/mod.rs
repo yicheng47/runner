@@ -59,7 +59,16 @@ const CHAT_PANEL_TRANSITION_MS: u64 = 200;
 
 pub(crate) const UNFOCUSED_PANE_OPACITY: f32 = 0.85;
 
-pub(crate) const UNFOCUSED_HEADER_ACTIONS_OPACITY: f32 = 0.42;
+/// Width in logical pt reserved for `action_count` 24 pt Sm layout buttons
+/// separated by 4 pt gaps, so hiding unfocused layout actions never shifts
+/// sibling header elements.
+pub(super) fn trailing_actions_width(action_count: usize) -> f32 {
+    if action_count == 0 {
+        0.
+    } else {
+        action_count as f32 * 24. + (action_count - 1) as f32 * 4.
+    }
+}
 
 /// The smallest pane a split may leave behind, at 1× zoom.
 pub(crate) const MIN_SPLIT_PANE_WIDTH: f32 = 240.;

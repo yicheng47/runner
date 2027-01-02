@@ -11028,4 +11028,303 @@ fn peer_files_1894_mru_targeting_stacked_toggle_and_close_semantics() {
         .unwrap();
 }
 
+#[test]
+fn split_peer_files_header_hides_inactive_layout_actions_and_guards_first_click() {
+    use gpui::MouseButton;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo, &[("lib.rs", "pub fn demo() {}\n")]);
+
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (split_tab_id, files_pane, standalone_tab_id, standalone_pane) =
+        store.update(&mut cx, |store, cx| {
+            crate::app_store::seed_mixed_working_sessions(store);
+            let conn = store.test_core.db.get().unwrap();
+            conn.execute(
+                "UPDATE sessions SET cwd = ?1 WHERE id = 'direct-agent'",
+                [repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+
+            let mut split = PaneLayout::single(Some("direct-agent"), &[]);
+            let files_pane = split.split("p1", SplitOrientation::Row).unwrap();
+            split
+                .assign_app(
+                    &files_pane,
+                    PaneApp::Files(FilesPaneState {
+                        root: repo.clone(),
+                        tree_filter: None,
+                        navigator: FilesPaneNavigator::Files,
+                    }),
+                )
+                .unwrap();
+            assert!(split.focus_pane(&files_pane));
+            let split_tab_id = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                0,
+                &split.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let mut standalone = PaneLayout::single(None, &[]);
+            let standalone_pane = standalone.focused_pane_id.clone();
+            standalone
+                .assign_app(
+                    &standalone_pane,
+                    PaneApp::Files(FilesPaneState {
+                        root: repo.clone(),
+                        tree_filter: None,
+                        navigator: FilesPaneNavigator::Files,
+                    }),
+                )
+                .unwrap();
+            let standalone_tab_id = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                0,
+                &standalone.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            drop(conn);
+            store.settings.sidebar_collapsed = false;
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            (split_tab_id, files_pane, standalone_tab_id, standalone_pane)
+        });
+    cx.run_until_parked();
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "peer-files-focused-actions".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        assert!(root.tabs.activate(&split_tab_id));
+        root.route = crate::AppRoute::Chat;
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(1440.), px(820.)));
+    visual.run_until_parked();
+
+    let files_split_sel: &'static str =
+        Box::leak(format!("PANE_SPLIT:{files_pane}").into_boxed_str());
+    let files_max_sel: &'static str =
+        Box::leak(format!("PANE_MAXIMIZE:{files_pane}").into_boxed_str());
+    let files_close_sel: &'static str =
+        Box::leak(format!("PANE_CLOSE:{files_pane}").into_boxed_str());
+    let files_div_sel: &'static str =
+        Box::leak(format!("PANE_STATUS_DIVIDER:{files_pane}").into_boxed_str());
+    let files_stop_sel: &'static str =
+        Box::leak(format!("PANE_LIFECYCLE_CONTROL:{files_pane}").into_boxed_str());
+
+    let assert_mode_behavior = |visual: &mut VisualTestContext, label: &str| {
+        host.update(visual, |root, _, cx| {
+            root.focus_pane(&files_pane, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        assert!(
+            visual.debug_bounds(files_div_sel).is_none()
+                && visual.debug_bounds(files_stop_sel).is_none(),
+            "{label}: peer Files pane must gain no chat controls"
+        );
+        let split_bounds = visual
+            .debug_bounds(files_split_sel)
+            .unwrap_or_else(|| panic!("{label}: missing focused Files Split"));
+        let max_bounds = visual
+            .debug_bounds(files_max_sel)
+            .unwrap_or_else(|| panic!("{label}: missing focused Files Maximize"));
+        let close_bounds = visual
+            .debug_bounds(files_close_sel)
+            .unwrap_or_else(|| panic!("{label}: missing focused Files Close"));
+        let switch_focused = visual
+            .debug_bounds("PEER_FILES_SWITCH")
+            .unwrap_or_else(|| panic!("{label}: missing PEER_FILES_SWITCH"));
+        assert!(visual.debug_bounds("PANE_SPLIT:p1").is_none());
+        assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_none());
+        assert!(visual.debug_bounds("PANE_CLOSE:p1").is_none());
+
+        // Move focus to chat pane p1 via keyboard navigation (⌘[).
+        host.update(visual, |root, window, cx| {
+            root.focus_previous_chat_pane(&crate::FocusPreviousPane, window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("PANE_SPLIT:p1").is_some());
+        assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_some());
+        assert!(visual.debug_bounds("PANE_CLOSE:p1").is_some());
+        assert!(visual.debug_bounds(files_split_sel).is_none());
+        assert!(visual.debug_bounds(files_max_sel).is_none());
+        assert!(visual.debug_bounds(files_close_sel).is_none());
+        host.read_with(visual, |root, _| {
+            assert!(!root.panes.split_menus.contains_key(&SplitMenuKey {
+                surface: SplitMenuSurface::Pane,
+                tab_id: split_tab_id.clone(),
+                pane_id: files_pane.clone(),
+            }));
+        })
+        .unwrap();
+
+        // Files | Changes switch stays stationary when layout actions hide.
+        let switch_unfocused = visual.debug_bounds("PEER_FILES_SWITCH").unwrap();
+        assert!(
+            (switch_unfocused.origin.x - switch_focused.origin.x).abs() < px(0.5)
+                && (switch_unfocused.size.width - switch_focused.size.width).abs() < px(0.5),
+            "{label}: Files switch shifted on focus change: focused={switch_focused:?}, unfocused={switch_unfocused:?}"
+        );
+
+        // Hovering the vacant Split/Maximize/Close positions keeps them hidden.
+        for pos in [
+            split_bounds.center(),
+            max_bounds.center(),
+            close_bounds.center(),
+        ] {
+            visual.simulate_mouse_move(pos, None, Modifiers::default());
+            visual.run_until_parked();
+            assert!(visual.debug_bounds(files_split_sel).is_none());
+            assert!(visual.debug_bounds(files_max_sel).is_none());
+            assert!(visual.debug_bounds(files_close_sel).is_none());
+        }
+
+        // First click in the vacant Close spot must never close the peer Files pane.
+        let focus_on_header_down = label == "merged-document-only" || !cfg!(target_os = "macos");
+        visual.simulate_mouse_down(
+            close_bounds.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        if focus_on_header_down {
+            assert!(
+                visual.debug_bounds(files_close_sel).is_some(),
+                "{label}: mouse-down focused Files and revealed Close"
+            );
+        }
+        visual.simulate_mouse_up(
+            close_bounds.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        host.read_with(visual, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            if focus_on_header_down {
+                assert_eq!(layout.focused_pane_id, files_pane);
+            }
+            assert_eq!(
+                layout.root.leaves().len(),
+                2,
+                "{label}: first click in vacant Close spot must not close peer Files pane"
+            );
+        })
+        .unwrap();
+
+        // Even when focus switches to Files between mouse-down and mouse-up so Close
+        // mounts under the pointer, releasing the click must not close the pane.
+        host.update(visual, |root, _, cx| {
+            root.focus_pane("p1", cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_mouse_down(
+            close_bounds.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        host.update(visual, |root, _, cx| {
+            root.focus_pane(&files_pane, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds(files_close_sel).is_some(),
+            "{label}: newly focused Close mounted under pointer before mouse-up"
+        );
+        visual.simulate_mouse_up(
+            close_bounds.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        host.read_with(visual, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            assert_eq!(layout.focused_pane_id, files_pane);
+            assert_eq!(
+                layout.root.leaves().len(),
+                2,
+                "{label}: mid-click focus transition must not close peer Files pane"
+            );
+        })
+        .unwrap();
+    };
+
+    // 1. Two-column wide peer Files header.
+    wait_until(&mut visual, "two-column Files row ready", |v| {
+        v.debug_bounds("FILES_ROW lib.rs").is_some()
+    });
+    assert_mode_behavior(&mut visual, "two-column");
+
+    // 2. Merged document-only wide header (tree hidden) — switch must stay stationary!
+    click(&mut visual, "FILES_ROW lib.rs");
+    wait_until(&mut visual, "lib.rs opens in viewer", |v| {
+        v.debug_bounds("FILE_TAB_STRIP").is_some()
+    });
+    host.update(&mut visual, |root, _, cx| {
+        let viewer = root
+            .peer_files
+            .viewer(&split_tab_id, &files_pane)
+            .expect("peer viewer");
+        viewer.update(cx, |v, cx| {
+            v.tree_hidden = true;
+            cx.notify();
+        });
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert_mode_behavior(&mut visual, "merged-document-only");
+
+    // 3. Narrow single-column peer Files header (separate top header).
+    visual.simulate_resize(size(px(820.), px(820.)));
+    visual.run_until_parked();
+    assert_mode_behavior(&mut visual, "narrow-single-column");
+
+    // 4. Standalone single-pane Files tab stays unchanged (Split + Close visible, no Maximize).
+    let standalone_split_sel: &'static str =
+        Box::leak(format!("PANE_SPLIT:{standalone_pane}").into_boxed_str());
+    let standalone_max_sel: &'static str =
+        Box::leak(format!("PANE_MAXIMIZE:{standalone_pane}").into_boxed_str());
+    let standalone_close_sel: &'static str =
+        Box::leak(format!("PANE_CLOSE:{standalone_pane}").into_boxed_str());
+    host.update(&mut visual, |root, _, cx| {
+        assert!(root.tabs.activate(&standalone_tab_id));
+        cx.notify();
+    })
+    .unwrap();
+    visual.simulate_resize(size(px(1200.), px(820.)));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds(standalone_split_sel).is_some());
+    assert!(visual.debug_bounds(standalone_max_sel).is_none());
+    assert!(visual.debug_bounds(standalone_close_sel).is_some());
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
 mod tab_writes;

@@ -55,17 +55,32 @@ impl NativeRoot {
         let pane_session_for_focus = entry.as_ref().map(|entry| entry.session_id.clone());
         let close_root = cx.entity();
         let header = {
-            let split_menu = self
-                .front_page_client(cx)
-                .supports(if self.active_tab_is_terminal(cx) {
-                    &["layout", "startShell"]
-                } else {
-                    &["layout"]
-                })
-                .then(|| self.split_menu(SplitMenuSurface::Pane, &layout.id, &pane_id, window, cx));
+            let show_layout_actions = !grouped || focused;
+            let split_supported =
+                self.front_page_client(cx)
+                    .supports(if self.active_tab_is_terminal(cx) {
+                        &["layout", "startShell"]
+                    } else {
+                        &["layout"]
+                    });
             let close_pane_id = pane_id.clone();
             let close_behavior =
                 pane_close_behavior(entry.as_ref().map(|entry| entry.identity.runtime.as_str()));
+            let close_supported = self.front_page_client(cx).supports(match close_behavior {
+                PaneCloseBehavior::CloseTerminal => &["close", "layout"],
+                PaneCloseBehavior::ArchiveChat => &["archive", "layout"],
+                PaneCloseBehavior::LayoutOnly => &["layout"],
+            });
+            let layout_action_count =
+                usize::from(split_supported) + usize::from(grouped) + usize::from(close_supported);
+            let split_menu = if show_layout_actions {
+                split_supported.then(|| {
+                    self.split_menu(SplitMenuSurface::Pane, &layout.id, &pane_id, window, cx)
+                })
+            } else {
+                self.close_and_drop_split_menu(&layout.id, &pane_id, cx);
+                None
+            };
             let close_session_id = entry.as_ref().map(|entry| entry.session_id.clone());
             let rename_input = entry
                 .as_ref()
@@ -160,7 +175,7 @@ impl NativeRoot {
                     ),
                     mark_live,
                 ));
-            let (identity, lifecycle_control) = if let Some(entry) = entry.as_ref() {
+            let (identity, lifecycle_control, has_status) = if let Some(entry) = entry.as_ref() {
                 let session_id = entry.session_id.clone();
                 let live = self.attached_title(&session_id, cx);
                 let label = entry.label(live.as_deref());
@@ -290,7 +305,7 @@ impl NativeRoot {
                             ),
                         )
                     });
-                let lifecycle_control = lifecycle.map(|(action, shortcut)| {
+                let lifecycle_button = lifecycle.map(|(action, shortcut)| {
                     let target = pane_id.clone();
                     let target_session = entry.session_id.clone();
                     let root = cx.entity();
@@ -308,20 +323,37 @@ impl NativeRoot {
                         cx,
                     )
                 });
-                let lifecycle_control = status.is_some().then(|| {
+                let (split_lifecycle_slot, single_lifecycle_control) = if status.is_none() {
+                    (None, None)
+                } else if grouped {
+                    let slot_pane = pane_id.clone();
+                    let slot = div()
+                        .flex_none()
+                        .ml_1()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || format!("PANE_LIFECYCLE_CONTROL:{slot_pane}"))
+                        })
+                        .child(runner_app::ui::agent_status::pane_lifecycle_slot(
+                            lifecycle_button,
+                        ))
+                        .into_any_element();
+                    (Some(slot), None)
+                } else {
                     let divider = header::action_divider()
                         .debug_selector(|| "PANE_LIFECYCLE_DIVIDER".into())
-                        .when(lifecycle_control.is_none(), |divider| divider.invisible());
-                    div()
+                        .when(lifecycle_button.is_none(), |divider| divider.invisible());
+                    let control = div()
                         .flex_none()
                         .ml_2()
                         .flex()
                         .items_center()
                         .child(runner_app::ui::agent_status::pane_lifecycle_slot(
-                            lifecycle_control,
+                            lifecycle_button,
                         ))
-                        .child(divider)
-                });
+                        .child(divider);
+                    (None, Some(control))
+                };
+                let has_status = status.is_some();
                 let target = pane_id.clone();
                 let identity = gpui::container_query(move |size, window, cx| {
                     let zoom = f32::from(window.rem_size()) / 16.;
@@ -352,30 +384,53 @@ impl NativeRoot {
                         text_width(&format!("· {account}"), 11., FontWeight::NORMAL)
                             .min(160. * zoom)
                     });
-                    let fixed = (15.
-                        + if grouped { 18. } else { 0. }
-                        + 8.
-                        + if status.is_some() { 8. } else { 0. })
-                        * zoom;
-                    let budget = (f32::from(size.width) - fixed - 1.).max(0.);
-                    let label_width = status
-                        .as_ref()
-                        .map_or(0., |status| status.island_label_width(window));
-                    let min_name = name_preferred.min((28. + TITLE_TRIGGER_CHROME) * zoom);
-                    let label_visible = status.is_some() && budget >= min_name + label_width;
-                    let detail_visible = label_visible
-                        && status
-                            .as_ref()
-                            .is_some_and(|status| status.has_island_detail())
-                        && budget >= name_preferred + account_preferred + 180. * zoom;
-                    let status_width = if detail_visible {
-                        180. * zoom
-                    } else if label_visible {
-                        label_width
-                    } else if status.is_some() {
-                        12. * zoom
+                    let fixed = if grouped {
+                        if status.is_some() {
+                            // grip (18) + mark (15) + title ml (8) + divider ml (6) +
+                            // status ml (8) + lifecycle ml (4) + lifecycle slot (22) +
+                            // trailing breathing room (4) + 1 px hairline divider.
+                            (18. + 15. + 8. + 6. + 8. + 4. + 22. + 4.) * zoom + 1.
+                        } else {
+                            (18. + 15. + 8. + 4.) * zoom
+                        }
                     } else {
-                        0.
+                        (15. + 8. + if status.is_some() { 8. } else { 0. }) * zoom
+                    };
+                    let budget = (f32::from(size.width) - fixed - 1.).max(0.);
+                    let min_name = name_preferred.min((28. + TITLE_TRIGGER_CHROME) * zoom);
+                    let (label_visible, detail_visible, status_width) = if grouped {
+                        let slot_width = status
+                            .as_ref()
+                            .map_or(0., |status| status.split_status_slot_width(window));
+                        let label_visible = status.is_some() && budget >= min_name + slot_width;
+                        let status_width = if label_visible {
+                            slot_width
+                        } else if status.is_some() {
+                            12. * zoom
+                        } else {
+                            0.
+                        };
+                        (label_visible, false, status_width)
+                    } else {
+                        let label_width = status
+                            .as_ref()
+                            .map_or(0., |status| status.island_label_width(window));
+                        let label_visible = status.is_some() && budget >= min_name + label_width;
+                        let detail_visible = label_visible
+                            && status
+                                .as_ref()
+                                .is_some_and(|status| status.has_island_detail())
+                            && budget >= name_preferred + account_preferred + 180. * zoom;
+                        let status_width = if detail_visible {
+                            180. * zoom
+                        } else if label_visible {
+                            label_width
+                        } else if status.is_some() {
+                            12. * zoom
+                        } else {
+                            0.
+                        };
+                        (label_visible, detail_visible, status_width)
                     };
                     let remaining_after_min = (budget - status_width - min_name).max(0.);
                     let account_visible =
@@ -392,7 +447,7 @@ impl NativeRoot {
                     };
                     let name_width =
                         name_preferred.min((budget - status_width - account_reserved).max(0.));
-                    div()
+                    let row = div()
                         .debug_selector(|| "ISLAND_HEADER_IDENTITY".into())
                         .size_full()
                         .min_w(px(0.))
@@ -413,22 +468,55 @@ impl NativeRoot {
                                 .ml_2()
                                 .min_w(px(0.))
                                 .w(px(account_width))
+                        }));
+                    if grouped {
+                        let divider_pane = target.clone();
+                        row.children(status.map(|status| {
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .ml(rems(6. / 16.))
+                                        .w(px(1.))
+                                        .h(rems(14. / 16.))
+                                        .bg(theme::border_strong())
+                                        .when(cfg!(test), |el| {
+                                            el.debug_selector(move || {
+                                                format!("PANE_STATUS_DIVIDER:{divider_pane}")
+                                            })
+                                        }),
+                                )
+                                .child(runner_app::ui::agent_status::pane_status_in_slot(
+                                    status,
+                                    label_visible,
+                                    label_visible.then_some(px(status_width)),
+                                    SharedString::from(format!("status-{target}")),
+                                    window,
+                                    cx,
+                                ))
+                                .children(split_lifecycle_slot)
                         }))
                         .child(div().flex_1().min_w(px(0.)))
-                        .children(status.map(|status| {
-                            runner_app::ui::agent_status::pane_status(
-                                status,
-                                (label_visible, detail_visible),
-                                SharedString::from(format!("status-{target}")),
-                                window,
-                                cx,
-                            )
-                        }))
+                    } else {
+                        row.child(div().flex_1().min_w(px(0.)))
+                            .children(status.map(|status| {
+                                runner_app::ui::agent_status::pane_status(
+                                    status,
+                                    (label_visible, detail_visible),
+                                    SharedString::from(format!("status-{target}")),
+                                    window,
+                                    cx,
+                                )
+                            }))
+                    }
                 })
                 .flex_1()
                 .min_w(px(0.))
                 .into_any_element();
-                (identity, lifecycle_control)
+                (identity, single_lifecycle_control, has_status)
             } else {
                 (
                     div()
@@ -448,45 +536,24 @@ impl NativeRoot {
                         )
                         .into_any_element(),
                     None,
+                    false,
                 )
             };
-            div()
-                .flex_none()
-                .h(rems(PANE_HEADER_HEIGHT / 16.))
-                .pl(rems(if grouped { 8. } else { 14. } / 16.))
-                .pr(rems(8. / 16.))
-                .group("pane-header")
-                .flex()
-                .items_center()
-                .map(|element| {
-                    #[cfg(test)]
-                    let element = crate::theme_snapshot::record_fill("PANE_IDENTITY_LINE", element);
-                    element.debug_selector({
-                        let id = leaf.session_id.clone().unwrap_or_else(|| pane_id.clone());
-                        move || format!("PANE_HEADER:{id}")
-                    })
-                })
-                .when(
-                    (maximized || layout.root.leaves()[0].id == pane_id)
-                        && self.front_page_sidebar_collapsed()
-                        && cfg!(target_os = "macos"),
-                    |header| {
-                        header
-                            .pl(px(self.workspace_titlebar_padding(window, cx)))
-                            .children(self.render_collapsed_titlebar_spacer())
-                    },
-                )
-                .child(identity)
-                .child(
+            let trailing_controls: Option<AnyElement> = if show_layout_actions {
+                let split_el = split_menu.map(|menu| {
+                    let selector_pane = pane_id.clone();
+                    div()
+                        .flex_none()
+                        .when(cfg!(test), |el| {
+                            el.debug_selector(move || format!("PANE_SPLIT:{selector_pane}"))
+                        })
+                        .child(menu)
+                });
+                Some(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
-                        .when(grouped && !focused, |controls| {
-                            controls
-                                .opacity(UNFOCUSED_HEADER_ACTIONS_OPACITY)
-                                .group_hover("pane-header", |controls| controls.opacity(1.))
-                        })
                         .children(lifecycle_control)
                         .child(
                             div()
@@ -498,7 +565,7 @@ impl NativeRoot {
                                 .when(cfg!(test), |actions| {
                                     actions.debug_selector(|| "PANE_HEADER_ACTIONS".into())
                                 })
-                                .children(split_menu)
+                                .children(split_el)
                                 .children(grouped.then(|| {
                                     let root = cx.entity();
                                     let target = pane_id.clone();
@@ -542,97 +609,173 @@ impl NativeRoot {
                                                 button.variant(ButtonVariant::Secondary)
                                             })
                                             .tooltip(tooltip)
-                                            .on_press(move |window, cx| {
-                                                root.update(cx, |this, cx| {
-                                                    this.toggle_maximize_pane(&target, window, cx)
-                                                });
-                                            }),
+                                            .on_press(
+                                                move |window, cx| {
+                                                    root.update(cx, |this, cx| {
+                                                        this.toggle_maximize_pane(
+                                                            &target, window, cx,
+                                                        )
+                                                    });
+                                                },
+                                            ),
                                         )
                                 }))
-                                .children(
-                                    self.front_page_client(cx)
-                                        .supports(match close_behavior {
-                                            PaneCloseBehavior::CloseTerminal => {
-                                                &["close", "layout"]
-                                            }
-                                            PaneCloseBehavior::ArchiveChat => {
-                                                &["archive", "layout"]
-                                            }
-                                            PaneCloseBehavior::LayoutOnly => &["layout"],
+                                .children(close_supported.then(|| {
+                                    let selector_pane_id = close_pane_id.clone();
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("PANE_CLOSE:{selector_pane_id}")
                                         })
-                                        .then(|| {
-                                            let selector_pane_id = close_pane_id.clone();
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!("PANE_CLOSE:{selector_pane_id}")
-                                                })
-                                                .flex_none()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .child(
-                                                    IconButton::new(
-                                                        SharedString::from(format!(
-                                                            "close-pane-{close_pane_id}"
-                                                        )),
-                                                        "close.svg",
-                                                    )
-                                                    .size(IconButtonSize::Sm)
-                                                    .tooltip(crate::i18n::text("ui.close_pane"))
-                                                    .on_press(move |window, cx| {
-                                                        let pane_id = close_pane_id.clone();
-                                                        let session_id = close_session_id.clone();
-                                                        close_root.update(cx, |this, cx| {
-                                                            if this.tab_close_guarded() {
-                                                                return;
+                                        .flex_none()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(
+                                            IconButton::new(
+                                                SharedString::from(format!(
+                                                    "close-pane-{close_pane_id}"
+                                                )),
+                                                "close.svg",
+                                            )
+                                            .size(IconButtonSize::Sm)
+                                            .tooltip(crate::i18n::text("ui.close_pane"))
+                                            .on_press(
+                                                move |window, cx| {
+                                                    let pane_id = close_pane_id.clone();
+                                                    let session_id = close_session_id.clone();
+                                                    close_root.update(cx, |this, cx| {
+                                                        if this.tab_close_guarded() {
+                                                            return;
+                                                        }
+                                                        match (close_behavior, session_id) {
+                                                            (
+                                                                PaneCloseBehavior::CloseTerminal,
+                                                                Some(session_id),
+                                                            ) => {
+                                                                this.request_close_terminal_pane(
+                                                                    &pane_id,
+                                                                    &session_id,
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             }
-                                                            match (close_behavior, session_id) {
-                                                                (
-                                                                    PaneCloseBehavior::CloseTerminal,
-                                                                    Some(session_id),
-                                                                ) => {
-                                                                    this.request_close_terminal_pane(
-                                                                        &pane_id,
-                                                                        &session_id,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                                (
-                                                                    PaneCloseBehavior::ArchiveChat,
-                                                                    Some(session_id),
-                                                                ) => {
-                                                                    this.request_close_chat_pane(
-                                                                        &pane_id,
-                                                                        &session_id,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                                (
-                                                                    PaneCloseBehavior::LayoutOnly,
-                                                                    _,
-                                                                ) => {
-                                                                    this.close_pane(
-                                                                        &pane_id, window, cx,
-                                                                    );
-                                                                }
-                                                                (
-                                                                    PaneCloseBehavior::CloseTerminal
-                                                                    | PaneCloseBehavior::ArchiveChat,
-                                                                    None,
-                                                                ) => {}
+                                                            (
+                                                                PaneCloseBehavior::ArchiveChat,
+                                                                Some(session_id),
+                                                            ) => {
+                                                                this.request_close_chat_pane(
+                                                                    &pane_id,
+                                                                    &session_id,
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             }
-                                                        });
-                                                    }),
-                                                )
-                                        }),
-                                ),
-                        ),
+                                                            (PaneCloseBehavior::LayoutOnly, _) => {
+                                                                this.close_pane(
+                                                                    &pane_id, window, cx,
+                                                                );
+                                                            }
+                                                            (
+                                                                PaneCloseBehavior::CloseTerminal
+                                                                | PaneCloseBehavior::ArchiveChat,
+                                                                None,
+                                                            ) => {}
+                                                        }
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                })),
+                        )
+                        .into_any_element(),
                 )
+            } else {
+                let reserved = trailing_actions_width(layout_action_count);
+                (reserved > 0.)
+                    .then(|| div().flex_none().w(rems(reserved / 16.)).into_any_element())
+            };
+            let needs_macos_inset = (maximized || layout.root.leaves()[0].id == pane_id)
+                && self.front_page_sidebar_collapsed()
+                && cfg!(target_os = "macos");
+            // When the macOS collapsed-sidebar titlebar reserve leaves too little room
+            // on a narrow split pane for an operable title, status/Stop and layout
+            // controls without colliding, place the controls row below the titlebar row.
+            let stack_collapsed_header = if grouped && needs_macos_inset {
+                let zoom = self.settings(cx).app_zoom;
+                let hairline = runner_app::ui::work_card::island_hairline(window);
+                let tab_w = (f32::from(window.viewport_size().width)
+                    - 2. * runner_app::ui::work_card::ISLAND_MARGIN * zoom)
+                    .max(0.);
+                let pane_w = if maximized {
+                    tab_w
+                } else {
+                    f32::from(
+                        restored_pane_size(
+                            Size {
+                                width: px((tab_w - 2. * f32::from(hairline)).max(0.)),
+                                height: px(0.),
+                            },
+                            layout,
+                            &pane_id,
+                            zoom,
+                            hairline,
+                        )
+                        .width,
+                    )
+                } / zoom;
+                let macos_reserve = self.workspace_titlebar_padding(window, cx) / zoom + 92.;
+                let trailing_reserve = trailing_actions_width(layout_action_count) + 8.;
+                let min_identity = if has_status { 128. } else { 85. };
+                pane_w - macos_reserve - trailing_reserve < min_identity
+            } else {
+                false
+            };
+            let header_row = div()
+                .flex_none()
+                .h(rems(PANE_HEADER_HEIGHT / 16.))
+                .pl(rems(if grouped { 8. } else { 14. } / 16.))
+                .pr(rems(8. / 16.))
+                .group("pane-header")
+                .flex()
+                .items_center()
+                .map(|element| {
+                    #[cfg(test)]
+                    let element = crate::theme_snapshot::record_fill("PANE_IDENTITY_LINE", element);
+                    element.debug_selector({
+                        let id = leaf.session_id.clone().unwrap_or_else(|| pane_id.clone());
+                        move || format!("PANE_HEADER:{id}")
+                    })
+                })
+                .when(needs_macos_inset && !stack_collapsed_header, |header| {
+                    header
+                        .pl(px(self.workspace_titlebar_padding(window, cx)))
+                        .children(self.render_collapsed_titlebar_spacer())
+                })
+                .child(identity)
+                .children(trailing_controls);
+            if stack_collapsed_header {
+                let titlebar_row = div()
+                    .flex_none()
+                    .h(rems(PANE_HEADER_HEIGHT / 16.))
+                    .pl(px(self.workspace_titlebar_padding(window, cx)))
+                    .pr(rems(8. / 16.))
+                    .flex()
+                    .items_center()
+                    .children(self.render_collapsed_titlebar_spacer());
+                let titlebar_row =
+                    self.render_titlebar_drag_area("island-header-drag", titlebar_row, cx);
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(titlebar_row)
+                    .child(header_row)
+                    .into_any_element()
+            } else {
+                self.render_titlebar_drag_area("island-header-drag", header_row, cx)
+                    .into_any_element()
+            }
         };
-
-        let header = self.render_titlebar_drag_area("island-header-drag", header, cx);
         let tab_control_bar = self.tab_control_bar_spec(layout, cx);
         let is_session_pane = !start_surface_visible(Some(layout)) && entry.is_some();
         let pane_passive = tab_control_bar.is_some()

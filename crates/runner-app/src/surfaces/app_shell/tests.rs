@@ -629,7 +629,6 @@ fn macos_window_controls_align_with_pane_headers_across_splits_zoom_and_scales()
                 "PANE_CLOSE:p1",
                 "PANE_HEADER:busy-shell",
                 "PANE_DRAG_GRIP:p3",
-                "PANE_CLOSE:p3",
             ][..],
         ),
     ] {
@@ -642,6 +641,12 @@ fn macos_window_controls_align_with_pane_headers_across_splits_zoom_and_scales()
         })
         .unwrap();
         visual.run_until_parked();
+        if tab_label == "split" {
+            assert!(
+                visual.debug_bounds("PANE_CLOSE:p3").is_none(),
+                "inactive split pane hides its Close button"
+            );
+        }
 
         for zoom in [1.0, 1.3, 1.5] {
             host.update(&mut visual, |root, window, cx| {
