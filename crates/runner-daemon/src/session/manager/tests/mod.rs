@@ -23,6 +23,7 @@ mod permissions;
 mod pi;
 mod program_status;
 mod pty_paste;
+mod publication;
 mod replay;
 mod resume;
 mod runtime_direct;

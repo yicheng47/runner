@@ -1137,10 +1137,15 @@ impl SessionManager {
             let key = key.to_owned();
             Box::new(move || conversation_exists(&key)) as super::output::ConversationCheck
         });
+        let initial_activity = if snap.mission_id.is_none() {
+            InitialActivity::Direct(StatusSource::Resume)
+        } else {
+            InitialActivity::None
+        };
         self.publish_process(
-            started,
+            started.into_published(),
             started_at.clone(),
-            StatusSource::Resume,
+            initial_activity,
             shell_cwd_notice.as_deref(),
             Some(AgentAttachment {
                 role: role.clone(),
