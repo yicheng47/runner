@@ -175,6 +175,36 @@ pub(super) struct Completion {
     window_generation: Option<u64>,
     _permit: Option<OwnedSemaphorePermit>,
 }
+#[cfg(test)]
+impl Completion {
+    pub(super) fn test_reply(
+        channel: u32,
+        instance: u64,
+        host_generation: u64,
+        payload: Vec<u8>,
+        receipt: Option<SaveReceipt>,
+    ) -> (Self, oneshot::Receiver<Decision>) {
+        let (reply, rx) = oneshot::channel();
+        (
+            Self {
+                channel,
+                instance,
+                reply,
+                result: Ok(AuthorizedStep::Reply(payload)),
+                saved: true,
+                receipt,
+                paired: None,
+                host_generation,
+                pairing_generation: None,
+                pin_generation: None,
+                link_generation: None,
+                window_generation: None,
+                _permit: None,
+            },
+            rx,
+        )
+    }
+}
 pub(super) enum Decision {
     Reply(Vec<u8>),
     Open {
@@ -1926,6 +1956,11 @@ impl Channels {
     pub(super) fn set_initialize_timeout(&mut self, timeout: Duration) {
         self.initialize_timeout = timeout;
     }
+    #[cfg(test)]
+    pub(super) fn entry_instance(&self, id: u32) -> Option<u64> {
+        self.entries.get(&id).map(|entry| entry.instance)
+    }
+
     pub fn open(&mut self, id: u32, machine: &Machine) -> Result<(), Reject> {
         if id == 0 || self.entries.contains_key(&id) {
             return Err(Reject::BadHandshake);
