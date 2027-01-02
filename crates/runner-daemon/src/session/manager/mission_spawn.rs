@@ -696,7 +696,6 @@ impl SessionManager {
                     event_log,
                 },
             );
-        let stop = output.stop_flag();
         if capture_isolated {
             self.start_runtime_capture(
                 &role.runtime,
@@ -704,7 +703,7 @@ impl SessionManager {
                 Some(mission.id.clone()),
                 &app_data_dir,
                 &row_started_at,
-                Arc::clone(&stop),
+                output.stop_flag(),
                 &pool,
                 &events,
             );
@@ -719,9 +718,20 @@ impl SessionManager {
             windows_batch_fallback,
             first_turn_deadline,
         );
-        self.install_handle(
-            &session_id,
-            SessionHandle {
+        self.publish_process(
+            PublishedProcess {
+                session_id: session_id.clone(),
+                initial_size,
+                initial_cell_size,
+                rt_session,
+                output,
+                prompt_file: system_prompt_file,
+            },
+            row_started_at,
+            InitialActivity::Mission(StatusSource::Spawn),
+            None,
+            Some(AgentAttachment {
+                role: role.clone(),
                 startup: Some(startup::StartupDelivery::new_with_adapter(
                     &role.runtime,
                     self.runtime_adapter(&role.runtime),
@@ -729,48 +739,17 @@ impl SessionManager {
                     super::super::clock::now(),
                 )),
                 pending_first_turn,
-                id: session_id.clone(),
                 mission_id: Some(mission.id.clone()),
                 role_id: Some(role.id.clone()),
-                runtime_session: rt_session.clone(),
                 rollout_capture: rollout_capture.clone(),
-                forwarder: None,
-                input: Default::default(),
-                stop,
-                system_prompt_path: system_prompt_file
-                    .and_then(crate::session::system_prompt::PromptFile::into_path),
-                started_at: None,
-            },
-            spawn_emit_ctx.clone(),
-            initial_size,
-            initial_cell_size,
+                arm_completion: first_turn_delivered_via_argv,
+                resume_check: None,
+                emit_ctx: spawn_emit_ctx,
+            }),
+            false,
             &pool,
             &events,
         );
-        if first_turn_delivered_via_argv {
-            self.arm_completion(&session_id);
-        }
-        self.publish_mission_activity(
-            &session_id,
-            SessionActivityState::Busy,
-            StatusSource::Spawn,
-            events.as_ref(),
-        );
-
-        let forwarder = self.start_forwarder_thread(
-            session_id.clone(),
-            row_started_at,
-            Some(mission.id.clone()),
-            rt_session,
-            output,
-            Arc::clone(&pool),
-            Arc::clone(&events),
-            role.clone(),
-            None,
-            true,
-            spawn_emit_ctx,
-        );
-        self.install_forwarder(&session_id, forwarder);
 
         if let Some(ctx) = rollout_capture.as_ref() {
             self.spawn_rollout_capture_if_unkeyed(&session_id, ctx);

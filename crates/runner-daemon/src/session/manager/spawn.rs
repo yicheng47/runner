@@ -26,6 +26,22 @@ pub(super) struct AgentAttachment {
     pub emit_ctx: Option<ForwarderEmitCtx>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitialActivity {
+    None,
+    Direct(StatusSource),
+    Mission(StatusSource),
+}
+
+pub(super) struct PublishedProcess {
+    pub session_id: String,
+    pub initial_size: Option<(u16, u16)>,
+    pub initial_cell_size: Option<(u16, u16)>,
+    pub rt_session: RuntimeSession,
+    pub output: OutputStream,
+    pub prompt_file: Option<crate::session::system_prompt::PromptFile>,
+}
+
 pub(super) struct StartedProcess {
     pub session_id: String,
     pub initial_size: (u16, u16),
@@ -35,6 +51,19 @@ pub(super) struct StartedProcess {
     pub initial_cell_size: Option<(u16, u16)>,
     pub prompt_file: Option<crate::session::system_prompt::PromptFile>,
     pub capture_isolated: bool,
+}
+
+impl StartedProcess {
+    pub(super) fn into_published(self) -> PublishedProcess {
+        PublishedProcess {
+            session_id: self.session_id,
+            initial_size: Some(self.initial_size),
+            initial_cell_size: self.initial_cell_size,
+            rt_session: self.rt_session,
+            output: self.output,
+            prompt_file: self.prompt_file,
+        }
+    }
 }
 
 pub(super) fn delete_session_row(pool: &DbPool, session_id: &str) -> Result<()> {
@@ -49,23 +78,22 @@ impl SessionManager {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_process(
         self: &Arc<Self>,
-        process: StartedProcess,
+        process: PublishedProcess,
         started_at: String,
-        source: StatusSource,
+        initial_activity: InitialActivity,
         notice: Option<&[u8]>,
         mut agent: Option<AgentAttachment>,
         automatic_resume: bool,
         pool: &Arc<DbPool>,
         events: &Arc<dyn SessionEvents>,
     ) {
-        let StartedProcess {
+        let PublishedProcess {
             session_id,
             rt_session,
             output,
             initial_size,
             initial_cell_size,
             prompt_file,
-            ..
         } = process;
         let mission_id = agent.as_mut().and_then(|a| a.mission_id.take());
         let role_id = agent.as_mut().and_then(|a| a.role_id.take());
@@ -89,7 +117,7 @@ impl SessionManager {
                 started_at: None,
             },
             emit_ctx.clone(),
-            Some(initial_size),
+            initial_size,
             initial_cell_size,
             pool,
             events,
@@ -100,13 +128,26 @@ impl SessionManager {
         if let Some(notice) = notice {
             self.ingest_output_chunk(&session_id, mission_id.as_deref(), notice, events.as_ref());
         }
-        if mission_id.is_none() {
-            self.publish_direct_activity(
-                &session_id,
-                SessionActivityState::Busy,
-                source,
-                events.as_ref(),
-            );
+        match initial_activity {
+            InitialActivity::None => {}
+            InitialActivity::Direct(source) => {
+                debug_assert!(mission_id.is_none());
+                self.publish_direct_activity(
+                    &session_id,
+                    SessionActivityState::Busy,
+                    source,
+                    events.as_ref(),
+                );
+            }
+            InitialActivity::Mission(source) => {
+                debug_assert!(mission_id.is_some());
+                self.publish_mission_activity(
+                    &session_id,
+                    SessionActivityState::Busy,
+                    source,
+                    events.as_ref(),
+                );
+            }
         }
         let resume_check = agent.as_mut().and_then(|a| a.resume_check.take());
         let forwarder = self.start_forwarder_thread_with_launch_resume(

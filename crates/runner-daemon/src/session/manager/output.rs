@@ -294,6 +294,7 @@ impl SessionManager {
     // session_status events the forwarder appends to the mission's
     // event log (issue #124). Bundling into a Context struct just
     // moves the same arity to the call site without buying clarity.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_forwarder_thread(
         self: &Arc<Self>,

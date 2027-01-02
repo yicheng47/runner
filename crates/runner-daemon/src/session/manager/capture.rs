@@ -35,6 +35,8 @@ impl SessionManager {
         #[cfg(test)]
         self.runtime_capture_start_count
             .fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        self.run_before_runtime_capture_hook(session_id);
         self.runtime_adapter(runtime_key)
             .start_capture(crate::runtimes::CaptureContext {
                 manager: Arc::downgrade(self),

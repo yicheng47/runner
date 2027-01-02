@@ -614,44 +614,6 @@ impl SessionManager {
                     );
                 }
 
-                self.install_handle(
-                    &session_id,
-                    SessionHandle {
-                        // A report to the chat waits until the agent is ready (#748).
-                        startup: (!Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell))
-                            .then(|| {
-                                startup::StartupDelivery::for_trusted_reports(
-                                    &role.runtime,
-                                    false,
-                                    super::super::clock::now(),
-                                )
-                                .with_status_hooks(status_hooks_enabled)
-                            }),
-                        pending_first_turn: None,
-                        id: session_id.clone(),
-                        mission_id: None,
-                        role_id: source.role_id.clone(),
-                        runtime_session: rt_session.clone(),
-                        rollout_capture: None,
-                        forwarder: None,
-                        input: Default::default(),
-                        stop: output.stop_flag(),
-                        system_prompt_path: prompt_file
-                            .and_then(crate::session::system_prompt::PromptFile::into_path),
-                        started_at: None,
-                    },
-                    None,
-                    initial_size,
-                    initial_cell_size,
-                    &pool,
-                    &events,
-                );
-                self.publish_direct_activity(
-                    &session_id,
-                    SessionActivityState::Busy,
-                    StatusSource::Fork,
-                    events.as_ref(),
-                );
                 let resume_check = plan
                     .assigned_key
                     .clone()
@@ -685,20 +647,42 @@ impl SessionManager {
                             )
                         }) as super::output::ConversationCheck
                     });
-                let forwarder = self.start_forwarder_thread(
-                    session_id.clone(),
+                self.publish_process(
+                    PublishedProcess {
+                        session_id: session_id.clone(),
+                        initial_size,
+                        initial_cell_size,
+                        rt_session,
+                        output,
+                        prompt_file,
+                    },
                     started_at,
+                    InitialActivity::Direct(StatusSource::Fork),
                     None,
-                    rt_session,
-                    output,
-                    Arc::clone(&pool),
-                    Arc::clone(&events),
-                    role.clone(),
-                    resume_check,
-                    source.role_id.is_some(),
-                    None,
+                    Some(AgentAttachment {
+                        role: role.clone(),
+                        // A report to the chat waits until the agent is ready (#748).
+                        startup: (!Runtime::parse(&role.runtime).is_some_and(Runtime::is_shell))
+                            .then(|| {
+                                startup::StartupDelivery::for_trusted_reports(
+                                    &role.runtime,
+                                    false,
+                                    super::super::clock::now(),
+                                )
+                                .with_status_hooks(status_hooks_enabled)
+                            }),
+                        pending_first_turn: None,
+                        mission_id: None,
+                        role_id: source.role_id.clone(),
+                        rollout_capture: None,
+                        arm_completion: false,
+                        resume_check,
+                        emit_ctx: None,
+                    }),
+                    false,
+                    &pool,
+                    &events,
                 );
-                self.install_forwarder(&session_id, forwarder);
                 if source.role_id.is_some() {
                     emit_role_activity(&pool, &role, events.as_ref());
                 }

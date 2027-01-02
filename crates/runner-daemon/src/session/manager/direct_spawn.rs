@@ -471,9 +471,9 @@ impl SessionManager {
             first_turn_deadline,
         );
         self.publish_process(
-            started,
+            started.into_published(),
             started_at,
-            StatusSource::Spawn,
+            InitialActivity::Direct(StatusSource::Spawn),
             None,
             Some(AgentAttachment {
                 role: role.clone(),

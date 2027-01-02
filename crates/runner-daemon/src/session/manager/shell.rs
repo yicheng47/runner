@@ -40,9 +40,9 @@ impl SessionManager {
         let (started, _spawning) =
             self.spawn_direct_process(process, None, Runtime::Shell.key(), app_data_dir, &pool)?;
         self.publish_process(
-            started,
+            started.into_published(),
             started_at.to_rfc3339(),
-            StatusSource::Spawn,
+            InitialActivity::Direct(StatusSource::Spawn),
             None,
             None,
             false,
@@ -107,9 +107,9 @@ impl SessionManager {
             }),
         )?;
         self.publish_process(
-            started,
+            started.into_published(),
             started_at.to_rfc3339(),
-            StatusSource::Resume,
+            InitialActivity::Direct(StatusSource::Resume),
             notice.as_deref(),
             None,
             options.automatic_resume,

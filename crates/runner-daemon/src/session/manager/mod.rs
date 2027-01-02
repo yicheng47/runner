@@ -71,7 +71,7 @@ use events::{drop_streak_is_loggable, emit_role_activity, open_mission_event_log
 pub(crate) use resume::{LaunchResumeOptions, LaunchResumeTimestamps};
 pub(crate) use shell::TerminalLaunch;
 use spawn::delete_session_row;
-use spawn::{AgentAttachment, PreparedProcess, StartedProcess};
+use spawn::{AgentAttachment, InitialActivity, PreparedProcess, PublishedProcess, StartedProcess};
 pub(crate) use spawn_spec::{resolve_runtime_override, runtime_direct_role};
 
 #[cfg(test)]
@@ -89,6 +89,9 @@ pub(crate) struct WriteAdmissionSnapshot {
     pub(crate) layout_rev: u64,
     pub(crate) controller_rev: Option<u64>,
 }
+#[cfg(test)]
+type CaptureStartHook = Box<dyn Fn(&str) + Send + Sync>;
+
 #[cfg(test)]
 const RECENT_LOCAL_INPUT_WINDOW: Duration = Duration::from_secs(2);
 
@@ -565,6 +568,8 @@ pub struct SessionManager {
     #[cfg(test)]
     agy_capture_start_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    before_runtime_capture_hook: Mutex<Option<CaptureStartHook>>,
+    #[cfg(test)]
     pending_first_turn_timing: Mutex<(Duration, Duration, Duration)>,
     #[cfg(test)]
     pending_first_turn_readiness_timeout: Mutex<Duration>,
@@ -1000,6 +1005,8 @@ impl SessionManager {
             #[cfg(test)]
             agy_capture_start_hooks: Mutex::default(),
             #[cfg(test)]
+            before_runtime_capture_hook: Mutex::default(),
+            #[cfg(test)]
             pending_first_turn_timing: Mutex::new((
                 Duration::from_millis(300),
                 Duration::from_millis(1500),
@@ -1319,6 +1326,18 @@ impl SessionManager {
             .remove(session_id);
         if let Some(hook) = hook {
             hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_runtime_capture_hook(&self, hook: Option<CaptureStartHook>) {
+        *self.before_runtime_capture_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_before_runtime_capture_hook(&self, session_id: &str) {
+        if let Some(hook) = self.before_runtime_capture_hook.lock().unwrap().as_ref() {
+            hook(session_id);
         }
     }
 
