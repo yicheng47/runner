@@ -17,7 +17,14 @@ use std::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
+mod policy;
 mod replies;
+
+use policy::*;
+pub(super) use policy::{
+    classify_direct_open_failure, delays_route_upgrade, higher_route_targets_for_plan,
+    UPLOAD_UNSUPPORTED_ERROR,
+};
 
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1296,43 +1303,6 @@ pub(super) fn request_error(error: &c::ErrorMessage) -> &'static str {
         _ => "The remote computer refused the request.",
     }
 }
-fn close_error(code: u16) -> RouteError {
-    let reason = match code {
-        4401 => "unauthenticated",
-        4404 => "notFound",
-        4409 => "offline",
-        4426 => "channelsUnsupported",
-        4429 => "tooManyChannels",
-        _ => "routeClosed",
-    };
-    let message = format!("Remote route closed: {reason} ({code}).");
-    if code == 1006 {
-        RouteError::transport(message)
-    } else {
-        RouteError::protocol(message)
-    }
-}
-fn direct_route_closed(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale route closed.",
-        _ => "Local network route closed.",
-    }
-}
-
-fn direct_pairing_failed(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale pairing failed.",
-        _ => "Local network pairing failed.",
-    }
-}
-
-fn direct_pairing_timed_out(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale pairing timed out.",
-        _ => "Local network pairing timed out.",
-    }
-}
-
 async fn read(
     socket: &mut transport::Socket,
     route: RouteKind,
@@ -1535,9 +1505,7 @@ struct ConnectFailure {
 }
 impl From<String> for ConnectFailure {
     fn from(message: String) -> Self {
-        let fatal = ["unknownDevice", "pinned", "badHandshake", "Pair with"]
-            .iter()
-            .any(|s| message.contains(s));
+        let fatal = is_fatal_connect_message(&message);
         Self {
             message,
             after: None,
@@ -1560,44 +1528,6 @@ enum ConnectOutcome {
     Failed(ConnectFailure),
     Power(liveness::PowerSnapshot, Option<liveness::CloseOutcome>),
     Cancelled,
-}
-
-fn direct_timeout_for(target: &DialTarget) -> Option<Duration> {
-    match target {
-        DialTarget::Lan(_) => Some(DIRECT_LAN_TIMEOUT),
-        DialTarget::Tailscale(_) => Some(DIRECT_TAILSCALE_TIMEOUT),
-        DialTarget::Relay { .. } => None,
-    }
-}
-
-fn direct_route_unavailable(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale route unavailable.",
-        _ => "Local network route unavailable.",
-    }
-}
-
-fn direct_route_timed_out(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale connection timed out.",
-        _ => "Local network connection timed out.",
-    }
-}
-
-pub(super) fn classify_direct_open_failure(f: &transport::Failure) -> DirectProbeFailureKind {
-    match f.code.as_str() {
-        "timed_out" | "timeout" => DirectProbeFailureKind::TimedOut,
-        "connection_refused" => DirectProbeFailureKind::ConnectionRefused,
-        "host_mismatch" => DirectProbeFailureKind::HostMismatch,
-        "unreachable" => DirectProbeFailureKind::Unreachable,
-        _ if f.message.to_ascii_lowercase().contains("timed out") => {
-            DirectProbeFailureKind::TimedOut
-        }
-        _ if f.message.to_ascii_lowercase().contains("refused") => {
-            DirectProbeFailureKind::ConnectionRefused
-        }
-        _ => DirectProbeFailureKind::Unreachable,
-    }
 }
 
 #[derive(Clone)]
@@ -2000,19 +1930,12 @@ fn spawn_higher_watcher(
                 }
                 return None;
             }
-            if !connected.is_empty() {
-                connected.sort_by_key(|(idx, _)| *idx);
-                let mut iter = connected.into_iter();
-                let (better_idx, mut better) = iter.next().unwrap();
-                drop(iter);
-                let mut still_higher = HashMap::new();
-                for (other_idx, (token, abort)) in guard.tasks.drain() {
-                    if other_idx < better_idx {
-                        still_higher.insert(other_idx, (token, abort));
-                    } else {
-                        token.cancel();
-                        abort.abort();
-                    }
+            if let Some((better_idx, mut better)) = select_best_connected(connected) {
+                let (still_higher, lower) =
+                    split_higher_tasks(std::mem::take(&mut guard.tasks), better_idx);
+                for (token, abort) in lower {
+                    token.cancel();
+                    abort.abort();
                 }
                 if !still_higher.is_empty() {
                     better.pending_higher = Some(spawn_higher_watcher(
@@ -2051,20 +1974,6 @@ enum RaceResult {
         failure: Option<ConnectFailure>,
         fresh_relay_after: Option<Duration>,
     },
-}
-
-fn merge_close_outcome(
-    current: Option<liveness::CloseOutcome>,
-    next: Option<liveness::CloseOutcome>,
-) -> Option<liveness::CloseOutcome> {
-    match (current, next) {
-        (Some(liveness::CloseOutcome::TimedOut), _)
-        | (_, Some(liveness::CloseOutcome::TimedOut)) => Some(liveness::CloseOutcome::TimedOut),
-        (Some(liveness::CloseOutcome::Sent), _) | (_, Some(liveness::CloseOutcome::Sent)) => {
-            Some(liveness::CloseOutcome::Sent)
-        }
-        (a, b) => a.or(b),
-    }
 }
 
 async fn finish_race_on_power(
@@ -2182,15 +2091,16 @@ async fn race_direct_and_optional_relay(
 
     let mut pending_directs = directs.len();
     let mut relay_started = false;
-    let mut head_start_deadline = if pending_directs > 0 && relay.is_some() {
-        Some(Instant::now() + DIRECT_RELAY_HEAD_START)
-    } else {
-        if let Some(relay_target) = relay {
-            relay_started = true;
-            spawn_dial(&mut join_set, &mut guard, usize::MAX, relay_target.clone());
-        }
-        None
-    };
+    let mut head_start_deadline =
+        if should_start_relay_with_head_start(pending_directs, relay.is_some()) {
+            Some(Instant::now() + DIRECT_RELAY_HEAD_START)
+        } else {
+            if let Some(relay_target) = relay {
+                relay_started = true;
+                spawn_dial(&mut join_set, &mut guard, usize::MAX, relay_target.clone());
+            }
+            None
+        };
 
     let mut last_direct_failure: Option<ConnectFailure> = None;
     let mut relay_failure: Option<ConnectFailure> = None;
@@ -2281,19 +2191,12 @@ async fn race_direct_and_optional_relay(
                     return RaceResult::Power(snap, outcome);
                 }
 
-                if !connected.is_empty() {
-                    connected.sort_by_key(|(idx, _)| *idx);
-                    let mut iter = connected.into_iter();
-                    let (winner_idx, mut winner) = iter.next().unwrap();
-                    drop(iter);
-                    let mut higher_tasks = HashMap::new();
-                    for (other_idx, (token, abort)) in guard.tasks.drain() {
-                        if other_idx < winner_idx {
-                            higher_tasks.insert(other_idx, (token, abort));
-                        } else {
-                            token.cancel();
-                            abort.abort();
-                        }
+                if let Some((winner_idx, mut winner)) = select_best_connected(connected) {
+                    let (higher_tasks, lower) =
+                        split_higher_tasks(std::mem::take(&mut guard.tasks), winner_idx);
+                    for (token, abort) in lower {
+                        token.cancel();
+                        abort.abort();
                     }
                     if !higher_tasks.is_empty() {
                         winner.pending_higher = Some(spawn_higher_watcher(
@@ -2327,7 +2230,7 @@ async fn race_direct_and_optional_relay(
                         if let Some(after) = failure.relay_after.take() {
                             fresh_relay_after = fresh_relay_after.max(Some(after));
                         }
-                        if failure.stop_plan && pending_directs == 0 {
+                        if relay_failure_stops_race(failure.stop_plan, pending_directs) {
                             guard.cancel_all();
                             join_set.abort_all();
                             while let Some(res) = join_set.join_next().await {
@@ -2362,7 +2265,7 @@ async fn race_direct_and_optional_relay(
         return RaceResult::Cancelled;
     }
     RaceResult::AllFailed {
-        failure: relay_failure.or(last_direct_failure),
+        failure: pick_race_failure(relay_failure, last_direct_failure),
         fresh_relay_after,
     }
 }
@@ -2454,7 +2357,7 @@ async fn connect(
             }
         }
     }
-    let mut plan = client
+    let plan = client
         .effective_dial_plan(&computer.fingerprint, fallback_relay)
         .await;
     let probe_ctx = DirectProbeContext {
@@ -2462,49 +2365,17 @@ async fn connect(
         host_name: computer.name.clone(),
         next_retry_s: HIGHER_ROUTE_PROBE_BACKOFF[0].as_secs(),
     };
-    let has_direct_in_plan = plan
-        .iter()
-        .any(|target| !matches!(target, DialTarget::Relay { .. }));
-    if let Some(skipped) = skip_route {
-        if plan.iter().any(|target| target.kind() != skipped) {
-            plan.retain(|target| target.kind() != skipped);
-        }
-    }
     let active_cooldown = relay_cooldown.remaining(client.0.clock.now());
-    if active_cooldown.is_some() {
-        plan.retain(|target| !matches!(target, DialTarget::Relay { .. }));
-    }
-    if plan.is_empty() {
-        if let Some(remaining) = active_cooldown {
-            return ConnectOutcome::Failed(ConnectFailure {
-                message: "Remote relay rate limited; waiting to retry.".into(),
-                after: (!has_direct_in_plan).then_some(remaining),
-                relay_after: None,
-                fatal: false,
-                stop_plan: false,
-                has_direct: has_direct_in_plan,
-                attempted_relay: None,
-            });
-        }
-        return ConnectOutcome::Failed(ConnectFailure {
-            message: "This computer is offline.".into(),
-            after: None,
-            relay_after: None,
-            fatal: false,
-            stop_plan: false,
-            has_direct: false,
-            attempted_relay: None,
-        });
-    }
-
-    let relay_idx = plan
-        .iter()
-        .position(|target| matches!(target, DialTarget::Relay { .. }));
-    let (preferred_directs, relay_target, trailing_directs) = match relay_idx {
-        Some(idx) => (&plan[..idx], Some(&plan[idx]), &plan[idx + 1..]),
-        None => (&plan[..], None, &[][..]),
+    let DialPlanPartition {
+        has_direct_in_plan,
+        preferred_directs,
+        relay: relay_target,
+        trailing_directs,
+    } = match select_dial_plan(plan, skip_route, active_cooldown) {
+        DialPlanChoice::Empty(failure) => return ConnectOutcome::Failed(failure),
+        DialPlanChoice::Ready(partition) => partition,
     };
-    let attempted_relay = relay_target.cloned().map(Box::new);
+    let attempted_relay = relay_target.clone().map(Box::new);
 
     let mut last_failure: Option<ConnectFailure> = None;
     let mut fresh_relay_after: Option<Duration> = None;
@@ -2514,8 +2385,8 @@ async fn connect(
         &service,
         &private,
         &public,
-        preferred_directs,
-        relay_target,
+        &preferred_directs,
+        relay_target.as_ref(),
         &probe_ctx,
         relay_cooldown,
         cancel,
@@ -2550,7 +2421,7 @@ async fn connect(
             &service,
             &private,
             &public,
-            trailing_directs,
+            &trailing_directs,
             None,
             &probe_ctx,
             relay_cooldown,
@@ -2572,27 +2443,12 @@ async fn connect(
         }
     }
 
-    let mut failure = last_failure.unwrap_or_else(|| ConnectFailure {
-        message: "This computer is offline.".into(),
-        after: None,
-        relay_after: None,
-        fatal: false,
-        stop_plan: false,
-        has_direct: has_direct_in_plan,
-        attempted_relay: None,
-    });
-    failure.relay_after = None;
-    failure.has_direct = has_direct_in_plan;
-    failure.attempted_relay = attempted_relay;
-    if has_direct_in_plan {
-        failure.after = None;
-        if !failure.stop_plan {
-            failure.fatal = false;
-        }
-    } else {
-        failure.after = failure.after.or(fresh_relay_after);
-    }
-    ConnectOutcome::Failed(failure)
+    ConnectOutcome::Failed(finalize_connect_failure(
+        last_failure,
+        has_direct_in_plan,
+        fresh_relay_after,
+        attempted_relay,
+    ))
 }
 struct Pending {
     subscription: Option<(String, bool)>,
@@ -2619,188 +2475,6 @@ struct ShareableOverview {
     id: u64,
     owners: HashSet<u64>,
 }
-pub(super) fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
-    match message {
-        c::ClientMessage::Answer(_)
-        | c::ClientMessage::Post(_)
-        | c::ClientMessage::UploadStart(_)
-        | c::ClientMessage::UploadChunk(_)
-        | c::ClientMessage::UploadCancel(_)
-        | c::ClientMessage::TerminalPasteUploads(_)
-        | c::ClientMessage::Unknown(_) => true,
-        c::ClientMessage::Action(action) => !matches!(
-            action.as_ref(),
-            c::ActionRequest::Role { .. }
-                | c::ActionRequest::Crew { .. }
-                | c::ActionRequest::Catalog { .. }
-                | c::ActionRequest::Folders { .. }
-                | c::ActionRequest::Usage { .. }
-                | c::ActionRequest::RuntimeTask { .. }
-                | c::ActionRequest::WorktreeCheckout { .. }
-                | c::ActionRequest::WorktreeList { .. }
-                | c::ActionRequest::WorktreeBranches { .. }
-                | c::ActionRequest::WorktreeCheck { .. }
-                | c::ActionRequest::WorktreeArchivePreview { .. }
-        ),
-        c::ClientMessage::Hello(_)
-        | c::ClientMessage::Overview(_)
-        | c::ClientMessage::Feed(_)
-        | c::ClientMessage::Follow(_)
-        | c::ClientMessage::Unfollow(_)
-        | c::ClientMessage::Attach(_)
-        | c::ClientMessage::Input(_)
-        | c::ClientMessage::TakeControl(_)
-        | c::ClientMessage::Viewport(_)
-        | c::ClientMessage::Detach(_)
-        | c::ClientMessage::StreamPriority(_)
-        | c::ClientMessage::AttachmentFetch(_)
-        | c::ClientMessage::InstallationProof(_)
-        | c::ClientMessage::Ping(_) => false,
-    }
-}
-fn required_worktree_features(message: &c::ClientMessage) -> &'static [&'static str] {
-    let c::ClientMessage::Action(action) = message else {
-        return &[];
-    };
-    match action.as_ref() {
-        c::ActionRequest::WorktreeCheckout { .. } => &["worktreeCheckout"],
-        c::ActionRequest::WorktreeList { .. } => &["worktreeList"],
-        c::ActionRequest::WorktreeBranches { .. } => &["worktreeBranches"],
-        c::ActionRequest::WorktreeCheck { .. } => &["worktreeCheck"],
-        c::ActionRequest::WorktreeArchivePreview { .. } => &["worktreeArchivePreview"],
-        c::ActionRequest::WorktreeRemove { .. } => &["worktreeArchivePreview", "worktreeRemove"],
-        c::ActionRequest::StartChat {
-            worktree: Some(_), ..
-        } => &["startChat", "worktreeStart"],
-        c::ActionRequest::StartShell {
-            worktree: Some(_), ..
-        } => &["startShell", "worktreeStart"],
-        c::ActionRequest::StartMission {
-            worktree: Some(_), ..
-        } => &["startMission", "worktreeStart"],
-        c::ActionRequest::Resume {
-            restore_in_main: true,
-            ..
-        } => &["resume", "worktreeRestore"],
-        c::ActionRequest::ResumeMission {
-            restore_in_main: true,
-            ..
-        } => &["resumeMission", "worktreeRestore"],
-        _ => &[],
-    }
-}
-fn required_feature_error(
-    message: &c::ClientMessage,
-    features: &HashSet<String>,
-) -> Option<&'static str> {
-    let required_worktree = required_worktree_features(message);
-    if !required_worktree.is_empty()
-        && !required_worktree
-            .iter()
-            .all(|feature| features.contains(*feature))
-    {
-        return Some(WORKTREE_UNSUPPORTED_ERROR);
-    }
-    if let c::ClientMessage::Action(action) = message {
-        match action.as_ref() {
-            c::ActionRequest::StartMission { crew: None, .. } => {
-                if !["startMission", c::CREWLESS_MISSION_START_FEATURE]
-                    .iter()
-                    .all(|feature| features.contains(*feature))
-                {
-                    return Some(CREWLESS_MISSION_UNSUPPORTED_ERROR);
-                }
-            }
-            c::ActionRequest::StartChat {
-                initial_prompt,
-                create_tab,
-                ..
-            } => {
-                if initial_prompt.is_some()
-                    && !["startChat", c::START_CHAT_PROMPT_FEATURE]
-                        .iter()
-                        .all(|feature| features.contains(*feature))
-                {
-                    return Some(START_CHAT_PROMPT_UNSUPPORTED_ERROR);
-                }
-                if *create_tab
-                    && !["startChat", c::CREATE_TAB_FEATURE]
-                        .iter()
-                        .all(|feature| features.contains(*feature))
-                {
-                    return Some(CREATE_TAB_UNSUPPORTED_ERROR);
-                }
-            }
-            c::ActionRequest::StartShell {
-                create_tab: true, ..
-            } if !["startShell", c::CREATE_TAB_FEATURE]
-                .iter()
-                .all(|feature| features.contains(*feature)) =>
-            {
-                return Some(CREATE_TAB_UNSUPPORTED_ERROR);
-            }
-            c::ActionRequest::Fork {
-                create_tab: true, ..
-            } if !["fork", c::CREATE_TAB_FEATURE]
-                .iter()
-                .all(|feature| features.contains(*feature)) =>
-            {
-                return Some(CREATE_TAB_UNSUPPORTED_ERROR);
-            }
-            _ => {}
-        }
-    }
-    match message {
-        c::ClientMessage::Feed(feed)
-            if feed.include_all
-                && !["feed", c::FEED_INCLUDE_ALL_FEATURE]
-                    .iter()
-                    .all(|feature| features.contains(*feature)) =>
-        {
-            return Some(runner_core::remote::FEED_INCLUDE_ALL_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::Answer(answer)
-            if answer.note.is_some()
-                && !["answer", c::ANSWER_NOTE_FEATURE]
-                    .iter()
-                    .all(|feature| features.contains(*feature)) =>
-        {
-            return Some(runner_core::remote::ANSWER_NOTE_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::UploadStart(_)
-        | c::ClientMessage::UploadChunk(_)
-        | c::ClientMessage::UploadCancel(_)
-            if !features.contains(c::UPLOAD_FEATURE) =>
-        {
-            return Some(UPLOAD_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::TerminalPasteUploads(_)
-            if !features.contains(c::UPLOAD_FEATURE)
-                || !features.contains(c::TERMINAL_PASTE_UPLOADS_FEATURE) =>
-        {
-            return Some(UPLOAD_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::Post(post)
-            if !post.uploads.is_empty()
-                && (!features.contains(c::UPLOAD_FEATURE)
-                    || !features.contains(c::POST_ATTACHMENTS_FEATURE)) =>
-        {
-            return Some(runner_core::remote::POST_ATTACHMENTS_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::AttachmentFetch(_) if !features.contains(c::POST_ATTACHMENTS_FEATURE) => {
-            return Some(runner_core::remote::POST_ATTACHMENTS_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::InstallationProof(_)
-            if !features.contains(c::INSTALLATION_PROOF_FEATURE) =>
-        {
-            return Some("The remote computer does not support installation verification.");
-        }
-        _ => {}
-    }
-    None
-}
-pub(super) const UPLOAD_UNSUPPORTED_ERROR: &str =
-    "Update Runner on the remote computer to paste images or files.";
 pub(super) struct Session {
     writer: Writer,
     records: Records,
@@ -3256,8 +2930,7 @@ impl Session {
         message: c::ClientMessage,
         reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
     ) -> bool {
-        let delays_upgrade =
-            matches!(message, c::ClientMessage::Viewport(_)) || delays_route_upgrade(&message);
+        let delays_upgrade = delays_route_upgrade_for_claim(&message);
         self.request_with_upgrade_delay(message, reply, delays_upgrade, None)
     }
 
@@ -4831,23 +4504,21 @@ async fn run(
                             InitialRefreshWait::Settled => {
                                 let same_account =
                                     account_matches_context(context.as_ref(), &status.borrow());
-                                let next_relay = if same_account
-                                    && relay_cooldown.remaining(client.0.clock.now()).is_none()
-                                {
+                                let relay_cooldown_active =
+                                    relay_cooldown.remaining(client.0.clock.now()).is_some();
+                                let plan = if same_account && !relay_cooldown_active {
                                     client
                                         .effective_dial_plan(&computer.fingerprint, relay_fallback)
                                         .await
-                                        .into_iter()
-                                        .find(|t| matches!(t, DialTarget::Relay { .. }))
-                                        .filter(|t| {
-                                            error
-                                                .attempted_relay
-                                                .as_ref()
-                                                .is_none_or(|prev| !prev.same_target(t))
-                                        })
                                 } else {
-                                    None
+                                    Vec::new()
                                 };
+                                let next_relay = select_initial_refresh_relay_target(
+                                    plan,
+                                    error.attempted_relay.as_deref(),
+                                    same_account,
+                                    relay_cooldown_active,
+                                );
                                 if let Some(relay_target) = next_relay {
                                     let prev_has_direct = error.has_direct;
                                     let mut turned_off_during_relay = false;
@@ -4909,16 +4580,13 @@ async fn run(
                                         continue 'outer;
                                     }
                                     connect_outcome = match relay_outcome {
-                                        ConnectOutcome::Failed(mut relay_err) => {
-                                            relay_err.relay_after = None;
-                                            relay_err.has_direct = prev_has_direct;
-                                            if prev_has_direct {
-                                                relay_err.after = None;
-                                                if !relay_err.stop_plan {
-                                                    relay_err.fatal = false;
-                                                }
-                                            }
-                                            ConnectOutcome::Failed(relay_err)
+                                        ConnectOutcome::Failed(relay_err) => {
+                                            ConnectOutcome::Failed(finalize_connect_failure(
+                                                Some(relay_err),
+                                                prev_has_direct,
+                                                None,
+                                                None,
+                                            ))
                                         }
                                         other => other,
                                     };
@@ -5003,16 +4671,14 @@ async fn run(
                     let directory_offline = handle.take_directory_offline();
                     let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
                     recovery_failures = recovery_failures.saturating_add(1);
-                    let grace_exhausted = !ever_connected
-                        || offline
-                        || directory_offline
-                        || recovery_failures >= RECONNECT_GRACE_ATTEMPTS
-                        || disconnected_at.is_some_and(|at| {
-                            at.elapsed() >= RECONNECT_GRACE_DURATION
-                                || error.after.is_some_and(|after| {
-                                    at.elapsed().saturating_add(after) >= RECONNECT_GRACE_DURATION
-                                })
-                        });
+                    let grace_exhausted = reconnect_grace_exhausted(
+                        ever_connected,
+                        offline,
+                        directory_offline,
+                        recovery_failures,
+                        disconnected_at.map(|at| at.elapsed()),
+                        error.after,
+                    );
                     let state = if grace_exhausted {
                         offline = true;
                         "offline"
@@ -5050,7 +4716,8 @@ async fn run(
                     let grace_deadline = (!offline && ever_connected)
                         .then(|| disconnected_at.map(|at| at + RECONNECT_GRACE_DURATION))
                         .flatten();
-                    let respect_retry_after = error.after.is_some() && !error.has_direct;
+                    let respect_retry_after =
+                        respect_retry_after_on_backoff(error.after, error.has_direct);
                     if matches!(
                         wait_backoff(
                             &client,
@@ -5257,19 +4924,17 @@ async fn run(
                 }
                 (dropped_probe, has_higher) => {
                     drop(dropped_probe);
-                    let next = has_higher.then(|| {
-                        let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
-                        if higher_targets
-                            .iter()
-                            .all(|t| matches!(t, DialTarget::Relay { .. }))
-                        {
-                            if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
-                                delay = delay.max(rem);
-                            }
-                        }
-                        Instant::now() + delay
-                    });
-                    (next, 1usize, handle.cancel.child_token(), None)
+                    let (next, next_idx) = if has_higher {
+                        let (delay, next_idx) = higher_probe_delay(
+                            &higher_targets,
+                            0,
+                            relay_cooldown.remaining(client.0.clock.now()),
+                        );
+                        (Some(Instant::now() + delay), next_idx)
+                    } else {
+                        (None, 1usize)
+                    };
+                    (next, next_idx, handle.cancel.child_token(), None)
                 }
             };
         struct ProbeAbortGuard<'a>(
@@ -5523,9 +5188,11 @@ async fn run(
                     }
                 };
                 let has_probe_task = probe_guard.1.is_some();
-                let defer_higher_switch = !session.attachments.is_empty()
-                    || terminals.has_pending_attach()
-                    || session.has_pending_write();
+                let defer_higher_switch = should_defer_higher_switch(
+                    !session.attachments.is_empty(),
+                    terminals.has_pending_attach(),
+                    session.has_pending_write(),
+                );
                 let pending_refresh = liveness_net.has_changed().unwrap_or(false)
                     || network.has_changed().unwrap_or(false);
                 tokio::select! {
@@ -5569,12 +5236,7 @@ async fn run(
                                 if !active_allowed {
                                     return SessionOutcome::RouteDisabled;
                                 }
-                                if next_higher.len() != higher_targets.len()
-                                    || next_higher
-                                        .iter()
-                                        .zip(higher_targets.iter())
-                                        .any(|(a, b)| !a.same_target(b))
-                                {
+                                if targets_changed(&next_higher, &higher_targets) {
                                     higher_targets = next_higher;
                                     probe_guard.cancel_and_reset(&handle.cancel);
                                     if higher_targets.is_empty() {
@@ -5626,11 +5288,7 @@ async fn run(
                         let cur_user_epoch = handle.user_policy_epoch();
                         let user_changed = cur_user_epoch != last_user_policy_epoch;
                         last_user_policy_epoch = cur_user_epoch;
-                        let higher_changed = next_higher.len() != higher_targets.len()
-                            || next_higher
-                                .iter()
-                                .zip(higher_targets.iter())
-                                .any(|(a, b)| !a.same_target(b));
+                        let higher_changed = targets_changed(&next_higher, &higher_targets);
                         if user_changed {
                             higher_targets = next_higher;
                             probe_guard.cancel_and_reset(&handle.cancel);
@@ -5646,18 +5304,13 @@ async fn run(
                             if higher_targets.is_empty() {
                                 next_higher_probe = None;
                             } else if next_higher_probe.is_none() {
-                                let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
-                                if higher_targets
-                                    .iter()
-                                    .all(|t| matches!(t, DialTarget::Relay { .. }))
-                                {
-                                    if let Some(rem) = relay_cooldown.remaining(client.0.clock.now())
-                                    {
-                                        delay = delay.max(rem);
-                                    }
-                                }
+                                let (delay, next_idx) = higher_probe_delay(
+                                    &higher_targets,
+                                    0,
+                                    relay_cooldown.remaining(client.0.clock.now()),
+                                );
                                 next_higher_probe = Some(Instant::now() + delay);
-                                next_probe_backoff_idx = 1;
+                                next_probe_backoff_idx = next_idx;
                             }
                         }
                     }
@@ -5719,23 +5372,18 @@ async fn run(
                             }
                             continue;
                         }
-                        if !higher_targets.is_empty() {
-                            let relay_cd = relay_cooldown.remaining(client.0.clock.now());
-                            let probe_targets: Vec<DialTarget> = higher_targets
-                                .iter()
-                                .filter(|t| {
-                                    relay_cd.is_none() || !matches!(t, DialTarget::Relay { .. })
-                                })
-                                .cloned()
-                                .collect();
-                            if probe_targets.is_empty() {
-                                if let Some(rem) = relay_cd {
-                                    next_higher_probe = Some(Instant::now() + rem);
-                                }
-                            } else {
-                                let retry_idx = next_probe_backoff_idx
-                                    .min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
-                                let next_retry_s = HIGHER_ROUTE_PROBE_BACKOFF[retry_idx].as_secs();
+                        match select_higher_probe_plan(
+                            &higher_targets,
+                            relay_cooldown.remaining(client.0.clock.now()),
+                            next_probe_backoff_idx,
+                        ) {
+                            Some(HigherProbePlan::WaitCooldown(rem)) => {
+                                next_higher_probe = Some(Instant::now() + rem);
+                            }
+                            Some(HigherProbePlan::Probe {
+                                targets: probe_targets,
+                                next_retry_s,
+                            }) => {
                                 *probe_guard.0 = handle.cancel.child_token();
                                 *probe_guard.1 = Some(spawn_higher_route_probe(
                                     client.clone(),
@@ -5750,6 +5398,7 @@ async fn run(
                                     admitted_sleep_gen,
                                 ));
                             }
+                            None => {}
                         }
                     }
                     probed = async {
@@ -5796,11 +5445,11 @@ async fn run(
                                 drop(new_route);
                                 return SessionOutcome::TurnedOff;
                             }
-                            if !changed_during_recheck
-                                && current_higher
-                                    .iter()
-                                    .any(|target| target.same_target(&new_route.target))
-                            {
+                            if should_accept_probed_route(
+                                changed_during_recheck,
+                                &current_higher,
+                                &new_route.target,
+                            ) {
                                 return SessionOutcome::Switched(new_route);
                             }
                             let _ = new_route
@@ -5824,17 +5473,12 @@ async fn run(
                             }
                         }
                         if !higher_targets.is_empty() {
-                            let idx = next_probe_backoff_idx.min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
-                            let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[idx];
-                            next_probe_backoff_idx = (idx + 1).min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
-                            if higher_targets
-                                .iter()
-                                .all(|t| matches!(t, DialTarget::Relay { .. }))
-                            {
-                                if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
-                                    delay = delay.max(rem);
-                                }
-                            }
+                            let (delay, next_idx) = higher_probe_delay(
+                                &higher_targets,
+                                next_probe_backoff_idx,
+                                relay_cooldown.remaining(client.0.clock.now()),
+                            );
+                            next_probe_backoff_idx = next_idx;
                             next_higher_probe = Some(Instant::now() + delay);
                         }
                     }
@@ -6191,10 +5835,7 @@ async fn run(
                                     let _ = reply.send(Err(
                                         runner_core::attachments::RemoteUploadError::Disconnected,
                                     ));
-                                } else if !required_features
-                                    .iter()
-                                    .all(|feature| session.features.contains(*feature))
-                                {
+                                } else if !supports_all_features(&session.features, required_features) {
                                     let _ = reply.send(Err(
                                         runner_core::attachments::RemoteUploadError::HostUpdateRequired,
                                     ));
@@ -6791,22 +6432,12 @@ async fn run(
                     break 'outer;
                 }
             }
-            SessionOutcome::Lost(mut error) => {
-                if active_route_kind != RouteKind::Relay && !handle.cancel.is_cancelled() {
-                    if [
-                        "unknownDevice",
-                        "pinLocked",
-                        "pinned",
-                        "badHandshake",
-                        "Pair with",
-                        "identity does not match",
-                    ]
-                    .iter()
-                    .any(|s| error.message.contains(s))
-                    {
-                        error = RouteError::transport(direct_route_unavailable(active_route_kind));
-                    }
-                }
+            SessionOutcome::Lost(error) => {
+                let error = sanitize_direct_lost_error(
+                    active_route_kind,
+                    handle.cancel.is_cancelled(),
+                    error,
+                );
                 terminals.disconnected(&error.message);
                 if !handle.cancel.is_cancelled() {
                     log::warn!("{}", format_drop_log(relay_id, &error));
@@ -6940,6 +6571,7 @@ pub(crate) use tests::TestClientDecoder;
 mod tests {
     use super::*;
     mod expiry;
+    mod policy;
 
     #[test]
     fn wake_drains_local_commands_and_only_keeps_current_requests_in_order() {
