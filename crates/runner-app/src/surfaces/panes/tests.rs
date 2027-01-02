@@ -343,7 +343,7 @@ fn a_maximized_pane_fills_the_tab_and_its_toggle_restores_the_split() {
     let split_left = visual.debug_bounds("PANE_ISLAND:p1").unwrap();
     let split_right = visual.debug_bounds(other_island).unwrap();
     assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_some());
-    assert!(visual.debug_bounds(other_toggle).is_some());
+    assert!(visual.debug_bounds(other_toggle).is_none());
     let persisted = window
         .read_with(&visual, |root, _| {
             root.tabs.active().unwrap().serialize().unwrap()
@@ -357,6 +357,7 @@ fn a_maximized_pane_fills_the_tab_and_its_toggle_restores_the_split() {
     assert!(visual.debug_bounds(other_island).is_none());
     assert_eq!(maximized.left(), split_left.left());
     assert_eq!(maximized.right(), split_right.right());
+    assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_some());
     window
         .read_with(&visual, |root, _| {
             assert_eq!(root.tabs.active().unwrap().serialize().unwrap(), persisted);
@@ -368,6 +369,8 @@ fn a_maximized_pane_fills_the_tab_and_its_toggle_restores_the_split() {
     visual.run_until_parked();
     assert_eq!(visual.debug_bounds("PANE_ISLAND:p1"), Some(split_left));
     assert_eq!(visual.debug_bounds(other_island), Some(split_right));
+    assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_some());
+    assert!(visual.debug_bounds(other_toggle).is_none());
 
     window
         .update(&mut visual, |root, window, cx| {
@@ -10114,7 +10117,8 @@ fn live_chat_and_terminal_header_actions_use_4pt_gaps_and_preserve_targets_acros
             }
         }
 
-        // Grouped chat + terminal tab: [Split] --4pt-- [Maximize] --4pt-- [Close] --8pt-- right edge.
+        // Grouped chat + terminal tab: only the focused pane shows
+        // [Split] --4pt-- [Maximize] --4pt-- [Close] --8pt-- right edge.
         host.update(&mut visual, |root, _, cx| {
             assert!(root.tabs.activate(&grouped_tab_id));
             root.sync_active_chat_detail(cx);
@@ -10122,20 +10126,48 @@ fn live_chat_and_terminal_header_actions_use_4pt_gaps_and_preserve_targets_acros
         })
         .unwrap();
         visual.run_until_parked();
-        for (pane_id, session_id) in [
-            ("p1", "direct-agent"),
-            (shell_pane_id.as_str(), "busy-shell"),
+        for (pane_id, other_pane_id, session_id) in [
+            ("p1", shell_pane_id.as_str(), "direct-agent"),
+            (shell_pane_id.as_str(), "p1", "busy-shell"),
         ] {
+            host.update(&mut visual, |root, _, cx| {
+                root.focus_pane(pane_id, cx);
+            })
+            .unwrap();
+            visual.run_until_parked();
             let header_sel: &'static str =
                 Box::leak(format!("PANE_HEADER:{session_id}").into_boxed_str());
+            let split_sel: &'static str =
+                Box::leak(format!("PANE_SPLIT:{pane_id}").into_boxed_str());
             let max_sel: &'static str =
                 Box::leak(format!("PANE_MAXIMIZE:{pane_id}").into_boxed_str());
             let close_sel: &'static str =
                 Box::leak(format!("PANE_CLOSE:{pane_id}").into_boxed_str());
+            let other_split_sel: &'static str =
+                Box::leak(format!("PANE_SPLIT:{other_pane_id}").into_boxed_str());
+            let other_max_sel: &'static str =
+                Box::leak(format!("PANE_MAXIMIZE:{other_pane_id}").into_boxed_str());
+            let other_close_sel: &'static str =
+                Box::leak(format!("PANE_CLOSE:{other_pane_id}").into_boxed_str());
             let header = visual.debug_bounds(header_sel).unwrap();
             let split = split_bounds(&mut visual, &grouped_tab_id, pane_id);
+            assert!(visual.debug_bounds(split_sel).is_some());
             let maximize = visual.debug_bounds(max_sel).unwrap();
             let close = visual.debug_bounds(close_sel).unwrap();
+            assert!(visual.debug_bounds(other_split_sel).is_none());
+            assert!(visual.debug_bounds(other_max_sel).is_none());
+            assert!(visual.debug_bounds(other_close_sel).is_none());
+            host.read_with(&visual, |root, _| {
+                assert!(
+                    !root.panes.split_menus.contains_key(&SplitMenuKey {
+                        surface: SplitMenuSurface::Pane,
+                        tab_id: grouped_tab_id.clone(),
+                        pane_id: other_pane_id.into(),
+                    }),
+                    "inactive pane {other_pane_id} must not retain a live split menu"
+                );
+            })
+            .unwrap();
             assert!((header.size.height - px(34. * zoom)).abs() < px(0.5));
             for button in [split, maximize, close] {
                 assert!((button.size.width - px(24. * zoom)).abs() < px(0.5));
@@ -10627,6 +10659,790 @@ fn live_session_pane_headers_omit_dirty_badge_and_preserve_space_and_changes_ent
                 && v.debug_bounds("CHANGES_ROW notes.md").is_some()
         },
     );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn split_chat_header_focus_hover_status_stability_and_hidden_targets() {
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use runner_core::protocol::status::{
+        Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+        ProgramStatusEvidence, TurnOutcome, WorkDetail,
+    };
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let (chat_split_tab, chat_b_pane, chat_shell_tab, shell_pane) =
+        store.update(&mut cx, |store, cx| {
+            crate::app_store::seed_mixed_working_sessions(store);
+            let conn = store.test_core.db.get().unwrap();
+            conn.execute_batch(
+                "UPDATE sessions
+                    SET status = 'running', agent_runtime = 'claude-code', agent_command = 'claude', title = 'Claude Code'
+                  WHERE id = 'direct-agent';
+                 INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command, title)
+                 VALUES ('second-chat', NULL, NULL, NULL, 'running', 'codex', 'codex', 'Codex');",
+            )
+            .unwrap();
+            let accounts = serde_json::json!({
+                "accounts": [
+                    {"id": "native", "name": "Personal", "folder": "/tmp/native", "native": true},
+                    {"id": "work", "name": "Work", "folder": "/tmp/work", "native": false}
+                ],
+                "main_id": "native",
+                "active_id": "work"
+            });
+            conn.execute(
+                "INSERT INTO _app_state(key, value) VALUES('claude_accounts', ?1)",
+                [accounts.to_string()],
+            )
+            .unwrap();
+
+            let mut two_chats = PaneLayout::single(Some("direct-agent"), &[]);
+            let chat_b_pane = two_chats.split("p1", SplitOrientation::Row).unwrap();
+            two_chats.assign_session(&chat_b_pane, "second-chat").unwrap();
+            assert!(two_chats.focus_pane("p1"));
+            let chat_split_tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                0,
+                &two_chats.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            let mut chat_shell = PaneLayout::single(Some("direct-agent"), &[]);
+            let shell_pane = chat_shell.split("p1", SplitOrientation::Row).unwrap();
+            chat_shell.assign_session(&shell_pane, "busy-shell").unwrap();
+            assert!(chat_shell.focus_pane("p1"));
+            let chat_shell_tab = runner_daemon::repo::node::create_tab(
+                &conn,
+                None,
+                "",
+                0,
+                &chat_shell.serialize().unwrap(),
+            )
+            .unwrap()
+            .id;
+
+            drop(conn);
+            store.settings.sidebar_collapsed = false;
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            (chat_split_tab, chat_b_pane, chat_shell_tab, shell_pane)
+        });
+    cx.run_until_parked();
+
+    let status_idle = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        observation: AgentObservation {
+            activity: Activity::Ready,
+            source: ObservationSource::Hook,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let status_working = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        observation: AgentObservation {
+            activity: Activity::Working,
+            source: ObservationSource::Hook,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let status_working_tools = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        observation: AgentObservation {
+            activity: Activity::Working,
+            source: ObservationSource::Hook,
+            detail: Some(WorkDetail::UsingTools),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let status_working_compact = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        observation: AgentObservation {
+            activity: Activity::Working,
+            source: ObservationSource::Hook,
+            detail: Some(WorkDetail::CompactingContext),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let status_idle_interrupted = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        observation: AgentObservation {
+            activity: Activity::Idle,
+            source: ObservationSource::Hook,
+            outcome: Some(TurnOutcome::Interrupted),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let status_idle_bg = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        observation: AgentObservation {
+            activity: Activity::Idle,
+            source: ObservationSource::Hook,
+            program_status: Some(ProgramStatusEvidence {
+                message: None,
+                background_tasks: 2,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let host = cx.add_window(|window, cx| {
+        let mut root = crate::NativeRoot::new(
+            "focused-pane-actions".into(),
+            temp.path().join("logs"),
+            None,
+            None,
+            store.clone(),
+            window,
+            cx,
+        );
+        root.apply_tab_rows(cx);
+        assert!(root.tabs.activate(&chat_split_tab));
+        root.route = crate::AppRoute::Chat;
+        root.sync_active_chat_detail(cx);
+        root
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    let sidebar_width = store.read_with(&cx, |store, _| store.settings.sidebar_width);
+
+    let b_split_sel: &'static str = Box::leak(format!("PANE_SPLIT:{chat_b_pane}").into_boxed_str());
+    let b_max_sel: &'static str =
+        Box::leak(format!("PANE_MAXIMIZE:{chat_b_pane}").into_boxed_str());
+    let b_close_sel: &'static str = Box::leak(format!("PANE_CLOSE:{chat_b_pane}").into_boxed_str());
+    let b_div_sel: &'static str =
+        Box::leak(format!("PANE_STATUS_DIVIDER:{chat_b_pane}").into_boxed_str());
+    let b_status_sel: &'static str =
+        Box::leak(format!("PANE_STATUS_ROW:status-{chat_b_pane}").into_boxed_str());
+    let b_stop_sel: &'static str =
+        Box::leak(format!("PANE_LIFECYCLE_CONTROL:{chat_b_pane}").into_boxed_str());
+    let shell_split_sel: &'static str =
+        Box::leak(format!("PANE_SPLIT:{shell_pane}").into_boxed_str());
+    let shell_max_sel: &'static str =
+        Box::leak(format!("PANE_MAXIMIZE:{shell_pane}").into_boxed_str());
+    let shell_close_sel: &'static str =
+        Box::leak(format!("PANE_CLOSE:{shell_pane}").into_boxed_str());
+    let shell_div_sel: &'static str =
+        Box::leak(format!("PANE_STATUS_DIVIDER:{shell_pane}").into_boxed_str());
+    let shell_status_sel: &'static str =
+        Box::leak(format!("PANE_STATUS_ROW:status-{shell_pane}").into_boxed_str());
+    let shell_stop_sel: &'static str =
+        Box::leak(format!("PANE_LIFECYCLE_CONTROL:{shell_pane}").into_boxed_str());
+
+    let set_statuses = |v: &mut VisualTestContext, a: &AgentStatus, b: &AgentStatus| {
+        host.update(v, |_, _, cx| {
+            store.update(cx, |store, _| {
+                store
+                    .session_statuses
+                    .insert("direct-agent".into(), a.clone());
+                store
+                    .session_statuses
+                    .insert("second-chat".into(), b.clone());
+            });
+            cx.notify();
+        })
+        .unwrap();
+        v.run_until_parked();
+    };
+
+    set_statuses(&mut visual, &status_idle, &status_working);
+
+    // 1. Wide and zoomed layout placement, focus stability, hover inactivity,
+    //    and status/detail stability across Idle -> Working -> detail -> Starting -> Idle.
+    for zoom in [1., 1.3] {
+        host.update(&mut visual, |root, window, cx| {
+            root.set_zoom(zoom, window, cx)
+        })
+        .unwrap();
+        visual.simulate_resize(size(px((1160. + sidebar_width) * zoom), px(800. * zoom)));
+        visual.run_until_parked();
+
+        host.update(&mut visual, |root, _, cx| {
+            root.focus_pane("p1", cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        let p1_header = visual.debug_bounds("PANE_HEADER:direct-agent").unwrap();
+        let p1_title = visual.debug_bounds("PANE_TITLE:Claude Code").unwrap();
+        let p1_chip = visual.debug_bounds("CHAT_ACCOUNT_CHIP").unwrap();
+        let p1_div = visual.debug_bounds("PANE_STATUS_DIVIDER:p1").unwrap();
+        let p1_status = visual.debug_bounds("PANE_STATUS_ROW:status-p1").unwrap();
+        let p1_stop = visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1").unwrap();
+        let p1_split = visual.debug_bounds("PANE_SPLIT:p1").unwrap();
+        let p1_max = visual.debug_bounds("PANE_MAXIMIZE:p1").unwrap();
+        let p1_close = visual.debug_bounds("PANE_CLOSE:p1").unwrap();
+
+        // Order inside split chat header: title < account < divider < status < Stop < Split < Max < Close.
+        assert!(p1_title.right() < p1_chip.left());
+        assert!(p1_chip.right() < p1_div.left());
+        assert!(p1_div.right() < p1_status.left());
+        assert!(
+            (p1_status.size.width - px(70. * zoom)).abs() < px(0.5),
+            "zoom={zoom}: status={p1_status:?}"
+        );
+        assert!(
+            (p1_stop.left() - p1_status.right() - px(4. * zoom)).abs() < px(0.5),
+            "zoom={zoom}: status={p1_status:?}, stop={p1_stop:?}"
+        );
+        assert!(
+            (p1_stop.size.width - px(22. * zoom)).abs() < px(0.5)
+                && (p1_stop.size.height - px(22. * zoom)).abs() < px(0.5)
+        );
+        assert!(p1_stop.right() < p1_split.left());
+        assert!((p1_max.left() - p1_split.right() - px(4. * zoom)).abs() < px(0.5));
+        assert!((p1_close.left() - p1_max.right() - px(4. * zoom)).abs() < px(0.5));
+        assert!((p1_header.right() - p1_close.right() - px(8. * zoom)).abs() < px(0.5));
+
+        // Inactive pane keeps status + Stop beside its title and hides Split/Max/Close.
+        let b_header = visual.debug_bounds("PANE_HEADER:second-chat").unwrap();
+        let b_title = visual.debug_bounds("PANE_TITLE:Codex").unwrap();
+        let b_div = visual.debug_bounds(b_div_sel).unwrap();
+        let b_status = visual.debug_bounds(b_status_sel).unwrap();
+        let b_stop = visual.debug_bounds(b_stop_sel).unwrap();
+        assert!(b_title.right() < b_div.left() && b_div.right() < b_status.left());
+        assert!((b_status.size.width - px(70. * zoom)).abs() < px(0.5));
+        assert!((b_stop.left() - b_status.right() - px(4. * zoom)).abs() < px(0.5));
+        // Different title lengths place Stop at different horizontal offsets from each pane's left edge.
+        assert!(
+            (p1_stop.left() - p1_header.left())
+                > (b_stop.left() - b_header.left()) + px(20. * zoom)
+        );
+        assert!(visual.debug_bounds(b_split_sel).is_none());
+        assert!(visual.debug_bounds(b_max_sel).is_none());
+        assert!(visual.debug_bounds(b_close_sel).is_none());
+
+        // Hovering inactive header (middle and right edge) reveals no layout actions.
+        for hover_at in [
+            b_header.center(),
+            point(b_header.right() - px(20. * zoom), b_header.center().y),
+            point(b_header.right() - px(48. * zoom), b_header.center().y),
+            point(b_header.right() - px(76. * zoom), b_header.center().y),
+        ] {
+            visual.simulate_mouse_move(hover_at, None, Modifiers::default());
+            visual.run_until_parked();
+            assert!(visual.debug_bounds(b_split_sel).is_none());
+            assert!(visual.debug_bounds(b_max_sel).is_none());
+            assert!(visual.debug_bounds(b_close_sel).is_none());
+        }
+
+        // Open p1's Split menu, then move focus via keyboard (⌘]) to chat_b_pane:
+        // p1's menu closes and drops, layout actions move to chat_b_pane, and neither pane shifts.
+        host.update(&mut visual, |root, window, cx| {
+            let menu = root.panes.split_menus[&super::SplitMenuKey {
+                surface: super::SplitMenuSurface::Pane,
+                tab_id: chat_split_tab.clone(),
+                pane_id: "p1".into(),
+            }]
+                .clone();
+            menu.update(cx, |m, cx| m.toggle_open(window, cx));
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("POPOVER_MENU_PANEL").is_some());
+
+        host.update(&mut visual, |root, window, cx| {
+            root.focus_next_chat_pane(&crate::FocusNextPane, window, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("POPOVER_MENU_PANEL").is_none());
+        assert!(visual.debug_bounds("PANE_SPLIT:p1").is_none());
+        assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_none());
+        assert!(visual.debug_bounds("PANE_CLOSE:p1").is_none());
+        assert!(visual.debug_bounds(b_split_sel).is_some());
+        assert!(visual.debug_bounds(b_max_sel).is_some());
+        assert!(visual.debug_bounds(b_close_sel).is_some());
+
+        // Title, divider, status and Stop stay in place across focus changes.
+        assert_eq!(
+            visual.debug_bounds("PANE_TITLE:Claude Code"),
+            Some(p1_title)
+        );
+        assert_eq!(visual.debug_bounds("PANE_STATUS_DIVIDER:p1"), Some(p1_div));
+        assert_eq!(
+            visual.debug_bounds("PANE_STATUS_ROW:status-p1"),
+            Some(p1_status)
+        );
+        assert_eq!(
+            visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1"),
+            Some(p1_stop)
+        );
+        assert_eq!(visual.debug_bounds("PANE_TITLE:Codex"), Some(b_title));
+        assert_eq!(visual.debug_bounds(b_div_sel), Some(b_div));
+        assert_eq!(visual.debug_bounds(b_status_sel), Some(b_status));
+        assert_eq!(visual.debug_bounds(b_stop_sel), Some(b_stop));
+
+        // Cycle through Idle, Working, Working+detail, Idle+detail, and Starting:
+        // Stop slot never moves and no inline detail expands the split header.
+        for next in [
+            &status_working,
+            &status_working_tools,
+            &status_working_compact,
+            &status_idle_interrupted,
+            &status_idle_bg,
+            &status_idle,
+        ] {
+            set_statuses(&mut visual, next, &status_working);
+            assert!(visual.debug_bounds("ISLAND_STATUS_DETAIL").is_none());
+            assert_eq!(
+                visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1"),
+                Some(p1_stop),
+                "zoom={zoom}: status change moved Stop on p1"
+            );
+            assert_eq!(
+                visual.debug_bounds("PANE_STATUS_ROW:status-p1"),
+                Some(p1_status)
+            );
+        }
+        host.update(&mut visual, |root, _, cx| {
+            root.chat_lifecycle.transitions.insert(
+                "direct-agent".into(),
+                crate::surfaces::chat::ChatTransition {
+                    kind: crate::surfaces::chat_lifecycle::TransitionKind::Starting,
+                    started_at: std::time::Instant::now(),
+                    baseline_seq: 0,
+                    generation: 0,
+                },
+            );
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        let starting_status = visual.debug_bounds("PANE_STATUS_ROW:status-p1").unwrap();
+        let starting_slot = visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1").unwrap();
+        assert!(
+            (starting_slot.left() - starting_status.right() - px(4. * zoom)).abs() < px(0.5)
+                && (starting_slot.size.width - px(22. * zoom)).abs() < px(0.5),
+            "Starting keeps the 22pt lifecycle slot 4pt after status without clipping"
+        );
+        host.update(&mut visual, |root, _, cx| {
+            root.chat_lifecycle.transitions.remove("direct-agent");
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1"),
+            Some(p1_stop),
+            "leaving Starting returns Stop to the exact baseline slot"
+        );
+    }
+
+    // 2. Long title in a narrow split (both 340pt label mode and 240pt glyph-only mode)
+    //    stays stable across focus toggles and Idle <-> Working (with detail).
+    host.update(&mut visual, |root, window, cx| {
+        root.set_zoom(1., window, cx);
+        store.update(cx, |store, store_cx| {
+            let conn = store.test_core.db.get().unwrap();
+            conn.execute(
+                "UPDATE sessions SET title = 'Very long split pane chat title that truncates sharply' WHERE id = 'direct-agent'",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            store.refresh(crate::app_store::StoreRefreshKind::All, store_cx);
+        });
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    for pane_w in [340.0_f32, 240.0_f32] {
+        visual.simulate_resize(size(px(2. * pane_w + sidebar_width + 26.), px(800.)));
+        visual.run_until_parked();
+        host.update(&mut visual, |root, _, cx| {
+            root.focus_pane("p1", cx);
+        })
+        .unwrap();
+        set_statuses(&mut visual, &status_idle, &status_working);
+
+        let focused_header = visual.debug_bounds("PANE_HEADER:direct-agent").unwrap();
+        let focused_title = visual
+            .debug_bounds("PANE_TITLE:Very long split pane chat title that truncates sharply")
+            .unwrap();
+        let focused_status = visual.debug_bounds("PANE_STATUS_ROW:status-p1").unwrap();
+        let focused_stop = visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1").unwrap();
+        let focused_split = visual.debug_bounds("PANE_SPLIT:p1").unwrap();
+        let focused_close = visual.debug_bounds("PANE_CLOSE:p1").unwrap();
+        assert!(focused_stop.right() < focused_split.left());
+        assert!(focused_close.right() <= focused_header.right());
+
+        // Move focus away from p1: truncated long title, status and Stop MUST NOT move.
+        host.update(&mut visual, |root, _, cx| {
+            root.focus_pane(&chat_b_pane, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            visual
+                .debug_bounds("PANE_TITLE:Very long split pane chat title that truncates sharply"),
+            Some(focused_title),
+            "pane_w={pane_w}: truncated title shifted on focus change"
+        );
+        assert_eq!(
+            visual.debug_bounds("PANE_STATUS_ROW:status-p1"),
+            Some(focused_status),
+            "pane_w={pane_w}: status shifted on focus change"
+        );
+        assert_eq!(
+            visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1"),
+            Some(focused_stop),
+            "pane_w={pane_w}: Stop shifted on focus change"
+        );
+
+        // Toggle Idle -> Working -> Working(UsingTools) -> Idle in the narrow split:
+        // neither title nor Stop moves (even in 240pt glyph-only mode).
+        for next in [&status_working, &status_working_tools, &status_idle] {
+            set_statuses(&mut visual, next, &status_working);
+            assert_eq!(
+                visual.debug_bounds(
+                    "PANE_TITLE:Very long split pane chat title that truncates sharply"
+                ),
+                Some(focused_title),
+                "pane_w={pane_w}: narrow long title shifted on status change"
+            );
+            assert_eq!(
+                visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1"),
+                Some(focused_stop),
+                "pane_w={pane_w}: narrow Stop shifted on status change"
+            );
+        }
+    }
+
+    // 2b. On macOS with the sidebar collapsed, a narrow (~340pt / ~285pt) first split
+    //     chat stacks its controls below the titlebar reserve so every control stays
+    //     disjoint, the title stays operable, and focus toggles keep positions identical.
+    #[cfg(target_os = "macos")]
+    {
+        host.update(&mut visual, |root, _, cx| {
+            root.set_sidebar_collapsed(true, false, cx);
+            root.sidebar_visibility =
+                crate::surfaces::root::SidebarVisibilityTransition::new(false);
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+
+        for pane_w in [340.0_f32, 285.0_f32] {
+            visual.simulate_resize(size(px(2. * pane_w + 26.), px(800.)));
+            visual.run_until_parked();
+            host.update(&mut visual, |root, _, cx| {
+                root.focus_pane("p1", cx);
+            })
+            .unwrap();
+            set_statuses(&mut visual, &status_idle, &status_working);
+
+            let nav_space = visual.debug_bounds("WINDOW_NAVIGATION_SPACE").unwrap();
+            let header = visual.debug_bounds("PANE_HEADER:direct-agent").unwrap();
+            let grip = visual.debug_bounds("PANE_DRAG_GRIP:p1").unwrap();
+            let mark = visual.debug_bounds("PANE_RUNTIME_MARK:p1").unwrap();
+            let title = visual
+                .debug_bounds("PANE_TITLE:Very long split pane chat title that truncates sharply")
+                .unwrap();
+            let divider = visual.debug_bounds("PANE_STATUS_DIVIDER:p1").unwrap();
+            let status = visual.debug_bounds("PANE_STATUS_ROW:status-p1").unwrap();
+            let stop = visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1").unwrap();
+            let split = visual.debug_bounds("PANE_SPLIT:p1").unwrap();
+            let maximize = visual.debug_bounds("PANE_MAXIMIZE:p1").unwrap();
+            let close = visual.debug_bounds("PANE_CLOSE:p1").unwrap();
+
+            assert!(
+                header.top() >= nav_space.bottom() - px(1.),
+                "pane_w={pane_w}: collapsed narrow controls row must clear nav reserve: nav={nav_space:?}, header={header:?}"
+            );
+            assert!(
+                title.size.width >= px(40.),
+                "pane_w={pane_w}: title must remain operable: {title:?}"
+            );
+            assert!(grip.left() >= header.left() && grip.right() < mark.left());
+            assert!(mark.right() < title.left() && title.right() < divider.left());
+            assert!(divider.right() < status.left() && status.right() < stop.left());
+            assert!(
+                stop.right() < split.left(),
+                "pane_w={pane_w}: Stop must stay strictly left of Split: stop={stop:?}, split={split:?}"
+            );
+            assert!(split.right() < maximize.left() && maximize.right() < close.left());
+            assert!(close.right() <= header.right());
+
+            // Toggling focus away hides p1's layout controls without shifting title, status or Stop.
+            host.update(&mut visual, |root, _, cx| {
+                root.focus_pane(&chat_b_pane, cx);
+            })
+            .unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("PANE_SPLIT:p1").is_none());
+            assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_none());
+            assert!(visual.debug_bounds("PANE_CLOSE:p1").is_none());
+            assert_eq!(
+                visual.debug_bounds(
+                    "PANE_TITLE:Very long split pane chat title that truncates sharply"
+                ),
+                Some(title),
+                "pane_w={pane_w}: collapsed stacked title shifted on focus toggle"
+            );
+            assert_eq!(
+                visual.debug_bounds("PANE_STATUS_ROW:status-p1"),
+                Some(status),
+                "pane_w={pane_w}: collapsed stacked status shifted on focus toggle"
+            );
+            assert_eq!(
+                visual.debug_bounds("PANE_LIFECYCLE_CONTROL:p1"),
+                Some(stop),
+                "pane_w={pane_w}: collapsed stacked Stop shifted on focus toggle"
+            );
+        }
+
+        host.update(&mut visual, |root, _, cx| {
+            root.set_sidebar_collapsed(false, false, cx);
+            root.sidebar_visibility = crate::surfaces::root::SidebarVisibilityTransition::new(true);
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+    }
+
+    // 3. First click in the vacant Close / Maximize / Split area of an inactive pane
+    //    focuses the pane on mouse-down, mounts the controls, and NEVER activates them on mouse-up.
+    visual.simulate_resize(size(px(1200. + sidebar_width), px(800.)));
+    visual.run_until_parked();
+    host.update(&mut visual, |root, _, cx| {
+        root.focus_pane(&chat_b_pane, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let b_close_pos = visual.debug_bounds(b_close_sel).unwrap().center();
+    let b_max_pos = visual.debug_bounds(b_max_sel).unwrap().center();
+    let b_split_pos = visual.debug_bounds(b_split_sel).unwrap().center();
+
+    for (label, target_pos) in [
+        ("Close", b_close_pos),
+        ("Maximize", b_max_pos),
+        ("Split", b_split_pos),
+    ] {
+        host.update(&mut visual, |root, _, cx| {
+            root.focus_pane("p1", cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(b_close_sel).is_none());
+
+        // Real click in the vacant space must never activate Close, Maximize or Split.
+        visual.simulate_mouse_down(target_pos, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            visual.debug_bounds(b_close_sel).is_some(),
+            "{label}: mouse-down focused the pane and rendered its controls"
+        );
+        visual.simulate_mouse_up(target_pos, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+
+        host.read_with(&visual, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            assert_eq!(
+                layout.root.leaves().len(),
+                2,
+                "{label}: first click must not close the pane"
+            );
+            assert!(
+                !root.panes.has_close_confirm(),
+                "{label}: first click must not open archive confirm"
+            );
+            assert!(
+                root.panes.maximized.is_empty(),
+                "{label}: first click must not maximize the pane"
+            );
+        })
+        .unwrap();
+        assert!(
+            visual.debug_bounds("POPOVER_MENU_PANEL").is_none(),
+            "{label}: first click must not open Split menu"
+        );
+
+        // Even if focus moves to the pane between mouse-down and mouse-up so the
+        // newly visible control mounts under the pointer, releasing the button must not fire it.
+        host.update(&mut visual, |root, _, cx| {
+            root.focus_pane("p1", cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        visual.simulate_mouse_down(target_pos, MouseButton::Left, Modifiers::default());
+        host.update(&mut visual, |root, _, cx| {
+            root.focus_pane(&chat_b_pane, cx);
+        })
+        .unwrap();
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds(b_close_sel).is_some(),
+            "{label}: newly focused controls mounted under pointer before mouse-up"
+        );
+        visual.simulate_mouse_up(target_pos, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+
+        host.read_with(&visual, |root, _| {
+            let layout = root.tabs.active().unwrap();
+            assert_eq!(layout.focused_pane_id, chat_b_pane, "{label}: pane focused");
+            assert_eq!(
+                layout.root.leaves().len(),
+                2,
+                "{label}: mid-click focus transition must not close the pane"
+            );
+            assert!(
+                !root.panes.has_close_confirm(),
+                "{label}: mid-click focus transition must not open archive confirm"
+            );
+            assert!(
+                root.panes.maximized.is_empty(),
+                "{label}: mid-click focus transition must not maximize the pane"
+            );
+        })
+        .unwrap();
+        assert!(
+            visual.debug_bounds("POPOVER_MENU_PANEL").is_none(),
+            "{label}: mid-click focus transition must not open Split menu"
+        );
+    }
+
+    // 4. One click on Stop or Resume in an inactive chat pane focuses and acts ONLY on that chat.
+    host.update(&mut visual, |root, _, cx| {
+        root.focus_pane("p1", cx);
+    })
+    .unwrap();
+    set_statuses(&mut visual, &status_idle, &status_working);
+    let inactive_stop = visual.debug_bounds(b_stop_sel).unwrap();
+    visual.simulate_mouse_down(
+        inactive_stop.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position: inactive_stop.center(),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    host.read_with(&visual, |root, cx| {
+        assert_eq!(root.tabs.active().unwrap().focused_pane_id, chat_b_pane);
+        assert!(
+            root.chat_lifecycle.is_stopping("second-chat"),
+            "one-click Stop on inactive split chat must target second-chat"
+        );
+        assert!(
+            !root.chat_lifecycle.is_stopping("direct-agent"),
+            "stopping the inactive pane must not target the previously focused chat"
+        );
+        let statuses = &root.app_store.read(cx).session_statuses;
+        assert!(statuses.contains_key("direct-agent"));
+        assert!(!statuses.contains_key("second-chat"));
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // Mark second-chat stopped with a non-existent command and verify one-click Resume
+    // on the inactive pane focuses it and begins resuming ONLY second-chat.
+    host.update(&mut visual, |root, _, cx| {
+        root.chat_lifecycle.end_stopping("second-chat");
+        root.chat_lifecycle.clear_transition("second-chat");
+        store.update(cx, |store, store_cx| {
+            let conn = store.test_core.db.get().unwrap();
+            conn.execute(
+                "UPDATE sessions SET status = 'stopped', agent_command = '/nonexistent/runner-test-agent' WHERE id = 'second-chat'",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            store.refresh(crate::app_store::StoreRefreshKind::All, store_cx);
+        });
+        root.focus_pane("p1", cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let status_stopped = AgentStatus {
+        lifecycle: Lifecycle::Stopped,
+        ..Default::default()
+    };
+    set_statuses(&mut visual, &status_idle, &status_stopped);
+    let inactive_resume = visual.debug_bounds(b_stop_sel).unwrap();
+    visual.simulate_mouse_down(
+        inactive_resume.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position: inactive_resume.center(),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    host.read_with(&visual, |root, _| {
+        assert_eq!(root.tabs.active().unwrap().focused_pane_id, chat_b_pane);
+        assert_eq!(
+            root.chat_lifecycle.transition_kind("second-chat"),
+            Some(crate::surfaces::chat_lifecycle::TransitionKind::Resuming),
+            "one-click Resume on inactive split chat must target second-chat"
+        );
+        assert_eq!(
+            root.chat_lifecycle.transition_kind("direct-agent"),
+            None,
+            "resuming the inactive pane must not target the previously focused chat"
+        );
+    })
+    .unwrap();
+    visual.run_until_parked();
+
+    // 5. Split terminal pane gains no chat status or lifecycle controls and hides
+    //    its layout actions while unfocused.
+    host.update(&mut visual, |root, _, cx| {
+        assert!(root.tabs.activate(&chat_shell_tab));
+        root.focus_pane("p1", cx);
+        root.sync_active_chat_detail(cx);
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds(shell_div_sel).is_none());
+    assert!(visual.debug_bounds(shell_status_sel).is_none());
+    assert!(visual.debug_bounds(shell_stop_sel).is_none());
+    assert!(visual.debug_bounds(shell_split_sel).is_none());
+    assert!(visual.debug_bounds(shell_max_sel).is_none());
+    assert!(visual.debug_bounds(shell_close_sel).is_none());
+
+    host.update(&mut visual, |root, window, cx| {
+        root.focus_next_chat_pane(&crate::FocusNextPane, window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds(shell_div_sel).is_none());
+    assert!(visual.debug_bounds(shell_status_sel).is_none());
+    assert!(visual.debug_bounds(shell_stop_sel).is_none());
+    assert!(visual.debug_bounds(shell_split_sel).is_some());
+    assert!(visual.debug_bounds(shell_max_sel).is_some());
+    assert!(visual.debug_bounds(shell_close_sel).is_some());
+    assert!(visual.debug_bounds("PANE_SPLIT:p1").is_none());
+    assert!(visual.debug_bounds("PANE_MAXIMIZE:p1").is_none());
+    assert!(visual.debug_bounds("PANE_CLOSE:p1").is_none());
 
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();

@@ -255,21 +255,28 @@ impl StatusPresentation {
     }
 
     pub fn island_label_width(&self, window: &Window) -> f32 {
-        let label = self.label();
-        let mut style = window.text_style();
-        style.font_weight = FontWeight::MEDIUM;
-        f32::from(
-            window
-                .text_system()
-                .shape_line(
-                    label.into(),
-                    window.rem_size() * (12. / 16.),
-                    &[style.to_run(label.len())],
-                    None,
-                )
-                .width
-                .ceil(),
-        ) + f32::from(window.rem_size()) * (18. / 16.)
+        island_text_label_width(self.label(), window)
+    }
+
+    pub fn split_status_base_width(window: &Window) -> f32 {
+        let zoom = f32::from(window.rem_size()) / 16.;
+        (SPLIT_STATUS_SLOT_WIDTH * zoom)
+            .max(island_text_label_width(
+                crate::i18n::text("ui.idle"),
+                window,
+            ))
+            .max(island_text_label_width(
+                crate::i18n::text("ui.working"),
+                window,
+            ))
+            .max(island_text_label_width(
+                crate::i18n::text("ui.stopped"),
+                window,
+            ))
+    }
+
+    pub fn split_status_slot_width(&self, window: &Window) -> f32 {
+        Self::split_status_base_width(window).max(self.island_label_width(window))
     }
 
     pub fn has_island_detail(&self) -> bool {
@@ -306,6 +313,25 @@ impl StatusPresentation {
                 480.
             }
     }
+}
+
+pub const SPLIT_STATUS_SLOT_WIDTH: f32 = 70.;
+
+fn island_text_label_width(label: &'static str, window: &Window) -> f32 {
+    let mut style = window.text_style();
+    style.font_weight = FontWeight::MEDIUM;
+    f32::from(
+        window
+            .text_system()
+            .shape_line(
+                label.into(),
+                window.rem_size() * (12. / 16.),
+                &[style.to_run(label.len())],
+                None,
+            )
+            .width
+            .ceil(),
+    ) + f32::from(window.rem_size()) * (18. / 16.)
 }
 
 fn work_detail_label(detail: WorkDetail) -> &'static str {
@@ -405,6 +431,7 @@ pub fn status_indicator(
         status,
         label,
         true,
+        None,
         id.into(),
         StatusIndicatorStyle::List,
         window,
@@ -418,10 +445,12 @@ enum StatusIndicatorStyle {
     IslandHeader,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn timed_status_indicator(
     status: StatusPresentation,
     label: bool,
     detail: bool,
+    slot_width: Option<gpui::Pixels>,
     id: ElementId,
     style: StatusIndicatorStyle,
     window: &mut Window,
@@ -452,6 +481,7 @@ fn timed_status_indicator(
         status,
         label,
         detail,
+        slot_width,
         id,
         style,
         Utc::now().timestamp_millis(),
@@ -466,6 +496,7 @@ fn island_status_indicator(
     status: StatusPresentation,
     label: bool,
     detail: bool,
+    slot_width: Option<gpui::Pixels>,
     id: impl Into<ElementId>,
     window: &mut Window,
     cx: &mut App,
@@ -474,6 +505,7 @@ fn island_status_indicator(
         status,
         label,
         detail,
+        slot_width,
         id.into(),
         StatusIndicatorStyle::IslandHeader,
         window,
@@ -485,6 +517,7 @@ fn render_status_indicator(
     status: StatusPresentation,
     label: bool,
     detail: bool,
+    slot_width: Option<gpui::Pixels>,
     id: ElementId,
     style: StatusIndicatorStyle,
     now: i64,
@@ -507,7 +540,8 @@ fn render_status_indicator(
         .flex_none()
         .flex()
         .when(!island, |row| row.w_full().min_w(px(0.)).overflow_hidden())
-        .when(island && detail, |row| {
+        .when_some(slot_width, |row, width| row.w(width).overflow_hidden())
+        .when(slot_width.is_none() && island && detail, |row| {
             row.w(rems(if label { 180. } else { 16. } / 16.))
         })
         .items_center()
@@ -559,12 +593,12 @@ fn render_status_indicator(
                     ]
                 }),
         );
-    // A visible label already says everything the tooltip would; only a
-    // glyph-only indicator (narrow header) keeps the tooltip as its name.
-    if label {
-        row.into_any_element()
-    } else {
+    // Keep a tooltip whenever the indicator is glyph-only, or when a split
+    // status slot omits detail/context from the visible label.
+    if !label || (slot_width.is_some() && !detail && status.tooltip_at(now) != short_label.base) {
         status_tooltip(status, (id, "tooltip"), row)
+    } else {
+        row.into_any_element()
     }
 }
 
@@ -1060,6 +1094,29 @@ pub fn pane_status(
     cx: &mut App,
 ) -> AnyElement {
     let (label, detail) = display;
+    pane_status_inner(status, label, detail, None, id, window, cx)
+}
+
+pub fn pane_status_in_slot(
+    status: StatusPresentation,
+    label: bool,
+    slot_width: Option<gpui::Pixels>,
+    id: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    pane_status_inner(status, label, false, slot_width, id, window, cx)
+}
+
+fn pane_status_inner(
+    status: StatusPresentation,
+    label: bool,
+    detail: bool,
+    slot_width: Option<gpui::Pixels>,
+    id: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let row_id = id.clone();
     div()
         .id(id.clone())
@@ -1072,6 +1129,7 @@ pub fn pane_status(
             status,
             label,
             detail,
+            slot_width,
             (ElementId::from(id), "indicator"),
             window,
             cx,
@@ -1626,6 +1684,210 @@ mod pane_control_tests {
                 presentation.visible_short_label_at(559., 0).as_deref(),
                 Some(presentation.label())
             );
+        }
+    }
+
+    #[test]
+    fn split_status_slot_reserves_70pt_across_idle_working_and_stopped_and_keeps_lifecycle_put() {
+        use crate::i18n::{testing::with_locale, Locale};
+        use runner_core::protocol::status::{
+            Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+            ProgramStatusEvidence, TurnOutcome, WorkDetail,
+        };
+
+        struct SlotHarness {
+            status: StatusPresentation,
+            action: Option<super::super::SessionControlKind>,
+            zoom: f32,
+        }
+        impl Render for SlotHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                window.set_rem_size(px(16. * self.zoom));
+                let slot_w = self.status.split_status_slot_width(window);
+                div()
+                    .size_full()
+                    .flex()
+                    .items_start()
+                    .child(pane_status_in_slot(
+                        self.status.clone(),
+                        true,
+                        Some(px(slot_w)),
+                        "split-probe".into(),
+                        window,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .ml_1()
+                            .child(pane_lifecycle_slot(self.action.map(|action| {
+                                pane_lifecycle_control(
+                                    "split-probe-lifecycle".into(),
+                                    action,
+                                    None,
+                                    |_, _| {},
+                                    window,
+                                    cx,
+                                )
+                            }))),
+                    )
+            }
+        }
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            with_locale(locale, || {
+                for zoom in [1., 1.3] {
+                    let cases = [
+                        (
+                            AgentStatus {
+                                lifecycle: Lifecycle::Running,
+                                observation: AgentObservation {
+                                    activity: Activity::Ready,
+                                    source: ObservationSource::Hook,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            Some(super::super::SessionControlKind::Stop),
+                        ),
+                        (
+                            AgentStatus {
+                                lifecycle: Lifecycle::Running,
+                                observation: AgentObservation {
+                                    activity: Activity::Working,
+                                    source: ObservationSource::Hook,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            Some(super::super::SessionControlKind::Stop),
+                        ),
+                        (
+                            AgentStatus {
+                                lifecycle: Lifecycle::Running,
+                                observation: AgentObservation {
+                                    activity: Activity::Working,
+                                    source: ObservationSource::Hook,
+                                    detail: Some(WorkDetail::UsingTools),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            Some(super::super::SessionControlKind::Stop),
+                        ),
+                        (
+                            AgentStatus {
+                                lifecycle: Lifecycle::Running,
+                                observation: AgentObservation {
+                                    activity: Activity::Working,
+                                    source: ObservationSource::Hook,
+                                    detail: Some(WorkDetail::CompactingContext),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            Some(super::super::SessionControlKind::Stop),
+                        ),
+                        (
+                            AgentStatus {
+                                lifecycle: Lifecycle::Running,
+                                observation: AgentObservation {
+                                    activity: Activity::Idle,
+                                    source: ObservationSource::Hook,
+                                    outcome: Some(TurnOutcome::Interrupted),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            Some(super::super::SessionControlKind::Stop),
+                        ),
+                        (
+                            AgentStatus {
+                                lifecycle: Lifecycle::Running,
+                                observation: AgentObservation {
+                                    activity: Activity::Idle,
+                                    source: ObservationSource::Hook,
+                                    program_status: Some(ProgramStatusEvidence {
+                                        message: None,
+                                        background_tasks: 2,
+                                    }),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            Some(super::super::SessionControlKind::Stop),
+                        ),
+                        (
+                            AgentStatus {
+                                lifecycle: Lifecycle::Stopped,
+                                ..Default::default()
+                            },
+                            Some(super::super::SessionControlKind::Resume),
+                        ),
+                    ];
+                    let mut baseline_slot = None;
+                    for (raw, action) in cases {
+                        let status = StatusPresentation::new(&raw);
+                        let mut cx = TestAppContext::single();
+                        let host = cx.add_window(|_, _| SlotHarness {
+                            status: status.clone(),
+                            action,
+                            zoom,
+                        });
+                        let mut visual = VisualTestContext::from_window(host.into(), &cx);
+                        visual.run_until_parked();
+                        let indicator = visual.debug_bounds("ISLAND_STATUS_INDICATOR").unwrap();
+                        let lifecycle = visual.debug_bounds("PANE_LIFECYCLE_SLOT").unwrap();
+                        assert!(
+                            visual.debug_bounds("ISLAND_STATUS_DETAIL").is_none(),
+                            "split status slot must not expand with inline detail"
+                        );
+                        assert!(
+                            (indicator.size.width - px(SPLIT_STATUS_SLOT_WIDTH * zoom)).abs()
+                                < px(0.5),
+                            "{locale:?} zoom={zoom} {:?}: expected 70pt slot, got {indicator:?}",
+                            status.kind
+                        );
+                        assert!(
+                            (lifecycle.left() - indicator.right() - px(4. * zoom)).abs() < px(0.5),
+                            "{locale:?} zoom={zoom} {:?}: expected 4pt gap, indicator={indicator:?}, lifecycle={lifecycle:?}",
+                            status.kind
+                        );
+                        assert!(
+                            (lifecycle.size.width - px(22. * zoom)).abs() < px(0.5)
+                                && (lifecycle.size.height - px(22. * zoom)).abs() < px(0.5),
+                            "{locale:?} zoom={zoom}: lifecycle={lifecycle:?}"
+                        );
+                        assert_eq!(
+                            *baseline_slot.get_or_insert(lifecycle),
+                            lifecycle,
+                            "{locale:?} zoom={zoom} {:?}: lifecycle moved",
+                            status.kind
+                        );
+                    }
+
+                    // Longer status labels (e.g. Approval needed, Starting) grow past the 70pt floor
+                    // instead of clipping while keeping the 4pt gap and 22pt lifecycle slot intact.
+                    let mut approval = StatusPresentation::new(&AgentStatus::default());
+                    approval.kind = StatusKind::Approval;
+                    approval.estimated = false;
+                    let mut cx = TestAppContext::single();
+                    let host = cx.add_window(|_, _| SlotHarness {
+                        status: approval.clone(),
+                        action: Some(super::super::SessionControlKind::Stop),
+                        zoom,
+                    });
+                    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+                    visual.run_until_parked();
+                    let indicator = visual.debug_bounds("ISLAND_STATUS_INDICATOR").unwrap();
+                    let label = visual.debug_bounds("ISLAND_STATUS_LABEL").unwrap();
+                    let lifecycle = visual.debug_bounds("PANE_LIFECYCLE_SLOT").unwrap();
+                    assert!(indicator.size.width >= px(SPLIT_STATUS_SLOT_WIDTH * zoom));
+                    assert!(label.right() <= indicator.right() + px(0.5));
+                    assert!((lifecycle.left() - indicator.right() - px(4. * zoom)).abs() < px(0.5));
+                }
+            });
         }
     }
 }
