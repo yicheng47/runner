@@ -1042,4 +1042,378 @@ mod native_root_tests {
             (0.75, true)
         );
     }
+
+    fn remote_worktree_error(
+        kind: runner_core::protocol::WorktreeError,
+    ) -> runner_core::protocol::client::ClientError {
+        runner_core::protocol::client::ClientError {
+            message: "raw host message".into(),
+            version_gate: None,
+            worktree_error: Some(Box::new(kind)),
+            upload_error: None,
+            remote_dispatch: None,
+            wsl_settings_hint: false,
+        }
+    }
+
+    fn remote_chat_overview(tabs: &[(&str, &str, &str)]) -> runner_core::companion::Overview {
+        let tab_rows: Vec<_> = tabs
+            .iter()
+            .map(|(tab_id, session_id, _)| {
+                serde_json::json!({
+                    "id": tab_id,
+                    "project": null,
+                    "name": tab_id,
+                    "pinned": false,
+                    "panes": {"session": session_id},
+                    "shells": []
+                })
+            })
+            .collect();
+        let sessions: serde_json::Map<String, serde_json::Value> = tabs
+            .iter()
+            .map(|(_, session_id, cwd)| {
+                (
+                    (*session_id).to_owned(),
+                    serde_json::json!({
+                        "kind": "chat",
+                        "title": session_id,
+                        "runtime": "codex",
+                        "cwd": cwd,
+                        "status": "stopped",
+                        "unread": false
+                    }),
+                )
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "projects": [],
+            "tabs": tab_rows,
+            "missions": [],
+            "sessions": sessions
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pending_restore_result_across_host_tab_and_route_switches_1954() {
+        use crate::surfaces::remote_client::tests::{
+            add_window, choose_host, enable_worktrees, fixture,
+        };
+        use crate::surfaces::remote_client::RemoteItem;
+        use crate::surfaces::settings::page::SettingsPane;
+        use gpui::{TestAppContext, VisualTestContext};
+        use runner_core::protocol::WorktreeError;
+        use runner_core::remote::Computer;
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        runner_app::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cx = TestAppContext::single();
+            let (store, fake, clients) = fixture(&mut cx, temp.path());
+            enable_worktrees(&fake);
+
+            let host_2 = Computer {
+                id: "host-2".into(),
+                name: "Mini".into(),
+                online: true,
+                paired: true,
+                fingerprint: "1111 2222 3333 4444 5555".into(),
+                relay_host_id: Some("99".into()),
+                ..Default::default()
+            };
+            fake.add_computer(host_2.clone());
+            fake.set_per_computer_overview(
+                "host",
+                remote_chat_overview(&[
+                    ("tab-1", "s-1", "/tmp/repo/.worktrees/gone"),
+                    ("tab-2", "s-2", "/tmp/repo"),
+                ]),
+            );
+            fake.set_per_computer_overview(
+                "host-2",
+                remote_chat_overview(&[("tab-h2", "s-h2", "/tmp/repo2")]),
+            );
+            clients.update(&mut cx, |state, cx| state.refresh(cx));
+            cx.run_until_parked();
+
+            let win_1 = add_window(&mut cx, &store, temp.path(), "win-1");
+            let win_2 = add_window(&mut cx, &store, temp.path(), "win-2");
+            win_1.update(&mut cx, choose_host).unwrap();
+            win_2.update(&mut cx, choose_host).unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(win_1.into(), &cx);
+            visual.run_until_parked();
+
+            // 1. Host switch while BranchGone resume is pending (host -> local and host -> host-2):
+            //    delayed result is discarded and sibling win_2 stays isolated on `host`.
+            for switch_to_host_2 in [false, true] {
+                if !win_1
+                    .read_with(&visual, |root, _| {
+                        root.remote_client.computer_id() == Some("host")
+                    })
+                    .unwrap()
+                {
+                    win_1.update(&mut visual, choose_host).unwrap();
+                    visual.run_until_parked();
+                }
+                fake.queue_result(
+                    "resume",
+                    Err(remote_worktree_error(WorktreeError::branch_gone())),
+                );
+                let host_2_target = host_2.clone();
+                win_1
+                    .update(&mut visual, |root, window, cx| {
+                        let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                        root.resume_chat(&pane_id, "s-1", window, cx);
+                        if switch_to_host_2 {
+                            root.visit_computer(host_2_target, window, cx);
+                        } else {
+                            root.return_to_this_computer(window, cx);
+                        }
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                win_1
+                    .read_with(&visual, |root, _| {
+                        let expected = switch_to_host_2.then_some("host-2");
+                        assert_eq!(root.remote_client.computer_id(), expected);
+                        assert!(root.chat_restore_fallback.is_none());
+                    })
+                    .unwrap();
+                win_2
+                    .read_with(&visual, |root, _| {
+                        assert_eq!(root.remote_client.computer_id(), Some("host"));
+                        assert!(root.chat_restore_fallback.is_none());
+                    })
+                    .unwrap();
+            }
+
+            // 2. Established offer on win_2 clears on host switch; replaying stale offer sends nothing.
+            fake.queue_result(
+                "resume",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            let pane_2 = win_2
+                .update(&mut visual, |root, window, cx| {
+                    let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                    root.resume_chat(&pane_id, "s-1", window, cx);
+                    pane_id
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let (stale_id, stale_target) = win_2
+                .read_with(&visual, |root, _| {
+                    let fb = root.chat_restore_fallback.as_ref().unwrap();
+                    assert_eq!(fb.target.computer_id(), Some("host"));
+                    (fb.offer_id, fb.target.clone())
+                })
+                .unwrap();
+            let resumes_before = fake.request_count("resume");
+            win_2
+                .update(&mut visual, |root, window, cx| {
+                    root.visit_computer(host_2.clone(), window, cx);
+                    assert!(root.chat_restore_fallback.is_none());
+                    root.confirm_chat_restore_in_main_offer(
+                        stale_id,
+                        stale_target,
+                        pane_2,
+                        "s-1".into(),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert_eq!(fake.request_count("resume"), resumes_before);
+
+            // 3. Tab switch while BranchGone resume is pending on win_1:
+            //    fallback stays scoped to tab-1 (hidden on tab-2, visible on return, guarded by offer_id).
+            win_1.update(&mut visual, choose_host).unwrap();
+            visual.run_until_parked();
+            fake.queue_result(
+                "resume",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            win_1
+                .update(&mut visual, |root, window, cx| {
+                    assert_eq!(root.front_page_layout().unwrap().id, "tab-1");
+                    let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                    root.resume_chat(&pane_id, "s-1", window, cx);
+                    root.select_remote_item(RemoteItem::Tab("tab-2".into()), cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            let offer_id = win_1
+                .read_with(&visual, |root, _| {
+                    assert_eq!(root.front_page_layout().unwrap().id, "tab-2");
+                    let fb = root.chat_restore_fallback.as_ref().unwrap();
+                    assert_eq!(fb.session_id, "s-1");
+                    fb.offer_id
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_none());
+            win_1
+                .update(&mut visual, |root, _, cx| {
+                    root.select_remote_item(RemoteItem::Tab("tab-1".into()), cx);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some());
+            win_1
+                .update(&mut visual, |root, _, cx| {
+                    root.dismiss_chat_restore_fallback_offer(offer_id.wrapping_add(1), cx);
+                    assert!(root.chat_restore_fallback.is_some());
+                    root.dismiss_chat_restore_fallback_offer(offer_id, cx);
+                    assert!(root.chat_restore_fallback.is_none());
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_none());
+
+            // 4. Route switch Chat -> Settings while BranchGone resume is pending on win_1:
+            //    stays on Settings, preserves return route, shows banner upon leave_settings, and
+            //    clears remote drawer return shell + fallback on host switch without disturbing win_2.
+            fake.queue_result(
+                "resume",
+                Err(remote_worktree_error(WorktreeError::branch_gone())),
+            );
+            let prior_route = win_1
+                .update(&mut visual, |root, window, cx| {
+                    let prior_route = root.route.clone();
+                    let pane_id = root.front_page_layout().unwrap().focused_pane_id.clone();
+                    root.resume_chat(&pane_id, "s-1", window, cx);
+                    root.enter_settings_pane(SettingsPane::General, window, cx);
+                    prior_route
+                })
+                .unwrap();
+            visual.run_until_parked();
+            win_1
+                .read_with(&visual, |root, _| {
+                    assert_eq!(root.route, AppRoute::Settings);
+                    assert_eq!(root.settings_return_route, prior_route);
+                    assert_eq!(root.page_navigation_state(), (false, false));
+                    assert_eq!(
+                        root.chat_restore_fallback
+                            .as_ref()
+                            .map(|fb| fb.session_id.as_str()),
+                        Some("s-1")
+                    );
+                })
+                .unwrap();
+            assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_none());
+
+            win_1
+                .update(&mut visual, |root, window, cx| {
+                    root.leave_settings(window, cx);
+                    assert_eq!(root.route, prior_route);
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some());
+
+            win_1
+                .update(&mut visual, |root, window, cx| {
+                    root.enter_settings_pane(SettingsPane::General, window, cx);
+                    root.settings_return_remote_drawer_shell = Some("drawer-shell-1".into());
+                    root.return_to_this_computer(window, cx);
+                    assert_eq!(root.route, AppRoute::Settings);
+                    assert!(root.settings_return_remote_drawer_shell.is_none());
+                    assert!(root.chat_restore_fallback.is_none());
+                })
+                .unwrap();
+            win_2
+                .read_with(&visual, |root, _| {
+                    assert_eq!(root.remote_client.computer_id(), Some("host-2"));
+                    assert_ne!(root.route, AppRoute::Settings);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn per_window_navigation_history_tab_landing_and_settings_return_isolate_windows_1954() {
+        use crate::surfaces::remote_client::tests::{add_window, fixture};
+        use crate::surfaces::settings::page::SettingsPane;
+        use gpui::TestAppContext;
+        use runner_core::protocol::node::{NodeRow, NodeType};
+
+        let _theme = crate::theme_snapshot::ThemeGuard::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, _, _) = fixture(&mut cx, temp.path());
+        let rows: Vec<_> = [("first", "s-1"), ("second", "s-2"), ("closing", "s-3")]
+            .map(|(id, session_id)| NodeRow {
+                id: id.into(),
+                parent_id: None,
+                position: 0,
+                node_type: NodeType::Tab,
+                name: None,
+                ref_id: None,
+                layout: Some(
+                    PaneLayout::single(Some(session_id.into()), &[])
+                        .serialize()
+                        .unwrap(),
+                ),
+                pinned_position: None,
+                last_completed_at: None,
+                last_viewed_at: None,
+                created_at: String::new(),
+            })
+            .to_vec();
+
+        let win_a = add_window(&mut cx, &store, temp.path(), "local-win-a");
+        let win_b = add_window(&mut cx, &store, temp.path(), "local-win-b");
+
+        win_a
+            .update(&mut cx, |root, _, _| {
+                root.route = AppRoute::Chat;
+                root.tabs = TabSet::from_rows(&rows);
+                root.tab_landed_at = None;
+                for tab in ["first", "second", "closing"] {
+                    root.tabs.activate(tab);
+                    root.record_current_runtime_location();
+                }
+                assert_eq!(root.page_navigation_state(), (true, false));
+            })
+            .unwrap();
+        win_b
+            .update(&mut cx, |root, _, _| {
+                root.route = AppRoute::Chat;
+                root.tabs = TabSet::from_rows(&rows);
+                root.tab_landed_at = None;
+                root.tabs.activate("first");
+                assert_eq!(root.page_navigation_state(), (false, false));
+                assert!(!root.tab_close_guarded());
+            })
+            .unwrap();
+
+        win_a
+            .update(&mut cx, |root, window, cx| {
+                root.prepare_tab_close(&["s-3".to_owned()], cx);
+                root.replace_tab_rows(&rows[..2], cx);
+                assert_eq!(root.tabs.active_tab_id(), Some("second"));
+                assert!(root.tab_landed_at.is_some());
+                assert!(root.tab_close_guarded());
+
+                root.open_create_role(window, cx);
+                root.enter_settings_pane(SettingsPane::General, window, cx);
+                assert_eq!(root.route, AppRoute::Settings);
+                assert_eq!(root.settings_return_route, AppRoute::NewRole);
+                assert_eq!(root.page_navigation_state(), (false, false));
+                root.leave_settings(window, cx);
+                assert_eq!(root.route, AppRoute::NewRole);
+            })
+            .unwrap();
+        win_b
+            .read_with(&cx, |root, _| {
+                assert_eq!(root.tabs.active_tab_id(), Some("first"));
+                assert!(root.tab_landed_at.is_none());
+                assert!(!root.tab_close_guarded());
+                assert_eq!(root.page_navigation_state(), (false, false));
+                assert_eq!(root.route, AppRoute::Chat);
+                assert_ne!(root.settings_return_route, AppRoute::NewRole);
+            })
+            .unwrap();
+    }
 }
