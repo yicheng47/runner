@@ -133,7 +133,7 @@ impl NativeRoot {
             || self.project_delete_confirm.is_some()
             || self.panes.has_close_confirm()
             || self.chat_lifecycle.is_fork_confirm_open()
-            || self.chat_restore_fallback.is_some()
+            || self.navigation.chat_restore_fallback.is_some()
             || self.quit_dialog.is_some()
             || self.agent_update.is_some()
             || self.usage.open

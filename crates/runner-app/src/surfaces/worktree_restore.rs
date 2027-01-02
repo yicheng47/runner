@@ -476,7 +476,7 @@ mod tests {
         wait_until(&visual, "chat restore fallback offered", || {
             let mut offered = false;
             harness.act(|root, _, _| {
-                offered = root.chat_restore_fallback.is_some();
+                offered = root.navigation.chat_restore_fallback.is_some();
             });
             offered
         });
@@ -484,6 +484,7 @@ mod tests {
             let mut msg = String::new();
             harness.act(|root, _, _| {
                 msg = root
+                    .navigation
                     .chat_restore_fallback
                     .as_ref()
                     .unwrap()
@@ -725,7 +726,7 @@ mod tests {
                 window
                     .read_with(&cx, |root, _| {
                         assert!(
-                            root.chat_restore_fallback.is_none(),
+                            root.navigation.chat_restore_fallback.is_none(),
                             "legacy host without worktreeRestore must never offer restore fallback"
                         );
                     })
@@ -765,7 +766,7 @@ mod tests {
                 window
                     .read_with(&visual, |root, _| {
                         assert!(
-                            root.chat_restore_fallback.is_none(),
+                            root.navigation.chat_restore_fallback.is_none(),
                             "remote resume must never parse translated/text errors"
                         );
                     })
@@ -786,7 +787,7 @@ mod tests {
                 assert!(visual.debug_bounds("RESTORE_FALLBACK_BANNER").is_some());
                 window
                     .read_with(&visual, |root, _| {
-                        let fb = root.chat_restore_fallback.as_ref().unwrap();
+                        let fb = root.navigation.chat_restore_fallback.as_ref().unwrap();
                         assert!(fb.prompt.message.resolve().contains("Claude"));
                     })
                     .unwrap();
@@ -818,6 +819,7 @@ mod tests {
                 window
                     .read_with(&visual, |root, _| {
                         let text = root
+                            .navigation
                             .chat_restore_fallback
                             .as_ref()
                             .unwrap()
@@ -855,7 +857,7 @@ mod tests {
                 );
                 window
                     .read_with(&visual, |root, _| {
-                        assert!(root.chat_restore_fallback.is_none());
+                        assert!(root.navigation.chat_restore_fallback.is_none());
                     })
                     .unwrap();
 
@@ -886,7 +888,7 @@ mod tests {
                 assert_eq!(fake.request_count("resume"), resumes_before_busy + 1);
                 window
                     .read_with(&visual, |root, _| {
-                        assert!(root.chat_restore_fallback.is_none());
+                        assert!(root.navigation.chat_restore_fallback.is_none());
                     })
                     .unwrap();
 
@@ -1232,7 +1234,7 @@ mod tests {
             visual.run_until_parked();
             let stale_chat_offer = window
                 .read_with(&visual, |root, _| {
-                    let fb = root.chat_restore_fallback.as_ref().unwrap();
+                    let fb = root.navigation.chat_restore_fallback.as_ref().unwrap();
                     (
                         fb.offer_id,
                         fb.target.clone(),

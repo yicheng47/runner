@@ -37,7 +37,7 @@ impl NativeRoot {
     ) -> AnyElement {
         let creating = self.route == AppRoute::NewCrew
             || (self.route == AppRoute::Settings
-                && self.settings_return_route == AppRoute::NewCrew);
+                && self.navigation.settings_return_route == AppRoute::NewCrew);
         let add_root = cx.entity();
         let any_override = slots.iter().any(|slot| slot_setup(slot).overrides_any());
         section()

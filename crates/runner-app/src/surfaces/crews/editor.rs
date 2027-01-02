@@ -169,7 +169,7 @@ impl NativeRoot {
         let editor = &self.crew_surfaces.editor;
         let creating = self.route == AppRoute::NewCrew
             || (self.route == AppRoute::Settings
-                && self.settings_return_route == AppRoute::NewCrew);
+                && self.navigation.settings_return_route == AppRoute::NewCrew);
         let editing = editor.edit.is_some();
         let (loading, loaded) = (editor.loading, editor.loaded);
         let crew = editor.crew.clone();
@@ -680,7 +680,8 @@ impl NativeRoot {
             return;
         }
         if self.route == AppRoute::NewCrew
-            || (self.route == AppRoute::Settings && self.settings_return_route == AppRoute::NewCrew)
+            || (self.route == AppRoute::Settings
+                && self.navigation.settings_return_route == AppRoute::NewCrew)
         {
             if event.keystroke.key == "escape" {
                 if self.crew_surfaces.create.as_ref().is_some_and(|form| {

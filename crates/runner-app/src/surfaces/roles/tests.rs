@@ -2771,7 +2771,7 @@ fn settings_returns_to_the_same_creating_draft() {
                 .unwrap()
                 .display_name
                 .update(cx, |input, cx| input.set_text("Draft role", cx));
-            root.settings_return_route = AppRoute::NewRole;
+            root.navigation.settings_return_route = AppRoute::NewRole;
             root.set_route(AppRoute::Settings, cx);
             root.leave_settings(window, cx);
             assert_eq!(root.route, AppRoute::NewRole);

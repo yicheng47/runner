@@ -350,6 +350,7 @@ impl NativeRoot {
         let layout_opt = self.front_page_layout().cloned();
         let current_target = self.front_page_client(cx);
         let restore_fallback_banner = self
+            .navigation
             .chat_restore_fallback
             .as_ref()
             .filter(|fallback| fallback.target == current_target.target && current_target.valid())

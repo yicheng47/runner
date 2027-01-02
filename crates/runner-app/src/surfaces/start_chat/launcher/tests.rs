@@ -1032,7 +1032,7 @@ fn assert_landed_on(harness: &mut ModalHarness, tab: &str, session: &str) {
         assert!(!root.launcher_page_visible());
         assert!(root.chat_focus.is_focused(window));
         assert_eq!(
-            root.runtime_navigation_history.last(),
+            root.navigation.runtime_navigation_history.last(),
             Some(&RuntimeLocation::Chat(session))
         );
     });
@@ -1517,7 +1517,7 @@ fn closing_the_active_tab_lands_on_the_last_viewed_tab_with_no_launcher_between(
     let close_active_empty_tab = |harness: &mut ModalHarness| {
         harness.act(|root, window, cx| {
             root.test_open_empty_tab(window, cx);
-            root.tab_landed_at = None;
+            root.navigation.tab_landed_at = None;
         });
         harness.act(close_tab);
         harness.read_root(|root, _| assert_eq!(root.tabs.tabs().len(), 2));
@@ -1563,9 +1563,9 @@ fn closing_the_active_tab_lands_on_the_last_viewed_tab_with_no_launcher_between(
     // With no tab in the navigation history, it lands on the first tab.
     harness.act(|root, window, cx| {
         root.test_open_empty_tab(window, cx);
-        root.tab_landed_at = None;
-        root.runtime_navigation_history.clear();
-        root.runtime_navigation_index = None;
+        root.navigation.tab_landed_at = None;
+        root.navigation.runtime_navigation_history.clear();
+        root.navigation.runtime_navigation_index = None;
     });
     harness.act(close_tab);
     assert_landed_on(&mut harness, &tabs[0], "first-chat");
@@ -1817,7 +1817,7 @@ fn a_second_close_right_after_a_landing_leaves_the_terminal_it_landed_on() {
 
     // A later press closes it, and lands again.
     harness.act(|root, _, _| {
-        root.tab_landed_at = Some(Instant::now() - TAB_LANDING_CLOSE_GUARD);
+        root.navigation.tab_landed_at = Some(Instant::now() - TAB_LANDING_CLOSE_GUARD);
     });
     harness.act(close_tab);
     close_until_gone(&mut harness, "landing-shell");

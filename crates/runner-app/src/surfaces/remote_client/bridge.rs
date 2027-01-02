@@ -41,7 +41,7 @@ impl NativeRoot {
         if !keep_confirm {
             self.panes.clear_close_confirm();
         }
-        self.chat_restore_fallback = None;
+        self.navigation.chat_restore_fallback = None;
         if keep_same_host_archive_confirm {
             let disconnected = self.remote_client.computer_id();
             self.pending_remote_archive_previews.retain(|key, _| {
@@ -266,7 +266,7 @@ impl NativeRoot {
             window,
             cx,
         ) {
-            self.settings_return_remote_drawer_shell = None;
+            self.navigation.settings_return_remote_drawer_shell = None;
             self.clear_remote_transients();
             self.dismiss_remote_toasts(cx);
             self.clear_chat_secondaries();
@@ -304,7 +304,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_return_remote_drawer_shell = None;
+        self.navigation.settings_return_remote_drawer_shell = None;
         self.clear_remote_transients();
         self.dismiss_remote_toasts(cx);
         self.clear_chat_secondaries();
@@ -747,7 +747,7 @@ impl NativeRoot {
         }
         self.prune_remote_add_role_modal(cx);
         self.reconcile_remote_archive_confirm(cx);
-        if let Some(fallback) = &self.chat_restore_fallback {
+        if let Some(fallback) = &self.navigation.chat_restore_fallback {
             let current = self.front_page_client(cx);
             let session_running_or_gone = current.is_remote()
                 && self.remote_client.overview(cx).is_some()
@@ -759,7 +759,7 @@ impl NativeRoot {
                 || (current.is_remote() && !current.supports_worktree_restore())
                 || session_running_or_gone
             {
-                self.chat_restore_fallback = None;
+                self.navigation.chat_restore_fallback = None;
             }
         }
         if !was_empty && self.launcher_is_empty_state() {
