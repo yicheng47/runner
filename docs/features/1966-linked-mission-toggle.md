@@ -4,7 +4,9 @@
 
 ## Scope
 
-Use the same linked mission button in **Projects**, **Active** and **All Hosts** (multi-host). Include ordinary and pinned groups, chats nested under roles in Active, and local and remote groups wherever they are shown. A chat can be working while a linked mission needs an answer. Keep those signals separate in all three views.
+Use the same linked mission button in **Projects**, **Active** and **All Hosts** (multi-host). Include ordinary and pinned groups, chats nested under roles in Active (both when **Roles section** is off and when turned on), and local and remote groups wherever they are shown. A chat can be working while a linked mission needs an answer. Keep those signals separate in all three views.
+
+Default **Settings → Left sidebar → Active → Roles section** to off for fresh settings, missing `rolesSection`, and **Reset defaults**, while keeping the toggle and grouped experience available. Preserve explicit saved `true` and `false` values verbatim with no migration or forced reset, and leave **Projects** as the initial view.
 
 ## Interaction
 
@@ -16,16 +18,16 @@ Use the same linked mission button in **Projects**, **Active** and **All Hosts**
 
 ## Delivery
 
-Share the button and its state interpretation across the sidebar renderers. Keep this a desktop UI change. Update the linked missions section of [Chats and windows](../guide/guides/chats-and-windows.md) and [its Chinese translation](../guide/zh-CN/guides/chats-and-windows.md), plus directly affected regression expectations.
+Share the button and its state interpretation across the sidebar renderers, and update `SidebarView::default_for(PresetKind::Active)` to default `roles_section` to `false`. Keep this a desktop UI change. Update the linked missions and Active sidebar sections of [Chats and windows](../guide/guides/chats-and-windows.md), [Roles](../guide/concepts/roles.md), and their Chinese translations ([chats-and-windows.md](../guide/zh-CN/guides/chats-and-windows.md), [roles.md](../guide/zh-CN/concepts/roles.md)), plus directly affected regression expectations.
 
 ## Verification
 
-Cover all three render paths, state priority and updates, group counts, narrow layout, independent hit targets and stable expansion keys in runner-app tests. Include host-scoped groups with colliding tab IDs. Run the app tests, workspace Clippy and formatting checks.
+Cover all three render paths, state priority and updates, group counts, narrow layout, independent hit targets, stable expansion keys, and Active's default-off `roles_section` behavior (fresh settings, missing `rolesSection`, preserved saved `true`/`false`, and **Reset defaults**) in runner-app tests. Include host-scoped groups with colliding tab IDs. Run the app tests, workspace Clippy and formatting checks.
 
 Use these focused live checks on the reviewed macOS development build. The referenced [workspace](../tests/regression/workspace.md) and [remote](../tests/regression/remote.md) cases identify the affected parts of the existing suite.
 
 1. **Projects (WS-SIDEBAR-04).** Test a working chat with several linked missions and a pending question. Click the icon, number and chevron separately, including on an unselected group. Verify the count toggles once without switching chats, the title still opens the chat, and the tooltip gives the total and urgency. Resolve the question while folded and verify the mission signal changes independently. Check persistence across relaunch and removal of the last link.
-2. **Active (WS-ACTIVE-04, WS-ACTIVE-06).** Check ordinary, pinned and role-nested groups. Toggle a group independently of its role. Confirm the project or branch stays visible and the control matches Projects. Test the menu, shortcut hints and mission selection to catch neighboring action conflicts.
+2. **Active (WS-ACTIVE-04, WS-ACTIVE-06, SET-SIDEBAR-01).** Verify fresh Active defaults to **Roles section** off (flat list with ordinary and pinned groups), then enable **Roles section** and check role-nested groups, persistence across relaunch, and **Reset defaults** restoring Roles off (using isolated development settings and restoring them). Toggle a group independently of its role. Confirm the project or branch stays visible and the control matches Projects. Test the menu, shortcut hints and mission selection to catch neighboring action conflicts.
 3. **All Hosts (REMOTE-WIN-07).** Use the documented isolated two-host fixture. Exercise both local and remote groups, including a pinned group. Verify the same button in both states, correct status and location, independent folding across hosts, and that toggling keeps the current host and chat selected.
 4. **Layout across views.** Include 220 px and 240 px widths, a long title, dark and Runner Light, and a chat without linked missions. Check for wrapping, overlap, duplicate chevrons or changes to unrelated rows. Cover a two-digit count in a layout test if the live fixture has fewer missions.
 

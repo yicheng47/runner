@@ -205,6 +205,16 @@ fn open_shell_harness(width: f32, height: f32) -> crate::surfaces::start_chat::t
     harness.visual.update(|window, _| window.activate_window());
     harness.act(|root, _, cx| {
         root.start_chat_modal = None;
+        // Roles-grouping tests explicitly opt into Active's Roles section (off by default).
+        root.app_store.update(cx, |store, cx| {
+            store
+                .settings
+                .sidebar
+                .view_mut(PresetKind::Active)
+                .unwrap()
+                .roles_section = true;
+            cx.notify();
+        });
         cx.notify();
     });
     harness
@@ -2850,6 +2860,13 @@ impl RemoteRolesFixture {
         }
 
         store.update(&mut cx, |store, cx| {
+            // Remote roles-grouping tests explicitly opt into Active's Roles section (off by default).
+            store
+                .settings
+                .sidebar
+                .view_mut(PresetKind::Active)
+                .unwrap()
+                .roles_section = true;
             store.refresh_roles_inner();
             store.refresh(StoreRefreshKind::All, cx);
             store.settings.chat_view_history = vec!["local-only-session".into()];
@@ -6209,14 +6226,17 @@ fn active_pinned_off_linked_role_group_suppresses_pin_grouped_and_shifts_when_un
     });
     let mark_sel = leak_sel(format!("SIDEBAR_MARK active-{}", f.tab_codex));
     let pin_sel = leak_sel(format!("SIDEBAR_PIN active-{}", f.tab_codex));
+    let toggle_sel = leak_sel(format!("LINK_GROUP_TOGGLE {}", f.tab_codex));
     let stub_sel = leak_sel(format!("LINK_STUB {}", f.tab_codex));
     let branch_sel = leak_sel(format!("LINK_BRANCH {} 0", f.tab_codex));
     let flag_sel = leak_sel(format!("SIDEBAR_MARK active-{m_link_node}"));
 
-    // With Roles ON, the hidden individual pin is suppressed: no pin glyph, unshifted connector.
+    // With Roles ON, the hidden individual pin is suppressed: no pin glyph, unshifted connector,
+    // and the trailing linked-mission count button stays rendered.
     assert!(
-        f.harness.visual.debug_bounds(pin_sel).is_none(),
-        "Active (Roles on, Pinned off) suppresses leading pin glyph on grouped linked role chat"
+        f.harness.visual.debug_bounds(pin_sel).is_none()
+            && f.harness.visual.debug_bounds(toggle_sel).is_some(),
+        "Active (Roles on, Pinned off) suppresses leading pin glyph on grouped linked role chat while keeping trailing count button"
     );
     let grouped_mark = f.harness.visual.debug_bounds(mark_sel).unwrap();
     let grouped_stub = f.harness.visual.debug_bounds(stub_sel).unwrap();
@@ -6243,8 +6263,9 @@ fn active_pinned_off_linked_role_group_suppresses_pin_grouped_and_shifts_when_un
     f.harness.visual.update(|window, _| window.refresh());
     f.harness.visual.run_until_parked();
     assert!(
-        f.harness.visual.debug_bounds(pin_sel).is_some(),
-        "Active (Roles off, Pinned off) shows leading pin glyph on pinned linked chat"
+        f.harness.visual.debug_bounds(pin_sel).is_some()
+            && f.harness.visual.debug_bounds(toggle_sel).is_some(),
+        "Active (Roles off, Pinned off) shows leading pin glyph and trailing count button on pinned linked chat"
     );
     let pinned_mark = f.harness.visual.debug_bounds(mark_sel).unwrap();
     let pinned_stub = f.harness.visual.debug_bounds(stub_sel).unwrap();

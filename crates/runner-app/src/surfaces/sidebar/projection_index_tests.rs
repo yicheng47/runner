@@ -2180,7 +2180,8 @@ fn indexed_projection_preserves_parity_across_projects_active_roles_tooltips_fal
 
         // Active with Roles ON: pinned role chat is grouped under ROLES (not PINNED),
         // preserving oldest-first ordering and keeping linked mission grouped beneath it.
-        let active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        let mut active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        active_view.roles_section = true;
         let active =
             sidebar.resolved_active_projection_for_tabs_with_index(&tabs, &active_view, &index, cx);
         assert_eq!(
@@ -2525,7 +2526,8 @@ fn reparenting_worktree_updates_and_live_titles_reflect_immediately_across_proje
 
     let read_state = |sidebar: &Entity<Sidebar>, cx: &TestAppContext, live: Option<&str>| {
         sidebar.read_with(cx, |sidebar, cx| {
-            let active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+            let mut active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+            active_view.roles_section = true;
             let index = sidebar.projection_index(cx);
             let active = sidebar.resolved_active_projection_for_tabs_with_index(
                 &tabs,
@@ -2671,7 +2673,8 @@ fn reparenting_worktree_updates_and_live_titles_reflect_immediately_across_proje
         store.sessions[0].title = None;
     });
     sidebar.read_with(&cx, |sidebar, cx| {
-        let active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        let mut active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        active_view.roles_section = true;
         let SidebarPreviewData::Active { roles, .. } = sidebar
             .preview_for_tabs(&tabs, &active_view, |_| Some("Dynamic Title".into()), cx)
             .unwrap()
@@ -2889,7 +2892,8 @@ fn remote_sidebar_index_enforces_strict_isolation_across_online_offline_missing_
 
     // 1. RemoteOnline: uses remote project, remote checkout, remote handle fallback, and home = None
     sidebar.read_with(&cx, |sidebar, cx| {
-        let active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        let mut active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        active_view.roles_section = true;
         let (result, m) = measure(|| {
             let index = sidebar.projection_index(cx);
             assert_eq!(index.location_mode(), LocationMode::RemoteOnline);
@@ -2948,7 +2952,8 @@ fn remote_sidebar_index_enforces_strict_isolation_across_online_offline_missing_
             .insert("remote-host".into(), Connection::Offline);
     });
     sidebar.read_with(&cx, |sidebar, cx| {
-        let active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        let mut active_view = sidebar.settings(cx).sidebar.view(PresetKind::Active);
+        active_view.roles_section = true;
         let index = sidebar.projection_index(cx);
         assert_eq!(index.location_mode(), LocationMode::RemoteOffline);
         let active = sidebar.resolved_active_projection_for_tabs_with_index(
@@ -3044,9 +3049,15 @@ fn visual_sidebar_render_preserves_selection_branches_and_role_groups() {
         .is_some());
     assert!(visual.debug_bounds("LINK_GROUP tab-role-0003").is_some());
 
-    // Active view: role group header and active location lines render cleanly.
+    // Active view with Roles enabled: role group header and active location lines render cleanly.
     store.update(&mut visual, |store, cx| {
         store.settings.sidebar.current = SidebarSelection::View(PresetKind::Active);
+        store
+            .settings
+            .sidebar
+            .view_mut(PresetKind::Active)
+            .unwrap()
+            .roles_section = true;
         cx.notify();
     });
     visual.update(|window, _| window.refresh());
@@ -3382,6 +3393,12 @@ fn dense_single_project_and_multi_role_history_rank_stay_linear_and_exact() {
     // Active render + role target history rank verification
     store.update(&mut cx, |store, _| {
         store.settings.sidebar.current = SidebarSelection::View(PresetKind::Active);
+        store
+            .settings
+            .sidebar
+            .view_mut(PresetKind::Active)
+            .unwrap()
+            .roles_section = true;
     });
     let (_, m_active) = window
         .update(&mut cx, |_, window, cx| {
