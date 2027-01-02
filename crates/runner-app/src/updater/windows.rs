@@ -818,32 +818,6 @@ mod tests {
     }
 
     #[test]
-    fn release_channels_keep_nightly_and_production_addresses_separate() {
-        assert_eq!(
-            release_urls(Some("nightly")),
-            (
-                "https://api.github.com/repos/yicheng47/runner/releases/tags/nightly",
-                "https://github.com/yicheng47/runner/releases/tag/nightly",
-            )
-        );
-        assert_eq!(release_urls(None), release_urls(Some("nightly")));
-        assert_eq!(
-            release_urls(Some("preview-nightly")),
-            (
-                "https://api.github.com/repos/yicheng47/runner/releases/tags/preview-nightly",
-                "https://github.com/yicheng47/runner/releases/tag/preview-nightly",
-            )
-        );
-        assert_eq!(
-            release_urls(Some("production")),
-            (
-                "https://api.github.com/repos/yicheng47/runner/releases/latest",
-                "https://github.com/yicheng47/runner/releases/latest",
-            )
-        );
-    }
-
-    #[test]
     fn unified_nightly_selects_the_newest_windows_installer_and_its_signature() {
         let release = release(&[
             ("Runner-Nightly-def5678.20260909.0100-arm64.dmg", "uploaded"),

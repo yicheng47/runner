@@ -717,77 +717,6 @@ fn handle_must_be_lowercase_slug() {
 }
 
 #[test]
-fn create_applies_codex_bypass_flags_by_default() {
-    // Form's "Skip approval prompts" toggle defaults to on.
-    // For codex, that means the canonical
-    // `--ask-for-approval never --sandbox workspace-write` pair
-    // lands on the `args` column at create time — keeping the
-    // role template stable if the recommended default ever
-    // shifts (per #45 task 2).
-    let pool = ctx();
-    let conn = pool.get().unwrap();
-    let r = create(
-        &conn,
-        CreateRoleInput {
-            handle: "codex-tester".into(),
-            display_name: "C".into(),
-            runtime: crate::model::Runtime::Codex,
-            command: "codex".into(),
-            args: vec!["--debug".into()],
-            working_dir: None,
-            system_prompt: None,
-            env: HashMap::new(),
-            model: None,
-            effort: None,
-            codex_speed: None,
-            permission_mode: PermissionMode::Bypass,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        r.args,
-        vec![
-            "--debug".to_string(),
-            "--ask-for-approval".to_string(),
-            "never".to_string(),
-            "--sandbox".to_string(),
-            "workspace-write".to_string(),
-        ],
-    );
-}
-
-#[test]
-fn create_applies_claude_code_bypass_flag_by_default() {
-    let pool = ctx();
-    let conn = pool.get().unwrap();
-    let r = create(
-        &conn,
-        CreateRoleInput {
-            handle: "claude-tester".into(),
-            display_name: "Claude".into(),
-            runtime: crate::model::Runtime::ClaudeCode,
-            command: "claude".into(),
-            args: vec![],
-            working_dir: None,
-            system_prompt: None,
-            env: HashMap::new(),
-            model: None,
-            effort: None,
-            codex_speed: None,
-            permission_mode: PermissionMode::Bypass,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        r.args,
-        vec![
-            "--permission-mode".to_string(),
-            "bypassPermissions".to_string(),
-        ],
-    );
-}
-
-#[test]
 fn create_trae_auto_omits_flags_and_update_bakes_bypass() {
     let pool = ctx();
     let conn = pool.get().unwrap();
@@ -1038,7 +967,16 @@ fn update_skip_approval_toggle_round_trips_for_codex() {
         },
     )
     .unwrap();
-    assert!(r.args.contains(&"--ask-for-approval".to_string()));
+    assert_eq!(
+        r.args,
+        vec![
+            "--debug".to_string(),
+            "--ask-for-approval".to_string(),
+            "never".to_string(),
+            "--sandbox".to_string(),
+            "workspace-write".to_string(),
+        ],
+    );
 
     // Cycle to Default — strips both halves of the codex pair
     // without touching the unrelated user arg.

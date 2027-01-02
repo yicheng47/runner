@@ -581,37 +581,46 @@ mod tests {
     }
 
     #[test]
-    fn connection_error_icons_are_registered() {
-        for icon in ["cloud-off.svg", "chevron-right.svg", "chevron-down.svg"] {
-            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
-        }
-    }
-
-    #[test]
-    fn update_hint_icon_is_registered() {
-        assert!(Assets.load("circle-arrow-down.svg").unwrap().is_some());
-    }
-
-    #[test]
-    fn add_role_icon_is_registered() {
-        assert!(Assets.load("user-plus.svg").unwrap().is_some());
-    }
-
-    #[test]
-    fn fork_icon_is_registered() {
-        assert!(Assets.load("git-fork.svg").unwrap().is_some());
-    }
-
-    #[test]
-    fn worktree_icons_are_registered() {
-        for path in [
+    fn ui_svg_icons_are_registered() {
+        for icon in [
+            "cloud-off.svg",
+            "chevron-right.svg",
+            "chevron-down.svg",
+            "circle-arrow-down.svg",
+            "user-plus.svg",
+            "git-fork.svg",
             "folder-plus.svg",
             "git-branch-plus.svg",
             "git-commit-horizontal.svg",
             "layers.svg",
             "corner-down-right.svg",
+            "panel-bottom-hidden.svg",
+            "panel-bottom-open.svg",
+            "git-compare.svg",
+            "git-pull-request.svg",
+            "circle-dot.svg",
+            "list.svg",
+            "house.svg",
+            "undo-2.svg",
+            "text-wrap.svg",
+            "copy.svg",
+            "check.svg",
+            "image.svg",
+            "image-off.svg",
+            "minus.svg",
+            "plus.svg",
+            "shield.svg",
+            "shield-check.svg",
+            "wifi.svg",
+            "wifi-off.svg",
+            "route.svg",
+            "download.svg",
+            "upload.svg",
+            "arrow-up-right.svg",
+            "file-text.svg",
+            "triangle-alert.svg",
         ] {
-            assert!(Assets.load(path).unwrap().is_some(), "{path}");
+            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
         }
     }
 
@@ -687,67 +696,6 @@ mod tests {
         let svg = std::str::from_utf8(&icon).unwrap();
         for fill in ["#F09082", "#4D9ABF", "#F1BE58"] {
             assert!(svg.contains(&format!("fill=\"{fill}\"")), "{fill}");
-        }
-    }
-
-    #[test]
-    fn terminal_drawer_icons_are_registered() {
-        assert!(Assets.load("panel-bottom-hidden.svg").unwrap().is_some());
-        assert!(Assets.load("panel-bottom-open.svg").unwrap().is_some());
-    }
-
-    #[test]
-    fn changes_view_icons_are_registered() {
-        for icon in [
-            "git-compare.svg",
-            "git-pull-request.svg",
-            "circle-dot.svg",
-            "list.svg",
-            "house.svg",
-            "undo-2.svg",
-        ] {
-            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
-        }
-    }
-
-    #[test]
-    fn code_block_header_icons_are_registered() {
-        for icon in ["text-wrap.svg", "copy.svg", "check.svg"] {
-            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
-        }
-    }
-
-    #[test]
-    fn image_preview_icons_are_registered() {
-        for icon in ["image.svg", "image-off.svg", "minus.svg", "plus.svg"] {
-            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
-        }
-    }
-
-    #[test]
-    fn privacy_icons_are_registered() {
-        for icon in [
-            "shield.svg",
-            "shield-check.svg",
-            "wifi.svg",
-            "wifi-off.svg",
-            "route.svg",
-        ] {
-            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
-        }
-    }
-
-    #[test]
-    fn template_icons_are_registered() {
-        for icon in [
-            "download.svg",
-            "upload.svg",
-            "arrow-up-right.svg",
-            "file-text.svg",
-            "shield.svg",
-            "triangle-alert.svg",
-        ] {
-            assert!(Assets.load(icon).unwrap().is_some(), "{icon}");
         }
     }
 

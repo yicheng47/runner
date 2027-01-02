@@ -399,6 +399,9 @@ mod tests {
             Some(SessionActivityState::Idle)
         );
 
+        let mut resumed = CodexTitleHint::default();
+        assert_eq!(resumed.observe(&osc_title("project")), None);
+
         let mut rename = CodexTitleHint::default();
         assert_eq!(
             rename.observe(&osc_title("⠙ renaming... ⠙ | project")),
@@ -494,23 +497,6 @@ mod tests {
             hint.observe(&osc_title("project; branch")),
             Some(SessionActivityState::Idle)
         );
-    }
-
-    #[test]
-    fn codex_title_authority_does_not_survive_a_new_runtime() {
-        let mut first = CodexTitleHint::default();
-        assert_eq!(first.observe(&osc_title("⠙ project")), None);
-        assert_eq!(
-            first.observe(&osc_title("⠹ project")),
-            Some(SessionActivityState::Busy)
-        );
-        assert_eq!(
-            first.observe(&osc_title("project")),
-            Some(SessionActivityState::Idle)
-        );
-
-        let mut resumed = CodexTitleHint::default();
-        assert_eq!(resumed.observe(&osc_title("project")), None);
     }
 
     #[test]

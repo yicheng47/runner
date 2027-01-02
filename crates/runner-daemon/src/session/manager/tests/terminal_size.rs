@@ -209,9 +209,11 @@ fn mission_fork_applies_a_size_pushed_mid_fork() {
 
 #[test]
 fn unhinted_mission_start_still_forks_at_default() {
-    // Same seam with no caller size and no recorded hint: the fork still
-    // happens, at DEFAULT_PTY_SIZE — the pre-#367 behavior.
+    // Same seam with no caller size and no recorded hint: registration
+    // defaults to DEFAULT_PTY_SIZE and the fork runs at that size — the
+    // pre-#367 behavior.
     let (size, source) = crate::ops::mission::mission_fork_size(None, None);
+    assert_eq!((size, source), (None, "DEFAULT_PTY_SIZE"));
     let pool = pool_with_schema();
     let mission_base = Mission {
         crew_id: Some("c".into()),
@@ -248,6 +250,7 @@ fn unhinted_mission_start_still_forks_at_default() {
             source,
         )
         .unwrap();
+    assert_eq!(pending.spec.initial_size, Some(DEFAULT_PTY_SIZE));
     let session_id = pending.session_id.clone();
     let outcome = mgr
         .complete_mission_session_spawn(
@@ -263,48 +266,6 @@ fn unhinted_mission_start_still_forks_at_default() {
         Some(DEFAULT_PTY_SIZE)
     );
     mgr.kill(&session_id).unwrap();
-}
-
-#[test]
-fn mission_registration_defaults_to_80x24_when_unsized() {
-    // The last rung of the #367 chain: no caller size and no recorded
-    // grid hint must still fork — at DEFAULT_PTY_SIZE, as before.
-    let pool = pool_with_schema();
-    let mission_base = Mission {
-        crew_id: Some("c".into()),
-        ..mission()
-    };
-    let role = role("/bin/cat", &[]);
-    let slot_id = insert_crew_role(&pool, &mission_base.id, &role.id);
-    let fresh_mission_id: String = {
-        let conn = pool.get().unwrap();
-        conn.query_row("SELECT id FROM missions LIMIT 1", [], |r| r.get(0))
-            .unwrap()
-    };
-    let mission = Mission {
-        id: fresh_mission_id,
-        ..mission_base
-    };
-    let mut slot = slot_for(&role);
-    slot.id = slot_id;
-
-    let mgr = mgr_with_fake(None, fake_runtime());
-    let pending = mgr
-        .register_mission_session(
-            &mission,
-            &role,
-            &slot,
-            fixture_tmp_dir(),
-            PathBuf::from("/dev/null"),
-            Arc::clone(&pool),
-            None,
-            None,
-            None,
-            "DEFAULT_PTY_SIZE",
-        )
-        .unwrap();
-
-    assert_eq!(pending.spec.initial_size, Some(DEFAULT_PTY_SIZE));
 }
 
 #[test]

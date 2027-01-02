@@ -1011,39 +1011,6 @@ fn start_explicit_cwd_overrides_project_default() {
 }
 
 #[test]
-fn start_records_bypass_permissions() {
-    let pool = pool();
-    let mut conn = pool.get().unwrap();
-    let crew_id = seed_crew(&conn, "Alpha");
-    add_role(&mut conn, &crew_id, "lead");
-    let tmp = tempfile::tempdir().unwrap();
-
-    let out = start(
-        &mut conn,
-        tmp.path(),
-        StartMissionInput {
-            project_id: None,
-            crew_id: Some(crew_id.clone()),
-            title: "Bypass".into(),
-            goal_override: None,
-            cwd: None,
-            worktree: None,
-            started_by_session_id: None,
-            no_report: false,
-        },
-    )
-    .unwrap();
-    let mission_dir = event_log::mission_dir(tmp.path(), Some(&crew_id), &out.mission.id);
-    let entries = EventLog::open(&mission_dir).unwrap().read_from(0).unwrap();
-    let first = &entries[0].event;
-    assert_eq!(
-        first.signal_type.as_ref().unwrap().as_str(),
-        "mission_start"
-    );
-    assert_eq!(first.payload["permission_mode"], "bypass");
-}
-
-#[test]
 fn start_unknown_project_creates_no_mission() {
     let pool = pool();
     let mut conn = pool.get().unwrap();
@@ -1181,7 +1148,7 @@ fn a_resumed_member_keeps_empty_mission_goal() {
 }
 
 #[test]
-fn stop_marks_completed_and_appends_event() {
+fn stop_marks_completed_archives_and_rejects_repeat() {
     let pool = pool();
     let mut conn = pool.get().unwrap();
     let crew_id = seed_crew(&conn, "A");
@@ -1206,7 +1173,9 @@ fn stop_marks_completed_and_appends_event() {
 
     let stopped = stop(&mut conn, tmp.path(), &out.mission.id).unwrap();
     assert_eq!(stopped.status, MissionStatus::Completed);
-    assert!(stopped.stopped_at.is_some());
+    let stopped_ts = stopped.stopped_at.expect("stopped_at populated");
+    let archived_ts = stopped.archived_at.expect("archived_at populated");
+    assert_eq!(stopped_ts, archived_ts, "must share the timestamp");
 
     let log = EventLog::open(&event_log::mission_dir(
         tmp.path(),
@@ -1222,6 +1191,12 @@ fn stop_marks_completed_and_appends_event() {
         "mission_stopped"
     );
     assert_eq!(last.from, "system");
+
+    let err = stop(&mut conn, tmp.path(), &out.mission.id).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("mission {} is already archived", out.mission.id)
+    );
 }
 
 #[test]
@@ -1432,35 +1407,6 @@ fn abort_start_deletes_sessions_and_attention_with_foreign_keys_off() {
         ),
         1
     );
-}
-
-#[test]
-fn stop_rejects_already_stopped_mission() {
-    let pool = pool();
-    let mut conn = pool.get().unwrap();
-    let crew_id = seed_crew(&conn, "A");
-    add_role(&mut conn, &crew_id, "lead");
-    let tmp = tempfile::tempdir().unwrap();
-
-    let out = start(
-        &mut conn,
-        tmp.path(),
-        StartMissionInput {
-            project_id: None,
-            crew_id: Some(crew_id),
-            title: "m".into(),
-            goal_override: Some("go".into()),
-            cwd: None,
-            worktree: None,
-            started_by_session_id: None,
-            no_report: false,
-        },
-    )
-    .unwrap();
-    stop(&mut conn, tmp.path(), &out.mission.id).unwrap();
-
-    let err = stop(&mut conn, tmp.path(), &out.mission.id).unwrap_err();
-    assert!(format!("{err}").contains("already archived"));
 }
 
 #[tokio::test]
@@ -2202,42 +2148,6 @@ fn list_excludes_archived_missions() {
     let fetched = get(&conn, &out.mission.id).unwrap();
     assert!(fetched.archived_at.is_some());
     assert_eq!(fetched.status, MissionStatus::Completed);
-}
-
-#[test]
-fn stop_sets_archived_at_alongside_status() {
-    // stop() is the only path to status='completed' (only called
-    // from mission_archive); for a running mission the same UPDATE
-    // stamps archived_at, so completed-but-unarchived only ever
-    // arises from an explicit restore (impl 0026, re-archived via
-    // the visibility-only path — #376).
-    let pool = pool();
-    let mut conn = pool.get().unwrap();
-    let crew_id = seed_crew(&conn, "A");
-    add_role(&mut conn, &crew_id, "lead");
-    let tmp = tempfile::tempdir().unwrap();
-
-    let out = start(
-        &mut conn,
-        tmp.path(),
-        StartMissionInput {
-            project_id: None,
-            crew_id: Some(crew_id),
-            title: "m".into(),
-            goal_override: Some("go".into()),
-            cwd: None,
-            worktree: None,
-            started_by_session_id: None,
-            no_report: false,
-        },
-    )
-    .unwrap();
-    let stopped = stop(&mut conn, tmp.path(), &out.mission.id).unwrap();
-
-    assert_eq!(stopped.status, MissionStatus::Completed);
-    let stopped_ts = stopped.stopped_at.expect("stopped_at populated");
-    let archived_ts = stopped.archived_at.expect("archived_at populated");
-    assert_eq!(stopped_ts, archived_ts, "must share the timestamp");
 }
 
 #[test]

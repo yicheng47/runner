@@ -124,7 +124,6 @@ fn permission_mode_args_per_runtime() {
     assert!(permission_mode_args(Runtime::ClaudeCode.key(), PermissionMode::Default).is_empty());
     assert!(permission_mode_args(Runtime::Codex.key(), PermissionMode::Default).is_empty());
     assert!(permission_mode_args(Runtime::Trae.key(), PermissionMode::Default).is_empty());
-    assert!(permission_mode_args(Runtime::Pi.key(), PermissionMode::Default).is_empty());
     // claude-code: AcceptEdits / Auto / Bypass each emit
     // `--permission-mode <value>` with a runtime-specific value.
     assert_eq!(
@@ -173,6 +172,7 @@ fn permission_mode_args_per_runtime() {
             "bypass_permissions".to_string(),
         ],
     );
+    // Runtimes without permission flags and unknown runtimes → empty for every mode.
     for mode in [
         PermissionMode::Default,
         PermissionMode::AcceptEdits,
@@ -180,21 +180,13 @@ fn permission_mode_args_per_runtime() {
         PermissionMode::Bypass,
     ] {
         assert!(permission_mode_args(Runtime::Pi.key(), mode).is_empty());
-        assert_eq!(
-            infer_permission_mode(Runtime::Pi.key(), &["--whatever".into()]),
-            PermissionMode::Default
-        );
-    }
-    // Unknown runtime → empty for every mode.
-    for mode in [
-        PermissionMode::Default,
-        PermissionMode::AcceptEdits,
-        PermissionMode::Auto,
-        PermissionMode::Bypass,
-    ] {
         assert!(permission_mode_args(Runtime::Shell.key(), mode).is_empty());
         assert!(permission_mode_args("aider-future", mode).is_empty());
     }
+    assert_eq!(
+        infer_permission_mode(Runtime::Pi.key(), &["--whatever".into()]),
+        PermissionMode::Default
+    );
 }
 
 #[test]
@@ -240,16 +232,6 @@ fn mission_permission_args_per_runtime() {
     );
     assert!(mission_permission_args(Runtime::Shell.key()).is_empty());
     assert!(mission_permission_args("unknown").is_empty());
-    // The role-level Codex Bypass mapping is untouched.
-    assert_eq!(
-        permission_mode_args(Runtime::Codex.key(), PermissionMode::Bypass),
-        vec![
-            "--ask-for-approval".to_string(),
-            "never".to_string(),
-            "--sandbox".to_string(),
-            "workspace-write".to_string(),
-        ],
-    );
 }
 
 #[test]

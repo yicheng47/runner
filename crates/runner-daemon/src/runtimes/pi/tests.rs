@@ -207,29 +207,7 @@ fn pi_conversation_probe_session_dir_wins_and_holds_files_flat() {
 }
 
 #[test]
-fn pi_conversation_probe_without_env_uses_the_default_directory() {
-    let home = tempfile::tempdir().unwrap();
-    let cwd = home.path().join("project");
-    let cwd = cwd.to_string_lossy();
-    let key = uuid::Uuid::new_v4().to_string();
-    let sessions = home
-        .path()
-        .join(".pi/agent/sessions")
-        .join(pi_project_slug(&cwd));
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join(format!("default_{key}.jsonl")), "").unwrap();
-
-    assert!(pi_conversation_exists_at(
-        Some(home.path()),
-        cwd.as_ref(),
-        &key,
-        None,
-        None,
-    ));
-}
-
-#[test]
-fn pi_conversation_probe_does_not_fall_back_from_an_empty_configured_directory() {
+fn pi_conversation_probe_uses_default_directory_and_refuses_fallback_from_empty_override() {
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().join("project");
     let cwd = cwd.to_string_lossy();
@@ -240,9 +218,17 @@ fn pi_conversation_probe_does_not_fall_back_from_an_empty_configured_directory()
         .join(pi_project_slug(&cwd));
     std::fs::create_dir_all(&default_sessions).unwrap();
     std::fs::write(default_sessions.join(format!("default_{key}.jsonl")), "").unwrap();
+
+    assert!(pi_conversation_exists_at(
+        Some(home.path()),
+        cwd.as_ref(),
+        &key,
+        None,
+        None,
+    ));
+
     let agent_dir = home.path().join("empty-agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
-
     assert!(!pi_conversation_exists_at(
         Some(home.path()),
         cwd.as_ref(),
