@@ -593,11 +593,182 @@ impl InputHandler for TerminalInputHandler {
     }
 }
 
+/// Cancels an active terminal composition when focus leaves the terminal pane.
+///
+/// Clears Runner's marked text before cancelling any active native Windows IME
+/// composition, and only cancels the native composition while `window` still
+/// owns OS keyboard focus so an inactive window never cancels composition in
+/// another window sharing the UI thread.
+pub(crate) fn cancel_composition_on_focus_out(
+    input: &Entity<TerminalInput>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cancelled = input.update(cx, |input, input_cx| {
+        if input.cancel_composition() {
+            input_cx.notify();
+            true
+        } else {
+            false
+        }
+    });
+    if cancelled {
+        cancel_native_composition_for_window(window);
+        window.invalidate_character_coordinates();
+    }
+}
+
+fn cancel_native_composition_for_window(window: &Window) {
+    #[cfg(any(windows, test))]
+    {
+        if !window.is_window_active() {
+            return;
+        }
+        #[cfg(all(test, windows))]
+        if !notify_native_cancel_test_hook(window.window_handle().window_id()) {
+            cancel_windows_ime_composition(window);
+        }
+        #[cfg(all(test, not(windows)))]
+        let _ = notify_native_cancel_test_hook(window.window_handle().window_id());
+        #[cfg(all(not(test), windows))]
+        cancel_windows_ime_composition(window);
+    }
+    #[cfg(not(any(windows, test)))]
+    let _ = window;
+}
+
+#[cfg(test)]
+type NativeCancelTestHook = Box<dyn FnMut(gpui::WindowId)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static NATIVE_CANCEL_TEST_HOOK: std::cell::RefCell<Option<NativeCancelTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct NativeCancelTestHookGuard {
+    previous: Option<NativeCancelTestHook>,
+}
+
+#[cfg(test)]
+impl Drop for NativeCancelTestHookGuard {
+    fn drop(&mut self) {
+        NATIVE_CANCEL_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_native_cancel_test_hook(
+    hook: impl FnMut(gpui::WindowId) + 'static,
+) -> NativeCancelTestHookGuard {
+    let previous = NATIVE_CANCEL_TEST_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    NativeCancelTestHookGuard { previous }
+}
+
+#[cfg(test)]
+fn notify_native_cancel_test_hook(window_id: gpui::WindowId) -> bool {
+    NATIVE_CANCEL_TEST_HOOK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(hook) = guard.as_mut() {
+            hook(window_id);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(any(windows, test))]
+fn cancel_ime_for_focused_hwnd<H: Copy + Eq, C: Copy>(
+    hwnd: H,
+    is_valid: impl FnOnce(H) -> bool,
+    focused_hwnd: impl FnOnce() -> H,
+    get_context: impl FnOnce(H) -> Option<C>,
+    notify_cancel: impl FnOnce(C) -> bool,
+    release_context: impl FnOnce(H, C),
+) -> bool {
+    if !is_valid(hwnd) || focused_hwnd() != hwnd {
+        return false;
+    }
+    let Some(himc) = get_context(hwnd) else {
+        return false;
+    };
+    struct ContextGuard<H: Copy, C: Copy, F: FnOnce(H, C)> {
+        hwnd: H,
+        himc: C,
+        release: Option<F>,
+    }
+    impl<H: Copy, C: Copy, F: FnOnce(H, C)> Drop for ContextGuard<H, C, F> {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                release(self.hwnd, self.himc);
+            }
+        }
+    }
+    let guard = ContextGuard {
+        hwnd,
+        himc,
+        release: Some(release_context),
+    };
+    notify_cancel(guard.himc)
+}
+
+#[cfg(windows)]
+fn cancel_windows_ime_for_hwnd(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::Input::Ime::{
+        ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, NI_COMPOSITIONSTR,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+    cancel_ime_for_focused_hwnd(
+        hwnd,
+        |hwnd| !hwnd.is_invalid(),
+        // SAFETY: `GetFocus` has no preconditions and returns the current
+        // thread's focused window (or null if none).
+        || unsafe { GetFocus() },
+        |hwnd| {
+            // SAFETY: `hwnd` matches `GetFocus()` on this UI thread.
+            let himc = unsafe { ImmGetContext(hwnd) };
+            (!himc.is_invalid()).then_some(himc)
+        },
+        |himc| {
+            // SAFETY: `himc` stays owned by `ContextGuard` until after
+            // `ImmNotifyIME` returns.
+            unsafe { ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0).as_bool() }
+        },
+        |hwnd, himc| {
+            // SAFETY: Balances the matching `ImmGetContext(hwnd)` call.
+            unsafe {
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+        },
+    )
+}
+
+#[cfg(windows)]
+fn cancel_windows_ime_composition(window: &Window) {
+    use raw_window_handle::RawWindowHandle;
+    use windows::Win32::Foundation::HWND;
+
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    let _ = cancel_windows_ime_for_hwnd(hwnd);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        macos_editing_key, swallows_option_copy, terminal_key_route, typed_text, MacOsEditingKey,
-        OptionAsMeta, TerminalInput, TerminalInputHandler, TerminalKeyRoute,
+        cancel_ime_for_focused_hwnd, macos_editing_key, swallows_option_copy, terminal_key_route,
+        typed_text, MacOsEditingKey, OptionAsMeta, TerminalInput, TerminalInputHandler,
+        TerminalKeyRoute,
     };
     use gpui::{px, size, AppContext as _, Bounds, InputHandler as _, Keystroke, TestAppContext};
     use runner_terminal::mappings::InputKind;
@@ -1081,5 +1252,116 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn windows_ime_cancel_requires_valid_focused_hwnd_and_always_releases_context() {
+        use std::cell::RefCell;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            GetContext(usize),
+            NotifyCancel(usize),
+            SyncImeCallback,
+            ReleaseContext(usize, usize),
+        }
+
+        let run = |hwnd: usize,
+                   focused_hwnd: usize,
+                   himc: Option<usize>,
+                   notify_result: bool,
+                   trigger_sync_callback: bool,
+                   panic_in_notify: bool| {
+            let events = RefCell::new(Vec::new());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cancel_ime_for_focused_hwnd(
+                    hwnd,
+                    |h| h != 0,
+                    || focused_hwnd,
+                    |h| {
+                        events.borrow_mut().push(Event::GetContext(h));
+                        himc
+                    },
+                    |ctx| {
+                        events.borrow_mut().push(Event::NotifyCancel(ctx));
+                        if trigger_sync_callback {
+                            events.borrow_mut().push(Event::SyncImeCallback);
+                        }
+                        if panic_in_notify {
+                            panic!("simulated unwind during ImmNotifyIME");
+                        }
+                        notify_result
+                    },
+                    |h, ctx| {
+                        events.borrow_mut().push(Event::ReleaseContext(h, ctx));
+                    },
+                )
+            }));
+            (result, events.into_inner())
+        };
+
+        // Focused valid HWND cancels native composition and releases HIMC after synchronous IME callbacks.
+        let (result, events) = run(0x1001, 0x1001, Some(0x2002), true, true, false);
+        assert!(result.unwrap());
+        assert_eq!(
+            events,
+            vec![
+                Event::GetContext(0x1001),
+                Event::NotifyCancel(0x2002),
+                Event::SyncImeCallback,
+                Event::ReleaseContext(0x1001, 0x2002),
+            ]
+        );
+
+        // Context is still released when ImmNotifyIME reports false.
+        let (result, events) = run(0x1001, 0x1001, Some(0x2002), false, false, false);
+        assert!(!result.unwrap());
+        assert_eq!(
+            events,
+            vec![
+                Event::GetContext(0x1001),
+                Event::NotifyCancel(0x2002),
+                Event::ReleaseContext(0x1001, 0x2002),
+            ]
+        );
+
+        // RAII guard still releases HIMC if a synchronous callback unwinds.
+        let (result, events) = run(0x1001, 0x1001, Some(0x2002), true, false, true);
+        assert!(result.is_err());
+        assert_eq!(
+            events,
+            vec![
+                Event::GetContext(0x1001),
+                Event::NotifyCancel(0x2002),
+                Event::ReleaseContext(0x1001, 0x2002),
+            ]
+        );
+
+        // Another window holding thread focus (GetFocus() != hwnd) never touches HIMC.
+        let (result, events) = run(0x1001, 0x9999, Some(0x2002), true, false, false);
+        assert!(!result.unwrap());
+        assert!(events.is_empty());
+
+        // Invalid/null HWND never matches null GetFocus() and never touches HIMC.
+        let (result, events) = run(0, 0, Some(0x2002), true, false, false);
+        assert!(!result.unwrap());
+        assert!(events.is_empty());
+
+        // Missing HIMC skips notify and release cleanly.
+        let (result, events) = run(0x1001, 0x1001, None, true, false, false);
+        assert!(!result.unwrap());
+        assert_eq!(events, vec![Event::GetContext(0x1001)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_ime_cancel_safely_ignores_invalid_and_unfocused_hwnds() {
+        use super::cancel_windows_ime_for_hwnd;
+        use windows::Win32::Foundation::HWND;
+
+        assert!(!cancel_windows_ime_for_hwnd(HWND(std::ptr::null_mut())));
+        assert!(!cancel_windows_ime_for_hwnd(HWND(
+            usize::MAX as *mut std::ffi::c_void
+        )));
     }
 }
