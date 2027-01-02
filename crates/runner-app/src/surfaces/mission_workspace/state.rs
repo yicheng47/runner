@@ -1,20 +1,18 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use futures::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{px, App, Entity, WeakEntity, Window};
 use runner_app::ui::{CopyValueButton, PopoverMenu, TextField};
-use runner_core::protocol::model::{Event, EventKind, SessionStatus};
+use runner_core::protocol::model::{Event, SessionStatus};
 use runner_core::protocol::window::Subject;
 
 use super::*;
 use crate::surfaces::mission_workspace::composer_model::{
     key_down as composer_key_down, update_draft as update_composer_draft, ComposerState,
 };
-use crate::surfaces::mission_workspace::feed_model::{
-    append_feed_block, group_feed_blocks, is_human_authored, project_asks,
-};
+use crate::surfaces::mission_workspace::feed_model::is_human_authored;
 use crate::*;
 
 impl MissionWorkspace {
@@ -336,13 +334,7 @@ impl MissionWorkspace {
             event_resync_generation: 0,
             mission: None,
             sessions: Vec::new(),
-            events: Vec::new(),
-            event_ids: HashSet::new(),
-            session_statuses: BTreeMap::new(),
-            session_observations: BTreeMap::new(),
-            feed_blocks: Vec::new(),
-            feed_rows: Vec::new(),
-            feed_block_starts: Vec::new(),
+            feed_projection: FeedProjection::default(),
             feed_markdown: RefCell::new(HashMap::new()),
             feed_markdown_image_mode: Cell::new(crate::ui::markdown::CompactImageMode::NoRoot),
             feed_local_images: Rc::new(RefCell::new(Default::default())),
@@ -350,8 +342,6 @@ impl MissionWorkspace {
             feed_block_builds: std::cell::Cell::new(0),
             feed_selection: None,
             feed_selecting: false,
-            askers_by_question: HashMap::new(),
-            resolved_asks: HashMap::new(),
             question_focus: Default::default(),
             pending_ask_choices: HashMap::new(),
             submitting_asks: HashSet::new(),
@@ -521,17 +511,10 @@ impl MissionWorkspace {
         self.mission = None;
         self.sessions.clear();
         self.rendered_slot_statuses.get_mut().clear();
-        self.events.clear();
-        self.event_ids.clear();
-        self.session_statuses.clear();
-        self.feed_blocks.clear();
-        self.feed_rows.clear();
-        self.feed_block_starts.clear();
+        self.feed_projection.reset();
         self.feed_markdown.borrow_mut().clear();
         self.feed_selection = None;
         self.feed_selecting = false;
-        self.askers_by_question.clear();
-        self.resolved_asks.clear();
         self.question_focus.get_mut().clear();
         self.pending_ask_choices.clear();
         self.submitting_asks.clear();
@@ -658,43 +641,29 @@ impl MissionWorkspace {
     }
 
     pub(super) fn append_event(&mut self, event: Event) -> bool {
-        if !self.event_ids.insert(event.id.clone()) {
+        if self.feed_projection.contains_event_id(&event.id) {
             return false;
         }
         self.handle_feed_append(&event);
-        let at_tail = self.events.last().is_none_or(|tail| tail.id < event.id);
-        if !at_tail
-            || event.signal_kind().is_some_and(SignalKind::is_question)
-            || matches!(
-                event.signal_kind(),
-                Some(SignalKind::MissionStart | SignalKind::RoleJoined | SignalKind::RoleRemoved)
-            )
+        if self.presentation.is_remote() || !self.feed_projection.can_fast_path_local_append(&event)
         {
-            let index = self
-                .events
-                .partition_point(|existing| existing.id < event.id);
-            self.events.insert(index, event);
+            self.feed_projection.insert_local_event(event);
             self.rebuild_event_projection();
         } else {
             let old_len = self.feed_list.item_count();
-            let old_rows = self.feed_rows.len();
-            let old_blocks = self.feed_blocks.len();
-            if let Some(index) = append_feed_block(&mut self.feed_blocks, &event) {
+            let mode = self.feed_image_mode();
+            if self.feed_markdown_image_mode.replace(mode) != mode {
+                self.feed_markdown.borrow_mut().clear();
+            }
+            let feed_markdown = &self.feed_markdown;
+            let spliced_from = self.feed_projection.append_local_fast_path(event, |item| {
+                Self::cached_feed_markdown_in(feed_markdown, mode, &item.id, &message_text(item))
+                    .row_count()
+            });
+            if let Some(old_rows) = spliced_from {
                 self.feed_empty_panel_min_height.set(px(0.));
-                let first_event = if index < old_blocks {
-                    match &self.feed_blocks[index] {
-                        FeedBlock::MessageGroup { events, .. } => events.len() - 1,
-                        _ => unreachable!(),
-                    }
-                } else {
-                    self.feed_block_starts.push(old_rows);
-                    0
-                };
-                self.append_feed_rows(index, first_event);
                 self.splice_feed_items(old_rows..old_len, self.feed_item_count() - old_rows);
             }
-            self.events.push(event);
-            self.rebuild_auxiliary_projections();
         }
         true
     }
@@ -705,39 +674,43 @@ impl MissionWorkspace {
         let anchor = self
             .feed_row_key(top.item_ix)
             .map(|(id, part)| (id.to_owned(), part));
-        self.event_ids = self.events.iter().map(|event| event.id.clone()).collect();
         let image_mode = self.feed_image_mode();
         if self.feed_markdown_image_mode.replace(image_mode) != image_mode {
             self.feed_markdown.borrow_mut().clear();
         }
         let goal = self.goal();
-        for block in &self.feed_blocks {
+        for block in &self.feed_projection.feed_blocks {
             if let FeedBlock::Goal { id, text, .. } = block {
                 if goal.as_ref() != Some(text) {
                     self.feed_markdown.borrow_mut().remove(id);
                 }
             }
         }
-        self.feed_blocks = group_feed_blocks(
-            &self.events,
+        let remote_generic = self
+            .presentation
+            .remote()
+            .map(|remote| &remote.generic_signals);
+        let remote_asks = self
+            .presentation
+            .summary(self.mission_id.as_deref())
+            .map(|mission| mission.asks.as_slice())
+            .unwrap_or(&[]);
+        let feed_markdown = &self.feed_markdown;
+        let changed_resolved_asks = self.feed_projection.rebuild(
             self.roster.iter().map(|slot| slot.slot.slot_handle.clone()),
-            self.presentation
-                .remote()
-                .map(|remote| &remote.generic_signals),
+            remote_generic,
+            remote_asks,
             goal.as_deref(),
+            |item| {
+                Self::cached_feed_markdown_in(
+                    feed_markdown,
+                    image_mode,
+                    &item.id,
+                    &message_text(item),
+                )
+                .row_count()
+            },
         );
-        for block in &self.feed_blocks {
-            if let FeedBlock::Goal { id, .. } = block {
-                self.event_ids.insert(id.clone());
-            }
-        }
-        self.append_remote_questions();
-        self.feed_rows.clear();
-        self.feed_block_starts.clear();
-        for group in 0..self.feed_blocks.len() {
-            self.feed_block_starts.push(self.feed_rows.len());
-            self.append_feed_rows(group, 0);
-        }
         self.feed_empty_panel_min_height.set(px(0.));
         self.feed_list
             .reset_with_uniform_height(self.feed_item_count(), px(FEED_ROW_HEIGHT_HINT));
@@ -747,7 +720,7 @@ impl MissionWorkspace {
         } else {
             let item_ix = anchor
                 .and_then(|(id, part)| {
-                    (0..self.feed_rows.len())
+                    (0..self.feed_projection.feed_rows.len())
                         .find(|index| self.feed_row_key(*index) == Some((id.as_str(), part)))
                 })
                 .unwrap_or(top.item_ix.min(self.feed_item_count().saturating_sub(1)));
@@ -756,62 +729,23 @@ impl MissionWorkspace {
         }
         self.feed_markdown
             .borrow_mut()
-            .retain(|id, _| self.event_ids.contains(id));
-        self.rebuild_auxiliary_projections();
-    }
-
-    fn append_feed_rows(&mut self, group: usize, first_event: usize) {
-        match &self.feed_blocks[group] {
-            FeedBlock::MessageGroup { events, .. } => {
-                for (event, item) in events.iter().enumerate().skip(first_event) {
-                    let markdown = self.cached_feed_markdown(&item.id, &message_text(item));
-                    self.feed_rows
-                        .extend((0..markdown.row_count()).map(|part| FeedRow::Message {
-                            group,
-                            event,
-                            part,
-                        }));
-                }
-            }
-            _ => self.feed_rows.push(FeedRow::Block(group)),
+            .retain(|id, _| self.feed_projection.contains_rendered_id(id));
+        if self.feed_selection.as_ref().is_some_and(|selection| {
+            !self
+                .feed_projection
+                .contains_rendered_id(&selection.event_id)
+        }) {
+            self.clear_feed_selection();
         }
+        for question_id in changed_resolved_asks {
+            self.invalidate_feed_ask(&question_id);
+        }
+        self.pending_ask_choices
+            .retain(|question_id, _| !self.feed_projection.resolved_asks.contains_key(question_id));
     }
 
     pub(super) fn feed_row_key(&self, index: usize) -> Option<(&str, usize)> {
-        match *self.feed_rows.get(index)? {
-            FeedRow::Block(group) => Some((self.feed_blocks[group].id(), 0)),
-            FeedRow::Message { group, event, part } => match &self.feed_blocks[group] {
-                FeedBlock::MessageGroup { events, .. } => Some((&events[event].id, part)),
-                _ => unreachable!(),
-            },
-        }
-    }
-
-    fn rebuild_auxiliary_projections(&mut self) {
-        let (statuses, observations) = project_session_statuses(&self.events);
-        self.session_statuses = statuses;
-        self.session_observations = observations;
-        if self
-            .feed_selection
-            .as_ref()
-            .is_some_and(|selection| !self.event_ids.contains(&selection.event_id))
-        {
-            self.clear_feed_selection();
-        }
-        let asks = project_asks(&self.feed_blocks);
-        for question_id in asks
-            .resolved_asks
-            .keys()
-            .filter(|id| self.resolved_asks.get(*id) != asks.resolved_asks.get(*id))
-        {
-            self.invalidate_feed_ask(question_id);
-        }
-        self.askers_by_question = asks.askers_by_question;
-        self.resolved_asks = asks.resolved_asks;
-        self.presentation
-            .add_remote_askers(self.mission_id.as_deref(), &mut self.askers_by_question);
-        self.pending_ask_choices
-            .retain(|question_id, _| !self.resolved_asks.contains_key(question_id));
+        self.feed_projection.row_key(index)
     }
 
     pub(super) fn slot_agent_status(
@@ -837,16 +771,25 @@ impl MissionWorkspace {
         }
         let mut status = snapshot
             .cloned()
-            .or_else(|| self.session_observations.get(&session.handle).cloned())
+            .or_else(|| {
+                self.feed_projection
+                    .session_observations
+                    .get(&session.handle)
+                    .cloned()
+            })
             .unwrap_or_else(|| AgentStatus {
                 lifecycle: Lifecycle::Running,
                 observation: runner_core::protocol::status::AgentObservation {
-                    activity: match self.session_statuses.get(&session.handle) {
+                    activity: match self.feed_projection.session_statuses.get(&session.handle) {
                         Some(SessionActivityState::Busy) => Activity::Working,
                         Some(SessionActivityState::Idle) => Activity::Idle,
                         None => Activity::Unavailable,
                     },
-                    source: if self.session_statuses.contains_key(&session.handle) {
+                    source: if self
+                        .feed_projection
+                        .session_statuses
+                        .contains_key(&session.handle)
+                    {
                         ObservationSource::Baseline
                     } else {
                         ObservationSource::Unavailable
@@ -887,7 +830,7 @@ impl MissionWorkspace {
     }
 
     pub(super) fn permission_mode(&self) -> Option<String> {
-        mission_permission_mode_label(&self.events)
+        mission_permission_mode_label(&self.feed_projection.events)
     }
 
     fn new_feed_list() -> gpui::ListState {
@@ -941,16 +884,21 @@ impl MissionWorkspace {
     }
 
     pub(super) fn invalidate_feed_ask(&self, question_id: &str) {
-        if let Some(index) = self.feed_blocks.iter().position(|block| match block {
-            FeedBlock::AskCard {
-                question_id: id, ..
-            } => id == question_id,
-            FeedBlock::PendingAsk(ask) => ask.id == question_id,
-            _ => false,
-        }) {
-            let row = self.feed_block_starts[index];
+        if let Some(index) = self
+            .feed_projection
+            .feed_blocks
+            .iter()
+            .position(|block| match block {
+                FeedBlock::AskCard {
+                    question_id: id, ..
+                } => id == question_id,
+                FeedBlock::PendingAsk(ask) => ask.id == question_id,
+                _ => false,
+            })
+        {
+            let row = self.feed_projection.feed_block_starts[index];
             self.splice_feed_items(row..row + 1, 1);
-            if self.feed_item_count() > self.feed_rows.len().max(1) {
+            if self.feed_item_count() > self.feed_projection.feed_rows.len().max(1) {
                 self.feed_empty_panel_min_height.set(px(0.));
                 let panel = self.feed_item_count() - 1;
                 self.splice_feed_items(panel..panel + 1, 1);
@@ -1299,66 +1247,6 @@ impl MissionWorkspace {
             shell.update(cx, |shell, shell_cx| {
                 shell.set_sidebar_mission_archiving(mission_id, archiving, shell_cx);
             });
-        }
-    }
-}
-
-/// Latest `session_status` row per handle: the busy/idle state and, when the
-/// row carries one, the full hook-era status.
-pub(super) fn project_session_statuses(
-    events: &[Event],
-) -> (
-    BTreeMap<String, SessionActivityState>,
-    BTreeMap<String, runner_core::protocol::status::AgentStatus>,
-) {
-    let mut statuses = BTreeMap::new();
-    let mut observations = BTreeMap::new();
-    for event in events {
-        if event.kind != EventKind::Signal
-            || !event
-                .signal_type
-                .as_ref()
-                .is_some_and(|kind| kind.is_session_status())
-        {
-            continue;
-        }
-        if let Some(status) = event
-            .payload
-            .get("status")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-        {
-            observations.insert(event.from.clone(), status);
-        }
-        let state = event
-            .payload
-            .get("state")
-            .and_then(serde_json::Value::as_str);
-        let state = match state {
-            Some("busy") => Some(SessionActivityState::Busy),
-            Some("idle") => Some(SessionActivityState::Idle),
-            _ => None,
-        };
-        if let Some(state) = state {
-            statuses.insert(event.from.clone(), state);
-        }
-    }
-    (statuses, observations)
-}
-
-impl remote::MissionPresentation {
-    pub(super) fn add_remote_askers(
-        &self,
-        mission_id: Option<&str>,
-        askers: &mut HashMap<String, String>,
-    ) {
-        if self.is_remote() {
-            if let Some(mission) = self.summary(mission_id).cloned() {
-                for ask in mission.asks {
-                    if ask.from != "router" {
-                        askers.entry(ask.question).or_insert(ask.from);
-                    }
-                }
-            }
         }
     }
 }

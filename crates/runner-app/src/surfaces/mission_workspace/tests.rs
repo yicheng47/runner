@@ -188,7 +188,12 @@ fn local_mission_resumes_terminals_selection_and_missed_state_after_a_remote_vis
         .unwrap();
     cx.run_until_parked();
     host.read_with(&cx, |root, cx| {
-        assert!(root.mission_workspace.read(cx).events.is_empty())
+        assert!(root
+            .mission_workspace
+            .read(cx)
+            .feed_projection
+            .events
+            .is_empty())
     })
     .unwrap();
     host.update(&mut cx, |root, window, cx| {
@@ -213,6 +218,7 @@ fn local_mission_resumes_terminals_selection_and_missed_state_after_a_remote_vis
             "Changed while remote"
         );
         assert!(workspace
+            .feed_projection
             .events
             .iter()
             .any(|event| event.id == "missed-while-remote"));
@@ -227,6 +233,7 @@ fn local_mission_resumes_terminals_selection_and_missed_state_after_a_remote_vis
         assert!(root
             .mission_workspace
             .read(cx)
+            .feed_projection
             .events
             .iter()
             .any(|event| event.id == "after-return"))
@@ -389,6 +396,7 @@ fn local_mission_load_finishes_while_remote_and_attaches_only_on_return() {
         assert!(workspace.attached.contains_key("mission-agent"));
         assert!(workspace.mission_terminal_interactive("mission-agent", cx));
         assert!(workspace
+            .feed_projection
             .events
             .iter()
             .any(|event| event.id == "after-load"));
@@ -651,7 +659,7 @@ fn session_status_projection_ignores_legacy_runner_status_rows() {
         ),
     ];
 
-    let (statuses, observations) = state::project_session_statuses(&events);
+    let (statuses, observations) = feed_projection::project_session_statuses(&events);
 
     assert_eq!(
         statuses.get("coder"),
@@ -860,7 +868,7 @@ fn sidebar_and_mission_fills_follow_carbon_and_runner_light() {
             workspace.sessions = vec![archived_slot.clone()];
             workspace.active_tab = MissionTab::Session("archived-slot".into());
             workspace.mission.as_mut().unwrap().archived_at = Some(Utc::now());
-            workspace.session_observations.insert(
+            workspace.feed_projection.session_observations.insert(
                 "archived".into(),
                 runner_daemon::session::status::AgentStatus {
                     lifecycle: runner_daemon::session::status::Lifecycle::Stopped,
@@ -1407,7 +1415,9 @@ fn cached_mission_header_tabs_and_feed_span_the_content_column() {
                 },
             }];
             workspace.mission.as_mut().unwrap().goal_override = Some("Ship it".into());
-            workspace.events = vec![signal("mission_start", serde_json::json!({}))];
+            workspace
+                .feed_projection
+                .replace_events(vec![signal("mission_start", serde_json::json!({}))]);
             workspace.rebuild_event_projection();
             workspace.open_tabs = handles
                 .iter()
@@ -3359,22 +3369,163 @@ fn long_feed_events() -> Vec<Event> {
     }).collect()
 }
 
-fn assert_feed_projection(workspace: &MissionWorkspace) {
+#[derive(Default)]
+struct LocalEventOracle(std::collections::BTreeMap<String, Event>);
+
+impl LocalEventOracle {
+    fn record_append(&mut self, event: Event) -> bool {
+        if self.0.contains_key(&event.id) {
+            return false;
+        }
+        self.0.insert(event.id.clone(), event);
+        true
+    }
+
+    fn record_merge(&mut self, incoming: &[Event], prefer_incoming: bool) {
+        let mut seen_incoming = HashSet::new();
+        for event in incoming {
+            if !seen_incoming.insert(event.id.clone()) {
+                continue;
+            }
+            if prefer_incoming {
+                self.0.insert(event.id.clone(), event.clone());
+            } else {
+                self.0
+                    .entry(event.id.clone())
+                    .or_insert_with(|| event.clone());
+            }
+        }
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.0.values().cloned().collect()
+    }
+}
+
+pub(super) fn assert_feed_projection(workspace: &MissionWorkspace, expected_events: &[Event]) {
+    let remote_generic = workspace
+        .presentation
+        .remote_for_test()
+        .map(|remote| &remote.generic_signals);
+    let remote_asks = workspace
+        .remote_summary()
+        .map(|mission| mission.asks.as_slice())
+        .unwrap_or(&[]);
+    let image_mode = workspace.feed_image_mode();
+    let fresh = feed_projection::FeedProjection::fresh_batch(
+        expected_events,
+        workspace.roster.iter().map(|m| m.slot.slot_handle.clone()),
+        remote_generic,
+        remote_asks,
+        workspace.goal().as_deref(),
+        |item| FeedMarkdown::new_with_images(&message_text(item), image_mode).row_count(),
+    );
+
+    let actual_ids: Vec<&str> = workspace
+        .feed_projection
+        .events
+        .iter()
+        .map(|event| event.id.as_str())
+        .collect();
+    let expected_ids: Vec<&str> = expected_events
+        .iter()
+        .map(|event| event.id.as_str())
+        .collect();
     assert_eq!(
-        format!("{:?}", workspace.feed_blocks),
-        format!(
-            "{:?}",
-            crate::surfaces::mission_workspace::feed_model::group_feed_blocks(
-                &workspace.events,
-                workspace.roster.iter().map(|m| m.slot.slot_handle.clone()),
-                None,
-                workspace.goal().as_deref()
-            )
-        ),
+        actual_ids, expected_ids,
+        "real event IDs in order must match independent expected sequence"
+    );
+    for (actual, expected) in workspace
+        .feed_projection
+        .events
+        .iter()
+        .zip(expected_events.iter())
+    {
+        assert_eq!(actual.kind, expected.kind, "event {} kind", expected.id);
+        assert_eq!(actual.from, expected.from, "event {} from", expected.id);
+        assert_eq!(
+            actual.signal_type, expected.signal_type,
+            "event {} signal_type",
+            expected.id
+        );
+        assert_eq!(
+            actual.payload, expected.payload,
+            "event {} payload",
+            expected.id
+        );
+    }
+    assert_eq!(
+        workspace.feed_projection.event_ids.len(),
+        workspace.feed_projection.events.len(),
+        "real event IDs must have no duplicates"
+    );
+    assert_eq!(
+        workspace.feed_projection.event_ids, fresh.event_ids,
+        "real event_ids set must match fresh batch"
+    );
+    assert_eq!(
+        workspace.feed_projection.goal_ids, fresh.goal_ids,
+        "synthetic goal_ids set must match fresh batch"
+    );
+    if let Some(remote) = workspace.presentation.remote_for_test() {
+        let host_ids: Vec<&str> = remote
+            .feed_ids_for_test()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(actual_ids, host_ids, "remote feed must preserve host order");
+    } else {
+        assert!(
+            workspace
+                .feed_projection
+                .events
+                .windows(2)
+                .all(|pair| pair[0].id < pair[1].id),
+            "local real event IDs must be strictly sorted"
+        );
+    }
+
+    assert_eq!(
+        format!("{:?}", workspace.feed_projection.feed_blocks),
+        format!("{:?}", fresh.feed_blocks),
+        "feed_blocks must match fresh batch"
+    );
+
+    let actual_row_keys: Vec<_> = (0..workspace.feed_projection.feed_rows.len())
+        .map(|index| workspace.feed_row_key(index))
+        .collect();
+    let fresh_row_keys: Vec<_> = (0..fresh.feed_rows.len())
+        .map(|index| fresh.row_key(index))
+        .collect();
+    assert_eq!(
+        actual_row_keys, fresh_row_keys,
+        "feed row keys must match fresh batch"
+    );
+    assert_eq!(
+        workspace.feed_projection.feed_block_starts, fresh.feed_block_starts,
+        "feed_block_starts must match fresh batch"
     );
     assert_eq!(
         workspace.feed_list.item_count(),
-        workspace.feed_item_count()
+        workspace.feed_item_count(),
+        "feed_list item_count must match feed_item_count"
+    );
+
+    assert_eq!(
+        workspace.feed_projection.session_statuses, fresh.session_statuses,
+        "session activity statuses must match fresh batch"
+    );
+    assert_eq!(
+        workspace.feed_projection.session_observations, fresh.session_observations,
+        "session observations must match fresh batch"
+    );
+    assert_eq!(
+        workspace.feed_projection.askers_by_question, fresh.askers_by_question,
+        "askers_by_question must match fresh batch"
+    );
+    assert_eq!(
+        workspace.feed_projection.resolved_asks, fresh.resolved_asks,
+        "resolved_asks outcomes must match fresh batch"
     );
 }
 
@@ -3438,23 +3589,27 @@ fn feed_appends_match_full_projection_and_deduplicate_sorted_insertion() {
         ..signal("mission_stopped", serde_json::json!({}))
     };
     workspace.update(&mut cx, |this, _| {
+        let mut oracle = LocalEventOracle::default();
         for event in &events {
-            assert!(this.append_event(event.clone()));
-            assert_feed_projection(this);
+            assert_eq!(
+                this.append_event(event.clone()),
+                oracle.record_append(event.clone())
+            );
+            assert_feed_projection(this, &oracle.events());
         }
-        let count = this.events.len();
         assert!(!this.append_event(events[5].clone()));
-        assert_eq!(this.events.len(), count);
+        assert!(!oracle.record_append(events[5].clone()));
+        assert_feed_projection(this, &oracle.events());
         let mut earlier = events[0].clone();
         earlier.id = "-earlier".into();
-        assert!(this.append_event(earlier));
-        assert_eq!(this.events.first().unwrap().id, "-earlier");
-        assert_feed_projection(this);
+        assert!(this.append_event(earlier.clone()));
+        assert!(oracle.record_append(earlier));
+        assert_feed_projection(this, &oracle.events());
         let mut middle = events[2].clone();
         middle.id.push('a');
-        assert!(this.append_event(middle));
-        assert!(this.events.windows(2).all(|pair| pair[0].id < pair[1].id));
-        assert_feed_projection(this);
+        assert!(this.append_event(middle.clone()));
+        assert!(oracle.record_append(middle));
+        assert_feed_projection(this, &oracle.events());
     });
     host.update(&mut cx, |_, window, _| window.remove_window())
         .unwrap();
@@ -3466,8 +3621,9 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     use gpui::{ListOffset, VisualTestContext};
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     HIGHLIGHT_COUNT.set(0);
+    let initial_events = long_feed_events();
     workspace.update(&mut cx, |this, _| {
-        this.events = long_feed_events();
+        this.feed_projection.replace_events(initial_events.clone());
         this.rebuild_event_projection();
     });
     assert_eq!(
@@ -3488,16 +3644,16 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
         "first draw highlights only visible code blocks, got {initial_highlights}"
     );
     workspace.read_with(&visual, |this, _| {
-        assert_feed_projection(this);
+        assert_feed_projection(this, &initial_events);
         assert!(this.feed_list.is_following_tail());
         assert!(this
             .feed_list
-            .bounds_for_item(this.feed_rows.len() - 1)
+            .bounds_for_item(this.feed_projection.feed_rows.len() - 1)
             .is_some());
         assert!(this.feed_block_builds.get() > 0);
         assert!(this.feed_block_builds.get() < 100);
         let feed_md = this.feed_markdown.borrow();
-        let last_md = &feed_md[&this.events[1999].id];
+        let last_md = &feed_md[&this.feed_projection.events[1999].id];
         let Block::Code(last_code) = last_md.page().blocks.last().unwrap() else {
             panic!("last message code block");
         };
@@ -3505,7 +3661,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
             last_code.highlights().is_some(),
             "visible bottom message code block is highlighted"
         );
-        let first_md = &feed_md[&this.events[0].id];
+        let first_md = &feed_md[&this.feed_projection.events[0].id];
         let Block::Code(first_code) = first_md.page().blocks.last().unwrap() else {
             panic!("first message code block");
         };
@@ -3535,7 +3691,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     assert_eq!(PARSE_COUNT.get(), 0);
     assert_eq!(HIGHLIGHT_COUNT.get(), 0);
     workspace.update(&mut visual, |this, cx| {
-        let mut event = this.events.last().unwrap().clone();
+        let mut event = this.feed_projection.events.last().unwrap().clone();
         event.id = "2000".into();
         this.append_event(event);
         cx.notify();
@@ -3547,7 +3703,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
         assert!(this.feed_list.is_following_tail());
         this.feed_list.scroll_by(px(-40.));
         assert!(this.feed_is_near_bottom());
-        let mut event = this.events.last().unwrap().clone();
+        let mut event = this.feed_projection.events.last().unwrap().clone();
         event.id = "20001".into();
         this.append_event(event);
         assert!(this.feed_list.is_following_tail());
@@ -3556,7 +3712,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
             offset_in_item: px(30.),
         });
         this.feed_selection = Some(FeedSelection {
-            event_id: this.events[1900].id.clone(),
+            event_id: this.feed_projection.events[1900].id.clone(),
             anchor: Position { row: 0, offset: 0 },
             head: Position { row: 0, offset: 3 },
         });
@@ -3571,7 +3727,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     let top = workspace.read_with(&visual, |this, _| this.feed_list.logical_scroll_top());
     workspace.update(&mut visual, |this, cx| {
         assert!(!this.feed_is_near_bottom());
-        let mut event = this.events.last().unwrap().clone();
+        let mut event = this.feed_projection.events.last().unwrap().clone();
         event.id = "2001".into();
         this.append_event(event);
         assert!(this.feed_has_new_messages);
@@ -3603,7 +3759,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     });
     visual.run_until_parked();
     workspace.update(&mut visual, |this, cx| {
-        let mut event = this.events.last().unwrap().clone();
+        let mut event = this.feed_projection.events.last().unwrap().clone();
         event.id = "20015".into();
         this.append_event(event);
         assert!(this.feed_has_new_messages);
@@ -3612,7 +3768,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     visual.run_until_parked();
     workspace.update(&mut visual, |this, cx| {
         this.feed_list.scroll_to(ListOffset {
-            item_ix: this.feed_rows.len() - 1,
+            item_ix: this.feed_projection.feed_rows.len() - 1,
             offset_in_item: px(0.),
         });
         cx.notify();
@@ -3633,9 +3789,9 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
         this.feed_list.scroll_to(top);
         assert_eq!(
             this.feed_selection.as_ref().unwrap().event_id,
-            this.events[1900].id
+            this.feed_projection.events[1900].id
         );
-        let mut event = this.events.last().unwrap().clone();
+        let mut event = this.feed_projection.events.last().unwrap().clone();
         event.id = "2002".into();
         event.from = "human".into();
         this.append_event(event);
@@ -3659,13 +3815,15 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     );
     workspace.update(&mut visual, |this, cx| {
         let selected = this.feed_selection.as_ref().unwrap().event_id.clone();
-        this.events.retain(|event| event.id != selected);
+        this.feed_projection
+            .events
+            .retain(|event| event.id != selected);
         this.rebuild_event_projection();
         assert!(this.feed_selection.is_none());
         assert!(!this.feed_markdown.borrow().is_empty());
         this.prepare_mission("another-mission".into());
         assert!(this.feed_markdown.borrow().is_empty());
-        assert!(this.event_ids.is_empty());
+        assert!(this.feed_projection.event_ids.is_empty());
         assert!(this.feed_selection.is_none());
         assert!(this.feed_list.is_following_tail());
         assert_eq!(this.feed_list.item_count(), 1);
@@ -3711,7 +3869,7 @@ fn feed_remeasures_growing_groups_ask_cards_and_text_settings() {
             item_ix: 1,
             offset_in_item: px(25.),
         });
-        let mut message = this.events.last().unwrap().clone();
+        let mut message = this.feed_projection.events.last().unwrap().clone();
         message.id = "0002".into();
         // Appending to a group leaves its existing presentation rows measured and anchored.
         message.payload["text"] = "More text.\n\n".repeat(100).into();
@@ -3744,7 +3902,7 @@ fn feed_remeasures_growing_groups_ask_cards_and_text_settings() {
     visual.run_until_parked();
     workspace.update(&mut visual, |this, cx| {
         assert!(this.feed_list.bounds_for_item(0).unwrap().size.height < ask_height);
-        assert!(matches!(this.resolved_asks.get("0000"),Some(runner_core::model::QuestionOutcome::Answered{choice,..}) if choice=="yes"));
+        assert!(matches!(this.feed_projection.resolved_asks.get("0000"),Some(runner_core::model::QuestionOutcome::Answered{choice,..}) if choice=="yes"));
         this.pending_ask_choices.insert("0000".into(), "yes".into());
         this.invalidate_feed_ask("0000");
         assert!(this.feed_list.bounds_for_item(0).is_none());
@@ -3854,7 +4012,7 @@ fn replacement_header_navigates_by_keyboard_to_an_answered_question_in_read_only
             signal("respond", json!({"question_id":"new","choice":"yes"})),
         );
         this.secondary = true;
-        this.events = events;
+        this.feed_projection.replace_events(events);
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -3879,7 +4037,7 @@ fn replacement_header_navigates_by_keyboard_to_an_answered_question_in_read_only
         workspace.read_with(&visual, |this, _| {
             assert_eq!(
                 this.feed_list.logical_scroll_top().item_ix,
-                this.feed_block_starts[26]
+                this.feed_projection.feed_block_starts[26]
             );
         });
     }
@@ -3936,7 +4094,7 @@ fn feed_wheel_reaches_unmeasured_history_and_preserves_horizontal_padding() {
     use gpui::VisualTestContext;
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
-        this.events = long_feed_events();
+        this.feed_projection.replace_events(long_feed_events());
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -3985,7 +4143,7 @@ fn feed_near_bottom_boundary_includes_vertical_padding_and_zoom() {
     use gpui::VisualTestContext;
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
-        this.events = long_feed_events();
+        this.feed_projection.replace_events(long_feed_events());
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -4012,7 +4170,7 @@ fn feed_near_bottom_boundary_includes_vertical_padding_and_zoom() {
                 "100px from bottom at zoom {zoom}"
             );
             let top = this.feed_list.logical_scroll_top();
-            let mut event = this.events.last().unwrap().clone();
+            let mut event = this.feed_projection.events.last().unwrap().clone();
             event.id = format!("{:026}", 2000 + index * 2);
             this.append_event(event);
             assert!(this.feed_has_new_messages);
@@ -4037,7 +4195,7 @@ fn feed_near_bottom_boundary_includes_vertical_padding_and_zoom() {
                 this.feed_is_near_bottom(),
                 "40px from bottom at zoom {zoom}"
             );
-            let mut event = this.events.last().unwrap().clone();
+            let mut event = this.feed_projection.events.last().unwrap().clone();
             event.id = format!("{:026}", 2001 + index * 2);
             this.append_event(event);
             assert!(!this.feed_has_new_messages);
@@ -4056,16 +4214,18 @@ fn long_feed_same_author_group_builds_only_visible_messages() {
     use gpui::{ListOffset, VisualTestContext};
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
-        this.events = long_feed_events()
-            .into_iter()
-            .map(|mut event| {
-                event.from = "coder".into();
-                event
-            })
-            .collect();
+        this.feed_projection.replace_events(
+            long_feed_events()
+                .into_iter()
+                .map(|mut event| {
+                    event.from = "coder".into();
+                    event
+                })
+                .collect(),
+        );
         this.rebuild_event_projection();
-        assert_eq!(this.feed_blocks.len(), 1);
-        assert_eq!(this.feed_rows.len(), 4000);
+        assert_eq!(this.feed_projection.feed_blocks.len(), 1);
+        assert_eq!(this.feed_projection.feed_rows.len(), 4000);
     });
     host.update(&mut cx, |host, _, cx| {
         host.show_feed = true;
@@ -4100,11 +4260,11 @@ fn long_feed_same_author_group_builds_only_visible_messages() {
     visual.run_until_parked();
     workspace.update(&mut visual, |this, cx| {
         let top = this.feed_list.logical_scroll_top();
-        let mut event = this.events.last().unwrap().clone();
+        let mut event = this.feed_projection.events.last().unwrap().clone();
         event.id = format!("{:026}", 2000);
         this.append_event(event);
-        assert_eq!(this.feed_blocks.len(), 1);
-        assert_eq!(this.feed_rows.len(), 4002);
+        assert_eq!(this.feed_projection.feed_blocks.len(), 1);
+        assert_eq!(this.feed_projection.feed_rows.len(), 4002);
         assert_eq!(this.feed_list.logical_scroll_top().item_ix, top.item_ix);
         assert_eq!(
             this.feed_list.logical_scroll_top().offset_in_item,
@@ -4130,10 +4290,10 @@ fn long_feed_single_post_builds_visible_sections_and_keeps_selection_offsets() {
             .map(|i| format!("Paragraph {i}.\n\n"))
             .collect::<String>()
             .into();
-        this.events = vec![event];
+        this.feed_projection.replace_events(vec![event]);
         this.rebuild_event_projection();
-        assert_eq!(this.feed_blocks.len(), 1);
-        assert_eq!(this.feed_rows.len(), 500);
+        assert_eq!(this.feed_projection.feed_blocks.len(), 1);
+        assert_eq!(this.feed_projection.feed_rows.len(), 500);
     });
     host.update(&mut cx, |host, _, cx| {
         host.show_feed = true;
@@ -4154,7 +4314,7 @@ fn long_feed_single_post_builds_visible_sections_and_keeps_selection_offsets() {
     );
     workspace.update(&mut visual, |this, cx| {
         this.feed_selection = Some(FeedSelection {
-            event_id: this.events[0].id.clone(),
+            event_id: this.feed_projection.events[0].id.clone(),
             anchor: Position {
                 row: 1996,
                 offset: 0,
@@ -4214,7 +4374,7 @@ fn feed_message_and_section_continuations_align_at_non_default_zoom() {
         events[0].payload["text"] = "First message.".into();
         events[1].from = events[0].from.clone();
         events[1].payload["text"] = "Continuation paragraph.\n\n".repeat(20).into();
-        this.events = events;
+        this.feed_projection.replace_events(events);
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -4265,10 +4425,10 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
                     .collect::<String>()
             }
             .into();
-            this.events = vec![event];
+            this.feed_projection.replace_events(vec![event]);
             this.rebuild_event_projection();
-            assert_eq!(this.feed_blocks.len(), 1);
-            assert!(this.feed_rows.len() >= 500);
+            assert_eq!(this.feed_projection.feed_blocks.len(), 1);
+            assert!(this.feed_projection.feed_rows.len() >= 500);
         });
         host.update(&mut cx, |host, _, cx| {
             host.show_feed = true;
@@ -4289,7 +4449,7 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
         );
         workspace.update(&mut visual, |this, cx| {
             this.feed_selection = Some(FeedSelection {
-                event_id: this.events[0].id.clone(),
+                event_id: this.feed_projection.events[0].id.clone(),
                 anchor: if table {
                     Position {
                         row: 2000,
@@ -4358,7 +4518,7 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
             );
         }
         let ask_row = workspace.update(&mut visual, |this, cx| {
-            let row = this.feed_rows.len();
+            let row = this.feed_projection.feed_rows.len();
             let mut question = signal(
                 "ask",
                 serde_json::json!({"prompt":"Continue?", "choices":["yes","no"]}),
@@ -4397,10 +4557,10 @@ fn long_feed_code_block_builds_only_visible_lines() {
                 .collect::<String>()
         )
         .into();
-        this.events = vec![event];
+        this.feed_projection.replace_events(vec![event]);
         this.rebuild_event_projection();
-        assert_eq!(this.feed_blocks.len(), 1);
-        assert_eq!(this.feed_rows.len(), 501);
+        assert_eq!(this.feed_projection.feed_blocks.len(), 1);
+        assert_eq!(this.feed_projection.feed_rows.len(), 501);
     });
     host.update(&mut cx, |host, _, cx| {
         host.show_feed = true;
@@ -4427,7 +4587,7 @@ fn long_feed_code_block_builds_only_visible_lines() {
     );
     workspace.update(&mut visual, |this, cx| {
         this.feed_selection = Some(FeedSelection {
-            event_id: this.events[0].id.clone(),
+            event_id: this.feed_projection.events[0].id.clone(),
             anchor: Position {
                 row: 1999,
                 offset: 0,
@@ -4509,7 +4669,7 @@ fn feed_selection_across_paragraph_table_code_scroll_escape_and_link_drag() {
         );
         question.id = format!("{:026}", 41);
         events.push(question);
-        this.events = events;
+        this.feed_projection.replace_events(events);
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -4677,7 +4837,7 @@ fn feed_scrollbar_hides_for_fitting_content_and_resets_with_the_mission() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("MISSION_FEED_SCROLLBAR").is_none());
     workspace.update(&mut visual, |this, cx| {
-        this.events = long_feed_events();
+        this.feed_projection.replace_events(long_feed_events());
         this.rebuild_event_projection();
         cx.notify();
     });
@@ -4687,7 +4847,8 @@ fn feed_scrollbar_hides_for_fitting_content_and_resets_with_the_mission() {
     assert_eq!(gutter.right(), px(600.));
     workspace.update(&mut visual, |this, cx| {
         this.prepare_mission("short-mission".into());
-        this.events = long_feed_events().into_iter().take(1).collect();
+        this.feed_projection
+            .replace_events(long_feed_events().into_iter().take(1).collect());
         this.rebuild_event_projection();
         cx.notify();
     });
@@ -4707,7 +4868,8 @@ fn feed_scrollbar_reaches_blocks_appended_while_reading_history() {
     use gpui::{Modifiers, MouseButton, VisualTestContext};
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
-        this.events = long_feed_events().into_iter().take(50).collect();
+        this.feed_projection
+            .replace_events(long_feed_events().into_iter().take(50).collect());
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -4725,14 +4887,14 @@ fn feed_scrollbar_reaches_blocks_appended_while_reading_history() {
         let top = this.feed_list.logical_scroll_top();
         assert_eq!(top.item_ix, 0);
         let old_height = this.feed_list.max_offset_for_scrollbar().y;
-        let mut joined = this.events.last().unwrap().clone();
+        let mut joined = this.feed_projection.events.last().unwrap().clone();
         joined.id.push('a');
         this.append_event(joined);
         assert_eq!(this.feed_list.max_offset_for_scrollbar().y, old_height);
         for event in long_feed_events().into_iter().skip(50).take(1000) {
             this.append_event(event);
         }
-        assert_eq!(this.feed_blocks.len(), 1050);
+        assert_eq!(this.feed_projection.feed_blocks.len(), 1050);
         assert!(this.feed_needs_height_hints.get());
         assert!(this.feed_has_new_messages);
         assert_eq!(this.feed_list.logical_scroll_top().item_ix, top.item_ix);
@@ -4780,7 +4942,7 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
     use gpui::{Modifiers, MouseButton, VisualTestContext};
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
-        this.events = long_feed_events();
+        this.feed_projection.replace_events(long_feed_events());
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -4817,8 +4979,8 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
     visual.run_until_parked();
     let top = workspace.read_with(&visual, |this, _| {
         let top = this.feed_list.logical_scroll_top();
-        let mid_low = this.feed_rows.len() * 4 / 10;
-        let mid_high = this.feed_rows.len() * 6 / 10;
+        let mid_low = this.feed_projection.feed_rows.len() * 4 / 10;
+        let mid_high = this.feed_projection.feed_rows.len() * 6 / 10;
         assert!(
             (mid_low..mid_high).contains(&top.item_ix),
             "track click reached {:?}",
@@ -4847,7 +5009,7 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
     workspace.update(&mut visual, |this, _| {
         assert_eq!(this.feed_list.logical_scroll_top().item_ix, 0);
         this.feed_selection = Some(FeedSelection {
-            event_id: this.events[0].id.clone(),
+            event_id: this.feed_projection.events[0].id.clone(),
             anchor: crate::ui::markdown::Position { row: 0, offset: 0 },
             head: crate::ui::markdown::Position { row: 0, offset: 3 },
         });
@@ -4897,7 +5059,7 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
     visual.run_until_parked();
     let top = workspace.read_with(&visual, |this, _| this.feed_list.logical_scroll_top());
     workspace.update(&mut visual, |this, cx| {
-        let mut event = this.events.last().unwrap().clone();
+        let mut event = this.feed_projection.events.last().unwrap().clone();
         event.id = format!("{:026}", 2000);
         this.append_event(event);
         assert!(this.feed_has_new_messages);
@@ -12033,7 +12195,7 @@ fn mission_attachment_viewer_reaches_hidden_images_and_returns_to_the_strip() {
     workspace.update(&mut cx, |workspace, _| {
         workspace.mission_id = Some(mission.id.clone());
         workspace.mission = Some(mission);
-        workspace.events = vec![post];
+        workspace.feed_projection.replace_events(vec![post]);
         workspace.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -12147,7 +12309,7 @@ fn local_goal_uses_mission_text_and_keeps_only_current_markdown() {
             serde_json::json!({"text":"obsolete"}),
         ));
         assert!(matches!(
-            this.feed_blocks.as_slice(),
+            this.feed_projection.feed_blocks.as_slice(),
             [FeedBlock::Signal(_)]
         ));
         this.mission.as_mut().unwrap().goal_override = Some("  goal  ".into());
@@ -12155,7 +12317,7 @@ fn local_goal_uses_mission_text_and_keeps_only_current_markdown() {
         assert_eq!(this.goal().as_deref(), Some("  goal  "));
         let key = "mission_start:goal";
         assert!(matches!(
-            &this.feed_blocks[2],
+            &this.feed_projection.feed_blocks[2],
             FeedBlock::Goal { id, text, .. } if id == key && text == "  goal  "
         ));
         let md = this.cached_feed_markdown(key, "  goal  ");
@@ -12174,7 +12336,7 @@ fn local_goal_uses_mission_text_and_keeps_only_current_markdown() {
         this.rebuild_event_projection();
         assert!(this.feed_selection.is_none());
         assert!(matches!(
-            this.feed_blocks.as_slice(),
+            this.feed_projection.feed_blocks.as_slice(),
             [FeedBlock::Signal(_), FeedBlock::Divider(_)]
         ));
     });
@@ -12419,7 +12581,7 @@ fn local_mission_feed_lazily_loads_workspace_images_opens_lightbox_and_blocks_re
     workspace.update(&mut cx, |this, _| {
         this.mission_id = Some(mission.id.clone());
         this.mission = Some(mission);
-        this.events = bulk_events;
+        this.feed_projection.replace_events(bulk_events);
         this.rebuild_event_projection();
     });
 
@@ -12675,7 +12837,7 @@ fn local_mission_feed_image_cache_settles_under_tight_budget_and_oversize_entrie
     workspace.update(&mut cx, |this, _| {
         this.mission_id = Some(mission.id.clone());
         this.mission = Some(mission.clone());
-        this.events = two_large.clone();
+        this.feed_projection.replace_events(two_large.clone());
         this.rebuild_event_projection();
     });
     host.update(&mut cx, |host, _, cx| {
@@ -12777,7 +12939,8 @@ fn local_mission_feed_image_cache_settles_under_tight_budget_and_oversize_entrie
         cache.set_budget(1, 6 * 1024 * 1024);
         drop(cache);
         this.flush_feed_image_texture_drops(cx);
-        this.events = single_msg("msg-a-1", "![A](assets/screen-a.png)\n");
+        this.feed_projection
+            .replace_events(single_msg("msg-a-1", "![A](assets/screen-a.png)\n"));
         this.rebuild_event_projection();
         cx.notify();
     });
@@ -12791,7 +12954,8 @@ fn local_mission_feed_image_cache_settles_under_tight_budget_and_oversize_entrie
 
     // Switch to B alone -> evicts A, and A is pruned from evicted_paths & path_docs once not drawn.
     workspace.update(&mut visual, |this, cx| {
-        this.events = single_msg("msg-b-1", "![B](assets/screen-b.png)\n");
+        this.feed_projection
+            .replace_events(single_msg("msg-b-1", "![B](assets/screen-b.png)\n"));
         this.rebuild_event_projection();
         cx.notify();
     });
@@ -12812,7 +12976,8 @@ fn local_mission_feed_image_cache_settles_under_tight_budget_and_oversize_entrie
 
     // Return to A alone -> recovers inline image + full-res lightbox, with zero idle loop.
     workspace.update(&mut visual, |this, cx| {
-        this.events = single_msg("msg-a-2", "![A](assets/screen-a.png)\n");
+        this.feed_projection
+            .replace_events(single_msg("msg-a-2", "![A](assets/screen-a.png)\n"));
         this.rebuild_event_projection();
         cx.notify();
     });
@@ -12851,7 +13016,8 @@ fn local_mission_feed_image_cache_settles_under_tight_budget_and_oversize_entrie
         cache.set_budget(4, 1024);
         drop(cache);
         this.flush_feed_image_texture_drops(cx);
-        this.events = single_msg("msg-oversize", "![A](assets/screen-a.png)\n");
+        this.feed_projection
+            .replace_events(single_msg("msg-oversize", "![A](assets/screen-a.png)\n"));
         this.rebuild_event_projection();
         cx.notify();
     });
@@ -13151,5 +13317,995 @@ fn mission_toggle_right_sidebar_keystroke_follows_defaults_custom_rebinds_and_un
 
     window
         .update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn local_feed_incremental_duplicates_malformed_status_goal_ids_and_roster_changes() {
+    use runner_core::protocol::session::SessionActivityState;
+    use runner_core::protocol::status::{
+        Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+    };
+
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    let base_ts = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let make =
+        |id: &str, secs: i64, from: &str, kind: EventKind, sig: Option<&str>, payload| Event {
+            id: id.into(),
+            ts: base_ts + chrono::Duration::seconds(secs),
+            crew_id: Some("crew".into()),
+            mission_id: "mission".into(),
+            kind,
+            from: from.into(),
+            to: Default::default(),
+            signal_type: sig.map(runner_daemon::model::SignalType::new),
+            payload,
+        };
+    let obs = |activity: Activity, unread_since: Option<i64>| AgentStatus {
+        lifecycle: Lifecycle::Running,
+        unread_since,
+        observation: AgentObservation {
+            activity,
+            source: ObservationSource::Hook,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    workspace.update(&mut cx, |this, _| {
+        let mut oracle = LocalEventOracle::default();
+        let mut mission = attachment_mission();
+        mission.goal_override = Some("Ship incremental projections".into());
+        this.mission = Some(mission);
+
+        // 1. mission_start triggers full rebuild and adds a synthetic goal ID separate from log IDs.
+        let start = make(
+            "0001",
+            1,
+            "system",
+            EventKind::Signal,
+            Some("mission_start"),
+            serde_json::json!({}),
+        );
+        assert!(this.append_event(start.clone()));
+        assert!(oracle.record_append(start));
+        assert_feed_projection(this, &oracle.events());
+        assert!(this.feed_projection.contains_event_id("0001"));
+        assert!(!this.feed_projection.contains_event_id("0001:goal"));
+        assert!(this.feed_projection.contains_rendered_id("0001:goal"));
+
+        // A real log event whose ID matches the synthetic goal ID is accepted, not treated as duplicate.
+        let goal_id_msg = make(
+            "0001:goal",
+            2,
+            "coder",
+            EventKind::Message,
+            None,
+            serde_json::json!({ "text": "Message with synthetic-looking ID" }),
+        );
+        assert!(this.append_event(goal_id_msg.clone()));
+        assert!(oracle.record_append(goal_id_msg.clone()));
+        assert_feed_projection(this, &oracle.events());
+        assert!(this.feed_projection.contains_event_id("0001:goal"));
+
+        // 2. Tail messages, inbox_read receipts, answer-copy messages, and stop/reopen dividers fast-path.
+        let m2 = make(
+            "0002",
+            3,
+            "coder",
+            EventKind::Message,
+            None,
+            serde_json::json!({ "text": "Grouped follow-up" }),
+        );
+        let receipt = make(
+            "0003",
+            4,
+            "coder",
+            EventKind::Signal,
+            Some("inbox_read"),
+            serde_json::json!({}),
+        );
+        let hidden_copy = make(
+            "0004",
+            5,
+            "human",
+            EventKind::Message,
+            None,
+            serde_json::json!({ "text": "yes", "question_id": "q-hidden" }),
+        );
+        let stopped = make(
+            "0005",
+            6,
+            "system",
+            EventKind::Signal,
+            Some("mission_stopped"),
+            serde_json::json!({}),
+        );
+        let reopened = make(
+            "0006",
+            7,
+            "system",
+            EventKind::Signal,
+            Some("mission_reopened"),
+            serde_json::json!({}),
+        );
+        for ev in [m2.clone(), receipt, hidden_copy, stopped, reopened] {
+            feed_projection::reset_projection_work_counts();
+            assert!(this.append_event(ev.clone()));
+            let counts = feed_projection::projection_work_counts();
+            assert_eq!(counts.full_rebuilds, 0);
+            assert_eq!(counts.status_history_events_scanned, 0);
+            assert_eq!(counts.ask_history_blocks_scanned, 0);
+            assert!(oracle.record_append(ev));
+            assert_feed_projection(this, &oracle.events());
+        }
+        assert!(matches!(
+            &this.feed_projection.feed_blocks[this.feed_projection.feed_blocks.len() - 2..],
+            [FeedBlock::Divider(a), FeedBlock::Divider(b)]
+                if a.signal_kind() == Some(SignalKind::MissionStopped)
+                    && b.signal_kind() == Some(SignalKind::MissionReopened)
+        ));
+
+        // 3. Tail session_status updates only its sender, parsing activity & observation independently.
+        let obs_coder_1 = obs(Activity::Working, Some(10));
+        let obs_coder_2 = obs(Activity::Idle, Some(20));
+        let obs_rev = obs(Activity::Working, None);
+        let status_steps = [
+            (
+                make(
+                    "0007",
+                    8,
+                    "coder",
+                    EventKind::Signal,
+                    Some("session_status"),
+                    serde_json::json!({ "state": "busy", "status": obs_coder_1 }),
+                ),
+                Some(SessionActivityState::Busy),
+                Some(obs_coder_1.clone()),
+            ),
+            (
+                make(
+                    "0008",
+                    9,
+                    "reviewer",
+                    EventKind::Signal,
+                    Some("session_status"),
+                    serde_json::json!({ "state": "idle", "status": obs_rev }),
+                ),
+                Some(SessionActivityState::Busy),
+                Some(obs_coder_1.clone()),
+            ),
+            // Malformed status retains prior valid observation (obs_coder_1) while updating activity to Idle.
+            (
+                make(
+                    "0009",
+                    10,
+                    "coder",
+                    EventKind::Signal,
+                    Some("session_status"),
+                    serde_json::json!({ "state": "idle", "status": 12345 }),
+                ),
+                Some(SessionActivityState::Idle),
+                Some(obs_coder_1.clone()),
+            ),
+            // Malformed activity retains prior valid activity (Idle) while updating observation to obs_coder_2.
+            (
+                make(
+                    "0010",
+                    11,
+                    "coder",
+                    EventKind::Signal,
+                    Some("session_status"),
+                    serde_json::json!({ "state": "invalid-state", "status": obs_coder_2 }),
+                ),
+                Some(SessionActivityState::Idle),
+                Some(obs_coder_2.clone()),
+            ),
+            // Missing both retains both prior valid values.
+            (
+                make(
+                    "0011",
+                    12,
+                    "coder",
+                    EventKind::Signal,
+                    Some("session_status"),
+                    serde_json::json!({}),
+                ),
+                Some(SessionActivityState::Idle),
+                Some(obs_coder_2.clone()),
+            ),
+        ];
+        for (ev, expected_coder_state, expected_coder_obs) in status_steps {
+            feed_projection::reset_projection_work_counts();
+            assert!(this.append_event(ev.clone()));
+            let counts = feed_projection::projection_work_counts();
+            assert_eq!(counts.full_rebuilds, 0);
+            assert_eq!(counts.status_history_events_scanned, 0);
+            assert_eq!(counts.ask_history_blocks_scanned, 0);
+            assert_eq!(counts.status_incremental_events, 1);
+            assert_eq!(
+                this.feed_projection.session_statuses.get("coder"),
+                expected_coder_state.as_ref()
+            );
+            assert_eq!(
+                this.feed_projection.session_observations.get("coder"),
+                expected_coder_obs.as_ref()
+            );
+            assert!(oracle.record_append(ev));
+            assert_feed_projection(this, &oracle.events());
+        }
+        assert_eq!(
+            this.feed_projection.session_statuses.get("reviewer"),
+            Some(&SessionActivityState::Idle)
+        );
+        assert_eq!(
+            this.feed_projection.session_observations.get("reviewer"),
+            Some(&obs_rev)
+        );
+
+        // 4. Duplicate local log IDs are ignored BEFORE any mutation (including feed_has_new_messages
+        // and session status/observation).
+        this.feed_list.pause_following_tail();
+        this.feed_has_new_messages = false;
+        let dup_status = make(
+            "0010",
+            99,
+            "coder",
+            EventKind::Signal,
+            Some("session_status"),
+            serde_json::json!({ "state": "busy", "status": obs_coder_1 }),
+        );
+        feed_projection::reset_projection_work_counts();
+        assert!(!this.append_event(dup_status.clone()));
+        assert!(!this.append_event(m2.clone()));
+        let dup_counts = feed_projection::projection_work_counts();
+        assert_eq!(dup_counts.full_rebuilds, 0);
+        assert_eq!(dup_counts.status_history_events_scanned, 0);
+        assert_eq!(dup_counts.ask_history_blocks_scanned, 0);
+        assert_eq!(dup_counts.status_incremental_events, 0);
+        assert!(!oracle.record_append(dup_status));
+        assert!(!oracle.record_append(m2));
+        assert!(!this.feed_has_new_messages);
+        assert_eq!(
+            this.feed_projection.session_statuses.get("coder"),
+            Some(&SessionActivityState::Idle)
+        );
+        assert_eq!(
+            this.feed_projection.session_observations.get("coder"),
+            Some(&obs_coder_2)
+        );
+        assert_feed_projection(this, &oracle.events());
+
+        // 5. Roster changes (role_joined / role_removed) and question lifecycle (ask, withdraw, replace)
+        // trigger full rebuilds.
+        let joined = make(
+            "0012",
+            13,
+            "human",
+            EventKind::Signal,
+            Some("role_joined"),
+            serde_json::json!({ "handle": "worker" }),
+        );
+        let worker_ask = make(
+            "0013",
+            14,
+            "worker",
+            EventKind::Signal,
+            Some("ask"),
+            serde_json::json!({ "prompt": "Allow worker?", "choices": ["yes", "no"] }),
+        );
+        let replaced_ask = make(
+            "0013a",
+            14,
+            "worker",
+            EventKind::Signal,
+            Some("ask"),
+            serde_json::json!({
+                "prompt": "Updated question?",
+                "choices": ["yes", "no"],
+                "replaces": "0013",
+                "reason": "refined"
+            }),
+        );
+        let withdrawn = make(
+            "0013b",
+            15,
+            "worker",
+            EventKind::Signal,
+            Some("withdraw_question"),
+            serde_json::json!({ "question_id": "0013a", "reason": "no longer needed" }),
+        );
+        let removed = make(
+            "0014",
+            15,
+            "human",
+            EventKind::Signal,
+            Some("role_removed"),
+            serde_json::json!({ "handle": "worker" }),
+        );
+        let late_ask = make(
+            "0015",
+            16,
+            "worker",
+            EventKind::Signal,
+            Some("ask"),
+            serde_json::json!({ "prompt": "After removal" }),
+        );
+        for ev in [joined, worker_ask, replaced_ask, withdrawn, removed, late_ask] {
+            feed_projection::reset_projection_work_counts();
+            assert!(this.append_event(ev.clone()));
+            assert_eq!(feed_projection::projection_work_counts().full_rebuilds, 1);
+            assert!(oracle.record_append(ev));
+            assert_feed_projection(this, &oracle.events());
+        }
+        assert_eq!(
+            this.feed_projection
+                .askers_by_question
+                .get("0013")
+                .map(String::as_str),
+            Some("worker")
+        );
+        assert!(matches!(
+            this.feed_projection.resolved_asks.get("0013"),
+            Some(runner_core::model::QuestionOutcome::Replaced { replacement, .. }) if replacement == "0013a"
+        ));
+        assert!(matches!(
+            this.feed_projection.resolved_asks.get("0013a"),
+            Some(runner_core::model::QuestionOutcome::Withdrawn { reason }) if reason == "no longer needed"
+        ));
+        assert!(!this
+            .feed_projection
+            .askers_by_question
+            .contains_key("0015"));
+
+        // 6. Earlier/out-of-order insertion and resync replay merge trigger full rebuild and preserve
+        // all previously accepted events in sorted order.
+        feed_projection::reset_projection_work_counts();
+        let earlier_status = make(
+            "0006a",
+            7,
+            "coder",
+            EventKind::Signal,
+            Some("session_status"),
+            serde_json::json!({ "state": "busy", "status": obs_coder_1 }),
+        );
+        assert!(this.append_event(earlier_status.clone()));
+        assert_eq!(feed_projection::projection_work_counts().full_rebuilds, 1);
+        assert!(oracle.record_append(earlier_status));
+        // Newer 0009/0010 still win over earlier 0006a after full rebuild.
+        assert_eq!(
+            this.feed_projection.session_statuses.get("coder"),
+            Some(&SessionActivityState::Idle)
+        );
+        assert_eq!(
+            this.feed_projection.session_observations.get("coder"),
+            Some(&obs_coder_2)
+        );
+        assert_feed_projection(this, &oracle.events());
+
+        // Resync replay (prefer_incoming = false) keeps existing events, deduplicates overlap,
+        // and merges missed history in sorted order.
+        feed_projection::reset_projection_work_counts();
+        let replayed_missed = make(
+            "0000",
+            0,
+            "reviewer",
+            EventKind::Message,
+            None,
+            serde_json::json!({ "text": "Missed earliest message" }),
+        );
+        let resync_page = vec![goal_id_msg, replayed_missed];
+        this.feed_projection
+            .merge_local_events(resync_page.clone(), false);
+        this.rebuild_event_projection();
+        assert_eq!(feed_projection::projection_work_counts().full_rebuilds, 1);
+        oracle.record_merge(&resync_page, false);
+        assert_feed_projection(this, &oracle.events());
+
+        // 7. Initial load replay (prefer_incoming = true) retains live events that arrived
+        // before the initial replay finished and deduplicates overlapping IDs in sorted order.
+        this.prepare_mission("mission-initial-load".into());
+        let mut load_oracle = LocalEventOracle::default();
+        let live_overlap = make(
+            "0002",
+            2,
+            "coder",
+            EventKind::Message,
+            None,
+            serde_json::json!({ "text": "Live copy of 0002" }),
+        );
+        let live_tail = make(
+            "0003",
+            3,
+            "coder",
+            EventKind::Message,
+            None,
+            serde_json::json!({ "text": "Live event arrived during load" }),
+        );
+        assert!(this.append_event(live_overlap.clone()));
+        assert!(load_oracle.record_append(live_overlap));
+        assert!(this.append_event(live_tail.clone()));
+        assert!(load_oracle.record_append(live_tail));
+        assert_feed_projection(this, &load_oracle.events());
+
+        let loaded_page = vec![
+            make(
+                "0001",
+                1,
+                "system",
+                EventKind::Signal,
+                Some("mission_start"),
+                serde_json::json!({}),
+            ),
+            make(
+                "0002",
+                2,
+                "coder",
+                EventKind::Message,
+                None,
+                serde_json::json!({ "text": "Loaded copy of 0002" }),
+            ),
+        ];
+        feed_projection::reset_projection_work_counts();
+        this.feed_projection
+            .merge_local_events(loaded_page.clone(), true);
+        this.rebuild_event_projection();
+        assert_eq!(feed_projection::projection_work_counts().full_rebuilds, 1);
+        load_oracle.record_merge(&loaded_page, true);
+        assert_feed_projection(this, &load_oracle.events());
+    });
+    host.update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn local_question_dismiss_and_reopen_remeasures_card_and_preserves_anchor_draft_and_other_choices()
+{
+    use crate::ui::markdown::Position;
+    use gpui::{ListOffset, VisualTestContext};
+    use runner_core::model::QuestionOutcome;
+
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    let mut oracle = LocalEventOracle::default();
+    workspace.update(&mut cx, |this, cx| {
+        let mut q1 = signal(
+            "ask",
+            serde_json::json!({
+                "prompt": "Dismiss and reopen me?",
+                "choices": ["Approve", "Reject", "Defer"]
+            }),
+        );
+        q1.id = "0000".into();
+        let mut q2 = signal(
+            "ask",
+            serde_json::json!({
+                "prompt": "Keep my pending choice",
+                "choices": ["yes", "no"]
+            }),
+        );
+        q2.id = "0001".into();
+        assert!(this.append_event(q1.clone()));
+        assert!(oracle.record_append(q1));
+        assert!(this.append_event(q2.clone()));
+        assert!(oracle.record_append(q2));
+        for idx in 2..40 {
+            let mut msg = long_feed_events().remove(idx % 2);
+            msg.id = format!("{idx:04}");
+            msg.payload["text"] = format!("History message {idx}.\n\nBody paragraph.").into();
+            assert!(this.append_event(msg.clone()));
+            assert!(oracle.record_append(msg));
+        }
+        assert_feed_projection(this, &oracle.events());
+
+        // Preserve unrelated composer draft, pending choice on q2, and choice on q1.
+        this.composer_input
+            .update(cx, |input, cx| input.reset("Keep unrelated draft", cx));
+        this.pending_ask_choices
+            .insert("0000".into(), "Approve".into());
+        this.pending_ask_choices.insert("0001".into(), "no".into());
+    });
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.run_until_parked();
+
+    // Measure pending height of q1 at row 0.
+    workspace.update(&mut visual, |this, cx| {
+        this.feed_list.scroll_to(ListOffset::default());
+        cx.notify();
+    });
+    visual.run_until_parked();
+    let pending_height = workspace.read_with(&visual, |this, _| {
+        this.feed_list.bounds_for_item(0).unwrap().size.height
+    });
+
+    // Scroll away into history and hold a selection on an earlier message.
+    let anchor_row = 12usize;
+    let selected_id = workspace.update(&mut visual, |this, cx| {
+        this.feed_list.scroll_to(ListOffset {
+            item_ix: anchor_row,
+            offset_in_item: px(18.),
+        });
+        let (event_id, _) = this.feed_row_key(anchor_row).unwrap();
+        let event_id = event_id.to_owned();
+        this.feed_selection = Some(FeedSelection {
+            event_id: event_id.clone(),
+            anchor: Position { row: 0, offset: 0 },
+            head: Position { row: 0, offset: 7 },
+        });
+        cx.notify();
+        event_id
+    });
+    visual.run_until_parked();
+    let anchor_top = workspace.read_with(&visual, |this, _| this.feed_list.logical_scroll_top());
+    let anchor_key = workspace.read_with(&visual, |this, _| {
+        this.feed_row_key(anchor_top.item_ix)
+            .map(|(id, part)| (id.to_owned(), part))
+    });
+
+    // 1. Dismiss q1 while scrolled away: clears q1's pending choice, preserves q2's choice,
+    // composer draft, feed selection, and scroll anchor.
+    workspace.update(&mut visual, |this, cx| {
+        let mut dismiss = signal(
+            "dismiss_question",
+            serde_json::json!({ "question_id": "0000" }),
+        );
+        dismiss.from = "human".into();
+        dismiss.id = "0100".into();
+        assert!(this.append_event(dismiss.clone()));
+        assert!(oracle.record_append(dismiss));
+        assert_feed_projection(this, &oracle.events());
+        assert_eq!(
+            this.feed_projection.resolved_asks.get("0000"),
+            Some(&QuestionOutcome::Dismissed)
+        );
+        assert!(!this.pending_ask_choices.contains_key("0000"));
+        assert_eq!(
+            this.pending_ask_choices.get("0001").map(String::as_str),
+            Some("no")
+        );
+        assert_eq!(this.composer_input.read(cx).text(), "Keep unrelated draft");
+        assert_eq!(
+            this.feed_selection.as_ref().map(|s| s.event_id.as_str()),
+            Some(selected_id.as_str())
+        );
+        let top = this.feed_list.logical_scroll_top();
+        assert_eq!(
+            this.feed_row_key(top.item_ix)
+                .map(|(id, part)| (id.to_owned(), part)),
+            anchor_key
+        );
+        assert_eq!(top.offset_in_item, anchor_top.offset_in_item);
+        cx.notify();
+    });
+    visual.run_until_parked();
+
+    // Scroll to q1 and verify its dismissed height shrank.
+    workspace.update(&mut visual, |this, cx| {
+        this.feed_list.scroll_to(ListOffset::default());
+        cx.notify();
+    });
+    visual.run_until_parked();
+    let dismissed_height = workspace.read_with(&visual, |this, _| {
+        this.feed_list.bounds_for_item(0).unwrap().size.height
+    });
+    assert!(
+        dismissed_height < pending_height,
+        "dismissed card ({dismissed_height:?}) should be shorter than pending card ({pending_height:?})"
+    );
+
+    // Return to history anchor, then reopen q1.
+    workspace.update(&mut visual, |this, cx| {
+        this.feed_list.scroll_to(anchor_top);
+        cx.notify();
+    });
+    visual.run_until_parked();
+    workspace.update(&mut visual, |this, cx| {
+        let mut reopen = signal(
+            "reopen_question",
+            serde_json::json!({ "question_id": "0000" }),
+        );
+        reopen.from = "human".into();
+        reopen.id = "0101".into();
+        assert!(this.append_event(reopen.clone()));
+        assert!(oracle.record_append(reopen));
+        assert_feed_projection(this, &oracle.events());
+        assert!(!this.feed_projection.resolved_asks.contains_key("0000"));
+        assert_eq!(
+            this.pending_ask_choices.get("0001").map(String::as_str),
+            Some("no")
+        );
+        assert_eq!(this.composer_input.read(cx).text(), "Keep unrelated draft");
+        assert_eq!(
+            this.feed_selection.as_ref().map(|s| s.event_id.as_str()),
+            Some(selected_id.as_str())
+        );
+        let top = this.feed_list.logical_scroll_top();
+        assert_eq!(
+            this.feed_row_key(top.item_ix)
+                .map(|(id, part)| (id.to_owned(), part)),
+            anchor_key
+        );
+        assert_eq!(top.offset_in_item, anchor_top.offset_in_item);
+        cx.notify();
+    });
+    visual.run_until_parked();
+
+    // Scroll back to q1 and verify reopening remeasured the card back to its pending height.
+    workspace.update(&mut visual, |this, cx| {
+        this.feed_list.scroll_to(ListOffset::default());
+        cx.notify();
+    });
+    visual.run_until_parked();
+    let reopened_height = workspace.read_with(&visual, |this, _| {
+        this.feed_list.bounds_for_item(0).unwrap().size.height
+    });
+    assert!(
+        reopened_height > dismissed_height,
+        "reopened card ({reopened_height:?}) must remeasure taller than dismissed ({dismissed_height:?})"
+    );
+    assert_eq!(reopened_height, pending_height);
+
+    // 3. Answering the reopened q1 resolves it and still preserves q2's choice.
+    workspace.update(&mut visual, |this, cx| {
+        let mut answer = signal(
+            "respond",
+            serde_json::json!({ "question_id": "0000", "choice": "Approve" }),
+        );
+        answer.from = "human".into();
+        answer.id = "0102".into();
+        assert!(this.append_event(answer.clone()));
+        assert!(oracle.record_append(answer));
+        assert_feed_projection(this, &oracle.events());
+        assert!(matches!(
+            this.feed_projection.resolved_asks.get("0000"),
+            Some(QuestionOutcome::Answered { choice, .. }) if choice == "Approve"
+        ));
+        assert_eq!(
+            this.pending_ask_choices.get("0001").map(String::as_str),
+            Some("no")
+        );
+        cx.notify();
+    });
+    visual.run_until_parked();
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn switching_missions_sharing_a_handle_clears_activity_and_observations_before_and_after_replay() {
+    use runner_core::protocol::session::SessionActivityState;
+    use runner_core::protocol::status::{
+        Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+    };
+
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    let make_slot = |id: &str, mission_id: &str, handle: &str| SessionRow {
+        live_title: None,
+        session: runner_daemon::model::Session {
+            id: id.into(),
+            mission_id: Some(mission_id.into()),
+            role_id: "role".into(),
+            slot_id: None,
+            cwd: None,
+            status: SessionStatus::Running,
+            pid: None,
+            started_at: None,
+            stopped_at: None,
+        },
+        handle: handle.into(),
+        runtime: "codex".into(),
+        agent_model: None,
+        agent_effort: None,
+        role_handle: handle.into(),
+        lead: false,
+        agent_session_key: None,
+        execution_target: Default::default(),
+        unsupported_launch_definition_version: None,
+    };
+    let obs_a = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        unread_since: Some(42),
+        observation: AgentObservation {
+            activity: Activity::Working,
+            source: ObservationSource::Hook,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let obs_b = AgentStatus {
+        lifecycle: Lifecycle::Running,
+        unread_since: None,
+        observation: AgentObservation {
+            activity: Activity::Idle,
+            source: ObservationSource::Hook,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    workspace.update(&mut cx, |this, cx| {
+        // Mission A populates both activity and observation for shared handle "coder".
+        let mut oracle_a = LocalEventOracle::default();
+        this.prepare_mission("mission-a".into());
+        this.sessions = vec![make_slot("slot-a", "mission-a", "coder")];
+        let mut status_a = signal(
+            "session_status",
+            serde_json::json!({ "state": "busy", "status": obs_a }),
+        );
+        status_a.id = "0001".into();
+        status_a.mission_id = "mission-a".into();
+        status_a.from = "coder".into();
+        assert!(this.append_event(status_a.clone()));
+        assert!(oracle_a.record_append(status_a));
+        assert_feed_projection(this, &oracle_a.events());
+        assert_eq!(this.slot_agent_status("slot-a", cx), obs_a);
+
+        // Switch to Mission B sharing handle "coder": both activity and observations clear immediately.
+        let mut oracle_b = LocalEventOracle::default();
+        this.prepare_mission("mission-b".into());
+        assert!(this.feed_projection.session_statuses.is_empty());
+        assert!(this.feed_projection.session_observations.is_empty());
+
+        // Even if a tail message arrives for Mission B before replay completes (fast path),
+        // neither activity nor observation from Mission A can leak into Mission B.
+        this.sessions = vec![make_slot("slot-b", "mission-b", "coder")];
+        let mut msg_b = long_feed_events().remove(0);
+        msg_b.id = "0010".into();
+        msg_b.mission_id = "mission-b".into();
+        msg_b.from = "coder".into();
+        assert!(this.append_event(msg_b.clone()));
+        assert!(oracle_b.record_append(msg_b));
+        assert_feed_projection(this, &oracle_b.events());
+        assert!(this.feed_projection.session_statuses.is_empty());
+        assert!(this.feed_projection.session_observations.is_empty());
+
+        // Without an app-store snapshot, slot_agent_status must NOT see Mission A's observation.
+        let before_replay = this.slot_agent_status("slot-b", cx);
+        assert_eq!(before_replay.observation.activity, Activity::Unavailable);
+        assert_eq!(
+            before_replay.observation.source,
+            ObservationSource::Unavailable
+        );
+        assert_eq!(before_replay.unread_since, None);
+
+        // With an app-store snapshot for slot-b, slot_agent_status reflects slot-b's snapshot.
+        let live_snapshot = AgentStatus {
+            lifecycle: Lifecycle::Running,
+            unread_since: Some(99),
+            observation: AgentObservation {
+                activity: Activity::Ready,
+                source: ObservationSource::Hook,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        this.app_store.update(cx, |store, _| {
+            store
+                .session_statuses
+                .insert("slot-b".into(), live_snapshot.clone());
+        });
+        assert_eq!(this.slot_agent_status("slot-b", cx), live_snapshot);
+        this.app_store.update(cx, |store, _| {
+            store.session_statuses.remove("slot-b");
+        });
+
+        // After Mission B's replay finishes with its own status, live event 0010 is retained
+        // alongside replayed 0005 and only Mission B's status applies.
+        let mut status_b = signal(
+            "session_status",
+            serde_json::json!({ "state": "idle", "status": obs_b }),
+        );
+        status_b.id = "0005".into();
+        status_b.mission_id = "mission-b".into();
+        status_b.from = "coder".into();
+        let replay_b = vec![status_b];
+        this.feed_projection
+            .merge_local_events(replay_b.clone(), true);
+        this.rebuild_event_projection();
+        oracle_b.record_merge(&replay_b, true);
+        assert_feed_projection(this, &oracle_b.events());
+        assert_eq!(
+            this.feed_projection.session_statuses.get("coder"),
+            Some(&SessionActivityState::Idle)
+        );
+        assert_eq!(this.slot_agent_status("slot-b", cx), obs_b);
+    });
+    host.update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn local_tail_appends_scan_zero_historical_status_events_and_ask_blocks_at_100_1000_10000() {
+    use runner_core::protocol::status::{
+        Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+    };
+
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    let base_ts = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let make =
+        |id: String, secs: i64, from: &str, kind: EventKind, sig: Option<&str>, payload| Event {
+            id,
+            ts: base_ts + chrono::Duration::seconds(secs),
+            crew_id: Some("crew".into()),
+            mission_id: "mission".into(),
+            kind,
+            from: from.into(),
+            to: Default::default(),
+            signal_type: sig.map(runner_daemon::model::SignalType::new),
+            payload,
+        };
+    let obs = |activity: Activity| AgentStatus {
+        lifecycle: Lifecycle::Running,
+        observation: AgentObservation {
+            activity,
+            source: ObservationSource::Hook,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    for base_len in [100usize, 1_000, 10_000] {
+        let mut seed = Vec::with_capacity(base_len);
+        for i in 0..base_len {
+            let id = format!("{i:010}");
+            let from = if i % 2 == 0 { "coder" } else { "reviewer" };
+            let event = match i % 6 {
+                0 => make(
+                    id,
+                    i as i64,
+                    from,
+                    EventKind::Message,
+                    None,
+                    serde_json::json!({ "text": format!("message {i}") }),
+                ),
+                1 => make(
+                    id,
+                    i as i64,
+                    from,
+                    EventKind::Signal,
+                    Some("inbox_read"),
+                    serde_json::json!({}),
+                ),
+                2 => make(
+                    id,
+                    i as i64,
+                    from,
+                    EventKind::Signal,
+                    Some("session_status"),
+                    serde_json::json!({
+                        "state": if i % 2 == 0 { "busy" } else { "idle" },
+                        "status": obs(Activity::Working),
+                    }),
+                ),
+                3 => make(
+                    id,
+                    i as i64,
+                    "reviewer",
+                    EventKind::Signal,
+                    Some("ask"),
+                    serde_json::json!({ "prompt": format!("Question {i}?"), "choices": ["yes", "no"] }),
+                ),
+                4 => make(
+                    id,
+                    i as i64,
+                    "human",
+                    EventKind::Signal,
+                    Some("respond"),
+                    serde_json::json!({ "question_id": format!("{:010}", i - 1), "choice": "yes" }),
+                ),
+                _ => make(
+                    id,
+                    i as i64,
+                    from,
+                    EventKind::Message,
+                    None,
+                    serde_json::json!({ "text": format!("follow-up {i}") }),
+                ),
+            };
+            seed.push(event);
+        }
+
+        let tail_cases = [
+            (
+                "message",
+                make(
+                    format!("{base_len:010}"),
+                    base_len as i64,
+                    "coder",
+                    EventKind::Message,
+                    None,
+                    serde_json::json!({ "text": "one additional tail message" }),
+                ),
+                0usize,
+            ),
+            (
+                "receipt",
+                make(
+                    format!("{base_len:010}"),
+                    base_len as i64,
+                    "coder",
+                    EventKind::Signal,
+                    Some("inbox_read"),
+                    serde_json::json!({}),
+                ),
+                0usize,
+            ),
+            (
+                "status",
+                make(
+                    format!("{base_len:010}"),
+                    base_len as i64,
+                    "coder",
+                    EventKind::Signal,
+                    Some("session_status"),
+                    serde_json::json!({ "state": "idle", "status": obs(Activity::Idle) }),
+                ),
+                1usize,
+            ),
+        ];
+
+        for (label, tail_event, expected_incremental_status) in tail_cases {
+            let mut expected = seed.clone();
+            expected.push(tail_event.clone());
+            workspace.update(&mut cx, |this, _| {
+                this.feed_projection.reset();
+                this.feed_markdown.borrow_mut().clear();
+                this.feed_projection.replace_events(seed.clone());
+                this.rebuild_event_projection();
+
+                feed_projection::reset_projection_work_counts();
+                assert!(this.append_event(tail_event));
+                let tail_counts = feed_projection::projection_work_counts();
+                assert_eq!(
+                    tail_counts.status_history_events_scanned, 0,
+                    "N={base_len} tail {label} must examine 0 historical status events"
+                );
+                assert_eq!(
+                    tail_counts.ask_history_blocks_scanned, 0,
+                    "N={base_len} tail {label} must examine 0 historical ask blocks"
+                );
+                assert_eq!(
+                    tail_counts.status_incremental_events, expected_incremental_status,
+                    "N={base_len} tail {label} incremental status count mismatch"
+                );
+                assert_eq!(tail_counts.full_rebuilds, 0);
+                assert_feed_projection(this, &expected);
+
+                // Batch control on the same N+1 events must scan all events and blocks.
+                feed_projection::reset_projection_work_counts();
+                this.rebuild_event_projection();
+                let batch_counts = feed_projection::projection_work_counts();
+                assert_eq!(
+                    batch_counts.status_history_events_scanned,
+                    base_len + 1,
+                    "N={base_len} batch control ({label}) must scan all N+1 events"
+                );
+                assert!(
+                    batch_counts.ask_history_blocks_scanned > 0,
+                    "N={base_len} batch control ({label}) must scan nonzero blocks"
+                );
+                assert_eq!(
+                    batch_counts.ask_history_blocks_scanned,
+                    this.feed_projection.feed_blocks.len()
+                );
+                assert_eq!(batch_counts.full_rebuilds, 1);
+
+                eprintln!(
+                    "[#1951 work counts] N={base_len} kind={label}: tail(status_history_events={}, ask_history_blocks={}, status_incremental={}) vs batch_control(status_history_events={}, ask_history_blocks={})",
+                    tail_counts.status_history_events_scanned,
+                    tail_counts.ask_history_blocks_scanned,
+                    tail_counts.status_incremental_events,
+                    batch_counts.status_history_events_scanned,
+                    batch_counts.ask_history_blocks_scanned,
+                );
+            });
+        }
+    }
+
+    host.update(&mut cx, |_, window, _| window.remove_window())
         .unwrap();
 }

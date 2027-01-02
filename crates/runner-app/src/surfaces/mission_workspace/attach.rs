@@ -94,18 +94,7 @@ impl MissionWorkspace {
                     return;
                 }
                 match result {
-                    Ok(mut loaded) => {
-                        let mut seen = loaded
-                            .events
-                            .iter()
-                            .map(|event| event.id.clone())
-                            .collect::<HashSet<_>>();
-                        for event in std::mem::take(&mut this.events) {
-                            if seen.insert(event.id.clone()) {
-                                loaded.events.push(event);
-                            }
-                        }
-                        loaded.events.sort_by(|a, b| a.id.cmp(&b.id));
+                    Ok(loaded) => {
                         let archived = loaded.mission.archived_at.is_some();
                         let valid_ids = loaded
                             .sessions
@@ -121,7 +110,7 @@ impl MissionWorkspace {
                         this.mission = Some(loaded.mission);
                         this.roster = loaded.roster;
                         this.sessions = loaded.sessions;
-                        this.events = loaded.events;
+                        this.feed_projection.merge_local_events(loaded.events, true);
                         this.rebuild_event_projection();
                         this.scroll_feed_to_bottom();
                         this.loading = false;

@@ -8,6 +8,7 @@ mod drawer;
 mod events;
 mod feed;
 mod feed_model;
+mod feed_projection;
 mod input;
 #[cfg(test)]
 mod launch_tests;
@@ -25,7 +26,7 @@ mod tests;
 mod view;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -44,6 +45,7 @@ use super::front_page::client::is_concurrent_resume_error;
 use super::*;
 use crate::surfaces::mission_workspace::composer_model::ComposerState;
 use crate::surfaces::mission_workspace::feed_model::{message_text, FeedBlock};
+use crate::surfaces::mission_workspace::feed_projection::{FeedProjection, FeedRow};
 use crate::surfaces::side_panel::PanelViewId;
 use crate::ui::markdown::{FeedMarkdown, FeedSelection};
 use crate::*;
@@ -51,16 +53,6 @@ use crate::*;
 const WORKSPACE_TABS_HEIGHT: f32 = 38.;
 const MISSION_RAIL_TRANSITION_MS: u64 = 200;
 const FEED_ROW_HEIGHT_HINT: f32 = 100.;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FeedRow {
-    Block(usize),
-    Message {
-        group: usize,
-        event: usize,
-        part: usize,
-    },
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MissionTab {
@@ -444,13 +436,7 @@ pub(crate) struct MissionWorkspace {
     event_resync_generation: u64,
     mission: Option<Mission>,
     sessions: Vec<SessionRow>,
-    events: Vec<Event>,
-    event_ids: HashSet<String>,
-    session_statuses: BTreeMap<String, SessionActivityState>,
-    session_observations: BTreeMap<String, runner_core::protocol::status::AgentStatus>,
-    feed_blocks: Vec<FeedBlock>,
-    feed_rows: Vec<FeedRow>,
-    feed_block_starts: Vec<usize>,
+    feed_projection: FeedProjection,
     feed_markdown: RefCell<HashMap<String, Rc<FeedMarkdown>>>,
     feed_markdown_image_mode: Cell<crate::ui::markdown::CompactImageMode>,
     feed_local_images: Rc<RefCell<attachment_view::FeedLocalImages>>,
@@ -458,8 +444,6 @@ pub(crate) struct MissionWorkspace {
     feed_block_builds: std::cell::Cell<usize>,
     feed_selection: Option<FeedSelection>,
     feed_selecting: bool,
-    askers_by_question: HashMap<String, String>,
-    resolved_asks: HashMap<String, runner_core::model::QuestionOutcome>,
     question_focus: RefCell<HashMap<String, gpui::FocusHandle>>,
     pending_ask_choices: HashMap<String, String>,
     submitting_asks: HashSet<String>,

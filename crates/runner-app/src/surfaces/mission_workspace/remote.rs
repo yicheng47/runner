@@ -542,15 +542,21 @@ impl MissionWorkspace {
             .feed()
             .is_some_and(|feed| feed.read(cx).history_loaded);
         let mut events_changed = false;
-        if let Some((appended, metadata_events, events)) = self
+        if let Some(update) = self
             .presentation
             .feed_events(self.mission_id.as_deref(), cx)
         {
-            for event in appended {
+            for event in update.appended {
                 self.handle_feed_append(&event);
             }
-            self.prune_missing_remote_thumbnails(&metadata_events);
-            self.events = events;
+            self.prune_missing_remote_thumbnails(&update.metadata_events);
+            if !update.edited_markdown_ids.is_empty() {
+                let mut cache = self.feed_markdown.borrow_mut();
+                for id in &update.edited_markdown_ids {
+                    cache.remove(id);
+                }
+            }
+            self.feed_projection.replace_events(update.events);
             events_changed = true;
         }
         let asks_changed = self
@@ -565,45 +571,6 @@ impl MissionWorkspace {
             self.rebuild_event_projection();
         }
         cx.notify();
-    }
-
-    pub(super) fn append_remote_questions(&mut self) {
-        let Some(mission) = self.remote_summary().cloned() else {
-            return;
-        };
-        for ask in mission.asks {
-            // Feed updates can arrive before the overview drops a retired question.
-            let represented = self.feed_blocks.iter().any(|block| match block {
-                FeedBlock::AskCard {
-                    question_id, event, ..
-                } => question_id == &ask.question || event.payload["replaces"] == ask.question,
-                FeedBlock::MessageGroup { events, .. } => events.iter().any(|event| {
-                    event.signal_kind() == Some(SignalKind::Respond)
-                        && event.payload["question_id"] == ask.question
-                }),
-                _ => false,
-            });
-            if !represented {
-                self.feed_blocks.push(FeedBlock::PendingAsk(
-                    crate::surfaces::front_page::model::MissionQuestionDisplay {
-                        id: ask.question.clone(),
-                        markdown_id: ask.question,
-                        asker: if ask.from == "router" {
-                            "?".into()
-                        } else {
-                            ask.from
-                        },
-                        prompt: ask.prompt,
-                        choices: ask
-                            .choices
-                            .filter(|choices| !choices.is_empty())
-                            .unwrap_or_else(|| vec!["yes".into(), "no".into()]),
-                        chain: crate::i18n::text("ui.you").into(),
-                        time: None,
-                    },
-                ));
-            }
-        }
     }
 
     pub(super) fn remote_terminal_content(
@@ -1079,6 +1046,13 @@ impl MissionPresentation {
     }
 }
 
+struct RemoteFeedUpdate {
+    appended: Vec<Event>,
+    metadata_events: Vec<Event>,
+    edited_markdown_ids: Vec<String>,
+    events: Vec<Event>,
+}
+
 impl MissionPresentation {
     pub(super) fn selected_handle(&self) -> Option<&String> {
         self.remote()?.selected_handle.as_ref()
@@ -1091,11 +1065,7 @@ impl MissionPresentation {
     pub(super) fn feed(&self) -> Option<Entity<MissionFeed>> {
         self.remote()?.feed.clone()
     }
-    fn feed_events(
-        &mut self,
-        mission_id: Option<&str>,
-        cx: &App,
-    ) -> Option<(Vec<Event>, Vec<Event>, Vec<Event>)> {
+    fn feed_events(&mut self, mission_id: Option<&str>, cx: &App) -> Option<RemoteFeedUpdate> {
         let remote = self.remote_mut()?;
         let (entries, goal, history_revision) = remote
             .feed
@@ -1145,6 +1115,15 @@ impl MissionPresentation {
             .iter()
             .map(|entry| (entry.id.as_str(), entry))
             .collect();
+        let edited_markdown_ids: Vec<String> = entries
+            .iter()
+            .filter(|entry| {
+                prev_entries.get(entry.id.as_str()).is_some_and(|prev| {
+                    feed_entry_markdown_text(prev) != feed_entry_markdown_text(entry)
+                })
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
         let metadata_events: Vec<Event> = if reloaded {
             entries
                 .iter()
@@ -1163,7 +1142,12 @@ impl MissionPresentation {
             .iter()
             .filter_map(|entry| remote_event(mission_id?, entry))
             .collect();
-        Some((appended, metadata_events, events))
+        Some(RemoteFeedUpdate {
+            appended,
+            metadata_events,
+            edited_markdown_ids,
+            events,
+        })
     }
     pub(super) fn terminal_size(&self, tab: &MissionTab) -> Option<(u16, u16)> {
         let MissionTab::Session(id) = tab else {
@@ -1506,6 +1490,13 @@ impl MissionPresentation {
 }
 
 #[cfg(test)]
+impl RemoteMission {
+    pub(super) fn feed_ids_for_test(&self) -> &[String] {
+        &self.feed_ids
+    }
+}
+
+#[cfg(test)]
 impl MissionPresentation {
     pub(super) fn remote_for_test(&self) -> Option<&RemoteMission> {
         self.remote()
@@ -1549,6 +1540,16 @@ impl MissionPresentation {
             dialog_focus_reset: false,
             selected_handle: None,
         }))
+    }
+}
+
+fn feed_entry_markdown_text(entry: &FeedEntry) -> Option<(&str, Option<&str>)> {
+    match &entry.content {
+        FeedContent::Message { text, .. } => Some((text.as_str(), None)),
+        FeedContent::Ask { prompt, .. } => Some((prompt.as_str(), None)),
+        FeedContent::Answer { text, note, .. } => Some((text.as_str(), note.as_deref())),
+        FeedContent::QuestionUpdate { prompt, .. } => prompt.as_deref().map(|p| (p, None)),
+        FeedContent::Signal { .. } | FeedContent::Unknown(_) => None,
     }
 }
 
