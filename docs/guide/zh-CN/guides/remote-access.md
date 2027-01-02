@@ -80,6 +80,8 @@
 
 完成电脑配对后，任务外的脚本与智能体可以使用 `runner node list`（别名 `runner nodes`）列出可访问节点，并用 `runner node show <node>` 查看远程电脑的项目、小队、角色与运行时。通过全局 `--node <node>` 标志（支持名称、指纹、唯一十六进制前缀或 `local`）可直接操作远程 `runner session start`（支持可选 `--prompt` / `--prompt-file`、`--worktree [--base]` 的直接聊天，或独立 `--shell` 终端）、`list`、`show`、`stop`、`resume`、`restart`、`archive [--with-missions]`、`rename`、`pin`、`unpin` 与 `fork`，以及远程 `runner mission list`、`show`、`start`、`add-role`、`remove-role`、`stop`、`resume`、`archive`、`rename`、`pin`、`unpin`、`move`、`link --chat <session>`、`unlink`、`feed`（支持 `--limit`、`--types`、`--from`、`--all` 的最近一个有界窗口）、`dismiss-question`、`reopen-question` 与 `answer`（主机支持时可附带调用端 `--note` / `--note-file`）。先用 `runner --node <node> session list --kind chat --project <project> --json` 发现主机上的已有聊天（或启动新聊天），再将其 ID 传给 `mission link`。远程 `mission feed --watch`（`--follow`）、`--since`、`--oldest-first`，远程 `mission wait`、`msg post`，已归档会话查询、`unarchive` 以及终端读写（`capture`、`send`、`send-key`）仅支持本机——详见[操作已配对的远程节点](drive-runner-from-agents.md#操作已配对的远程节点)。
 
+当较新版本的远程主机上报当前 CLI 尚不识别的会话或任务成员状态时，远程 `session list`、`session show`、`mission list --json` 与 `mission show` 会将该成员报告为 `unknown`，而不会将其计为运行中、已停止或已崩溃。未识别的成员不计入 `session list --live` 与任务活跃计数，但仍计入任务成员总数（从而使 `all_sessions_live` 为 `false`）；面向人类的 `mission list` 显示聚合比例，并将包含未识别成员状态的运行中任务保持显示为 `running` 而非 `stopped`。
+
 如果 CLI 未收到远程修改的回复，请先按错误提示运行检查命令，再决定是否重复操作。重新连接不会重发写入请求。执行 `session archive --with-missions` 时，主机可能只完成了部分归档，因此请同时检查聊天和任务。
 
 ## 暂停、撤销或重置

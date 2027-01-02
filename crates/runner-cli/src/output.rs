@@ -753,18 +753,23 @@ fn render_mission_list(value: &Value) -> Vec<String> {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            fn lifecycle(entry: &Value) -> Option<&str> {
+                entry
+                    .as_array()
+                    .and_then(|pair| pair.get(1))
+                    .and_then(|status| status.get("lifecycle"))
+                    .and_then(Value::as_str)
+            }
             let running = statuses
                 .iter()
-                .filter(|entry| {
-                    entry
-                        .as_array()
-                        .and_then(|pair| pair.get(1))
-                        .and_then(|status| status.get("lifecycle"))
-                        .and_then(Value::as_str)
-                        == Some("running")
-                })
+                .filter(|entry| lifecycle(entry) == Some("running"))
                 .count();
-            let status = displayed_mission_status(row.get("status"), running, statuses.len());
+            let unknown = statuses
+                .iter()
+                .filter(|entry| lifecycle(entry) == Some("unknown"))
+                .count();
+            let status =
+                displayed_mission_status(row.get("status"), running, unknown, statuses.len());
             vec![
                 cell(row.get("id")),
                 cell(row.get("title")),
@@ -837,16 +842,30 @@ fn render_mission_link(value: &Value) -> Vec<String> {
 fn render_mission_show(value: &Value) -> Vec<String> {
     let mission = mission_value(value);
     let crew = value.get("crew").unwrap_or(&Value::Null);
+    let session_rows = value
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let unknown_sessions = session_rows
+        .iter()
+        .filter(|session| session.get("status").and_then(Value::as_str) == Some("unknown"))
+        .count();
+    let live_sessions = value
+        .get("live_session_count")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+        .unwrap_or_else(|| {
+            session_rows
+                .iter()
+                .filter(|session| session.get("status").and_then(Value::as_str) == Some("running"))
+                .count()
+        });
     let status = Value::String(displayed_mission_status(
         mission.get("status"),
-        value
-            .get("live_session_count")
-            .and_then(Value::as_u64)
-            .unwrap_or_default() as usize,
-        value
-            .get("sessions")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len),
+        live_sessions,
+        unknown_sessions,
+        session_rows.len(),
     ));
     let started_by = value
         .get("started_by")
@@ -983,9 +1002,13 @@ fn restart_time(at: chrono::DateTime<chrono::FixedOffset>) -> String {
 fn displayed_mission_status(
     status: Option<&Value>,
     live_sessions: usize,
+    unknown_sessions: usize,
     total_sessions: usize,
 ) -> String {
-    if status.and_then(Value::as_str) == Some("running") && live_sessions == 0 && total_sessions > 0
+    if status.and_then(Value::as_str) == Some("running")
+        && live_sessions == 0
+        && unknown_sessions == 0
+        && total_sessions > 0
     {
         "stopped".into()
     } else {
@@ -2193,6 +2216,165 @@ mod tests {
                 .any(|line| line
                     .strip_prefix("STATUS")
                     .is_some_and(|value| value.trim() == expected)));
+        }
+    }
+
+    #[test]
+    fn mission_list_and_show_preserve_running_for_unknown_members_with_or_without_counts() {
+        struct Case<'a> {
+            mission_status: &'a str,
+            list_lifecycles: &'a [&'a str],
+            show_statuses: &'a [&'a str],
+            expected_status: &'a str,
+            expected_live: &'a str,
+        }
+        let cases = [
+            Case {
+                mission_status: "running",
+                list_lifecycles: &[],
+                show_statuses: &[],
+                expected_status: "running",
+                expected_live: "0/0",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["running"],
+                show_statuses: &["running"],
+                expected_status: "running",
+                expected_live: "1/1",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["stopped"],
+                show_statuses: &["stopped"],
+                expected_status: "stopped",
+                expected_live: "0/1",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["error"],
+                show_statuses: &["crashed"],
+                expected_status: "stopped",
+                expected_live: "0/1",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["stopped", "error"],
+                show_statuses: &["stopped", "crashed"],
+                expected_status: "stopped",
+                expected_live: "0/2",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["unknown"],
+                show_statuses: &["unknown"],
+                expected_status: "running",
+                expected_live: "0/1",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["running", "unknown"],
+                show_statuses: &["running", "unknown"],
+                expected_status: "running",
+                expected_live: "1/2",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["stopped", "unknown"],
+                show_statuses: &["stopped", "unknown"],
+                expected_status: "running",
+                expected_live: "0/2",
+            },
+            Case {
+                mission_status: "running",
+                list_lifecycles: &["error", "unknown"],
+                show_statuses: &["crashed", "unknown"],
+                expected_status: "running",
+                expected_live: "0/2",
+            },
+            Case {
+                mission_status: "stopped",
+                list_lifecycles: &["unknown"],
+                show_statuses: &["unknown"],
+                expected_status: "stopped",
+                expected_live: "0/1",
+            },
+        ];
+
+        for case in cases {
+            let session_statuses: Vec<_> = case
+                .list_lifecycles
+                .iter()
+                .enumerate()
+                .map(|(i, lifecycle)| json!([format!("s{i}"), {"lifecycle": lifecycle}]))
+                .collect();
+            let list = render_default(
+                View::MissionList,
+                &json!([{
+                    "id": "mission",
+                    "title": "CLI",
+                    "crew_name": null,
+                    "status": case.mission_status,
+                    "session_statuses": session_statuses,
+                }]),
+            );
+            let cols: Vec<&str> = list[1].split_whitespace().collect();
+            assert_eq!(cols[3], case.expected_status, "list row: {}", list[1]);
+            assert_eq!(cols[4], case.expected_live, "list row: {}", list[1]);
+
+            let sessions: Vec<_> = case
+                .show_statuses
+                .iter()
+                .enumerate()
+                .map(|(i, status)| json!({"id": format!("s{i}"), "handle": format!("h{i}"), "status": status}))
+                .collect();
+            let live_count = case
+                .show_statuses
+                .iter()
+                .filter(|&&status| status == "running")
+                .count();
+            let stopped_count = case
+                .show_statuses
+                .iter()
+                .filter(|&&status| status == "stopped")
+                .count();
+            let crashed_count = case
+                .show_statuses
+                .iter()
+                .filter(|&&status| status == "crashed")
+                .count();
+
+            // Check show with full counts, without stopped/crashed counts, and without any counts.
+            for show in [
+                json!({
+                    "mission": {"id": "mission", "status": case.mission_status},
+                    "crew": null,
+                    "live_session_count": live_count,
+                    "stopped_session_count": stopped_count,
+                    "crashed_session_count": crashed_count,
+                    "sessions": sessions,
+                }),
+                json!({
+                    "mission": {"id": "mission", "status": case.mission_status},
+                    "crew": null,
+                    "live_session_count": live_count,
+                    "sessions": sessions,
+                }),
+                json!({
+                    "mission": {"id": "mission", "status": case.mission_status},
+                    "crew": null,
+                    "sessions": sessions,
+                }),
+            ] {
+                let rendered = render_default(View::MissionShow, &show);
+                assert!(
+                    rendered.iter().any(|line| line
+                        .strip_prefix("STATUS")
+                        .is_some_and(|value| value.trim() == case.expected_status)),
+                    "show payload={show} expected STATUS {}, got {rendered:?}",
+                    case.expected_status
+                );
+            }
         }
     }
 
