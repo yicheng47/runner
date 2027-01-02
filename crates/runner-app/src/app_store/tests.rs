@@ -4456,3 +4456,550 @@ fn remote_device_matches_handles_private_invalidation_stale_replies_lag_disconne
         calls_before_disconnect + 1
     );
 }
+
+#[test]
+fn remote_device_generations_and_shared_atomics_reject_delayed_results_across_revoke_clear_disconnect_and_reconnect_1954(
+) {
+    use runner_core::{
+        protocol::{
+            ClientError, ClientEvent, EventError, EventSubscription, Request, Response, Transport,
+        },
+        remote::{PairedDevice, RemoteDeviceMatch, RemoteDeviceMatches, RemoteStatus, RemoteTrust},
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    struct LiveRemoteMatchTransport {
+        matches: Mutex<RemoteDeviceMatches>,
+        trust: Mutex<RemoteTrust>,
+        status: Mutex<RemoteStatus>,
+        match_calls: AtomicUsize,
+        tx: tokio::sync::broadcast::Sender<ClientEvent>,
+    }
+
+    struct EventSub(tokio::sync::broadcast::Receiver<ClientEvent>);
+    impl EventSubscription for EventSub {
+        fn recv(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ClientEvent, EventError>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                match self.0.recv().await {
+                    Ok(event) => Ok(event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        Err(EventError::Lagged(skipped))
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        Err(EventError::Closed)
+                    }
+                }
+            })
+        }
+    }
+
+    impl Transport for LiveRemoteMatchTransport {
+        fn call(&self, request: Request) -> Result<Response, ClientError> {
+            match request {
+                Request::session_list { .. } => Ok(Response::session_list(Ok(Vec::new()))),
+                Request::remote_status {} => Ok(Response::remote_status(Ok(self
+                    .status
+                    .lock()
+                    .unwrap()
+                    .clone()))),
+                Request::remote_trust {} => Ok(Response::remote_trust(Ok(self
+                    .trust
+                    .lock()
+                    .unwrap()
+                    .clone()))),
+                Request::remote_device_matches {} => {
+                    self.match_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(Response::remote_device_matches(Ok(self
+                        .matches
+                        .lock()
+                        .unwrap()
+                        .clone())))
+                }
+                _ => Err(ClientError::msg("unused in remote_device_generations test")),
+            }
+        }
+
+        fn subscribe(&self) -> Box<dyn EventSubscription> {
+            Box::new(EventSub(self.tx.subscribe()))
+        }
+    }
+
+    let make_device = |fp: &str, name: &str| PairedDevice {
+        fingerprint: fp.to_owned(),
+        name: name.to_owned(),
+        public_key: format!("pub-{name}"),
+        paired_at: chrono::Utc::now(),
+        last_seen_at: chrono::Utc::now(),
+        connected: false,
+        connected_route: None,
+        kind: runner_core::remote::DeviceKind::Computer,
+    };
+
+    let (tx, _) = tokio::sync::broadcast::channel(32);
+    let host_fp = "9999 8888 7777 6666 5555".to_owned();
+    let comp_id = "comp-alpha".to_owned();
+    let fp_a = "1111 2222 3333 4444 5555".to_owned();
+    let fp_b = "2222 3333 4444 5555 6666".to_owned();
+    let fp_c = "3333 4444 5555 6666 7777".to_owned();
+    let trust_ab = RemoteTrust {
+        fingerprint: Some(host_fp.clone()),
+        devices: vec![make_device(&fp_a, "Alpha"), make_device(&fp_b, "Beta")],
+        ..Default::default()
+    };
+    let trust_b_only = RemoteTrust {
+        fingerprint: Some(host_fp.clone()),
+        devices: vec![make_device(&fp_b, "Beta")],
+        ..Default::default()
+    };
+    let trust_c_only = RemoteTrust {
+        fingerprint: Some(host_fp),
+        devices: vec![make_device(&fp_c, "Gamma")],
+        ..Default::default()
+    };
+
+    let transport = Arc::new(LiveRemoteMatchTransport {
+        matches: Mutex::new(RemoteDeviceMatches {
+            revision: 3,
+            matches: vec![RemoteDeviceMatch {
+                computer_id: comp_id.clone(),
+                device_fingerprint: fp_a.clone(),
+            }],
+        }),
+        trust: Mutex::new(trust_ab.clone()),
+        status: Mutex::new(RemoteStatus::default()),
+        match_calls: AtomicUsize::new(0),
+        tx: tx.clone(),
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let base_store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let core = base_store.read_with(&cx, |s, _| s.test_core.clone());
+    let client = DaemonClient::new(transport.clone());
+    let prepared = AppStore::prepare_initial(client.clone(), temp.path());
+    let store = cx.new(|cx| {
+        AppStore::from_prepared(
+            core,
+            client,
+            prepared,
+            None,
+            None,
+            temp.path().join("settings.json"),
+            AppSettings::default(),
+            None,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(fp_a.clone())
+    );
+
+    // 1. Revoke/clear path: capture pre-revoke token, then foreground revokes `fp_a`
+    //    (bumping shared `clear_seq` and `trust_generation`). A delayed pre-revoke reply
+    //    must be discarded, while a subsequent background `REMOTE_DEVICE_MATCHES_CHANGED_EVENT`
+    //    must read the updated shared `clear_seq` and apply cleanly.
+    let pre_revoke_tok = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    store.update(&mut cx, |s, _| {
+        s.clear_remote_device_match_for_device(&fp_a);
+        s.apply_remote_trust(trust_b_only.clone(), false);
+    });
+    let post_revoke_tok = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    assert_eq!(
+        post_revoke_tok.clear_seq,
+        pre_revoke_tok.clear_seq + 1,
+        "device revoke clear must advance shared clear_seq"
+    );
+    assert_eq!(
+        post_revoke_tok.trust_generation,
+        pre_revoke_tok.trust_generation + 1,
+        "trust update must advance trust_generation"
+    );
+    assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+
+    // Delayed pre-revoke guarded refresh (carrying old trust WITH `fp_a` + higher revision match)
+    // must restore neither trust nor device matches.
+    store.update(&mut cx, |s, _| {
+        s.apply_guarded_remote_refresh(
+            pre_revoke_tok,
+            Some(trust_ab.clone()),
+            Some(RemoteDeviceMatches {
+                revision: 9,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_a.clone(),
+                }],
+            }),
+        );
+    });
+    assert_eq!(
+        store.read_with(&cx, |s, _| s
+            .remote_trust
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|d| d.fingerprint.clone())
+            .collect::<Vec<_>>()),
+        vec![fp_b.clone()],
+        "delayed pre-revoke guarded refresh must not restore revoked device in trust"
+    );
+    assert!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()),
+        "delayed pre-revoke guarded refresh must not restore revoked device match"
+    );
+
+    // Background event task sees the foreground-incremented shared `clear_seq` and also enforces
+    // the shared `min_revision` floor (10) against lower foreground/delayed replies.
+    *transport.trust.lock().unwrap() = trust_b_only.clone();
+    *transport.matches.lock().unwrap() = RemoteDeviceMatches {
+        revision: 10,
+        matches: vec![RemoteDeviceMatch {
+            computer_id: comp_id.clone(),
+            device_fingerprint: fp_b.clone(),
+        }],
+    };
+    let _ = tx.send(ClientEvent {
+        name: runner_core::remote::REMOTE_DEVICE_MATCHES_CHANGED_EVENT.into(),
+        payload: serde_json::json!({ "revision": 10 }),
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(fp_b.clone()),
+        "background task must observe updated shared clear_seq and publish revision 10"
+    );
+
+    // After an explicit non-epoch clear, a delayed reply from before the clear (even at rev 10)
+    // and a lower-revision reply below shared `min_revision` (9 < 10) are both rejected.
+    let pre_clear_tok = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    store.update(&mut cx, |s, _| {
+        s.clear_remote_device_matches(false);
+    });
+    let post_clear_tok = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    assert_eq!(post_clear_tok.clear_seq, pre_clear_tok.clear_seq + 1);
+    assert_eq!(
+        post_clear_tok.connection_epoch,
+        pre_clear_tok.connection_epoch
+    );
+    store.update(&mut cx, |s, _| {
+        s.apply_remote_device_matches(
+            pre_clear_tok.connection_epoch,
+            pre_clear_tok.clear_seq,
+            RemoteDeviceMatches {
+                revision: 10,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_b.clone(),
+                }],
+            },
+        );
+        s.apply_remote_device_matches(
+            post_clear_tok.connection_epoch,
+            post_clear_tok.clear_seq,
+            RemoteDeviceMatches {
+                revision: 9,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_b.clone(),
+                }],
+            },
+        );
+    });
+    assert!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()),
+        "both pre-clear token and reply below shared min_revision floor must be discarded"
+    );
+
+    // Restore current-epoch match at rev 10, then capture a pre-disconnect token.
+    store.update(&mut cx, |s, _| {
+        s.apply_remote_device_matches(
+            post_clear_tok.connection_epoch,
+            post_clear_tok.clear_seq,
+            RemoteDeviceMatches {
+                revision: 10,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_b.clone(),
+                }],
+            },
+        );
+    });
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(fp_b.clone())
+    );
+    let pre_disconnect_tok = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+
+    // 2. Emit `daemon/disconnected` -> background task advances shared `connection_epoch` and
+    //    `clear_seq`, resets `min_revision` to 0, and clears foreground matches.
+    let _ = tx.send(ClientEvent {
+        name: "daemon/disconnected".into(),
+        payload: serde_json::Value::Null,
+    });
+    cx.run_until_parked();
+    let post_disconnect_tok = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    assert_eq!(
+        post_disconnect_tok.connection_epoch,
+        pre_disconnect_tok.connection_epoch + 1,
+        "daemon/disconnected must advance shared connection_epoch"
+    );
+    assert_eq!(
+        post_disconnect_tok.clear_seq,
+        pre_disconnect_tok.clear_seq + 1,
+        "daemon/disconnected must advance shared clear_seq"
+    );
+    assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+
+    // Delayed pre-disconnect result (higher revision 50 + stale trust) must be rejected after disconnect.
+    store.update(&mut cx, |s, _| {
+        s.apply_guarded_remote_refresh(
+            pre_disconnect_tok,
+            Some(trust_ab.clone()),
+            Some(RemoteDeviceMatches {
+                revision: 50,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_a.clone(),
+                }],
+            }),
+        );
+    });
+    assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+    assert_eq!(
+        store.read_with(&cx, |s, _| s
+            .remote_trust
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|d| d.fingerprint.clone())
+            .collect::<Vec<_>>()),
+        vec![fp_b]
+    );
+
+    // 3. Emit `daemon/reconnected` with fresh lower revision 1 -> accepted because shared
+    //    `min_revision` reset to 0 on epoch advance.
+    *transport.trust.lock().unwrap() = trust_c_only;
+    *transport.matches.lock().unwrap() = RemoteDeviceMatches {
+        revision: 1,
+        matches: vec![RemoteDeviceMatch {
+            computer_id: comp_id.clone(),
+            device_fingerprint: fp_c.clone(),
+        }],
+    };
+    let _ = tx.send(ClientEvent {
+        name: "daemon/reconnected".into(),
+        payload: serde_json::json!({ "same_daemon": false }),
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(fp_c.clone()),
+        "new epoch after reconnect must accept fresh revision 1 below previous epoch's floor 10"
+    );
+
+    // Delayed pre-disconnect result arriving AFTER reconnect must still be discarded.
+    store.update(&mut cx, |s, _| {
+        s.apply_guarded_remote_refresh(
+            pre_disconnect_tok,
+            Some(trust_ab),
+            Some(RemoteDeviceMatches {
+                revision: 50,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_a,
+                }],
+            }),
+        );
+    });
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(fp_c.clone()),
+        "pre-disconnect match reply must remain rejected after reconnect"
+    );
+    assert_eq!(
+        store.read_with(&cx, |s, _| s
+            .remote_trust
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|d| d.fingerprint.clone())
+            .collect::<Vec<_>>()),
+        vec![fp_c]
+    );
+}
+
+#[test]
+fn remote_device_transitions_deduplicate_resets_and_stay_separate_from_persisted_settings_1954() {
+    use runner_core::remote::{
+        PairedDevice, RemoteDeviceMatch, RemoteDeviceMatches, RemoteState, RemoteStatus,
+        RemoteTrust,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("settings.json");
+    let mut cx = gpui::TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+
+    let comp_id = "comp-sep".to_owned();
+    let fp_initial = "1111 1111 1111 1111 1111".to_owned();
+    let fp_post_reset = "2222 2222 2222 2222 2222".to_owned();
+    let trust_initial = RemoteTrust {
+        fingerprint: Some("aaaa 0000 0000 0000 0001".into()),
+        devices: vec![PairedDevice {
+            fingerprint: fp_initial.clone(),
+            name: "Init".into(),
+            public_key: "pub-init".into(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: false,
+            connected_route: None,
+            kind: runner_core::remote::DeviceKind::Computer,
+        }],
+        ..Default::default()
+    };
+    let trust_reset = RemoteTrust {
+        fingerprint: Some("bbbb 0000 0000 0000 0002".into()),
+        devices: vec![PairedDevice {
+            fingerprint: fp_post_reset.clone(),
+            name: "PostReset".into(),
+            public_key: "pub-post".into(),
+            paired_at: chrono::Utc::now(),
+            last_seen_at: chrono::Utc::now(),
+            connected: false,
+            connected_route: None,
+            kind: runner_core::remote::DeviceKind::Computer,
+        }],
+        ..Default::default()
+    };
+
+    let initial_settings = store.read_with(&cx, |s, _| s.settings.clone());
+    let initial_settings_rev = store.read_with(&cx, |s, _| s.revisions.settings);
+    let status_gen_0 = store.read_with(&cx, |s, _| s.remote_status_generation());
+    let reset_seq_0 = store.read_with(&cx, |s, _| s.remote_reset_seq());
+
+    // Status and trust transitions advance their generations and warnings without touching settings.
+    store.update(&mut cx, |s, _| {
+        s.apply_remote_status(
+            RemoteStatus {
+                state: RemoteState::Enrolling {
+                    user_code: "1234".into(),
+                    verification_uri: "https://example.invalid".into(),
+                    verification_uri_complete: "https://example.invalid/?code=1234".into(),
+                    expires_at: chrono::Utc::now(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        s.apply_remote_status(
+            RemoteStatus {
+                state: RemoteState::Connected {
+                    since: chrono::Utc::now(),
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        s.apply_remote_trust(trust_initial.clone(), false);
+        let tok = s.begin_remote_matches_fetch();
+        s.apply_remote_device_matches(
+            tok.connection_epoch,
+            tok.clear_seq,
+            RemoteDeviceMatches {
+                revision: 2,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_initial.clone(),
+                }],
+            },
+        );
+    });
+    store.read_with(&cx, |s, _| {
+        assert_eq!(s.remote_status_generation(), status_gen_0 + 2);
+        assert!(s.revisions.remote_enrollment > 0);
+        assert_eq!(s.remote_device_matches.get(&comp_id), Some(&fp_initial));
+        assert_eq!(s.settings, initial_settings);
+        assert_eq!(s.revisions.settings, initial_settings_rev);
+    });
+    assert!(
+        !settings_path.exists(),
+        "remote status/trust/match transitions must not persist settings.json"
+    );
+
+    // Identity reset applies once, clears matches & advances epoch, and deduplicates a repeat
+    // notification carrying the same replacement fingerprint without clearing newer matches.
+    let first_applied = store.update(&mut cx, |s, cx| {
+        s.apply_remote_identity_reset(trust_reset.clone(), cx)
+    });
+    assert!(first_applied);
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_reset_seq()),
+        reset_seq_0 + 1
+    );
+    assert!(store.read_with(&cx, |s, _| s.remote_device_matches.is_empty()));
+
+    store.update(&mut cx, |s, _| {
+        let tok = s.begin_remote_matches_fetch();
+        s.apply_remote_device_matches(
+            tok.connection_epoch,
+            tok.clear_seq,
+            RemoteDeviceMatches {
+                revision: 1,
+                matches: vec![RemoteDeviceMatch {
+                    computer_id: comp_id.clone(),
+                    device_fingerprint: fp_post_reset.clone(),
+                }],
+            },
+        );
+    });
+    let duplicate_applied = store.update(&mut cx, |s, cx| {
+        s.apply_remote_identity_reset(trust_reset, cx)
+    });
+    assert!(!duplicate_applied);
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_reset_seq()),
+        reset_seq_0 + 1
+    );
+    assert_eq!(
+        store.read_with(&cx, |s, _| s.remote_device_matches.get(&comp_id).cloned()),
+        Some(fp_post_reset.clone()),
+        "duplicate identity reset with same fingerprint must preserve newer matches"
+    );
+    assert!(
+        !settings_path.exists(),
+        "identity reset must stay separate from persisted settings"
+    );
+
+    // Persisted settings mutations must not reset or alter remote-device generations/atomics/state.
+    let tok_before_settings = store.read_with(&cx, |s, _| s.begin_remote_matches_fetch());
+    let status_gen_before_settings = store.read_with(&cx, |s, _| s.remote_status_generation());
+    let reset_seq_before_settings = store.read_with(&cx, |s, _| s.remote_reset_seq());
+    store.update(&mut cx, |s, cx| {
+        assert!(s.update_settings(
+            |settings| {
+                settings.terminal_font_size = settings.terminal_font_size.saturating_add(1);
+                true
+            },
+            true,
+            cx,
+        ));
+    });
+    assert!(settings_path.exists());
+    store.read_with(&cx, |s, _| {
+        assert_eq!(s.begin_remote_matches_fetch(), tok_before_settings);
+        assert_eq!(s.remote_status_generation(), status_gen_before_settings);
+        assert_eq!(s.remote_reset_seq(), reset_seq_before_settings);
+        assert_eq!(s.remote_device_matches.get(&comp_id), Some(&fp_post_reset));
+    });
+}
