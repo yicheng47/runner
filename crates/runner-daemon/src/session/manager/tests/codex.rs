@@ -2911,7 +2911,7 @@ fn spawn_direct_codex_seeds_custom_codex_home_and_honors_trust_override() {
             .unwrap()
             .parse()
             .unwrap();
-        let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+        let canonical_repo = dunce::canonicalize(&repo).unwrap();
         assert_eq!(
             doc["mcp_servers"]["runner_hooks"]["enabled"].as_bool(),
             Some(false)

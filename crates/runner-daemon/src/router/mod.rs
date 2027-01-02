@@ -25,7 +25,8 @@ use crate::session::manager::SessionManager;
 pub struct DeliverySnapshot {
     pub rows: Vec<String>,
     pub generation: u64,
-    pub input_revision: (u64, u64),
+    /// Local input ticket, terminal draft revision and Codex dialog revision.
+    pub input_revision: (u64, u64, u64),
     pub turn_started: u64,
     /// The agent reported a turn whose prompt is the router's latest typed line: the one proof
     /// of that line's delivery that no other input or turn can produce (#1225).

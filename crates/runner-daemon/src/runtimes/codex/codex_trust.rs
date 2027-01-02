@@ -84,46 +84,20 @@ pub(crate) fn seed_project_trust_at_with_home(
         return Ok(());
     }
 
-    let _guard = CONFIG_LOCK
-        .lock()
-        .map_err(|_| Error::msg("codex trust config lock poisoned"))?;
-    let write_path = resolve_config_write_path(config_path)?;
-    let raw = if write_path.exists() {
-        fs::read_to_string(&write_path)
-            .map_err(|e| Error::msg(format!("read {}: {e}", write_path.display())))?
-    } else {
-        String::new()
-    };
-    let mut doc: toml_edit::DocumentMut = raw
-        .parse()
-        .map_err(|e| Error::msg(format!("parse {}: {e}", write_path.display())))?;
+    let key = dunce::simplified(&project_root).to_string_lossy();
+    seed_project_trust_key(&key, config_path, Some(cwd))
+}
 
-    if doc.get("projects").is_none() {
-        let mut projects = toml_edit::Table::new();
-        projects.set_implicit(true);
-        doc["projects"] = toml_edit::Item::Table(projects);
+pub(crate) fn seed_trae_project_trust(
+    cwd: &Path,
+    config_path: &Path,
+    home: Option<&Path>,
+) -> Result<()> {
+    let root = resolve_project_trust_root(cwd)?;
+    if is_broad_trust_root(&root, home) {
+        return Ok(());
     }
-    let projects = doc["projects"]
-        .as_table_mut()
-        .ok_or_else(|| Error::msg("projects is not a table"))?;
-    let project_key = project_root.to_string_lossy();
-
-    if let Some(project) = projects.get_mut(project_key.as_ref()) {
-        let table = project
-            .as_table_mut()
-            .ok_or_else(|| Error::msg(format!("projects.{project_key} is not a table")))?;
-        if table.contains_key("trust_level") {
-            return Ok(());
-        }
-        table["trust_level"] = toml_edit::value("trusted");
-    } else {
-        let mut project = toml_edit::Table::new();
-        project["trust_level"] = toml_edit::value("trusted");
-        projects.insert(project_key.as_ref(), toml_edit::Item::Table(project));
-    }
-
-    write_config_atomically(&write_path, doc.to_string().as_bytes())?;
-    Ok(())
+    seed_project_trust_key_at(&root.to_string_lossy(), config_path)
 }
 
 pub(crate) fn seed_project_trust_for_wsl(
@@ -152,6 +126,14 @@ pub(crate) fn seed_project_trust_for_wsl(
 }
 
 pub(crate) fn seed_project_trust_key_at(project_key: &str, config_path: &Path) -> Result<()> {
+    seed_project_trust_key(project_key, config_path, None)
+}
+
+fn seed_project_trust_key(
+    project_key: &str,
+    config_path: &Path,
+    codex_cwd: Option<&Path>,
+) -> Result<()> {
     let _guard = CONFIG_LOCK
         .lock()
         .map_err(|_| Error::msg("codex trust config lock poisoned"))?;
@@ -175,6 +157,26 @@ pub(crate) fn seed_project_trust_key_at(project_key: &str, config_path: &Path) -
         .as_table_mut()
         .ok_or_else(|| Error::msg("projects is not a table"))?;
 
+    let mut key = project_key.to_owned();
+    if let Some(cwd) = codex_cwd {
+        let paths = codex_lookup_keys(cwd, Path::new(project_key));
+        for (name, project) in projects.iter() {
+            // A legacy verbatim key may be invisible to Codex. Never seed a
+            // competing grant over a restriction, including on a worktree.
+            if project.get("trust_level").and_then(|v| v.as_str()) == Some("untrusted")
+                && paths.contains(&codex_key(Path::new(name)))
+            {
+                return Ok(());
+            }
+            if cfg!(windows) && name.eq_ignore_ascii_case(project_key) {
+                if project.get("trust_level").is_some() {
+                    return Ok(());
+                }
+                key = name.to_owned();
+            }
+        }
+    }
+    let project_key = key.as_str();
     if let Some(project) = projects.get_mut(project_key) {
         let table = project
             .as_table_mut()
@@ -256,11 +258,49 @@ fn trust_decided_linux_candidates(
         .is_some_and(|level| matches!(level, "trusted" | "untrusted"))
 }
 
-/// Whether `config_path` holds a trust decision for a Codex started in `cwd`, so Codex
-/// shows no folder-trust screen (`should_show_trust_screen` in its TUI). The project is
-/// found as Codex's `get_active_project` finds it: an entry for `cwd` itself wins, even
-/// one with no decision, before the entry for its repository root.
+fn codex_key(path: &Path) -> String {
+    normalize_lookup_key(&dunce::simplified(path).to_string_lossy())
+}
+
+fn codex_lookup_keys(cwd: &Path, root: &Path) -> Vec<String> {
+    let canonical = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let checkout = canonical.ancestors().find(|dir| dir.join(".git").exists());
+    [Some(canonical.as_path()), Some(cwd), checkout, Some(root)]
+        .into_iter()
+        .flatten()
+        .map(codex_key)
+        .collect()
+}
+
+/// Codex 0.180 checks folder access against normalized local keys and
+/// prompts even for a saved "untrusted" decision.
 pub(crate) fn trust_decided(cwd: &Path, config_path: &Path) -> bool {
+    let Ok(root) = resolve_project_trust_root(cwd) else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let Some(projects) = doc.get("projects").and_then(|item| item.as_table_like()) else {
+        return false;
+    };
+    codex_lookup_keys(cwd, &root).iter().find_map(|key| {
+        projects
+            .iter()
+            .filter_map(|(name, project)| {
+                let level = project.get("trust_level")?.as_str()?;
+                (name == key || cfg!(windows) && name.eq_ignore_ascii_case(key))
+                    .then_some((name, level))
+            })
+            .min_by_key(|(name, _)| (*name != key, *name))
+            .map(|(_, level)| level)
+    }) == Some("trusted")
+}
+
+pub(crate) fn trae_trust_decided(cwd: &Path, config_path: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(config_path) else {
         return false;
     };
@@ -348,9 +388,9 @@ mod tests {
         #[cfg(windows)]
         assert!(
             !cwd.to_string_lossy().starts_with(r"\\?\"),
-            "a non-verbatim cwd against the canonical keys the seed writes"
+            "a non-verbatim cwd as passed to Codex"
         );
-        let key = |path: &Path| fs::canonicalize(path).unwrap().display().to_string();
+        let key = |path: &Path| dunce::canonicalize(path).unwrap().display().to_string();
         let decided = |config: String| {
             fs::write(&config_path, config).unwrap();
             trust_decided(&cwd, &config_path)
@@ -359,11 +399,11 @@ mod tests {
         seed_project_trust_at(&cwd, &config_path).unwrap();
         assert!(trust_decided(&cwd, &config_path), "seeded at the repo root");
         assert!(
-            decided(format!(
+            !decided(format!(
                 "[projects.{:?}]\ntrust_level = \"untrusted\"\n",
                 key(&repo)
             )),
-            "an untrusted decision shows no trust screen either"
+            "restricted folders still require local consent"
         );
         assert!(
             decided(format!(
@@ -373,12 +413,12 @@ mod tests {
             "the folder's own entry"
         );
         assert!(
-            !decided(format!(
+            decided(format!(
                 "[projects.{:?}]\ntrust_level = \"trusted\"\n[projects.{:?}]\nmodel = \"x\"\n",
                 key(&repo),
                 key(&cwd)
             )),
-            "the folder's undecided entry wins over a trusted root"
+            "a folder without a trust level inherits the root decision"
         );
         assert!(
             !decided(format!(
@@ -389,20 +429,55 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_codex_seeds_the_ordinary_key_without_overriding_restrictions() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("MixedCase");
+        let cwd = repo.join("src");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let config = temp.path().join("config.toml");
+        let legacy = fs::canonicalize(&repo).unwrap();
+        let ordinary = dunce::canonicalize(&repo).unwrap();
+        assert_ne!(legacy, ordinary);
+        let entry =
+            |path: &Path, level: &str| format!("[projects.{path:?}]\ntrust_level = {level:?}\n");
+        fs::write(&config, entry(&legacy, "trusted")).unwrap();
+        assert!(!trust_decided(&cwd, &config));
+        seed_project_trust_at(&cwd, &config).unwrap();
+        assert_eq!(trust_level(&config, &ordinary).as_deref(), Some("trusted"));
+        assert_eq!(trust_level(&config, &legacy).as_deref(), Some("trusted"));
+        assert!(trust_decided(&cwd, &config));
+
+        let mixed = PathBuf::from(ordinary.to_string_lossy().to_ascii_uppercase());
+        for (key, level) in [
+            (&ordinary, "trusted"),
+            (&mixed, "trusted"),
+            (&mixed, "untrusted"),
+            (&legacy, "untrusted"),
+            (&cwd, "untrusted"),
+        ] {
+            let raw = entry(key, level);
+            fs::write(&config, &raw).unwrap();
+            seed_project_trust_at(&cwd, &config).unwrap();
+            assert_eq!(fs::read_to_string(&config).unwrap(), raw);
+            assert_eq!(trust_decided(&cwd, &config), level == "trusted");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_folder_s_canonical_entry_wins_over_its_entry_as_given() {
         let temp = tempfile::tempdir().unwrap();
         let real = temp.path().join("real");
         fs::create_dir_all(&real).unwrap();
-        #[cfg(unix)]
         let cwd = {
             let link = temp.path().join("link");
             symlink(&real, &link).unwrap();
             link
         };
-        #[cfg(windows)]
-        let cwd = real.clone();
-        let canonical = fs::canonicalize(&cwd).unwrap().display().to_string();
+        let canonical = dunce::canonicalize(&cwd).unwrap().display().to_string();
         let given = cwd.display().to_string();
         assert_ne!(canonical, given);
         let config_path = temp.path().join("config.toml");
@@ -419,8 +494,8 @@ mod tests {
             "the canonical entry decides"
         );
         assert!(
-            !decided(entry(&canonical, None) + &entry(&given, Some("trusted"))),
-            "an undecided canonical entry wins over the given path's"
+            !decided(entry(&canonical, Some("untrusted")) + &entry(&given, Some("trusted"))),
+            "a restricted canonical entry wins over the given path's"
         );
         assert!(
             decided(entry(&given, Some("trusted"))),
@@ -439,7 +514,7 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         #[cfg(unix)]
         assert_eq!(
             fs::read_to_string(config_path).unwrap(),
@@ -467,7 +542,7 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         assert_eq!(trust_level(&config_path, &cwd).as_deref(), Some("trusted"));
     }
 
@@ -482,8 +557,8 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let repo = fs::canonicalize(repo).unwrap();
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let repo = dunce::canonicalize(repo).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         assert_eq!(trust_level(&config_path, &repo).as_deref(), Some("trusted"));
         assert_eq!(trust_level(&config_path, &cwd), None);
     }
@@ -511,12 +586,20 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let main = fs::canonicalize(main).unwrap();
-        let worktree = fs::canonicalize(worktree).unwrap();
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let main = dunce::canonicalize(main).unwrap();
+        let worktree = dunce::canonicalize(worktree).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         assert_eq!(trust_level(&config_path, &main).as_deref(), Some("trusted"));
         assert_eq!(trust_level(&config_path, &worktree), None);
         assert_eq!(trust_level(&config_path, &cwd), None);
+        assert!(trust_decided(&cwd, &config_path));
+        for restricted in [&worktree, &main, &fs::canonicalize(&main).unwrap()] {
+            let raw = format!("[projects.{restricted:?}]\ntrust_level = \"untrusted\"\n");
+            fs::write(&config_path, &raw).unwrap();
+            seed_project_trust_at(&cwd, &config_path).unwrap();
+            assert_eq!(fs::read_to_string(&config_path).unwrap(), raw);
+            assert!(!trust_decided(&cwd, &config_path));
+        }
     }
 
     #[test]
@@ -528,7 +611,7 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         assert_eq!(trust_level(&config_path, &cwd).as_deref(), Some("trusted"));
     }
 
@@ -557,7 +640,7 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         #[cfg(unix)]
         assert_eq!(
             fs::read_to_string(config_path).unwrap(),
@@ -625,7 +708,7 @@ mod tests {
         let cwd = temp.path().join("project");
         let config_path = temp.path().join("config.toml");
         fs::create_dir_all(&cwd).unwrap();
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         #[cfg(unix)]
         let existing = format!(
             "# unchanged\n[projects.\"{}\"]\ntrust_level = \"{level}\" # operator choice\n",
@@ -665,8 +748,8 @@ mod tests {
 
         seed_project_trust_at(&worktree, &config_path).unwrap();
 
-        let main = fs::canonicalize(main).unwrap();
-        let worktree = fs::canonicalize(worktree).unwrap();
+        let main = dunce::canonicalize(main).unwrap();
+        let worktree = dunce::canonicalize(worktree).unwrap();
         assert_eq!(trust_level(&config_path, &main).as_deref(), Some("trusted"));
         assert_eq!(trust_level(&config_path, &worktree), None);
     }
@@ -688,8 +771,8 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let cwd = fs::canonicalize(cwd).unwrap();
-        let forged_main = fs::canonicalize(forged_main).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
+        let forged_main = dunce::canonicalize(forged_main).unwrap();
         assert_eq!(trust_level(&config_path, &cwd).as_deref(), Some("trusted"));
         assert_eq!(trust_level(&config_path, &forged_main), None);
     }
@@ -706,7 +789,7 @@ mod tests {
 
         seed_project_trust_at(&linked, &config_path).unwrap();
 
-        let target = fs::canonicalize(target).unwrap();
+        let target = dunce::canonicalize(target).unwrap();
         assert_eq!(
             trust_level(&config_path, &target).as_deref(),
             Some("trusted")
@@ -729,7 +812,7 @@ mod tests {
 
         seed_project_trust_at(&cwd, &config_path).unwrap();
 
-        let cwd = fs::canonicalize(cwd).unwrap();
+        let cwd = dunce::canonicalize(cwd).unwrap();
         assert!(fs::symlink_metadata(&config_path)
             .unwrap()
             .file_type()
@@ -765,7 +848,7 @@ mod tests {
             thread.join().unwrap();
         }
         for project in projects {
-            let project = fs::canonicalize(project).unwrap();
+            let project = dunce::canonicalize(project).unwrap();
             assert_eq!(
                 trust_level(&config_path, &project).as_deref(),
                 Some("trusted")

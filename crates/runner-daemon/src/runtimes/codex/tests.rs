@@ -642,7 +642,7 @@ fn a_fresh_start_is_trusted_only_in_its_own_decided_folder() {
         home.join("config.toml"),
         format!(
             "[projects.{:?}]\ntrust_level = \"trusted\"\n",
-            std::fs::canonicalize(&cwd).unwrap()
+            dunce::canonicalize(&cwd).unwrap()
         ),
     )
     .unwrap();
@@ -685,7 +685,7 @@ fn codex_seed_trust_respects_codex_home_broad_root_and_test_isolation() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(root.path().join("repo/.git")).unwrap();
     std::fs::create_dir_all(&project).unwrap();
-    let repo_root = std::fs::canonicalize(root.path().join("repo")).unwrap();
+    let repo_root = dunce::canonicalize(root.path().join("repo")).unwrap();
 
     // 1. Without `with_conversation_home` (`test_home() == None`), mocked spawns stay isolated:
     // neither `~/.codex/config.toml` nor a deliberately untrusted temp CODEX_HOME is mutated.

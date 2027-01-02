@@ -292,6 +292,7 @@ impl SessionManager {
                     .as_ref()
                     .map(|terminal| terminal.input_reset_guard())
                     .unwrap_or(0),
+                session.codex_input.revision,
             ),
             turn_started: session.turn_started,
             prompted: session.delivery_prompted,
@@ -319,6 +320,8 @@ impl SessionManager {
         if delivery.in_flight
             || delivery.generation != snapshot.generation
             || delivery.next_ticket != snapshot.input_revision.0
+            || session.codex_input.revision != snapshot.input_revision.2
+            || session.codex_input.blocks_input()
             || delivery.next_ticket != delivery.next_served
             || session.model.status().observation.needs_you()
         {
@@ -331,12 +334,12 @@ impl SessionManager {
             return Ok(false);
         };
         let input = self.input_writer(handle);
-        drop(session);
         // Only an idle writer takes the Enter, so it reaches the PTY while the checked input still
         // holds; a busy one leaves the resubmit to a later turn of delivery.
         let write = terminal.with_unchanged_input(snapshot.input_revision.1, probe, || {
             input.push_when_idle(b"\r").transpose()
         });
+        drop(session);
         drop(delivery);
         let Some(write) = write else {
             return Ok(false);
@@ -415,6 +418,7 @@ impl SessionManager {
             return Ok(None);
         }
         delivery.in_flight = true;
+        delivery.codex_revision = session.codex_input.revision;
         Ok(Some(delivery.generation))
     }
 
@@ -430,6 +434,7 @@ impl SessionManager {
         Ok(match session.delivery_readiness(&delivery, now) {
             R::Ready { idle: true } | R::Working => {
                 delivery.in_flight = true;
+                delivery.codex_revision = session.codex_input.revision;
                 D::Ready(delivery.generation)
             }
             R::Ready { idle: false } | R::Unconfirmed | R::Pending | R::Unavailable => {

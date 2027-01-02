@@ -408,6 +408,7 @@ impl SessionManager {
         if let Some(session) = self.session_state(session_id) {
             let mut session = session.lock().unwrap();
             session.optimistic_completion = None;
+            session.codex_input = Default::default();
             session.finish_companion_terminals();
             if let Some(terminal) = &session.terminal {
                 terminal.clear_program_status();
@@ -600,9 +601,12 @@ impl SessionManager {
                 SessionEvent::Agent { live, .. }
                 | SessionEvent::BridgeFailed { live }
                 | SessionEvent::SubmitTimeout { live }
+                | SessionEvent::CodexDialog { live, .. }
                 | SessionEvent::ProgramStatus { live, .. } => *live = is_live,
                 _ => {}
             }
+            let mut dialog_cleared =
+                matches!(event, SessionEvent::CodexDialog { reason: None, .. });
             let agent_turn = matches!(&event, SessionEvent::Agent { event, live: true } if agent_turn_started(event));
             let program_session_started = matches!(
                 &event,
@@ -659,7 +663,22 @@ impl SessionManager {
                 )
             };
             let before = indicator_state(&session.model);
-            let effects = session.model.apply(event, super::super::clock::state_now());
+            let now = super::super::clock::state_now();
+            let mut effects = session.model.apply(event, now);
+            if (program_session_started || program_turn_confirmed_event)
+                && session.codex_input.confirm_chat()
+            {
+                dialog_cleared = true;
+                let cleared = session.model.apply(
+                    SessionEvent::CodexDialog {
+                        reason: None,
+                        live: true,
+                    },
+                    now,
+                );
+                effects.publication = cleared.publication.or(effects.publication);
+                effects.input_cleared |= cleared.input_cleared;
+            }
             let indicator_changed = session.delivery_pending
                 && (before != indicator_state(&session.model)
                     || was_idle && session.model.activity() != Some(SessionActivityState::Idle));
@@ -683,6 +702,14 @@ impl SessionManager {
                 !was_idle && session.model.activity() == Some(SessionActivityState::Idle);
             let status = session.model.status().clone();
             let startup_ready = session.handle.as_mut().is_some_and(|handle| {
+                if dialog_cleared {
+                    if let Some(pending) = &mut handle.pending_first_turn {
+                        pending.deadline = self.pending_first_turn_deadline();
+                    }
+                    if let Some(startup) = &mut handle.startup {
+                        startup.restart_deadline();
+                    }
+                }
                 let Some(startup) = handle.startup.as_mut() else {
                     return false;
                 };

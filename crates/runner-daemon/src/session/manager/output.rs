@@ -880,7 +880,11 @@ impl SessionManager {
         })
     }
 
-    fn deliver_pending_first_turn(self: &Arc<Self>, session_id: &str, bytes: &[u8]) -> bool {
+    pub(super) fn deliver_pending_first_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        bytes: &[u8],
+    ) -> bool {
         struct FirstTurnFlightGuard {
             manager: Arc<SessionManager>,
             session_id: String,
@@ -924,6 +928,11 @@ impl SessionManager {
                 return false;
             }
             let needs_you = state.model.status().observation.needs_you();
+            let codex_blocked = state.codex_input.blocks_input()
+                || (state.model.is_codex()
+                    && needs_you
+                    && state.model.status().observation.program_status.is_some());
+            let codex_revision = state.codex_input.revision;
             let Some(handle) = state.handle.as_mut() else {
                 return false;
             };
@@ -933,6 +942,10 @@ impl SessionManager {
             if pending.in_flight {
                 return false;
             }
+            let seen = pending.readiness.observe(bytes);
+            if codex_blocked {
+                return true;
+            }
             if pending.generic_paste
                 && ((delivery.generation, delivery.next_ticket) != pending.start_revision
                     || needs_you)
@@ -941,7 +954,6 @@ impl SessionManager {
                 cancelled = true;
                 None
             } else {
-                let seen = pending.readiness.observe(bytes);
                 let ready = seen.into_iter().any(|seen| seen);
                 let timed_out = Instant::now() >= pending.deadline;
                 if !ready && !timed_out {
@@ -953,6 +965,7 @@ impl SessionManager {
                     pending.uses_authoritative_turn_start,
                     pending.generic_paste,
                     pending.start_revision,
+                    codex_revision,
                     seen[0],
                     !ready && timed_out,
                     Arc::clone(&handle.stop),
@@ -968,6 +981,7 @@ impl SessionManager {
             uses_authoritative_turn_start,
             generic_paste,
             start_revision,
+            codex_revision,
             bracketed,
             timed_out,
             stop,
@@ -1005,6 +1019,7 @@ impl SessionManager {
                 uses_authoritative_turn_start,
                 generic_paste,
                 start_revision,
+                codex_revision,
                 &stop,
             ) {
                 log::warn!("first-turn delivery failed for {id}: {err}");
@@ -1022,6 +1037,7 @@ impl SessionManager {
         uses_authoritative_turn_start: bool,
         generic_paste: bool,
         start_revision: (u64, u64),
+        codex_revision: u64,
         stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         let Some(session) = self.session_state(session_id) else {
@@ -1030,6 +1046,8 @@ impl SessionManager {
         let gate = session.lock().unwrap().delivery_gate.clone();
         let live = |s: &SessionState| {
             !stop.load(Ordering::Relaxed)
+                && s.codex_input.revision == codex_revision
+                && !s.codex_input.blocks_input()
                 && !s.killed
                 && s.handle
                     .as_ref()
@@ -1278,6 +1296,8 @@ impl SessionManager {
         let mut session = session.lock().unwrap();
         if !delivery.in_flight
             || delivery.generation != token
+            || delivery.codex_revision != session.codex_input.revision
+            || session.codex_input.blocks_input()
             || session.model.status().observation.needs_you()
         {
             return Ok(false);
@@ -1293,9 +1313,7 @@ impl SessionManager {
             session.delivery_line = std::str::from_utf8(bytes).ok().map(str::to_owned);
             session.delivery_prompted = false;
         }
-        let terminal = session.terminal.clone();
-        drop(session);
-        if let Some(terminal) = terminal {
+        if let Some(terminal) = &session.terminal {
             if bytes == b"\r" {
                 terminal.track_delivery_submit();
             } else if let Ok(text) = std::str::from_utf8(bytes) {
@@ -1303,6 +1321,7 @@ impl SessionManager {
             }
         }
         let write = input.push(bytes);
+        drop(session);
         drop(delivery);
         let written = write?.wait()?;
         self.report_overdue(session_id, written);
@@ -1430,7 +1449,7 @@ impl SessionManager {
             if handle.startup.is_some() || handle.pending_first_turn.is_some() {
                 return Err(SessionOpError::Refused("agent is still starting up".into()));
             }
-            if state.model.status().observation.needs_you() {
+            if state.codex_input.blocks_input() || state.model.status().observation.needs_you() {
                 return Err(SessionOpError::Refused(
                     "agent is waiting for human interaction in its terminal".into(),
                 ));
@@ -2368,7 +2387,7 @@ impl SessionManager {
         use runner_core::protocol::terminal::TerminalFrame;
         let _ = mission_id;
         let session = self.session_state_or_insert(session_id);
-        let (model, observation, program_statuses, launch) = {
+        let (model, observation, program_statuses, launch, dialog, warning) = {
             let mut state = session.lock().unwrap();
             if launch.is_some_and(|launch| {
                 launch.load(Ordering::Acquire)
@@ -2476,13 +2495,55 @@ impl SessionManager {
             {
                 Self::push_plain_frame(&mut state, TerminalFrame::Resync);
             }
-            let program_statuses = model
+            let mut program_statuses = model
                 .as_ref()
                 .map(|model| model.take_program_statuses())
                 .unwrap_or_default();
             let launch = state.handle.as_ref().map(|handle| handle.stop.clone());
-            (model, observation, program_statuses, launch)
+            let mut dialog = None;
+            let mut warning = None;
+            if let Some(terminal) = model
+                .as_ref()
+                .filter(|_| launch.is_some() && state.model.is_codex())
+            {
+                // Install the hold before releasing the same lock that admits
+                // writes, even when publication wakes a pending router attempt.
+                let before = state.codex_input.wait();
+                let was_locked = state.codex_input.writer_locked();
+                terminal.with_active_lines(|lines| {
+                    state.codex_input.observe(&mut program_statuses, lines)
+                });
+                let after = state.codex_input.wait();
+                if before != after {
+                    dialog = Some(after);
+                }
+                if !was_locked && state.codex_input.writer_locked() {
+                    warning = state.mission_status_sink.clone();
+                }
+            }
+            (
+                model,
+                observation,
+                program_statuses,
+                launch,
+                dialog,
+                warning,
+            )
         };
+        if let Some(reason) = dialog {
+            self.publish_model_event_for_launch(
+                session_id,
+                SessionEvent::CodexDialog { reason, live: true },
+                launch.as_ref(),
+                events,
+            );
+        }
+        if let Some(sink) = warning {
+            sink.append_mission_warning(format!(
+                "@{}'s Codex conversation is open in another app. Delivery is paused. Check the conversation in the terminal before closing the other writer or restarting this member.",
+                sink.handle,
+            ));
+        }
         if let Some(model) = model {
             model.publish_input(observation);
         }

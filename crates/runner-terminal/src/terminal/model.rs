@@ -296,6 +296,7 @@ struct ModelShared {
     live_cwd: Mutex<Option<PathBuf>>,
     pending_program_status: Mutex<Vec<(u64, crate::program_status::Update)>>,
     latest_observation: Mutex<InputObservation>,
+    last_visible_lines: Mutex<Vec<String>>,
     reset_guard: AtomicU64,
     delivery_held: AtomicBool,
     publish_order: Mutex<()>,
@@ -402,6 +403,12 @@ impl TerminalModel {
         self.with_screen(|screen| screen.view().visible_lines())
     }
 
+    /// Inspect the active grid already decoded for the last output, without
+    /// sampling scrollback or requesting a second render from the actor.
+    pub fn with_active_lines<R>(&self, read: impl FnOnce(&[String]) -> R) -> R {
+        read(&self.shared.last_visible_lines.lock().unwrap())
+    }
+
     pub fn input_rows(&self) -> Vec<String> {
         let (tx, rx) = mpsc::channel();
         if self
@@ -499,6 +506,7 @@ impl TerminalModel {
             live_cwd: Mutex::new(None),
             pending_program_status: Mutex::default(),
             latest_observation: Mutex::new(initial_observation),
+            last_visible_lines: Mutex::new(vec![String::new(); usize::from(rows.max(1))]),
             reset_guard: AtomicU64::new(initial_guard),
             delivery_held: AtomicBool::new(initial_held),
             publish_order: Mutex::default(),
@@ -679,7 +687,6 @@ impl TerminalModel {
                         held_sync_bytes: 0,
                         sync_wrote_visible: false,
                         visible_scanner: VisibleTextScanner::default(),
-                        last_visible_lines: vec![String::new(); usize::from(rows.max(1))],
                         default_cursor_hidden: false,
                         resync_pending_available: false,
                         routing: GraphicsRouting::default(),
@@ -1188,7 +1195,6 @@ struct ModelActor {
     held_sync_bytes: usize,
     sync_wrote_visible: bool,
     visible_scanner: VisibleTextScanner,
-    last_visible_lines: Vec<String>,
     default_cursor_hidden: bool,
     resync_pending_available: bool,
     routing: GraphicsRouting,
@@ -1251,6 +1257,13 @@ impl ModelActor {
         let _ = self.render_state.update(&self.term);
         let cursor = self.render_state.cursor().ok();
         ScreenData::from_terminal_full(&self.term, cursor, self.default_cursor_hidden)
+    }
+
+    fn update_visible_lines(&self, lines: Vec<String>) -> bool {
+        let mut previous = self.shared.last_visible_lines.lock().unwrap();
+        let changed = *previous != lines;
+        *previous = lines;
+        changed
     }
 
     fn active_input_rows(&mut self) -> Vec<String> {
@@ -1420,7 +1433,7 @@ impl ModelActor {
         let seq = active_output_seq(&self.sequence);
         let data = self.active_screen_data();
         let view = data.view();
-        self.last_visible_lines = view.visible_lines();
+        self.update_visible_lines(view.visible_lines());
         finish_parsed_chunk_vt(
             &mut self.sequence,
             &self.term,
@@ -1468,9 +1481,7 @@ impl ModelActor {
                 self.feed_vt_and_dispatch(seq, now, &bytes);
                 let data = self.active_screen_data();
                 let view = data.view();
-                let after_lines = view.visible_lines();
-                let lines_changed = self.last_visible_lines != after_lines;
-                self.last_visible_lines = after_lines;
+                let lines_changed = self.update_visible_lines(view.visible_lines());
                 let wrote_visible = wrote_printable || lines_changed;
                 let render_held = self.render_hold_deadline.is_some();
                 if render_held {
@@ -1586,9 +1597,7 @@ impl ModelActor {
                 }
                 let data = self.active_screen_data();
                 let view = data.view();
-                let after_lines = view.visible_lines();
-                let lines_changed = self.last_visible_lines != after_lines;
-                self.last_visible_lines = after_lines;
+                let lines_changed = self.update_visible_lines(view.visible_lines());
                 let wrote_visible = wrote_printable || lines_changed;
                 let render_held = self.render_hold_deadline.is_some();
                 if render_held {
@@ -1648,7 +1657,8 @@ impl ModelActor {
                     let _ = self.term.set_mode(vt::dec_mode(2026), true);
                     let _ = self.term.take_effects();
                 }
-                self.last_visible_lines = self.active_screen_data().view().visible_lines();
+                let data = self.active_screen_data();
+                self.update_visible_lines(data.view().visible_lines());
                 let _ = reply.send(());
             }
             ModelCommand::Configure {

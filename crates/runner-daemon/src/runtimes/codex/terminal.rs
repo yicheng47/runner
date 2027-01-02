@@ -1,6 +1,169 @@
 use crate::runtimes::{TerminalAdapter, TerminalEvent, TerminalInput};
 use crate::session::runtime::SessionActivityState;
 use crate::session::state::agent::AgentEvent;
+use crate::session::status::WaitReason;
+use runner_terminal::program_status::{State, Update};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum WriterLock {
+    #[default]
+    None,
+    Retained,
+    Visible,
+    Hidden,
+}
+
+#[derive(Default)]
+pub(crate) struct CodexInputGuard {
+    dialogs: Vec<(String, WaitReason)>,
+    lock: WriterLock,
+    awaiting_chat: bool,
+    chat_confirmed: bool,
+    pub revision: u64,
+}
+
+impl CodexInputGuard {
+    pub fn attached(lines: &[String]) -> Self {
+        let mut guard = Self::default();
+        if writer_lock_screen(bottom_rows(lines)) {
+            guard.lock = WriterLock::Retained;
+        }
+        guard
+    }
+
+    pub fn wait(&self) -> Option<WaitReason> {
+        self.dialogs
+            .last()
+            .map(|(_, reason)| *reason)
+            .or_else(|| self.awaiting_chat.then_some(WaitReason::Unknown))
+    }
+
+    pub fn blocks_input(&self) -> bool {
+        // A retained screen belongs to the old launch. Wait for fresh output
+        // without reporting a second conflict from those same rows.
+        self.awaiting_chat || self.lock == WriterLock::Retained
+    }
+
+    pub fn writer_locked(&self) -> bool {
+        matches!(self.lock, WriterLock::Visible | WriterLock::Hidden)
+    }
+
+    // SessionStart and the redraw removing the lock can arrive in either order.
+    pub fn confirm_chat(&mut self) -> bool {
+        if !self.awaiting_chat {
+            return false;
+        }
+        self.chat_confirmed = true;
+        if !self.dialogs.is_empty() || self.lock == WriterLock::Visible {
+            return false;
+        }
+        self.lock = WriterLock::None;
+        self.awaiting_chat = false;
+        true
+    }
+
+    pub fn observe(&mut self, updates: &mut [(u64, Update)], lines: &[String]) {
+        let mut turn = false;
+        for (_, update) in updates {
+            match &update.trigger {
+                None => self.dialogs.clear(),
+                Some(report)
+                    if report.app.as_deref() == Some("codex")
+                        || (report.state == State::Clear && report.app.is_none()) =>
+                {
+                    if report.state == State::Clear && matches!(report.id.as_str(), "" | "startup")
+                    {
+                        self.dialogs.clear();
+                    } else if is_startup_dialog(&report.id) {
+                        self.dialogs.retain(|(id, _)| id != &report.id);
+                        if report.state == State::Blocked {
+                            let reason = match report.kind.as_deref() {
+                                Some("permission") => WaitReason::Approval,
+                                Some("question") => WaitReason::Answer,
+                                _ => WaitReason::Unknown,
+                            };
+                            self.dialogs.push((report.id.clone(), reason));
+                            self.awaiting_chat = true;
+                            self.chat_confirmed = false;
+                            self.revision = self.revision.wrapping_add(1);
+                            turn = false;
+                        }
+                    } else if report.id.is_empty() {
+                        match report.state {
+                            State::Working | State::Done => turn = true,
+                            State::Blocked => self.revision = self.revision.wrapping_add(1),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for count in &mut update.active_children {
+                if count.app.as_deref() == Some("codex") {
+                    count.active = count.active.saturating_sub(self.dialogs.len());
+                }
+            }
+        }
+        let bottom = bottom_rows(lines);
+        if writer_lock_screen(bottom) {
+            if self.lock == WriterLock::Retained {
+                return;
+            }
+            if self.lock != WriterLock::Visible {
+                self.revision = self.revision.wrapping_add(1);
+                self.chat_confirmed = false;
+            }
+            self.lock = WriterLock::Visible;
+            self.awaiting_chat = true;
+            return;
+        }
+        self.lock = if self.writer_locked() {
+            WriterLock::Hidden
+        } else {
+            WriterLock::None
+        };
+        if self.awaiting_chat && self.dialogs.is_empty() {
+            // Back also clears the dialog, but lands in Command Center. Idle,
+            // a partial repaint or the disappearance of the lock isn't consent.
+            let composer = bottom.last().is_some_and(|line| {
+                line.contains("? for shortcuts") || line.contains(" for agents")
+            }) && bottom.iter().any(|line| line.trim_start().starts_with('›'));
+            if self.chat_confirmed || turn || composer {
+                self.confirm_chat();
+            }
+        }
+    }
+}
+
+fn bottom_rows(lines: &[String]) -> &[String] {
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(0, |i| i + 1);
+    &lines[end.saturating_sub(12)..end]
+}
+
+pub(crate) fn is_startup_dialog(id: &str) -> bool {
+    matches!(id, "startup/trust" | "startup/hooks" | "startup/update")
+}
+
+fn writer_lock_screen(bottom: &[String]) -> bool {
+    if !bottom
+        .iter()
+        .any(|line| line.trim_start().starts_with('🔒'))
+    {
+        return false;
+    }
+    let text = bottom
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    text.contains("🔒 This conversation is open in another app r to retry")
+        && text.contains("Close it there and press R to continue here. r retry f fork")
+        && text.contains("command center")
+        && (text.ends_with(" transcript") || text.ends_with(" exit"))
+}
 
 pub(crate) struct CodexTerminal {
     startup: Option<CodexStartup>,

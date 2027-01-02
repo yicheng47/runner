@@ -120,19 +120,25 @@ impl SpawnSpec {
 #[derive(Default)]
 pub(crate) struct TuiReadiness {
     tail: Vec<u8>,
+    seen: [bool; 3],
 }
 
 impl TuiReadiness {
     pub(crate) fn observe(&mut self, bytes: &[u8]) -> [bool; 3] {
         self.tail.extend_from_slice(bytes);
-        let seen = [b"\x1b[?2004h".as_slice(), b"\x1b[?1049h", b"\x1b[?47h"].map(|signal| {
-            self.tail
+        for (seen, signal) in
+            self.seen
+                .iter_mut()
+                .zip([b"\x1b[?2004h".as_slice(), b"\x1b[?1049h", b"\x1b[?47h"])
+        {
+            *seen |= self
+                .tail
                 .windows(signal.len())
-                .any(|window| window == signal)
-        });
+                .any(|window| window == signal);
+        }
         let keep_from = self.tail.len().saturating_sub(7);
         self.tail.drain(..keep_from);
-        seen
+        self.seen
     }
 }
 

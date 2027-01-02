@@ -319,6 +319,7 @@ impl SessionManager {
                 Some(mut h) => {
                     state.delivery_pending = false;
                     state.delivery_hold = None;
+                    state.codex_input = Default::default();
                     delivery.generation = delivery.generation.wrapping_add(1);
                     delivery.in_flight = false;
                     delivery.next_ticket = 0;
@@ -545,6 +546,7 @@ impl SessionManager {
             }) {
                 state.delivery_pending = false;
                 state.delivery_hold = None;
+                state.codex_input = Default::default();
                 delivery.generation = delivery.generation.wrapping_add(1);
                 delivery.in_flight = false;
                 delivery.next_ticket = 0;

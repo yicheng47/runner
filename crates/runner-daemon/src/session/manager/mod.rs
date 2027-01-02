@@ -215,6 +215,7 @@ struct DeliveryGateState {
     /// Held from router body injection through its delayed Enter so local
     /// keystrokes and another router delivery cannot join the same draft.
     in_flight: bool,
+    codex_revision: u64,
     next_ticket: u64,
     next_served: u64,
     cancelled_tickets: BTreeSet<u64>,
@@ -306,6 +307,7 @@ struct SessionState {
     pending_spawn: bool,
     is_shell_runtime: bool,
     delivery_runtime: String,
+    codex_input: crate::runtimes::codex::CodexInputGuard,
     turn_started: u64,
     #[cfg(all(test, unix))]
     program_turn_confirmed: u64,
@@ -412,10 +414,14 @@ impl SessionState {
         let Some(handle) = &self.handle else {
             return R::Unavailable;
         };
-        if handle
-            .startup
-            .as_ref()
-            .is_some_and(|startup| report || !startup.reports_only)
+        if self.codex_input.wait().is_some() {
+            return R::NeedsYou;
+        }
+        if self.codex_input.blocks_input()
+            || handle
+                .startup
+                .as_ref()
+                .is_some_and(|startup| report || !startup.reports_only)
             || handle.pending_first_turn.is_some()
         {
             return R::Starting;

@@ -6,6 +6,7 @@ pub(crate) mod fork;
 pub(crate) mod models;
 pub(crate) mod skills;
 mod terminal;
+pub(crate) use terminal::{is_startup_dialog, CodexInputGuard};
 pub(crate) mod usage;
 use super::helpers::*;
 use super::*;

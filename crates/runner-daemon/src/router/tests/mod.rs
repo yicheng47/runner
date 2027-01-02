@@ -120,7 +120,7 @@ impl StdinInjector for Fake {
                 rows
             },
             generation: 1,
-            input_revision: (state.revision, 0),
+            input_revision: (state.revision, 0, 0),
             turn_started: state.turn_started,
             prompted: state.prompted,
             runtime: "fake".into(),
@@ -168,7 +168,7 @@ impl StdinInjector for Fake {
     fn confirm_delivery(&self, _: &str, snapshot: &DeliverySnapshot) {
         let mut state = self.0.lock().unwrap();
         state.confirmed += 1;
-        if snapshot.input_revision == (state.revision, 0) {
+        if snapshot.input_revision == (state.revision, 0, 0) {
             state.unsent = false;
         }
     }
