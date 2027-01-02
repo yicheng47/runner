@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
@@ -22,12 +24,16 @@ use runner_core::protocol::{ClientError, ClientEvent, DaemonClient};
 pub mod find;
 mod links;
 mod model;
+mod push_mailbox;
+mod rpc_pool;
 pub use links::{FileLinkContext, LinkTarget, TerminalLink, WslLinkContext};
 pub use model::{
     CaptureError, CaptureFormat, CaptureOptions, CaptureScreen, CapturedTerminal, CliInput,
     CliInputRollback, ClipboardTarget, ModelOptions, TerminalHost, TerminalInputSnapshot,
     TerminalModel, MAX_CLIPBOARD_BYTES,
 };
+use push_mailbox::{PushMailbox, LOCAL_PUSH_MAILBOX_MAX_BYTES, PUSH_DRAIN_SLICE};
+use rpc_pool::BoundedRpcPool;
 
 #[cfg(any(test, windows))]
 use links::strip_drive_slash;
@@ -443,9 +449,7 @@ struct PaneSelectionState {
     rectangle: bool,
 }
 
-const LOCAL_PUSH_MAILBOX_MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_GRAPHICS_REPLY_BYTES: usize = 64 * 1024;
-const PUSH_DRAIN_SLICE: usize = 8;
 const DECODE_RETRY_MAX_ATTEMPTS: u8 = 5;
 
 #[derive(Clone, Copy)]
@@ -464,124 +468,6 @@ impl DecodeRetry {
             deadline: Instant::now() + Duration::from_millis(delay_ms),
             attempts: prev_attempts + 1,
         })
-    }
-}
-
-fn frame_byte_cost(frame: &TerminalFrame) -> usize {
-    match frame {
-        TerminalFrame::Output { bytes, .. } => bytes.len(),
-        TerminalFrame::Graphics { graphics, .. } => graphics.byte_len().saturating_add(64),
-        TerminalFrame::RawStaticGraphics { raw, .. } => raw.byte_len().saturating_add(64),
-        TerminalFrame::Resized { .. }
-        | TerminalFrame::Resync
-        | TerminalFrame::GraphicsSync { .. } => 64,
-    }
-}
-
-#[derive(Default)]
-struct PushMailboxState {
-    generation: u64,
-    frames: VecDeque<TerminalFrame>,
-    bytes: usize,
-    eof: bool,
-    closed: bool,
-    wake_pending: bool,
-}
-
-/// Bounded non-blocking mailbox for push-delivered stream frames. Enforces
-/// per-mirror frame and byte caps without blocking the transport producer,
-/// collapsing overflow to a single `TerminalFrame::Resync` and coalescing
-/// actor wakeups so UI commands and `Shutdown` never queue behind a PTY flood.
-struct PushMailbox {
-    max_frames: usize,
-    max_bytes: usize,
-    state: Mutex<PushMailboxState>,
-}
-
-impl PushMailbox {
-    fn new(max_frames: usize, max_bytes: usize) -> Self {
-        Self {
-            max_frames,
-            max_bytes,
-            state: Mutex::default(),
-        }
-    }
-
-    fn reset(&self, generation: u64) {
-        let mut state = self.state.lock().unwrap();
-        state.generation = generation;
-        state.frames.clear();
-        state.bytes = 0;
-        state.eof = false;
-        state.closed = false;
-    }
-
-    fn push(
-        &self,
-        generation: u64,
-        event: Option<TerminalFrame>,
-        wake_tx: &Sender<MirrorCommand>,
-    ) -> bool {
-        let (keep, should_wake) = {
-            let mut state = self.state.lock().unwrap();
-            if generation != state.generation || state.closed {
-                return false;
-            }
-            let keep = match event {
-                None => {
-                    state.eof = true;
-                    state.closed = true;
-                    false
-                }
-                Some(frame) => {
-                    let size = frame_byte_cost(&frame);
-                    let overflow = matches!(frame, TerminalFrame::Resync)
-                        || state.frames.len() >= self.max_frames
-                        || state.bytes.saturating_add(size) > self.max_bytes;
-                    if overflow {
-                        state.frames.clear();
-                        state.bytes = 0;
-                        state.frames.push_back(TerminalFrame::Resync);
-                        state.closed = true;
-                        false
-                    } else {
-                        #[cfg(all(unix, feature = "test-support"))]
-                        runner_core::protocol::terminal::graphics_bench::mark(
-                            "mailbox",
-                            state.frames.len() as u64 + 1,
-                        );
-                        state.bytes += size;
-                        state.frames.push_back(frame);
-                        true
-                    }
-                }
-            };
-            let should_wake = !std::mem::replace(&mut state.wake_pending, true);
-            (keep, should_wake)
-        };
-        if should_wake && wake_tx.send(MirrorCommand::WakeStream).is_err() {
-            return false;
-        }
-        keep
-    }
-
-    fn pop(&self, current_generation: u64) -> Option<Option<TerminalFrame>> {
-        let mut state = self.state.lock().unwrap();
-        if state.generation != current_generation {
-            state.wake_pending = false;
-            return None;
-        }
-        if let Some(frame) = state.frames.pop_front() {
-            state.bytes = state.bytes.saturating_sub(frame_byte_cost(&frame));
-            return Some(Some(frame));
-        }
-        if state.eof {
-            state.eof = false;
-            state.wake_pending = false;
-            return Some(None);
-        }
-        state.wake_pending = false;
-        None
     }
 }
 
@@ -831,110 +717,6 @@ enum MirrorCommand {
         reply: Sender<()>,
     },
     Shutdown,
-}
-
-struct RpcPoolState {
-    queue: VecDeque<Box<dyn FnOnce() + Send>>,
-    workers: usize,
-    idle: usize,
-    closed: bool,
-}
-
-struct BoundedRpcPool {
-    name: &'static str,
-    max_workers: usize,
-    state: Arc<(Mutex<RpcPoolState>, Condvar)>,
-}
-
-impl BoundedRpcPool {
-    fn new(name: &'static str, max_workers: usize) -> Arc<Self> {
-        Arc::new(Self {
-            name,
-            max_workers: max_workers.max(1),
-            state: Arc::new((
-                Mutex::new(RpcPoolState {
-                    queue: VecDeque::new(),
-                    workers: 0,
-                    idle: 0,
-                    closed: false,
-                }),
-                Condvar::new(),
-            )),
-        })
-    }
-
-    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
-        let spawn_worker = {
-            let mut state = self.state.0.lock().unwrap();
-            if state.closed {
-                return;
-            }
-            state.queue.push_back(Box::new(job));
-            if state.idle > 0 {
-                self.state.1.notify_one();
-                false
-            } else if state.workers < self.max_workers {
-                state.workers += 1;
-                true
-            } else {
-                self.state.1.notify_one();
-                false
-            }
-        };
-        if spawn_worker {
-            let shared = Arc::clone(&self.state);
-            let name = self.name;
-            let spawned = thread::Builder::new()
-                .name(name.into())
-                .spawn(move || loop {
-                    let job = {
-                        let mut state = shared.0.lock().unwrap();
-                        loop {
-                            if let Some(job) = state.queue.pop_front() {
-                                break Some(job);
-                            }
-                            if state.closed {
-                                state.workers -= 1;
-                                break None;
-                            }
-                            state.idle += 1;
-                            let (next, wait) = shared
-                                .1
-                                .wait_timeout(state, Duration::from_secs(5))
-                                .unwrap();
-                            state = next;
-                            state.idle -= 1;
-                            if let Some(job) = state.queue.pop_front() {
-                                break Some(job);
-                            }
-                            if state.closed || wait.timed_out() {
-                                state.workers -= 1;
-                                break None;
-                            }
-                        }
-                    };
-                    let Some(job) = job else { return };
-                    job();
-                });
-            if spawned.is_err() {
-                let mut state = self.state.0.lock().unwrap();
-                state.workers = state.workers.saturating_sub(1);
-            }
-        }
-    }
-}
-
-impl Drop for BoundedRpcPool {
-    fn drop(&mut self) {
-        let queued = {
-            let mut state = self.state.0.lock().unwrap();
-            state.closed = true;
-            let queued = std::mem::take(&mut state.queue);
-            self.state.1.notify_all();
-            queued
-        };
-        drop(queued);
-    }
 }
 
 #[derive(Default)]
