@@ -75,7 +75,7 @@ Use the left sidebar view switcher (or **⌘.** / **Ctrl+.**) to switch between 
 
 ## Missions under the chat that started them
 
-By default, a mission started by an agent inside a Runner chat (without targeting another project via `--project`) nests beneath that chat in both **Projects** and **Active**, with live status icons (working, needs you, failed, interrupted, settled). Collapse a chat's chevron to fold its linked missions into a compact summary row.
+By default, a mission started by an agent inside a Runner chat (without targeting another project via `--project`) nests beneath that chat across **Projects**, **Active**, and **All Hosts**, with live status icons (working, needs you, failed, interrupted, settled). Click the count button beside the chat's status to fold or unfold its linked missions without switching chats—when folded, the pill shows the total count and the highest-priority hidden mission state while keeping the chat's own status and location line separate, and hovering it shows the full summary.
 
 Unless linked with `--no-report`, Runner delivers one short `[runner]` report into the chat once idle whenever a linked mission enters **Needs you**, **Failed**, **Interrupted**, or **Settled**. If an unsent draft holds delivery, the pane shows **Report waiting** so you can send or clear the draft, or click **Deliver now** (any unsent draft may be sent with the report). See [Start from a Runner chat](drive-runner-from-agents.md#start-from-a-runner-chat).
 

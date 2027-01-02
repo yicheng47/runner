@@ -571,6 +571,9 @@ fn projects_draw_the_group_outline_and_collapse_it_to_a_summary() {
         assert_eq!(group.contains(&row.center()), inside, "{mission}");
     }
     assert!(visual
+        .debug_bounds(leak(format!("LINK_GROUP_PILL {tab} Expanded 2")))
+        .is_some());
+    assert!(visual
         .debug_bounds(leak(format!("LINK_GROUP_SUMMARY {tab}")))
         .is_none());
 
@@ -580,8 +583,11 @@ fn projects_draw_the_group_outline_and_collapse_it_to_a_summary() {
     visual.simulate_click(toggle.center(), gpui::Modifiers::default());
     visual.run_until_parked();
     assert!(visual
-        .debug_bounds(leak(format!("LINK_GROUP_SUMMARY {tab}")))
+        .debug_bounds(leak(format!("LINK_GROUP_PILL {tab} NeedsYou 2")))
         .is_some());
+    assert!(visual
+        .debug_bounds(leak(format!("LINK_GROUP_SUMMARY {tab}")))
+        .is_none());
     assert!(visual
         .debug_bounds("SIDEBAR_ROW sidebar-mission-m1")
         .is_none());
@@ -694,9 +700,9 @@ fn active_lists_chats_and_missions_under_agents_with_the_linked_group() {
         mark(&mut visual, &m2),
     );
     assert!(near(head.left(), flat.left()), "{head:?} {flat:?}");
-    // The chevron's room moves the chat's mark, line and missions right (Jason, 2026-11-03).
+    // Without the old leading chevron, the chat's mark aligns directly with peer rows (#1966).
     assert!(
-        near(head_mark.left(), flat_mark.left() + px(15.)),
+        near(head_mark.left(), flat_mark.left()),
         "{head_mark:?} {flat_mark:?}"
     );
     assert!(near(flag.left(), head_mark.left() + px(20.)), "{flag:?}");
@@ -707,14 +713,19 @@ fn active_lists_chats_and_missions_under_agents_with_the_linked_group() {
     assert!(branch.right() < flag.left());
     assert!(near(branch.bottom(), grouped.center().y));
     let toggle = bounds(&mut visual, format!("LINK_GROUP_TOGGLE {tab}"));
+    let pill = bounds(&mut visual, format!("LINK_GROUP_PILL {tab} Expanded 1"));
     let outline = bounds(&mut visual, format!("LINK_GROUP_OUTLINE {tab}"));
     assert!(
-        near(toggle.left() - (outline.left() + px(1.)), px(9.)),
-        "the chevron sits 9 px inside the outline: {toggle:?} {outline:?}"
+        near(toggle.size.width, px(48.)) && near(toggle.size.height, px(28.)),
+        "trailing count button target is 48 x 28 px: {toggle:?}"
     );
     assert!(
-        toggle.left() >= head.left() && head_mark.left() - toggle.right() >= px(6.) - px(0.5),
-        "inside the chat row's box, at least 6 px before its mark: {toggle:?} {head_mark:?}"
+        near(pill.size.height, px(20.)) && near(pill.center().y, toggle.center().y),
+        "20 px pill centered inside target: {pill:?} {toggle:?}"
+    );
+    assert!(
+        toggle.left() > head_mark.right() && toggle.right() < head.right(),
+        "count button sits trailing before the chat status: {toggle:?} {head:?}"
     );
     assert!(near(toggle.center().y, head.center().y));
     assert!(
@@ -745,17 +756,18 @@ fn active_lists_chats_and_missions_under_agents_with_the_linked_group() {
             && outline.size.height - collapsed.size.height <= px(2.5),
         "collapsed, the group is one row of the usual height: {collapsed:?} {outline:?} {flat:?}"
     );
-    let summary = bounds(&mut visual, format!("LINK_GROUP_SUMMARY {tab}"));
+    let collapsed_loc = bounds(&mut visual, format!("ACTIVE_LOCATION {tab}"));
     let collapsed_title = bounds(&mut visual, format!("ACTIVE_TITLE {tab}"));
     assert!(
-        collapsed.contains(&summary.center()) && summary.top() >= collapsed_title.bottom() - px(1.),
-        "the summary is the row's second line: {summary:?} {collapsed_title:?}"
+        collapsed.contains(&collapsed_loc.center())
+            && collapsed_loc.top() >= collapsed_title.bottom() - px(1.),
+        "folding keeps the chat's location line independent: {collapsed_loc:?} {collapsed_title:?}"
     );
     assert!(
         visual
-            .debug_bounds(leak(format!("ACTIVE_LOCATION {tab}")))
+            .debug_bounds(leak(format!("LINK_GROUP_SUMMARY {tab}")))
             .is_none(),
-        "in place of the folder line"
+        "collapsed summary line is removed"
     );
     // A hovered row shows its actions instead of its state.
     visual.simulate_mouse_move(
@@ -764,18 +776,24 @@ fn active_lists_chats_and_missions_under_agents_with_the_linked_group() {
         gpui::Modifiers::default(),
     );
     visual.run_until_parked();
-    assert!(visual
-        .debug_bounds(leak(format!("LINK_GROUP_STATE {tab} NeedsYou")))
-        .or_else(|| {
-            ["None", "Unavailable", "Unread", "Working", "Error"]
-                .into_iter()
-                .find_map(|state| {
-                    visual.debug_bounds(leak(format!("LINK_GROUP_STATE {tab} {state}")))
-                })
-        })
-        .is_some_and(|glyph| collapsed.contains(&glyph.center())));
-    let toggle = bounds(&mut visual, format!("LINK_GROUP_TOGGLE {tab}"));
-    visual.simulate_click(toggle.center(), gpui::Modifiers::default());
+    let collapsed_toggle = bounds(&mut visual, format!("LINK_GROUP_TOGGLE {tab}"));
+    assert!(
+        near(collapsed_toggle.left(), toggle.left())
+            && near(collapsed_toggle.size.width, toggle.size.width),
+        "count stays in the same horizontal place when folding: before={toggle:?} after={collapsed_toggle:?}"
+    );
+    assert!([
+        "NeedsYou",
+        "Failed",
+        "Interrupted",
+        "Working",
+        "Unread",
+        "Quiet"
+    ]
+    .into_iter()
+    .find_map(|state| { visual.debug_bounds(leak(format!("LINK_GROUP_PILL {tab} {state} 1"))) })
+    .is_some_and(|pill| collapsed.contains(&pill.center())));
+    visual.simulate_click(collapsed_toggle.center(), gpui::Modifiers::default());
     visual.run_until_parked();
     assert!(
         visual.debug_bounds(title(&m2)).is_some(),
@@ -1004,9 +1022,9 @@ fn mission_rows_show_the_daemons_state_over_their_members_statuses() {
     visual.run_until_parked();
     assert!(
         visual
-            .debug_bounds(leak(format!("LINK_GROUP_STATE {tab} NeedsYou")))
+            .debug_bounds(leak(format!("LINK_GROUP_PILL {tab} NeedsYou 2")))
             .is_some(),
-        "a collapsed group's head shows its most urgent mission"
+        "a folded group's count button shows its highest-priority hidden mission signal"
     );
 }
 
@@ -2723,22 +2741,23 @@ fn only_the_last_linked_mission_rounds_into_the_outlines_corners() {
     let radius = |px: f32| Some(gpui::AbsoluteLength::from(rems(px / 16.)));
     let square = radius(0.);
     for shape in [
-        MissionShape::projects(26., false),
-        MissionShape::active(false, false),
+        MissionShape::linked(false, false),
+        MissionShape::linked(true, false),
     ] {
         assert!(
             corners(shape) == [square; 4],
             "a middle row meets the outline square"
         );
     }
-    assert!(
-        corners(MissionShape::projects(26., true)) == [square, square, radius(5.), radius(5.)],
-        "Projects' row starts at the outline's inner edge"
-    );
-    assert!(
-        corners(MissionShape::active(false, true)) == [square, square, radius(6.), radius(6.)],
-        "Active's lies under the outline itself"
-    );
+    for shape in [
+        MissionShape::linked(false, true),
+        MissionShape::linked(true, true),
+    ] {
+        assert!(
+            corners(shape) == [square, square, radius(6.), radius(6.)],
+            "the last linked mission rounds into the flush outline's bottom corners"
+        );
+    }
 }
 
 #[test]
@@ -2919,13 +2938,13 @@ fn a_groups_line_starts_at_the_chats_mark_and_its_rows_align_with_flat_rows() {
         (m2, m1, m2_flag, m1_flag)
     };
 
-    // The chat's row moves right to give the chevron room (Jason, 2026-11-03).
+    // Without the old leading chevron, the chat's mark aligns directly with peer rows (#1966).
     let head_mark = bounds(&mut f, format!("SIDEBAR_MARK sidebar-tab-{tab}"));
     let flat_mark = bounds(&mut f, "SIDEBAR_MARK sidebar-mission-m3".into());
     let mark = head_mark.center().x;
     assert!(
-        near(head_mark.left(), flat_mark.left() + px(9.)),
-        "the chat's mark sits right of a flat row's to fit the chevron: {head_mark:?} {flat_mark:?}"
+        near(head_mark.left(), flat_mark.left()),
+        "the chat's mark aligns with peer rows: {head_mark:?} {flat_mark:?}"
     );
     for flag in [first_flag, last_flag] {
         assert!(
@@ -2939,20 +2958,29 @@ fn a_groups_line_starts_at_the_chats_mark_and_its_rows_align_with_flat_rows() {
     );
     for row in [head, first, last] {
         assert!(
-            near(row.right(), flat.right()),
-            "trailing icons line up with flat rows: {row:?} {flat:?}"
+            near(row.left(), flat.left()) && near(row.right(), flat.right()),
+            "linked group rows align flush with flat rows: {row:?} {flat:?}"
         );
     }
 
     let toggle = bounds(&mut f, format!("LINK_GROUP_TOGGLE {tab}"));
+    let pill = bounds(&mut f, format!("LINK_GROUP_PILL {tab} Expanded 2"));
     let outline = bounds(&mut f, format!("LINK_GROUP_OUTLINE {tab}"));
     assert!(
         near(toggle.center().y, head.center().y),
-        "the chevron is centred on the chat's row"
+        "the count button is centred on the chat's row"
     );
     assert!(
-        near(head.left(), outline.left() + px(1.)) && near(head.right(), outline.right()),
-        "the chat row's box spans the group's inner width: {head:?} {outline:?}"
+        near(toggle.size.width, px(48.)) && near(toggle.size.height, px(28.)),
+        "the count button target is 48 x 28 px: {toggle:?}"
+    );
+    assert!(
+        near(pill.size.height, px(20.)) && near(pill.center().y, toggle.center().y),
+        "the 20 px pill is centred in the target: {pill:?} {toggle:?}"
+    );
+    assert!(
+        near(head.left(), outline.left()) && near(head.right(), outline.right()),
+        "the chat row's box spans the group's width: {head:?} {outline:?}"
     );
     for row in [first, last] {
         assert!(
@@ -2961,16 +2989,8 @@ fn a_groups_line_starts_at_the_chats_mark_and_its_rows_align_with_flat_rows() {
         );
     }
     assert!(
-        toggle.left() >= head.left() && toggle.right() <= head_mark.left(),
-        "the chevron sits inside the chat row's box, before its mark"
-    );
-    assert!(
-        near(toggle.left() - (outline.left() + px(1.)), px(9.)),
-        "the chevron sits 9 px inside the outline: {toggle:?} {outline:?}"
-    );
-    assert!(
-        head_mark.left() - toggle.right() >= px(6.) - px(0.5),
-        "at least 6 px from the chevron to the chat's mark: {toggle:?} {head_mark:?}"
+        toggle.left() > head_mark.right() && toggle.right() < head.right(),
+        "the count button sits trailing before the chat's own status: {toggle:?} {head:?}"
     );
 
     let stub = bounds(&mut f, format!("LINK_STUB {tab}"));
@@ -3032,13 +3052,18 @@ fn a_pinned_link_group_in_projects_lines_up_with_the_pinned_rows() {
 
     let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= px(1.);
     let toggle = f.bounds(&format!("LINK_GROUP_TOGGLE {tab_b}"));
+    let peer_mark = f.bounds(&format!("SIDEBAR_MARK sidebar-tab-{tab_a}"));
     let mark = f.bounds(&format!("SIDEBAR_MARK sidebar-tab-{tab_b}"));
     let stub = f.bounds(&format!("LINK_STUB {tab_b}"));
     let flag = f.bounds("SIDEBAR_MARK sidebar-mission-m-b1");
     let mission = f.bounds("SIDEBAR_ROW sidebar-mission-m-b1");
     assert!(
-        near(toggle.left() - (outline.left() + px(1.)), px(9.)),
-        "the chevron sits 9 px inside the outline: {toggle:?} {outline:?}"
+        near(mark.left(), peer_mark.left()),
+        "pinned linked group mark aligns with peer pinned row: {mark:?} {peer_mark:?}"
+    );
+    assert!(
+        toggle.left() > mark.right() && toggle.right() < outline.right(),
+        "pinned linked group count button sits trailing before status: {toggle:?} {outline:?}"
     );
     assert!(near(stub.center().x, mark.center().x), "{stub:?} {mark:?}");
     assert!(
@@ -3083,7 +3108,7 @@ fn a_pinned_groups_chevron_clears_the_pin_and_its_line_follows_the_drawn_mark() 
     };
     let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= px(1.);
 
-    // Expanded: the chevron clears the pin; the line starts at the mark after it.
+    // Expanded: pin leads mark at the usual peer padding; trailing count button sits before status.
     let head = bounds(&mut f, format!("SIDEBAR_ROW sidebar-tab-{tab}"));
     let pin = bounds(&mut f, format!("SIDEBAR_PIN sidebar-tab-{tab}"));
     let mark = bounds(&mut f, format!("SIDEBAR_MARK sidebar-tab-{tab}"));
@@ -3091,12 +3116,12 @@ fn a_pinned_groups_chevron_clears_the_pin_and_its_line_follows_the_drawn_mark() 
     let outline = bounds(&mut f, format!("LINK_GROUP_OUTLINE {tab}"));
     assert!(pin.right() <= mark.left(), "the pin leads the mark");
     assert!(
-        near(toggle.left() - (outline.left() + px(1.)), px(9.)),
-        "the chevron sits 9 px inside the outline: {toggle:?} {outline:?}"
+        near(pin.left(), head.left() + px(11.)),
+        "pin stays at normal row padding with no leading chevron shift: {pin:?} {head:?}"
     );
     assert!(
-        pin.left() - toggle.right() >= px(6.) - px(0.5),
-        "at least 6 px from the chevron to the pin: {toggle:?} {pin:?}"
+        toggle.left() > mark.right() && toggle.right() < head.right(),
+        "trailing count button sits before chat status: {toggle:?} {head:?}"
     );
     assert!(near(toggle.center().y, head.center().y));
     let stub = bounds(&mut f, format!("LINK_STUB {tab}"));
@@ -3121,8 +3146,7 @@ fn a_pinned_groups_chevron_clears_the_pin_and_its_line_follows_the_drawn_mark() 
         );
     }
 
-    // Renaming: the field shows no pin, and the line follows the mark it draws. The
-    // row keeps its full-width box with the chevron inside it.
+    // Renaming: the field shows no pin, and the line follows the mark it draws.
     let rename = |f: &mut RootFixture, on: bool| {
         let tab = f.tab.clone();
         f.visual.update(|window, cx| {
@@ -3160,16 +3184,16 @@ fn a_pinned_groups_chevron_clears_the_pin_and_its_line_follows_the_drawn_mark() 
     let field = bounds(&mut f, format!("SIDEBAR_ROW sidebar-rename-{tab}"));
     let toggle = bounds(&mut f, format!("LINK_GROUP_TOGGLE {tab}"));
     assert!(
-        near(field.left(), outline.left() + px(1.)) && near(field.right(), outline.right()),
-        "renaming, the chat row's box spans the group's inner width: {field:?} {outline:?}"
+        near(field.left(), outline.left()) && near(field.right(), outline.right()),
+        "renaming, the chat row's box spans the group's width: {field:?} {outline:?}"
     );
     assert!(
-        toggle.left() >= field.left() && renamed.left() - toggle.right() >= px(6.) - px(0.5),
-        "renaming, the chevron stays inside the row's box, before its mark: {toggle:?} {renamed:?}"
+        toggle.left() > renamed.right() && toggle.right() < field.right(),
+        "renaming, the count button stays trailing inside the row: {toggle:?} {field:?}"
     );
     rename(&mut f, false);
 
-    // Collapsed: the chevron still clears the pin.
+    // Collapsed: no summary subtitle; pin and trailing count button stay aligned.
     let collapse_tab = tab.clone();
     f.sidebar.update(&mut f.visual, |sidebar, cx| {
         sidebar.update_app_settings(cx, true, move |settings| {
@@ -3183,64 +3207,54 @@ fn a_pinned_groups_chevron_clears_the_pin_and_its_line_follows_the_drawn_mark() 
     assert!(f
         .visual
         .debug_bounds(leak(format!("LINK_GROUP_SUMMARY {tab}")))
-        .is_some());
+        .is_none());
     let head = bounds(&mut f, format!("SIDEBAR_ROW sidebar-tab-{tab}"));
     let pin = bounds(&mut f, format!("SIDEBAR_PIN sidebar-tab-{tab}"));
     let toggle = bounds(&mut f, format!("LINK_GROUP_TOGGLE {tab}"));
     let outline = bounds(&mut f, format!("LINK_GROUP_OUTLINE {tab}"));
-    let summary = bounds(&mut f, format!("LINK_GROUP_SUMMARY {tab}"));
     let mark = bounds(&mut f, format!("SIDEBAR_MARK sidebar-tab-{tab}"));
     assert!(
-        head.contains(&summary.center()) && near(summary.left(), mark.right() + px(6.)),
-        "collapsed, the summary is the chat row's second line, in its label column: {summary:?} {mark:?} {head:?}"
-    );
-    assert!(
-        near(head.left(), outline.left() + px(1.)) && near(head.right(), outline.right()),
+        near(head.left(), outline.left()) && near(head.right(), outline.right()),
         "collapsed, the group is one row: {head:?} {outline:?}"
     );
     assert!(
-        near(toggle.left() - (outline.left() + px(1.)), px(9.)),
-        "collapsed: {toggle:?} {outline:?}"
+        near(pin.left(), head.left() + px(11.)),
+        "collapsed: pin stays at peer padding: {pin:?} {head:?}"
     );
     assert!(
-        pin.left() - toggle.right() >= px(6.) - px(0.5),
-        "collapsed: {toggle:?} {pin:?}"
+        toggle.left() > mark.right() && toggle.right() < head.right(),
+        "collapsed: trailing count button sits inside row: {toggle:?} {head:?}"
     );
     assert!(near(toggle.center().y, head.center().y));
-    let group_state = |f: &mut RootFixture| {
+    let group_pill = |f: &mut RootFixture| {
         [
-            "None",
-            "Unavailable",
-            "Unread",
-            "Working",
             "NeedsYou",
-            "Error",
+            "Failed",
+            "Interrupted",
+            "Working",
+            "Unread",
+            "Quiet",
         ]
         .into_iter()
         .find_map(|state| {
             f.visual
-                .debug_bounds(leak(format!("LINK_GROUP_STATE {} {state}", f.tab)))
+                .debug_bounds(leak(format!("LINK_GROUP_PILL {} {state} 2", f.tab)))
         })
-        .expect("the collapsed head shows its group's state")
+        .expect("the folded head shows its count pill")
     };
-    assert!(head.contains(&group_state(&mut f).center()));
+    assert!(head.contains(&group_pill(&mut f).center()));
 
-    // Renaming a collapsed group: the field replaces only the title.
+    // Renaming a collapsed group: the field replaces only the title and keeps the count pill.
     rename(&mut f, true);
     let field = bounds(&mut f, format!("SIDEBAR_ROW sidebar-rename-{tab}"));
     let mark = bounds(&mut f, format!("SIDEBAR_MARK sidebar-rename-{tab}"));
-    let summary = bounds(&mut f, format!("LINK_GROUP_SUMMARY {tab}"));
     let toggle = bounds(&mut f, format!("LINK_GROUP_TOGGLE {tab}"));
     assert!(
-        near(field.left(), outline.left() + px(1.)) && near(field.right(), outline.right()),
+        near(field.left(), outline.left()) && near(field.right(), outline.right()),
         "collapsed and renaming, the group is still one row: {field:?} {outline:?}"
     );
-    assert!(
-        field.contains(&summary.center()) && near(summary.left(), mark.right() + px(6.)),
-        "the summary stays under the field: {summary:?} {mark:?}"
-    );
-    assert!(field.contains(&group_state(&mut f).center()));
-    assert!(toggle.left() >= field.left() && toggle.right() <= mark.left());
+    assert!(field.contains(&group_pill(&mut f).center()));
+    assert!(toggle.left() > mark.right() && toggle.right() < field.right());
 }
 
 #[test]
@@ -6355,4 +6369,771 @@ fn active_drag_and_cross_project_i18n_keys_resolve_in_english_and_chinese() {
             "目标标签页已移动或不再可用。"
         );
     });
+}
+
+#[test]
+fn linked_mission_pill_style_keeps_legible_warning_and_error_contrast_across_all_themes() {
+    use super::link::{linked_mission_pill_style, LinkedMissionSignal};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+
+    for variant in crate::theme::ThemeVariant::ALL {
+        crate::theme::set_active_variant(variant);
+        let expanded = linked_mission_pill_style(false, LinkedMissionSignal::NeedsYou);
+        assert_eq!(
+            expanded.bg,
+            gpui::transparent_black(),
+            "{variant:?}: expanded pill has no fill"
+        );
+        assert_eq!(expanded.count_weight, gpui::FontWeight::MEDIUM);
+
+        for signal in [
+            LinkedMissionSignal::NeedsYou,
+            LinkedMissionSignal::Interrupted,
+            LinkedMissionSignal::Failed,
+        ] {
+            let style = linked_mission_pill_style(true, signal);
+            assert_eq!(style.count_weight, gpui::FontWeight::SEMIBOLD);
+            assert!(
+                style.bg.a > 0.,
+                "{variant:?} {signal:?}: folded pill has fill"
+            );
+            let tone = match signal {
+                LinkedMissionSignal::Failed => crate::theme::danger(),
+                _ => crate::theme::warning(),
+            };
+            for base in [crate::theme::sidebar(), crate::theme::sidebar_selected()] {
+                let surface = crate::theme::surface_tint(base, tone, style.bg.a);
+                let ratio =
+                    crate::theme::contrast_ratio(style.count_color.to_rgb(), surface.to_rgb());
+                assert!(
+                    ratio >= 4.7,
+                    "{variant:?} {signal:?}: foreground contrast {ratio:.2} must stay legible"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn linked_mission_signal_priority_summary_and_live_updates() {
+    use super::link::{group_summary_text, LinkedMissionSignal};
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+
+    // Unit-check localized summary text and action labels in English and Simplified Chinese.
+    crate::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+        assert_eq!(crate::i18n::text("ui.expand_missions"), "Expand missions");
+        assert_eq!(
+            crate::i18n::text("ui.collapse_missions"),
+            "Collapse missions"
+        );
+        assert_eq!(
+            group_summary_text(
+                &[
+                    Some(MissionPhase::NeedsYou),
+                    Some(MissionPhase::Failed),
+                    Some(MissionPhase::Working),
+                ],
+                &[
+                    LinkedMissionSignal::NeedsYou,
+                    LinkedMissionSignal::Failed,
+                    LinkedMissionSignal::Working,
+                ],
+                LinkedMissionSignal::NeedsYou,
+            ),
+            "3 missions · 1 needs you"
+        );
+        assert_eq!(
+            group_summary_text(
+                &[Some(MissionPhase::Settled), Some(MissionPhase::Settled)],
+                &[LinkedMissionSignal::Unread, LinkedMissionSignal::Quiet],
+                LinkedMissionSignal::Unread,
+            ),
+            "2 missions · 1 unread"
+        );
+        assert_eq!(
+            group_summary_text(
+                &[Some(MissionPhase::Settled), Some(MissionPhase::Ended)],
+                &[LinkedMissionSignal::Quiet, LinkedMissionSignal::Quiet],
+                LinkedMissionSignal::Quiet,
+            ),
+            "2 missions · 1 settled"
+        );
+    });
+    crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        assert_eq!(crate::i18n::text("ui.expand_missions"), "展开任务");
+        assert_eq!(crate::i18n::text("ui.collapse_missions"), "折叠任务");
+        assert_eq!(
+            group_summary_text(
+                &[Some(MissionPhase::Settled), Some(MissionPhase::Settled)],
+                &[LinkedMissionSignal::Unread, LinkedMissionSignal::Quiet],
+                LinkedMissionSignal::Unread,
+            ),
+            "2 个任务 · 1 个未读"
+        );
+    });
+
+    // Live transition across all 6 folded signals while keeping chat status independent.
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, tab) = store_with_group(&mut cx, temp.path(), &[("chat", "codex")]);
+    for mission in ["m1", "m2", "m3"] {
+        link(&store, &mut cx, mission, Some(linked("chat")));
+    }
+    store.update(&mut cx, |store, cx| {
+        store.session_statuses.insert(
+            "chat".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    activity: Activity::Working,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        for m in &mut store.missions {
+            m.phase = Some(match m.mission.id.as_str() {
+                "m1" => MissionPhase::NeedsYou,
+                "m2" => MissionPhase::Failed,
+                _ => MissionPhase::Working,
+            });
+            m.session_statuses.clear();
+        }
+        store
+            .settings
+            .sidebar_collapsed_link_groups
+            .insert(tab.clone());
+        cx.notify();
+    });
+
+    let sidebar = cx.new(|cx| Sidebar::new(WeakEntity::new_invalid(), store.clone(), None, cx));
+    let host = cx.add_window(|_, _| ScopeRender {
+        sidebar: sidebar.clone(),
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(280.), px(600.)));
+    visual.simulate_mouse_move(
+        gpui::point(px(270.), px(590.)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    visual.run_until_parked();
+
+    let assert_state = |visual: &mut VisualTestContext, expected: &str| {
+        assert!(
+            visual
+                .debug_bounds(leak(format!("LINK_GROUP_PILL {tab} {expected} 3")))
+                .is_some(),
+            "expected folded pill {expected} 3"
+        );
+        assert!(
+            visual.debug_bounds("STATUS_ROLLUP:Working").is_some(),
+            "chat keeps its own Working spinner independently of folded mission signal {expected}"
+        );
+    };
+
+    assert_state(&mut visual, "NeedsYou");
+
+    // Resolve NeedsYou -> Failed surfaces while staying folded.
+    store.update(&mut visual, |store, cx| {
+        for m in &mut store.missions {
+            if m.mission.id == "m1" {
+                m.phase = Some(MissionPhase::Working);
+            }
+        }
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_state(&mut visual, "Failed");
+
+    // Resolve Failed -> Interrupted surfaces.
+    store.update(&mut visual, |store, cx| {
+        for m in &mut store.missions {
+            if m.mission.id == "m2" {
+                m.phase = Some(MissionPhase::Interrupted);
+            }
+        }
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_state(&mut visual, "Interrupted");
+
+    // Resolve Interrupted -> Working surfaces.
+    store.update(&mut visual, |store, cx| {
+        for m in &mut store.missions {
+            if m.mission.id == "m2" {
+                m.phase = Some(MissionPhase::Settled);
+            }
+        }
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_state(&mut visual, "Working");
+
+    // All settled, one unread -> Unread surfaces.
+    store.update(&mut visual, |store, cx| {
+        for m in &mut store.missions {
+            m.phase = Some(MissionPhase::Settled);
+            if m.mission.id == "m3" {
+                m.session_statuses = vec![(
+                    "slot-3".into(),
+                    AgentStatus {
+                        lifecycle: Lifecycle::Running,
+                        unread_since: Some(42),
+                        ..Default::default()
+                    },
+                )];
+            }
+        }
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_state(&mut visual, "Unread");
+
+    // Verify the count stays horizontally stationary between folded Unread (5 px dot
+    // inside fixed 11 px leading slot) and open (11 px flag).
+    let unread_count = visual
+        .debug_bounds(leak(format!("LINK_GROUP_TOGGLE_COUNT {tab} 3")))
+        .expect("folded Unread count bounds");
+    let unread_icon = visual
+        .debug_bounds(leak(format!("LINK_GROUP_TOGGLE_ICON {tab}")))
+        .expect("folded Unread leading icon wrapper bounds");
+    assert!(
+        (unread_icon.size.width - px(11.)).abs() <= px(0.5)
+            && (unread_icon.size.height - px(11.)).abs() <= px(0.5),
+        "Unread leading icon wrapper must hold an 11x11 square: {unread_icon:?}"
+    );
+    store.update(&mut visual, |store, cx| {
+        store.settings.sidebar_collapsed_link_groups.remove(&tab);
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds(leak(format!("LINK_GROUP_PILL {tab} Expanded 3")))
+            .is_some(),
+        "expected expanded pill"
+    );
+    let open_count = visual
+        .debug_bounds(leak(format!("LINK_GROUP_TOGGLE_COUNT {tab} 3")))
+        .expect("expanded count bounds");
+    assert!(
+        (unread_count.center().x - open_count.center().x).abs() <= px(0.5),
+        "count center x must stay stable between folded Unread and open (unread={unread_count:?}, open={open_count:?})"
+    );
+    store.update(&mut visual, |store, cx| {
+        store
+            .settings
+            .sidebar_collapsed_link_groups
+            .insert(tab.clone());
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_state(&mut visual, "Unread");
+
+    // Mark read -> Quiet surfaces.
+    store.update(&mut visual, |store, cx| {
+        for m in &mut store.missions {
+            m.session_statuses.clear();
+        }
+        cx.notify();
+    });
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert_state(&mut visual, "Quiet");
+
+    // Removing the last link removes the count button and reclaims the space.
+    for mission in ["m1", "m2", "m3"] {
+        link(&store, &mut visual, mission, None);
+    }
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    assert!(
+        visual
+            .debug_bounds(leak(format!("LINK_GROUP_TOGGLE {tab}")))
+            .is_none(),
+        "removing the last linked mission removes the count button"
+    );
+}
+
+#[test]
+fn linked_mission_count_button_hit_targets_focus_selection_hover_shortcuts_and_a11y() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+    f.link("m-b1", "chat-b");
+    f.link("m-b2", "chat-b");
+    f.store.update(&mut f.visual, |store, cx| {
+        for m in &mut store.missions {
+            if m.mission.id == "m-b1" {
+                m.phase = Some(MissionPhase::NeedsYou);
+            } else if m.mission.id == "m-b2" {
+                m.phase = Some(MissionPhase::Working);
+            }
+        }
+        store.session_statuses.insert(
+            "chat-b".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    activity: Activity::Working,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+
+    // Put real NativeRoot selection on tab_a and focus on a separate focus probe so
+    // clicking tab_b's count button proves neither selection nor focus moves across
+    // both Projects and Active.
+    let tab_a = f.tab_a.clone();
+    let tab_b = f.tab_b.clone();
+    let test_focus = f.visual.update(|_, cx| cx.focus_handle());
+    let focus_probe = test_focus.clone();
+    for preset in [
+        crate::app_settings::PresetKind::Projects,
+        crate::app_settings::PresetKind::Active,
+    ] {
+        f.select_view(preset);
+        f.set_pinned_section(preset, false);
+        f.store.update(&mut f.visual, |store, cx| {
+            store.settings.sidebar_collapsed_link_groups.clear();
+            cx.notify();
+        });
+        f.refresh_ui();
+
+        let tab_a_row_sel = leak(match preset {
+            crate::app_settings::PresetKind::Projects => format!("SIDEBAR_ROW sidebar-tab-{tab_a}"),
+            _ => format!("SIDEBAR_ROW active-{tab_a}"),
+        });
+        let tab_a_row = f.bounds(tab_a_row_sel);
+        f.visual
+            .simulate_click(tab_a_row.center(), gpui::Modifiers::default());
+        f.refresh_ui();
+        f.visual.update(|window, cx| {
+            focus_probe.focus(window, cx);
+        });
+        f.refresh_ui();
+        assert!(
+            f.sidebar.read_with(&f.visual, |s, cx| {
+                s.tab_selected(&tab_a, cx) && !s.tab_selected(&tab_b, cx)
+            }),
+            "{preset:?}: tab_a must be selected before clicking tab_b's count button"
+        );
+        assert!(
+            f.visual.update(|window, _| focus_probe.is_focused(window)),
+            "{preset:?}: focus probe must be focused before clicking tab_b's count button"
+        );
+
+        let toggle_sel = leak(format!("LINK_GROUP_TOGGLE {tab_b}"));
+        let icon_sel = leak(format!("LINK_GROUP_TOGGLE_ICON {tab_b}"));
+        let count_sel = leak(format!("LINK_GROUP_TOGGLE_COUNT {tab_b} 2"));
+        let chevron_sel = leak(format!("LINK_GROUP_TOGGLE_CHEVRON {tab_b}"));
+        let row_sel = leak(match preset {
+            crate::app_settings::PresetKind::Projects => format!("SIDEBAR_ROW sidebar-tab-{tab_b}"),
+            _ => format!("SIDEBAR_ROW active-{tab_b}"),
+        });
+
+        let toggle_expanded = f.bounds(toggle_sel);
+        let count_expanded = f.bounds(count_sel);
+        let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= px(1.);
+        assert!(
+            near(toggle_expanded.size.width, px(48.)) && near(toggle_expanded.size.height, px(28.)),
+            "{preset:?}: click target is 48x28 px: {toggle_expanded:?}"
+        );
+
+        // 1. Clicking icon, number, and chevron separately each toggle once in place
+        //    without stealing focus or moving selection.
+        for (part_name, part_sel, expect_collapsed) in [
+            ("icon", icon_sel, true),
+            ("number", count_sel, false),
+            ("chevron", chevron_sel, true),
+        ] {
+            let part = f.bounds(part_sel);
+            f.visual
+                .simulate_click(part.center(), gpui::Modifiers::default());
+            f.refresh_ui();
+            let is_collapsed = f.store.read_with(&f.visual, |store, _| {
+                store
+                    .settings
+                    .sidebar_collapsed_link_groups
+                    .contains(&tab_b)
+            });
+            assert_eq!(
+                is_collapsed, expect_collapsed,
+                "{preset:?}: clicking {part_name} must toggle once"
+            );
+            assert!(
+                f.visual.update(|window, _| focus_probe.is_focused(window)),
+                "{preset:?}: clicking {part_name} must preserve focus"
+            );
+            assert!(
+                f.sidebar.read_with(&f.visual, |s, cx| {
+                    s.tab_selected(&tab_a, cx) && !s.tab_selected(&tab_b, cx)
+                }),
+                "{preset:?}: clicking {part_name} must preserve selection on tab_a"
+            );
+            let after_toggle = f.bounds(toggle_sel);
+            let after_count = f.bounds(count_sel);
+            assert!(
+                near(after_toggle.left(), toggle_expanded.left()),
+                "{preset:?}: clicking {part_name} keeps count button horizontal position"
+            );
+            assert!(
+                (after_count.center().x - count_expanded.center().x).abs() <= px(0.5),
+                "{preset:?}: clicking {part_name} keeps count center x stable (before={count_expanded:?}, after={after_count:?})"
+            );
+        }
+
+        // 2. Hovering the count button keeps the chat's own status (no `⋯`);
+        //    hovering the title exposes `⋯`.
+        let toggle_bounds = f.bounds(toggle_sel);
+        f.visual
+            .simulate_mouse_move(toggle_bounds.center(), None, gpui::Modifiers::default());
+        f.refresh_ui();
+        assert!(
+            f.sidebar.read_with(&f.visual, |s, _| {
+                s.hovered_link_toggle.as_deref() == Some(tab_b.as_str())
+                    && !s.row_shows_hover_actions(&tab_b, true)
+            }),
+            "{preset:?}: hovering count button suppresses row `⋯` so chat status stays visible"
+        );
+        let row_bounds = f.bounds(row_sel);
+        let title_point = gpui::point(row_bounds.left() + px(40.), row_bounds.center().y);
+        f.visual
+            .simulate_mouse_move(title_point, None, gpui::Modifiers::default());
+        f.refresh_ui();
+        assert!(
+            f.sidebar.read_with(&f.visual, |s, _| {
+                s.row_shows_hover_actions(&tab_b, true)
+            }),
+            "{preset:?}: hovering title exposes row `⋯` menu action"
+        );
+
+        // 3. With shortcut hints shown, clicking the left edge (icon) of the count button
+        //    while handle_shortcut_interaction suppresses pills on MouseDown still toggles once!
+        f.sidebar.update(&mut f.visual, |sidebar, cx| {
+            sidebar.set_test_shortcut_pills_shown(cx);
+        });
+        f.refresh_ui();
+        let icon_with_pills = f.bounds(icon_sel);
+        let collapsed_before = f.store.read_with(&f.visual, |store, _| {
+            store
+                .settings
+                .sidebar_collapsed_link_groups
+                .contains(&tab_b)
+        });
+        // Simulate real pointer timing through app_shell's capture_any_mouse_down:
+        // MouseDown hides shortcut pills -> repaint shifts button right -> MouseUp arrives
+        // at the original icon point.
+        f.visual.simulate_mouse_down(
+            icon_with_pills.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        f.refresh_ui();
+        f.visual.simulate_mouse_up(
+            icon_with_pills.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        f.refresh_ui();
+        let collapsed_after = f.store.read_with(&f.visual, |store, _| {
+            store
+                .settings
+                .sidebar_collapsed_link_groups
+                .contains(&tab_b)
+        });
+        assert_ne!(
+            collapsed_before, collapsed_after,
+            "{preset:?}: clicking count icon while shortcut pills hide on MouseDown must still toggle once"
+        );
+        assert!(
+            f.visual.update(|window, _| focus_probe.is_focused(window)),
+            "{preset:?}: hint-suppression count click must preserve focus"
+        );
+        assert!(
+            f.sidebar.read_with(&f.visual, |s, cx| {
+                s.tab_selected(&tab_a, cx) && !s.tab_selected(&tab_b, cx)
+            }),
+            "{preset:?}: hint-suppression count click must preserve selection on tab_a"
+        );
+        // A normal click right afterward (without shortcut pills) still toggles once.
+        let toggle_after = f.bounds(toggle_sel);
+        f.visual
+            .simulate_click(toggle_after.center(), gpui::Modifiers::default());
+        f.refresh_ui();
+        let collapsed_reverted = f.store.read_with(&f.visual, |store, _| {
+            store
+                .settings
+                .sidebar_collapsed_link_groups
+                .contains(&tab_b)
+        });
+        assert_eq!(
+            collapsed_reverted, collapsed_before,
+            "{preset:?}: subsequent normal click after shortcut-hide click still toggles once"
+        );
+        assert!(
+            f.visual.update(|window, _| focus_probe.is_focused(window)),
+            "{preset:?}: normal count click after shortcut-hide click must preserve focus"
+        );
+        assert!(
+            f.sidebar.read_with(&f.visual, |s, cx| {
+                s.tab_selected(&tab_a, cx) && !s.tab_selected(&tab_b, cx)
+            }),
+            "{preset:?}: normal count click after shortcut-hide click must preserve selection on tab_a"
+        );
+
+        // 4. AccessKit tree exposes localized action, expanded state, summary description,
+        //    and Click action in both English and Simplified Chinese.
+        f.store.update(&mut f.visual, |store, cx| {
+            store
+                .settings
+                .sidebar_collapsed_link_groups
+                .insert(tab_b.clone());
+            cx.notify();
+        });
+        f.visual.simulate_accessibility_activation();
+        f.refresh_ui();
+        let find_button =
+            |visual: &mut VisualTestContext, label: &str| -> Option<serde_json::Value> {
+                let tree: serde_json::Value = serde_json::from_str(
+                    &visual
+                        .update(|window, _| window.debug_a11y_tree_json())
+                        .expect("a11y tree"),
+                )
+                .unwrap();
+                tree["nodes"]
+                    .as_object()?
+                    .values()
+                    .find(|node| node["aria"]["label"].as_str() == Some(label))
+                    .cloned()
+            };
+        let folded_node = find_button(&mut f.visual, "Expand missions")
+            .expect("folded count button must appear in AccessKit tree");
+        assert_eq!(folded_node["aria"]["role"].as_str(), Some("Button"));
+        assert_eq!(folded_node["aria"]["expanded"].as_bool(), Some(false));
+        assert_eq!(
+            folded_node["aria"]["description"].as_str(),
+            Some("2 missions · 1 needs you")
+        );
+        assert!(folded_node["aria"]["on_action"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("Click"))));
+
+        crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            f.sidebar.update(&mut f.visual, |_, cx| cx.notify());
+            f.refresh_ui();
+            let zh_node = find_button(&mut f.visual, "展开任务")
+                .expect("zh-Hans folded count button must appear in AccessKit tree");
+            assert_eq!(zh_node["aria"]["expanded"].as_bool(), Some(false));
+            assert_eq!(
+                zh_node["aria"]["description"].as_str(),
+                Some("2 个任务 · 1 个需要你")
+            );
+        });
+
+        // Unfold -> AccessKit label flips to Collapse missions and expanded=true.
+        f.store.update(&mut f.visual, |store, cx| {
+            store.settings.sidebar_collapsed_link_groups.remove(&tab_b);
+            cx.notify();
+        });
+        f.refresh_ui();
+        let open_node = find_button(&mut f.visual, "Collapse missions")
+            .expect("expanded count button must update AccessKit label");
+        assert_eq!(open_node["aria"]["expanded"].as_bool(), Some(true));
+        assert_eq!(
+            open_node["aria"]["description"].as_str(),
+            Some("2 missions · 1 needs you")
+        );
+
+        // Clicking tab_b's title still opens/selects chat B (proving tab_selected tracks clicks).
+        f.visual
+            .simulate_click(title_point, gpui::Modifiers::default());
+        f.refresh_ui();
+        assert!(
+            f.sidebar.read_with(&f.visual, |s, cx| {
+                s.tab_selected(&tab_b, cx) && !s.tab_selected(&tab_a, cx)
+            }),
+            "{preset:?}: clicking tab_b's title must still activate chat B"
+        );
+    }
+}
+
+#[test]
+fn linked_mission_narrow_layout_and_two_digit_count_across_projects_and_active() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let mut f = ActiveDragFixture::new(&mut cx, temp.path());
+
+    // Give chat-b a very long title and 12 linked missions (two-digit count!).
+    let long_title = "Reconnect after long sleep across multiple remote hosts";
+    {
+        let core = f.store.read_with(&f.visual, |s, _| s.test_core.clone());
+        let conn = core.db.get().unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE sessions SET title = '{long_title}' WHERE id = 'chat-b'"
+        ))
+        .unwrap();
+        for i in 1..=10 {
+            let mid = format!("m-extra-{i:02}");
+            let mtitle = format!("Linked run {i:02}");
+            let project_id = &f.proj_b_id;
+            conn.execute_batch(&format!(
+                "INSERT INTO missions (id, crew_id, project_id, title, status, started_at)
+                 VALUES ('{mid}', 'crew', '{project_id}', '{mtitle}', 'running', '2026-12-08T01:{i:02}:00Z');
+                 INSERT INTO sessions (id, mission_id, slot_id, project_id, status, agent_runtime, agent_command, started_at)
+                 VALUES ('{mid}-member', '{mid}', 'coder', '{project_id}', 'running', 'codex', 'codex', '2026-12-08T01:{i:02}:00Z')"
+            ))
+            .unwrap();
+            runner_daemon::repo::node::ensure_mission_node(&conn, &mid, Some(project_id)).unwrap();
+        }
+    }
+    f.link("m-b1", "chat-b");
+    f.link("m-b2", "chat-b");
+    for i in 1..=10 {
+        f.link(&format!("m-extra-{i:02}"), "chat-b");
+    }
+    assert!(
+        f.store.read_with(&f.visual, |store, _| {
+            store
+                .sessions
+                .iter()
+                .any(|s| s.session_id == "chat-b" && s.title.as_deref() == Some(long_title))
+        }),
+        "long title must be applied in store by the completed f.link refreshes"
+    );
+    f.store.update(&mut f.visual, |store, cx| {
+        for m in &mut store.missions {
+            if m.mission.id == "m-b1"
+                || m.mission.id == "m-b2"
+                || m.mission.id.starts_with("m-extra-")
+            {
+                m.mission.linked_chat = Some(linked("chat-b"));
+                m.any_session_live = true;
+                m.phase = Some(if m.mission.id == "m-b1" {
+                    MissionPhase::NeedsYou
+                } else {
+                    MissionPhase::Working
+                });
+            }
+        }
+        store.session_statuses.insert(
+            "chat-b".into(),
+            AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    activity: Activity::Working,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        store
+            .settings
+            .sidebar_collapsed_link_groups
+            .insert(f.tab_b.clone());
+        cx.notify();
+    });
+
+    let tab_a = f.tab_a.clone();
+    let tab_b = f.tab_b.clone();
+    let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= px(1.);
+    for variant in [
+        crate::theme::ThemeVariant::Carbon,
+        crate::theme::ThemeVariant::RunnerLight,
+    ] {
+        crate::theme::set_active_variant(variant);
+        let mut measured_sidebar_widths = Vec::new();
+        for width in [crate::app_settings::SIDEBAR_MIN, 240.] {
+            f.sidebar.update(&mut f.visual, |sidebar, cx| {
+                sidebar.update_app_settings(cx, false, |settings| {
+                    settings.sidebar_width = width;
+                    true
+                });
+            });
+            f.refresh_ui();
+            let header = f.bounds("SIDEBAR_HEADER");
+            assert!(
+                near(header.size.width, px(width)),
+                "{variant:?}: sidebar width must actually update to {width}px (header={header:?})"
+            );
+            measured_sidebar_widths.push(header.size.width);
+            for preset in [
+                crate::app_settings::PresetKind::Projects,
+                crate::app_settings::PresetKind::Active,
+            ] {
+                f.select_view(preset);
+                f.set_pinned_section(preset, false);
+                f.refresh_ui();
+
+                let row_sel = leak(match preset {
+                    crate::app_settings::PresetKind::Projects => {
+                        format!("SIDEBAR_ROW sidebar-tab-{tab_b}")
+                    }
+                    _ => format!("SIDEBAR_ROW active-{tab_b}"),
+                });
+                let peer_row_sel = leak(match preset {
+                    crate::app_settings::PresetKind::Projects => {
+                        format!("SIDEBAR_ROW sidebar-tab-{tab_a}")
+                    }
+                    _ => format!("SIDEBAR_ROW active-{tab_a}"),
+                });
+                let title_sel = leak(match preset {
+                    crate::app_settings::PresetKind::Projects => {
+                        format!("SIDEBAR_ITEM_TITLE:{long_title}")
+                    }
+                    _ => format!("ACTIVE_TITLE {tab_b}"),
+                });
+                let row = f.bounds(row_sel);
+                let peer = f.bounds(peer_row_sel);
+                let title = f.bounds(title_sel);
+                let toggle = f.bounds(&format!("LINK_GROUP_TOGGLE {tab_b}"));
+                let pill = f.bounds(&format!("LINK_GROUP_PILL {tab_b} NeedsYou 12"));
+
+                assert!(
+                    row.size.width <= px(width),
+                    "{variant:?} {width}px {preset:?}: row must fit inside {width}px sidebar (row={row:?})"
+                );
+                assert!(
+                    near(row.size.height, peer.size.height),
+                    "{variant:?} {width}px {preset:?}: row height must match peer row without wrapping (row={row:?}, peer={peer:?})"
+                );
+                assert!(
+                    toggle.size.width >= px(47.5) && near(toggle.size.height, px(28.)),
+                    "{variant:?} {width}px {preset:?}: two-digit count target stays >=48x28 (toggle={toggle:?})"
+                );
+                assert!(
+                    near(pill.size.height, px(20.)),
+                    "{variant:?} {width}px {preset:?}: two-digit pill stays 20px tall (pill={pill:?})"
+                );
+                assert!(
+                    title.right() <= toggle.left() + px(0.5)
+                        && toggle.right() <= row.right() - px(16.),
+                    "{variant:?} {width}px {preset:?}: long title truncates before count button and trailing status (title={title:?}, toggle={toggle:?}, row={row:?})"
+                );
+                if preset == crate::app_settings::PresetKind::Active {
+                    let loc = f.bounds(&format!("ACTIVE_LOCATION {tab_b}"));
+                    assert!(
+                        loc.top() >= title.bottom() - px(1.) && loc.right() <= toggle.left() + px(0.5),
+                        "{variant:?} {width}px Active: location stays beneath title clear of count button (loc={loc:?}, toggle={toggle:?})"
+                    );
+                }
+            }
+        }
+        assert!(
+            measured_sidebar_widths[1] - measured_sidebar_widths[0] >= px(19.),
+            "{variant:?}: 240px sidebar must measure wider than 220px sidebar: {measured_sidebar_widths:?}"
+        );
+    }
 }

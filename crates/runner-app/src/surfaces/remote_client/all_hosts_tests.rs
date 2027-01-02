@@ -2161,24 +2161,31 @@ fn all_hosts_settings_hosts_dropdown_live_preview_and_220px_narrow_layout() {
     let pin_tag = visual
         .debug_bounds("ALL_HOSTS_PINNED_TAG:remote:win-pc:wtab-1")
         .expect("pinned remote host tag at 220 px");
+    let pin_toggle = visual
+        .debug_bounds("LINK_GROUP_TOGGLE remote:win-pc:wtab-1")
+        .expect("pinned remote linked mission count button at 220 px");
     let pin_loc = visual
         .debug_bounds("ACTIVE_LOCATION remote:win-pc:wtab-1")
         .expect("pinned remote location line at 220 px");
     assert!(
-        pin_title.size.width >= px(56.),
-        "pinned remote title must remain readable at 220 px: title={pin_title:?}, tag={pin_tag:?}, row={pin_row:?}"
+        pin_title.size.width >= px(28.),
+        "pinned remote title must remain visible beside host tag and count button at 220 px: title={pin_title:?}, tag={pin_tag:?}, toggle={pin_toggle:?}, row={pin_row:?}"
     );
     assert!(
         pin_title.right() <= pin_tag.left() + px(0.5),
         "pinned remote title and host tag must not overlap at 220 px: title={pin_title:?}, tag={pin_tag:?}"
     );
     assert!(
-        pin_tag.right() <= pin_row.right() + px(0.5),
-        "pinned remote host tag must stay inside row bounds at 220 px: tag={pin_tag:?}, row={pin_row:?}"
+        pin_tag.right() <= pin_toggle.left() + px(0.5),
+        "pinned remote host tag must not overlap count button at 220 px: tag={pin_tag:?}, toggle={pin_toggle:?}"
     );
     assert!(
-        pin_loc.size.width >= px(96.),
-        "pinned remote location line must span beneath title+tag instead of collapsing at 220 px: loc={pin_loc:?}, row={pin_row:?}"
+        pin_toggle.size.width >= px(47.5) && pin_toggle.right() <= pin_row.right() + px(0.5),
+        "pinned remote count button must keep its 48 px width inside row bounds at 220 px: toggle={pin_toggle:?}, row={pin_row:?}"
+    );
+    assert!(
+        pin_loc.size.width >= px(56.) && pin_loc.right() <= pin_toggle.left() + px(0.5),
+        "pinned remote location line must span beneath title+tag without colliding with count button at 220 px: loc={pin_loc:?}, toggle={pin_toggle:?}, row={pin_row:?}"
     );
 
     // 4. Outside All Hosts (e.g. Projects view), single-host keyboard focus on the Computers
@@ -7794,19 +7801,143 @@ fn all_hosts_identical_ids_pins_links_collapse_and_unavailable_parity() {
 
     // Collapse ONLY local's "shared-tab" link group -> local:shared-mission hides while
     // remote:host-a:shared-mission stays visible and numbered!
-    store.update(&mut visual, |store, cx| {
-        store.update_settings(
-            |settings| {
-                settings
-                    .sidebar_collapsed_link_groups
-                    .insert("shared-tab".into());
-                true
-            },
-            false,
-            cx,
+    // First verify all three colliding-ID groups render the shared count button and keep
+    // independent folding, focus, selection, and hover behavior.
+    let local_toggle_sel = "LINK_GROUP_TOGGLE local:shared-tab";
+    let host_a_toggle_sel = "LINK_GROUP_TOGGLE remote:host-a:shared-tab";
+    let host_b_toggle_sel = "LINK_GROUP_TOGGLE remote:host-b:shared-tab";
+    for sel in [local_toggle_sel, host_a_toggle_sel, host_b_toggle_sel] {
+        let toggle = bounds_of(&mut visual, sel)
+            .unwrap_or_else(|| panic!("All Hosts must render trailing count button {sel}"));
+        assert!(
+            (toggle.size.width - px(48.)).abs() <= px(1.)
+                && (toggle.size.height - px(28.)).abs() <= px(1.),
+            "{sel}: expected 48x28 target, got {toggle:?}"
         );
-    });
+    }
+    assert!(
+        bounds_of(&mut visual, "LINK_GROUP_PILL local:shared-tab Expanded 1").is_some()
+            && bounds_of(
+                &mut visual,
+                "LINK_GROUP_PILL remote:host-a:shared-tab Expanded 1"
+            )
+            .is_some()
+            && bounds_of(
+                &mut visual,
+                "LINK_GROUP_PILL remote:host-b:shared-tab Expanded 1"
+            )
+            .is_some(),
+        "All Hosts local, pinned remote, and unpinned remote groups all show Expanded 1 pills"
+    );
+
+    // Select host-a:shared-tab and focus root; clicking local's count button must fold ONLY
+    // local's group while keeping host-a:shared-tab selected and focused!
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.root_focus.focus(window, cx);
+        })
+        .unwrap();
     refresh_and_render(&mut visual);
+    visual.dispatch_action(crate::SelectTab3);
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-a"));
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "shared-tab"
+            ));
+        })
+        .unwrap();
+
+    // Hover local count button -> suppresses ALL_HOSTS_ACTIONS; hover title -> shows it.
+    let local_toggle = bounds_of(&mut visual, local_toggle_sel).unwrap();
+    visual.simulate_mouse_move(local_toggle.center(), None, Default::default());
+    refresh_and_render(&mut visual);
+    assert!(
+        bounds_of(&mut visual, "ALL_HOSTS_ACTIONS:local:shared-tab").is_none(),
+        "hovering count button in All Hosts keeps chat status instead of swapping to menu button"
+    );
+    let local_title = bounds_of(&mut visual, "ALL_HOSTS_TITLE:local:shared-tab").unwrap();
+    visual.simulate_mouse_move(local_title.center(), None, Default::default());
+    refresh_and_render(&mut visual);
+    assert!(
+        bounds_of(&mut visual, "ALL_HOSTS_ACTIONS:local:shared-tab").is_some(),
+        "hovering chat title in All Hosts still reveals row actions"
+    );
+
+    // Click local's count button icon -> folds only local ("shared-tab"), keeps host-a selected,
+    // keeps location line visible, and never collapses host-a or host-b!
+    let local_icon = bounds_of(&mut visual, "LINK_GROUP_TOGGLE_ICON local:shared-tab").unwrap();
+    visual.simulate_click(local_icon.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(
+                root.remote_client.computer_id(),
+                Some("host-a"),
+                "clicking local count button in All Hosts must preserve active remote host"
+            );
+            assert!(matches!(
+                root.remote_client.active_item(),
+                Some(RemoteItem::Tab(id)) if id == "shared-tab"
+            ));
+            let collapsed = &root
+                .sidebar
+                .read(cx)
+                .settings(cx)
+                .sidebar_collapsed_link_groups;
+            assert!(collapsed.contains("shared-tab"));
+            assert!(!collapsed.contains("remote:host-a:shared-tab"));
+            assert!(!collapsed.contains("remote:host-b:shared-tab"));
+        })
+        .unwrap();
+    assert!(
+        bounds_of(&mut visual, "ACTIVE_LOCATION local:shared-tab").is_some()
+            && bounds_of(&mut visual, "LINK_GROUP_SUMMARY local:shared-tab").is_none(),
+        "folding local group in All Hosts keeps location line and renders no summary line"
+    );
+    // Click host-b's count button chevron -> folds ONLY host-b ("remote:host-b:shared-tab"),
+    // then click its count number to unfold it again, preserving host-a selection throughout!
+    let host_b_chevron = bounds_of(
+        &mut visual,
+        "LINK_GROUP_TOGGLE_CHEVRON remote:host-b:shared-tab",
+    )
+    .unwrap();
+    visual.simulate_click(host_b_chevron.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-a"));
+            let collapsed = &root
+                .sidebar
+                .read(cx)
+                .settings(cx)
+                .sidebar_collapsed_link_groups;
+            assert!(collapsed.contains("shared-tab"));
+            assert!(!collapsed.contains("remote:host-a:shared-tab"));
+            assert!(collapsed.contains("remote:host-b:shared-tab"));
+        })
+        .unwrap();
+    let host_b_count = bounds_of(
+        &mut visual,
+        "LINK_GROUP_TOGGLE_COUNT remote:host-b:shared-tab 1",
+    )
+    .unwrap();
+    visual.simulate_click(host_b_count.center(), Default::default());
+    refresh_and_render(&mut visual);
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(root.remote_client.computer_id(), Some("host-a"));
+            let collapsed = &root
+                .sidebar
+                .read(cx)
+                .settings(cx)
+                .sidebar_collapsed_link_groups;
+            assert!(collapsed.contains("shared-tab"));
+            assert!(!collapsed.contains("remote:host-b:shared-tab"));
+        })
+        .unwrap();
     window
         .read_with(&visual, |root, cx| {
             let keys: Vec<&str> = root

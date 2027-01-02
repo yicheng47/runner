@@ -5,7 +5,10 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui::{prelude::*, relative, rems, AnyElement, Context, SharedString};
+use gpui::{
+    div, prelude::*, px, relative, rems, svg, AccessibleAction, AnyElement, Context, FontWeight,
+    Hsla, MouseButton, Role, SharedString,
+};
 use runner_core::protocol::model::Runtime;
 use runner_core::protocol::MissionPhase;
 
@@ -1131,11 +1134,6 @@ pub(super) fn mission_attention_with_archiving(
 }
 
 impl Sidebar {
-    /// Whether a mission has output the person has not read.
-    pub(super) fn mission_unread(&self, summary: &MissionSummary) -> bool {
-        mission_unread_for_summary(summary)
-    }
-
     /// The mission's attention from the daemon's state; an older daemon's
     /// missions fall back to their members' statuses.
     pub(super) fn mission_attention(&self, summary: &MissionSummary) -> AttentionState {
@@ -1341,8 +1339,8 @@ impl Sidebar {
     }
 
     /// A chat's tab row heading its linked missions in one outline, with link
-    /// lines from the chat to each mission; collapsed, one row naming the
-    /// mission count and the most urgent state.
+    /// lines from the chat to each mission and a trailing count button before
+    /// the chat's own status (#1966).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_link_group(
         &self,
@@ -1373,21 +1371,18 @@ impl Sidebar {
                 .target
                 .matches(runner_core::protocol::node::NodeType::Tab, &tab_id)
         });
-        // Under PINNED there is no project rule to clear, so the group keeps no gutter.
-        let flush = drop_kind == DropKind::Pinned;
-        let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
-        let mark = shift + mark_x(head.node().pinned_position.is_some() && !renaming);
+        let head_pinned = head.node().pinned_position.is_some() && !renaming;
+        let mark = mark_x(head_pinned);
         let selected = self.tab_selected(&tab_id, cx)
             || missions.iter().any(|row| {
                 matches!(row, SidebarRow::Mission { summary, .. }
                     if self.mission_selected(&summary.mission.id, cx))
             });
-        let toggle = self.link_group_toggle(&tab_id, collapsed, flush, cx);
+        let toggle = self.linked_mission_toggle_button(&tab_id, &tab_id, &state, collapsed, cx);
         let after_marker = format!(
             "{}:{tab_id}:true",
             super::rows_render::marker_prefix(drop_kind)
         );
-        let head_attention = head.attention();
         let head = match head {
             SidebarRow::Tab {
                 node,
@@ -1406,14 +1401,8 @@ impl Sidebar {
                 parent_id,
                 visible_ids,
                 super::rows_render::GroupHead {
-                    attention: collapsed.then_some(linked_group_urgent_attention(
-                        state.attention,
-                        head_attention,
-                    )),
-                    links: (!collapsed).then_some(missions.len()),
-                    summary: collapsed.then(|| state.summary(&tab_id, theme::text_caption())),
-                    in_group: true,
-                    flush,
+                    toggle: Some(toggle),
+                    collapsed,
                 },
                 index,
                 cx,
@@ -1429,15 +1418,11 @@ impl Sidebar {
                 cx,
             ),
         };
-        // The head's box reaches the outline's inner edge; its own padding holds the chevron.
-        let reach = if flush { 0. } else { ROW_REACH };
-        let head_box = gpui::div().ml(rems(-reach / 16.)).child(head);
-        let head_row = gpui::div()
+        let head_row = div()
             .relative()
-            .child(head_box)
-            .children((!collapsed).then(|| head_stub(&tab_id, mark)))
-            .child(toggle);
-        let mut group = gpui::div()
+            .child(head)
+            .children((!collapsed).then(|| head_stub(&tab_id, mark)));
+        let mut group = div()
             .id(SharedString::from(format!("link-group-{tab_id}")))
             .debug_selector({
                 let id = tab_id.clone();
@@ -1447,11 +1432,8 @@ impl Sidebar {
             .flex()
             .flex_col()
             .gap(rems(GROUP_GAP / 16.))
-            .when(!flush, |group| {
-                group.ml(rems(-GUTTER / 16.)).pl(rems(GUTTER / 16.))
-            })
-            .pt(gpui::px(1.))
-            .when(collapsed, |group| group.pb(gpui::px(1.)))
+            .pt(px(1.))
+            .when(collapsed, |group| group.pb(px(1.)))
             .when(!collapsed, |group| group.pb(rems(2. / 16.)))
             .child(head_row);
         group = group_fill(group, selected);
@@ -1488,11 +1470,7 @@ impl Sidebar {
                 Rc::clone(&group_ids),
                 Some((
                     tab_id.clone(),
-                    if flush {
-                        MissionShape::flush(mark, position == last)
-                    } else {
-                        MissionShape::projects(mark, position == last)
-                    },
+                    MissionShape::linked(head_pinned, position == last),
                 )),
                 index,
                 cx,
@@ -1503,7 +1481,6 @@ impl Sidebar {
                 position,
                 mark,
                 position == last,
-                reach,
             ));
         }
         let line_after = (self.drop_marker.as_deref() == Some(after_marker.as_str()))
@@ -1515,146 +1492,489 @@ impl Sidebar {
     }
 }
 
-/// A group's missions summed up for its collapsed row.
-pub(super) struct GroupState {
-    phases: Vec<Option<MissionPhase>>,
-    urgent: Option<MissionPhase>,
-    /// The most urgent mission's indicator, shown on the collapsed chat row.
-    pub(super) attention: AttentionState,
+/// The highest-priority hidden mission signal shown on a folded linked mission
+/// count button, ordered per #1966: NeedsYou > Failed > Interrupted > Working > Unread > Quiet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkedMissionSignal {
+    NeedsYou,
+    Failed,
+    Interrupted,
+    Working,
+    Unread,
+    Quiet,
 }
 
-impl GroupState {
-    /// "2 missions · 1 needs you", coloured by the most urgent state, at the size of
-    /// the line it takes the place of.
-    pub(super) fn summary(&self, tab_id: &str, size: gpui::Rems) -> AnyElement {
-        let id = tab_id.to_owned();
-        gpui::div()
-            .debug_selector(move || format!("LINK_GROUP_SUMMARY {id}"))
-            .min_w(gpui::px(0.))
-            .truncate()
-            .text_size(size)
-            .text_color(match self.urgent {
-                Some(MissionPhase::NeedsYou | MissionPhase::Interrupted) => theme::warning(),
-                Some(MissionPhase::Failed) => theme::danger(),
-                _ => theme::faint(),
-            })
-            .child(collapsed_summary(&self.phases))
-            .into_any_element()
+impl LinkedMissionSignal {
+    pub(super) fn from_attention(attention: AttentionState) -> Self {
+        match attention {
+            AttentionState::NeedsYou => Self::NeedsYou,
+            AttentionState::Error => Self::Failed,
+            AttentionState::Interrupted => Self::Interrupted,
+            AttentionState::Working => Self::Working,
+            AttentionState::Unread => Self::Unread,
+            AttentionState::Unavailable | AttentionState::None => Self::Quiet,
+        }
     }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::NeedsYou => 5,
+            Self::Failed => 4,
+            Self::Interrupted => 3,
+            Self::Working => 2,
+            Self::Unread => 1,
+            Self::Quiet => 0,
+        }
+    }
+
+    pub(super) fn debug_tag(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "NeedsYou",
+            Self::Failed => "Failed",
+            Self::Interrupted => "Interrupted",
+            Self::Working => "Working",
+            Self::Unread => "Unread",
+            Self::Quiet => "Quiet",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LinkedMissionPillStyle {
+    pub(super) bg: Hsla,
+    pub(super) hover_bg: Hsla,
+    pub(super) hover_border: Hsla,
+    pub(super) icon_color: Hsla,
+    pub(super) count_color: Hsla,
+    pub(super) count_weight: FontWeight,
+    pub(super) chevron_color: Hsla,
+}
+
+pub(super) fn linked_mission_pill_style(
+    collapsed: bool,
+    signal: LinkedMissionSignal,
+) -> LinkedMissionPillStyle {
+    if !collapsed {
+        return LinkedMissionPillStyle {
+            bg: gpui::transparent_black(),
+            hover_bg: theme::raised(),
+            hover_border: theme::chrome_selected_border(),
+            icon_color: theme::muted(),
+            count_color: theme::muted(),
+            count_weight: FontWeight::MEDIUM,
+            chevron_color: theme::muted(),
+        };
+    }
+    let is_light = theme::active_variant().is_light();
+    // Pick the lowest-contrast row surface (darker sidebar in light themes,
+    // lighter selected chip in dark themes) so warning/error inks stay legible
+    // on both idle and selected rows across all themes.
+    let backdrop = if is_light {
+        theme::sidebar()
+    } else {
+        theme::sidebar_selected()
+    };
+    match signal {
+        LinkedMissionSignal::NeedsYou | LinkedMissionSignal::Interrupted => {
+            let alpha = if is_light { 0.10 } else { 0.11 };
+            let bg = theme::with_alpha(theme::warning(), alpha);
+            let surface = theme::surface_tint(backdrop, theme::warning(), alpha);
+            let ink = theme::text_on_surface(theme::warning(), surface.to_rgb());
+            LinkedMissionPillStyle {
+                bg,
+                hover_bg: bg,
+                hover_border: theme::with_alpha(theme::warning(), 0.28),
+                icon_color: ink,
+                count_color: ink,
+                count_weight: FontWeight::SEMIBOLD,
+                chevron_color: ink,
+            }
+        }
+        LinkedMissionSignal::Failed => {
+            let alpha = if is_light { 0.09 } else { 0.14 };
+            let bg = theme::with_alpha(theme::danger(), alpha);
+            let surface = theme::surface_tint(backdrop, theme::danger(), alpha);
+            let ink = theme::text_on_surface(theme::danger(), surface.to_rgb());
+            LinkedMissionPillStyle {
+                bg,
+                hover_bg: bg,
+                hover_border: theme::with_alpha(theme::danger(), 0.28),
+                icon_color: ink,
+                count_color: ink,
+                count_weight: FontWeight::SEMIBOLD,
+                chevron_color: ink,
+            }
+        }
+        LinkedMissionSignal::Working | LinkedMissionSignal::Quiet => LinkedMissionPillStyle {
+            bg: theme::raised(),
+            hover_bg: theme::raised(),
+            hover_border: theme::chrome_selected_border(),
+            icon_color: theme::muted(),
+            count_color: theme::text(),
+            count_weight: FontWeight::SEMIBOLD,
+            chevron_color: theme::muted(),
+        },
+        LinkedMissionSignal::Unread => LinkedMissionPillStyle {
+            bg: theme::raised(),
+            hover_bg: theme::raised(),
+            hover_border: theme::chrome_selected_border(),
+            icon_color: theme::accent(),
+            count_color: theme::text(),
+            count_weight: FontWeight::SEMIBOLD,
+            chevron_color: theme::muted(),
+        },
+    }
+}
+
+pub(super) fn group_summary_text(
+    phases: &[Option<MissionPhase>],
+    signals: &[LinkedMissionSignal],
+    top_signal: LinkedMissionSignal,
+) -> String {
+    if top_signal == LinkedMissionSignal::Quiet {
+        return collapsed_summary(phases);
+    }
+    let count = signals.iter().filter(|sig| **sig == top_signal).count();
+    let missions = crate::i18n::tn("count.missions", signals.len());
+    let detail_key = match top_signal {
+        LinkedMissionSignal::NeedsYou => "format.link_group_needs_you",
+        LinkedMissionSignal::Failed => "format.link_group_failed",
+        LinkedMissionSignal::Interrupted => "format.link_group_interrupted",
+        LinkedMissionSignal::Working => "format.link_group_working",
+        LinkedMissionSignal::Unread => "format.link_group_unread",
+        LinkedMissionSignal::Quiet => unreachable!(),
+    };
+    format!(
+        "{missions} · {}",
+        crate::i18n::tf(detail_key, &[("count", count.to_string())])
+    )
+}
+
+/// A group's missions summed up for its linked mission count button and tooltip.
+pub(super) struct GroupState {
+    pub(super) count: usize,
+    pub(super) signal: LinkedMissionSignal,
+    pub(super) summary: String,
 }
 
 impl Sidebar {
     pub(super) fn group_state<'a>(
         &self,
-        missions: impl Iterator<Item = &'a MissionSummary>,
+        missions: impl IntoIterator<Item = &'a MissionSummary>,
     ) -> GroupState {
-        let missions = missions.collect::<Vec<_>>();
-        let phases = missions
+        self.group_state_with_archiving(missions.into_iter().map(|summary| {
+            (
+                summary,
+                self.archiving_missions.contains(&summary.mission.id),
+            )
+        }))
+    }
+
+    pub(super) fn group_state_with_archiving<'a>(
+        &self,
+        missions: impl IntoIterator<Item = (&'a MissionSummary, bool)>,
+    ) -> GroupState {
+        let missions: Vec<(&MissionSummary, bool)> = missions.into_iter().collect();
+        let phases: Vec<Option<MissionPhase>> =
+            missions.iter().map(|(summary, _)| summary.phase).collect();
+        let signals: Vec<LinkedMissionSignal> = missions
             .iter()
-            .map(|summary| summary.phase)
-            .collect::<Vec<_>>();
-        let urgent = most_urgent(&phases).map(|(phase, _)| phase);
-        let unread = missions.iter().any(|summary| self.mission_unread(summary));
-        let phase_state = urgent
-            .map(|phase| phase_attention(phase, unread))
-            .unwrap_or_default();
-        let attention = missions.iter().fold(phase_state, |acc, summary| {
-            let child = linked_group_urgent_attention(
-                self.mission_attention(summary),
-                super::rows::status_attention(
-                    self.mission_status_rollup(*summary).priority_value(),
-                ),
-            );
-            linked_group_urgent_attention(acc, child)
-        });
+            .map(|(summary, archiving)| {
+                let attention = linked_group_urgent_attention(
+                    mission_attention_with_archiving(summary, *archiving),
+                    super::rows::status_attention(
+                        super::rows::mission_status_rollup_with_archiving(summary, *archiving)
+                            .priority_value(),
+                    ),
+                );
+                LinkedMissionSignal::from_attention(attention)
+            })
+            .collect();
+        let signal = signals
+            .iter()
+            .copied()
+            .max_by_key(|sig| sig.rank())
+            .unwrap_or(LinkedMissionSignal::Quiet);
+        let summary = group_summary_text(&phases, &signals, signal);
         GroupState {
-            attention,
-            phases,
-            urgent,
+            count: missions.len(),
+            signal,
+            summary,
         }
     }
 
-    /// The chevron that collapses a group, 9 px inside the outline and at least 6 px
-    /// before the chat row's first glyph, centred on the row. Projects and Active share
-    /// one collapse state per group (Jason, 2026-11-03); Active's outline has no gutter.
-    pub(super) fn link_group_toggle(
+    pub(super) fn toggle_link_group(&mut self, collapse_key: &str, cx: &mut Context<Self>) {
+        let key = collapse_key.to_owned();
+        self.update_app_settings(cx, true, move |settings| {
+            if !settings.sidebar_collapsed_link_groups.remove(&key) {
+                settings.sidebar_collapsed_link_groups.insert(key);
+            }
+            true
+        });
+        if let Some(shell) = self.shell.upgrade() {
+            cx.defer(move |cx| {
+                shell.update(cx, |root, cx| {
+                    root.sync_sidebar_shortcut_rows(cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_link_toggle_hovered(
+        &mut self,
+        row_key: &str,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            if self.hovered_link_toggle.as_deref() == Some(row_key) {
+                return;
+            }
+            self.hovered_link_toggle = Some(row_key.to_owned());
+        } else if self.hovered_link_toggle.as_deref() == Some(row_key) {
+            self.hovered_link_toggle = None;
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
+    fn handle_link_toggle_mouse_down(&mut self, collapse_key: &str, cx: &mut Context<Self>) {
+        if self.shortcut_pills_just_suppressed {
+            self.shortcut_pills_just_suppressed = false;
+            self.consumed_link_toggle_mouse_down = Some(collapse_key.to_owned());
+            self.toggle_link_group(collapse_key, cx);
+        } else {
+            self.consumed_link_toggle_mouse_down = None;
+        }
+    }
+
+    fn handle_link_toggle_click(&mut self, collapse_key: &str, cx: &mut Context<Self>) {
+        if self.consumed_link_toggle_mouse_down.take().as_deref() == Some(collapse_key) {
+            return;
+        }
+        self.toggle_link_group(collapse_key, cx);
+    }
+
+    /// Trailing count button shared by Projects, Active, and All Hosts (#1966).
+    /// Centers a 20 px pill inside a 48 × 28 px click target immediately before
+    /// the chat's own status, without stealing focus or selection.
+    pub(super) fn linked_mission_toggle_button(
         &self,
-        tab_id: &str,
+        row_key: &str,
+        collapse_key: &str,
+        state: &GroupState,
         collapsed: bool,
-        active: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let gutter = if active { 0. } else { GUTTER };
-        let toggle_id = tab_id.to_owned();
-        gpui::div()
-            .id(SharedString::from(format!("link-group-toggle-{tab_id}")))
-            .debug_selector({
-                let id = tab_id.to_owned();
-                move || format!("LINK_GROUP_TOGGLE {id}")
+        let style = linked_mission_pill_style(collapsed, state.signal);
+        let action_label: SharedString = crate::i18n::text(if collapsed {
+            "ui.expand_missions"
+        } else {
+            "ui.collapse_missions"
+        })
+        .into();
+        let summary: SharedString = state.summary.clone().into();
+        let count = state.count;
+        let visual_state_tag = if collapsed {
+            state.signal.debug_tag()
+        } else {
+            "Expanded"
+        };
+        let leading_glyph = if !collapsed {
+            svg()
+                .path("flag.svg")
+                .size(rems(11. / 16.))
+                .flex_none()
+                .text_color(style.icon_color)
+                .into_any_element()
+        } else {
+            match state.signal {
+                LinkedMissionSignal::NeedsYou => svg()
+                    .path("hand.svg")
+                    .size(rems(11. / 16.))
+                    .flex_none()
+                    .text_color(style.icon_color)
+                    .into_any_element(),
+                LinkedMissionSignal::Failed => svg()
+                    .path("circle-alert.svg")
+                    .size(rems(11. / 16.))
+                    .flex_none()
+                    .text_color(style.icon_color)
+                    .into_any_element(),
+                LinkedMissionSignal::Interrupted => svg()
+                    .path("circle-pause.svg")
+                    .size(rems(11. / 16.))
+                    .flex_none()
+                    .text_color(style.icon_color)
+                    .into_any_element(),
+                LinkedMissionSignal::Working => {
+                    runner_app::ui::button::spinner("linked-mission-working", 11., style.icon_color)
+                }
+                LinkedMissionSignal::Unread => div()
+                    .size(rems(5. / 16.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(style.icon_color)
+                    .into_any_element(),
+                LinkedMissionSignal::Quiet => svg()
+                    .path("flag.svg")
+                    .size(rems(11. / 16.))
+                    .flex_none()
+                    .text_color(style.icon_color)
+                    .into_any_element(),
+            }
+        };
+        let hover_key = row_key.to_owned();
+        let mouse_down_key = collapse_key.to_owned();
+        let click_key = collapse_key.to_owned();
+        let a11y_key = collapse_key.to_owned();
+        let selector_key = row_key.to_owned();
+        let pill_key = row_key.to_owned();
+        let icon_key = row_key.to_owned();
+        let count_key = row_key.to_owned();
+        let chevron_key = row_key.to_owned();
+        let tip_action = action_label.clone();
+        let tip_summary = summary.clone();
+        let hover_bg = style.hover_bg;
+        let hover_border = style.hover_border;
+        let pill = div()
+            .when(cfg!(test), |el| {
+                el.debug_selector(move || {
+                    format!("LINK_GROUP_PILL {pill_key} {visual_state_tag} {count}")
+                })
             })
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(rems((CHEVRON_INSET - gutter + 1.) / 16.))
-            .w(rems(CHEVRON / 16.))
+            .w_full()
+            .h(rems(20. / 16.))
+            .px(rems(2. / 16.))
+            .rounded_full()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .bg(style.bg)
+            .group_hover("sidebar-link-toggle", move |pill| {
+                pill.bg(hover_bg).border_color(hover_border)
+            })
             .flex()
             .items_center()
-            .cursor_pointer()
+            .justify_center()
+            .gap(rems(3. / 16.))
+            .whitespace_nowrap()
             .child(
-                gpui::svg()
-                    .path(if collapsed {
-                        "chevron-right.svg"
-                    } else {
-                        "chevron-down.svg"
+                div()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(move || format!("LINK_GROUP_TOGGLE_ICON {icon_key}"))
                     })
-                    .size(rems(CHEVRON / 16.))
-                    .text_color(theme::faint()),
+                    .size(rems(11. / 16.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(leading_glyph),
+            )
+            .child(
+                div()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(move || {
+                            format!("LINK_GROUP_TOGGLE_COUNT {count_key} {count}")
+                        })
+                    })
+                    .flex_none()
+                    .text_size(theme::text_meta())
+                    .line_height(rems(12. / 16.))
+                    .font_weight(style.count_weight)
+                    .text_color(style.count_color)
+                    .child(count.to_string()),
+            )
+            .child(
+                div()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(move || {
+                            format!("LINK_GROUP_TOGGLE_CHEVRON {chevron_key}")
+                        })
+                    })
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(if collapsed {
+                                "chevron-right.svg"
+                            } else {
+                                "chevron-down.svg"
+                            })
+                            .size(rems(11. / 16.))
+                            .flex_none()
+                            .text_color(style.chevron_color),
+                    ),
+            );
+        div()
+            .id(SharedString::from(format!("link-group-toggle-{row_key}")))
+            .debug_selector(move || format!("LINK_GROUP_TOGGLE {selector_key}"))
+            .role(Role::Button)
+            .aria_label(action_label)
+            .aria_description(summary)
+            .aria_expanded(!collapsed)
+            .group("sidebar-link-toggle")
+            .flex_none()
+            .min_w(rems(48. / 16.))
+            .h(rems(28. / 16.))
+            .my(rems(-5. / 16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tooltip(move |_, cx| {
+                runner_app::ui::tooltip::titled_tooltip_view(
+                    tip_action.clone(),
+                    tip_summary.clone(),
+                    cx,
+                )
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_link_toggle_hovered(&hover_key, *hovered, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.handle_link_toggle_mouse_down(&mouse_down_key, cx);
+                }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                let id = toggle_id.clone();
-                this.update_app_settings(cx, true, move |settings| {
-                    if !settings.sidebar_collapsed_link_groups.remove(&id) {
-                        settings.sidebar_collapsed_link_groups.insert(id.clone());
-                    }
-                    true
-                });
-                cx.notify();
+                this.handle_link_toggle_click(&click_key, cx);
             }))
+            .on_a11y_action(AccessibleAction::Click, {
+                let root = cx.entity();
+                move |_, _, cx| {
+                    root.update(cx, |this, cx| {
+                        this.toggle_link_group(&a11y_key, cx);
+                    });
+                }
+            })
+            .child(pill)
             .into_any_element()
     }
 }
 
-/// The Active view's linked group: the chat's row and its active missions in
-/// one outline, joined by link lines, as in Projects; collapsed, the chat's row alone.
-/// `flush` is `true` in top-level sections (`PINNED`, `SESSIONS`) and `false`
-/// inside `ROLES`, where the outline reaches into the 8 px gap clear of the straight guide.
+/// The Active and All Hosts views' linked group: the chat's row and its linked
+/// missions in one flush outline, joined by link lines, matching Projects (#1966).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn active_link_group(
     tab_id: &str,
     head: AnyElement,
-    toggle: AnyElement,
     missions: Vec<AnyElement>,
     selected: bool,
     pinned: bool,
-    flush: bool,
     line_after: Option<Vec<AnyElement>>,
     hairline: gpui::Pixels,
 ) -> gpui::Div {
-    let shift = if flush { ACTIVE_HEAD_SHIFT } else { HEAD_SHIFT };
-    let mark = shift + mark_x(pinned);
-    let reach = if flush { 0. } else { ROW_REACH };
+    let mark = mark_x(pinned);
     let last = missions.len().saturating_sub(1);
     let collapsed = missions.is_empty();
-    let head_box = if flush {
-        head
-    } else {
-        gpui::div()
-            .ml(rems(-reach / 16.))
-            .child(head)
-            .into_any_element()
-    };
-    group_fill(gpui::div(), selected)
+    group_fill(div(), selected)
         .debug_selector({
             let id = tab_id.to_owned();
             move || format!("ACTIVE_LINK_GROUP {id}")
@@ -1663,22 +1983,20 @@ pub(super) fn active_link_group(
         .flex()
         .flex_col()
         .gap(rems(GROUP_GAP / 16.))
-        .when(!flush, |group| {
-            group.ml(rems(-GUTTER / 16.)).pl(rems(GUTTER / 16.))
-        })
-        .pt(gpui::px(1.))
-        .when(collapsed, |group| group.pb(gpui::px(1.)))
+        .pt(px(1.))
+        .when(collapsed, |group| group.pb(px(1.)))
         .when(!collapsed, |group| group.pb(rems(2. / 16.)))
         .child(
-            gpui::div()
+            div()
                 .relative()
-                .child(head_box)
-                .children((!missions.is_empty()).then(|| head_stub(tab_id, mark)))
-                .child(toggle),
+                .child(head)
+                .children((!missions.is_empty()).then(|| head_stub(tab_id, mark))),
         )
-        .children(missions.into_iter().enumerate().map(|(index, mission)| {
-            linked_mission(mission, tab_id, index, mark, index == last, reach)
-        }))
+        .children(
+            missions.into_iter().enumerate().map(|(index, mission)| {
+                linked_mission(mission, tab_id, index, mark, index == last)
+            }),
+        )
         .child(group_outline(tab_id, hairline))
         .children(line_after.into_iter().flatten())
 }
@@ -1699,48 +2017,16 @@ const MISSION_INDENT_FROM_MARK: f32 = 3.;
 /// A branch stops this short of the mission's flag.
 const BRANCH_GAP: f32 = 3.;
 const GROUP_GAP: f32 = 2.;
-const CHEVRON: f32 = 10.;
-/// How far a group's outline reaches left of its rows, for its chevron: inside a
-/// project's padding, clear of the project's rule, and into the sidebar's own.
-const GUTTER: f32 = 6.;
-/// The chevron sits this far inside the outline's inner edge (Jason, 2026-11-03).
-const CHEVRON_INSET: f32 = 9.;
-/// And at least this far before the chat row's first glyph, pin or mark.
-const CHEVRON_GAP: f32 = 6.;
-/// How far a group's rows reach left of the scope's rows, to the outline's inner edge.
-const ROW_REACH: f32 = GUTTER - 1.;
-/// A group head's own left padding: the shift, a row's usual padding, and that reach.
-const HEAD_PAD: f32 = HEAD_SHIFT + 10. + ROW_REACH;
 /// A group head's corners follow the outline's inner edge.
-const HEAD_RADIUS: f32 = 5.;
+const HEAD_RADIUS: f32 = 6.;
 
-/// A group head's row, renaming or not: the outline is its border, so it spans the
-/// outline's inner width, holds the chevron in its own padding and follows its corners.
-/// `flush`: a pinned group, which has no project rule to clear and so lies flush
-/// with the pinned rows, as in Active (#1649).
+/// A group head's row, renaming or not: the outline is its border, and its mark
+/// and title align directly with peer rows (#1966).
 pub(super) fn head_shape(
     row: gpui::Stateful<gpui::Div>,
     collapsed: bool,
-    flush: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    if flush {
-        return active_head_shape(row, collapsed);
-    }
-    shape_row(row, true, collapsed, HEAD_PAD, HEAD_RADIUS)
-}
-
-/// The same in Active, whose head row lies under the outline itself.
-pub(super) fn active_head_shape(
-    row: gpui::Stateful<gpui::Div>,
-    collapsed: bool,
-) -> gpui::Stateful<gpui::Div> {
-    shape_row(
-        row,
-        true,
-        collapsed,
-        ACTIVE_HEAD_SHIFT + 10.,
-        HEAD_RADIUS + 1.,
-    )
+    shape_row(row, true, collapsed, 10., HEAD_RADIUS)
 }
 
 /// A linked mission's row, renaming or not: like its head it spans the outline's
@@ -1754,30 +2040,11 @@ pub(super) struct MissionShape {
 }
 
 impl MissionShape {
-    /// Under a chat whose mark is at `mark`.
-    pub(super) fn projects(mark: f32, last: bool) -> Self {
+    /// Under a chat whose mark is at `mark_x(pinned)`.
+    pub(super) fn linked(pinned: bool, last: bool) -> Self {
         Self {
-            pad: mark + MISSION_INDENT_FROM_MARK + 10. + ROW_REACH,
+            pad: mark_x(pinned) + MISSION_INDENT_FROM_MARK + 10.,
             radius: HEAD_RADIUS,
-            last,
-        }
-    }
-
-    /// The same in Active, whose rows lie under the outline itself.
-    pub(super) fn active(pinned: bool, last: bool) -> Self {
-        Self::flush(ACTIVE_HEAD_SHIFT + mark_x(pinned), last)
-    }
-
-    /// Under a chat in a guttered Active group (inside Roles' straight guide).
-    pub(super) fn role_active(pinned: bool, last: bool) -> Self {
-        Self::projects(HEAD_SHIFT + mark_x(pinned), last)
-    }
-
-    /// Under a chat whose mark is at `mark` in a group with no gutter.
-    pub(super) fn flush(mark: f32, last: bool) -> Self {
-        Self {
-            pad: mark + MISSION_INDENT_FROM_MARK + 10.,
-            radius: HEAD_RADIUS + 1.,
             last,
         }
     }
@@ -1803,14 +2070,8 @@ fn shape_row(
         .rounded_bl(corner(round_bottom))
         .rounded_br(corner(round_bottom))
 }
-/// The chat row moves right to make that room, and its line and missions with it:
-/// the outline's border, the inset, the chevron and the gap, less the 11 px a row's
-/// own border and padding already leave before its first glyph.
-const HEAD_SHIFT: f32 = 1. - GUTTER + CHEVRON_INSET + CHEVRON + CHEVRON_GAP - 11.;
-/// Active's outline is the group's own edge, with no gutter.
-const ACTIVE_HEAD_SHIFT: f32 = HEAD_SHIFT + GUTTER;
 
-fn link_color() -> gpui::Hsla {
+fn link_color() -> Hsla {
     theme::faint()
 }
 
@@ -1830,7 +2091,7 @@ fn group_fill<E: Styled>(group: E, selected: bool) -> E {
 /// The hairline around a group, over its rows so it never moves them.
 fn group_outline(tab: &str, hairline: gpui::Pixels) -> impl IntoElement {
     let tab = tab.to_owned();
-    let outline = gpui::div()
+    let outline = div()
         .absolute()
         .inset_0()
         .rounded(rems(6. / 16.))
@@ -1845,19 +2106,19 @@ fn group_outline(tab: &str, hairline: gpui::Pixels) -> impl IntoElement {
 /// the first mission's line across the gap between them.
 fn head_stub(tab: &str, mark: f32) -> impl IntoElement {
     let tab = tab.to_owned();
-    gpui::div()
+    div()
         .debug_selector(move || format!("LINK_STUB {tab}"))
         .absolute()
         .left(rems((mark - 0.5) / 16.))
         .top(relative(0.5))
         .bottom(rems(-GROUP_GAP / 16.))
-        .w(gpui::px(1.))
+        .w(px(1.))
         .flex()
         .flex_col()
-        .child(gpui::div().flex_none().h(rems(8. / 16.)))
+        .child(div().flex_none().h(rems(8. / 16.)))
         .child(recorded_fill(
             "LINK_STUB_FILL",
-            gpui::div().flex_1().bg(link_color()),
+            div().flex_1().bg(link_color()),
         ))
 }
 
@@ -1872,57 +2133,53 @@ fn recorded_fill(id: &'static str, element: gpui::Div) -> gpui::Div {
     }
 }
 
-/// One mission in its chat's group: its row reaches `reach` left to the outline, with
-/// the line down past its flag and a branch ending before it, drawn over the row's
-/// fill. The last mission's line curves into its branch.
+/// One mission in its chat's group: its row spans the group flush with the head,
+/// with the line down past its flag and a branch ending before it, drawn over the
+/// row's fill. The last mission's line curves into its branch.
 fn linked_mission(
     row: AnyElement,
     tab: &str,
     index: usize,
     mark: f32,
     last: bool,
-    reach: f32,
 ) -> impl IntoElement {
     let left = rems((mark - 0.5) / 16.);
     let branch = rems((MISSION_INDENT_FROM_MARK + 11. - BRANCH_GAP + 0.5) / 16.);
     let key = format!("{tab} {index}");
-    let line = gpui::div()
+    let line = div()
         .absolute()
         .left(left)
         .top(rems(-GROUP_GAP / 16.))
         .border_color(link_color());
-    gpui::div()
-        .relative()
-        .child(gpui::div().ml(rems(-reach / 16.)).child(row))
-        .map(|wrapper| {
-            if last {
-                let key = key.clone();
-                wrapper.child(
-                    line.debug_selector(move || format!("LINK_BRANCH {key}"))
-                        .bottom(relative(0.5))
-                        .w(branch)
-                        .border_l_1()
-                        .border_b_1()
-                        .rounded_bl(rems(6. / 16.)),
+    div().relative().child(row).map(|wrapper| {
+        if last {
+            let key = key.clone();
+            wrapper.child(
+                line.debug_selector(move || format!("LINK_BRANCH {key}"))
+                    .bottom(relative(0.5))
+                    .w(branch)
+                    .border_l_1()
+                    .border_b_1()
+                    .rounded_bl(rems(6. / 16.)),
+            )
+        } else {
+            let line_key = key.clone();
+            wrapper
+                .child(
+                    line.debug_selector(move || format!("LINK_LINE {line_key}"))
+                        .bottom_0()
+                        .border_l_1(),
                 )
-            } else {
-                let line_key = key.clone();
-                wrapper
-                    .child(
-                        line.debug_selector(move || format!("LINK_LINE {line_key}"))
-                            .bottom_0()
-                            .border_l_1(),
-                    )
-                    .child(
-                        gpui::div()
-                            .debug_selector(move || format!("LINK_BRANCH {key}"))
-                            .absolute()
-                            .left(left)
-                            .top(relative(0.5))
-                            .w(branch)
-                            .h(gpui::px(1.))
-                            .bg(link_color()),
-                    )
-            }
-        })
+                .child(
+                    div()
+                        .debug_selector(move || format!("LINK_BRANCH {key}"))
+                        .absolute()
+                        .left(left)
+                        .top(relative(0.5))
+                        .w(branch)
+                        .h(px(1.))
+                        .bg(link_color()),
+                )
+        }
+    })
 }

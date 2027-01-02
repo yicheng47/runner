@@ -344,9 +344,12 @@ pub(crate) struct Sidebar {
     drop_hint: Option<link::DropHint>,
     link_picker: Option<Entity<link_picker::LinkPicker>>,
     hovered_row: Option<String>,
+    hovered_link_toggle: Option<String>,
     hovered_role: Option<String>,
     shortcut_pills: logic::ShortcutPillState,
     shortcut_pill_timer: Option<gpui::Task<()>>,
+    shortcut_pills_just_suppressed: bool,
+    consumed_link_toggle_mouse_down: Option<String>,
     numbered_shortcut_rows: Vec<NumberedSidebarRow>,
     tab_index_by_node: HashMap<String, u8>,
     /// `(header, disclosure_toggle, add_button)` focus handles per role group.
@@ -367,6 +370,7 @@ impl Render for Sidebar {
         }
         self.window_id = window.window_handle().window_id().as_u64();
         self.hairline = runner_app::ui::work_card::island_hairline(window);
+        self.shortcut_pills_just_suppressed = false;
         self.render_sidebar_contents(window, cx)
     }
 }

@@ -3948,20 +3948,23 @@ fn collapsed_linked_role_chat_surfaces_urgent_head_and_ranks_needs_you_before_er
     f.harness.visual.run_until_parked();
 
     let summary_sel = leak_sel(format!("LINK_GROUP_SUMMARY {}", f.tab_head));
-    let needs_sel = leak_sel(format!("LINK_GROUP_STATE {} NeedsYou", f.tab_head));
-    let error_sel = leak_sel(format!("LINK_GROUP_STATE {} Error", f.tab_head));
+    let quiet_pill_sel = leak_sel(format!("LINK_GROUP_PILL {} Quiet 1", f.tab_head));
+    let needs_pill_sel = leak_sel(format!("LINK_GROUP_PILL {} NeedsYou 2", f.tab_head));
+    let failed_pill_sel = leak_sel(format!("LINK_GROUP_PILL {} Failed 2", f.tab_head));
     assert!(
-        f.harness.visual.debug_bounds(summary_sel).is_some(),
-        "Workspace keeps mission summary on collapsed link group"
-    );
-    assert!(
-        f.harness.visual.debug_bounds(needs_sel).is_some(),
-        "Workspace collapsed link group surfaces urgent head approval even when child is settled"
+        f.harness.visual.debug_bounds(summary_sel).is_none()
+            && f.harness.visual.debug_bounds(quiet_pill_sel).is_some()
+            && f.harness
+                .visual
+                .debug_bounds("STATUS_ROLLUP:Approval")
+                .is_some(),
+        "Workspace keeps chat approval status separate from a quiet folded mission pill"
     );
 
     f.store.update(&mut f.harness.visual, |store, cx| {
         let st = store.session_statuses.get_mut("s-head").unwrap();
         st.observation.interactions.clear();
+        st.lifecycle = Lifecycle::Error;
         st.error_since = Some(10);
         store.revisions.sessions += 1;
         cx.notify();
@@ -3972,16 +3975,21 @@ fn collapsed_linked_role_chat_surfaces_urgent_head_and_ranks_needs_you_before_er
     f.harness.visual.update(|window, _| window.refresh());
     f.harness.visual.run_until_parked();
     assert!(
-        f.harness.visual.debug_bounds(summary_sel).is_some(),
-        "Active keeps mission summary on collapsed link group"
-    );
-    assert!(
-        f.harness.visual.debug_bounds(error_sel).is_some(),
-        "Active collapsed link group surfaces urgent head error even when child is settled"
+        f.harness.visual.debug_bounds(summary_sel).is_none()
+            && f.harness
+                .visual
+                .debug_bounds(leak_sel(format!("ACTIVE_LOCATION {}", f.tab_head)))
+                .is_some()
+            && f.harness.visual.debug_bounds(quiet_pill_sel).is_some()
+            && f.harness
+                .visual
+                .debug_bounds("STATUS_ROLLUP:Error")
+                .is_some(),
+        "Active keeps chat error status and location line separate from a quiet folded mission pill"
     );
 
     // Mixed-state urgency: with an errored head AND a Failed mission alongside a NeedsYou mission,
-    // linked-group urgency ranks NeedsYou before Error/Failed in both Active and Workspace.
+    // the count button ranks NeedsYou ahead of Failed while the chat keeps its own Error status.
     insert_mission(
         &f.core.db,
         "m-failed",
@@ -3995,6 +4003,7 @@ fn collapsed_linked_role_chat_surfaces_urgent_head_and_ranks_needs_you_before_er
     });
     f.store.update(&mut f.harness.visual, |store, cx| {
         let mut head_err = running_status(Activity::Idle);
+        head_err.lifecycle = Lifecycle::Error;
         head_err.error_since = Some(10);
         store.session_statuses.insert("s-head".into(), head_err);
         for m in &mut store.missions {
@@ -4023,9 +4032,13 @@ fn collapsed_linked_role_chat_surfaces_urgent_head_and_ranks_needs_you_before_er
     f.harness.visual.update(|window, _| window.refresh());
     f.harness.visual.run_until_parked();
     assert!(
-        f.harness.visual.debug_bounds(needs_sel).is_some()
-            && f.harness.visual.debug_bounds(error_sel).is_none(),
-        "Active collapsed group ranks NeedsYou ahead of Error/Failed across head and missions"
+        f.harness.visual.debug_bounds(needs_pill_sel).is_some()
+            && f.harness.visual.debug_bounds(failed_pill_sel).is_none()
+            && f.harness
+                .visual
+                .debug_bounds("STATUS_ROLLUP:Error")
+                .is_some(),
+        "Active folded count button ranks NeedsYou ahead of Failed independently of chat Error status"
     );
     f.sidebar.update(&mut f.harness.visual, |sidebar, cx| {
         sidebar.select_sidebar_view(SidebarSelection::View(PresetKind::Projects), cx);
@@ -4033,9 +4046,13 @@ fn collapsed_linked_role_chat_surfaces_urgent_head_and_ranks_needs_you_before_er
     f.harness.visual.update(|window, _| window.refresh());
     f.harness.visual.run_until_parked();
     assert!(
-        f.harness.visual.debug_bounds(needs_sel).is_some()
-            && f.harness.visual.debug_bounds(error_sel).is_none(),
-        "Workspace collapsed group ranks NeedsYou ahead of Error/Failed across head and missions"
+        f.harness.visual.debug_bounds(needs_pill_sel).is_some()
+            && f.harness.visual.debug_bounds(failed_pill_sel).is_none()
+            && f.harness
+                .visual
+                .debug_bounds("STATUS_ROLLUP:Error")
+                .is_some(),
+        "Workspace folded count button ranks NeedsYou ahead of Failed independently of chat Error status"
     );
 }
 
@@ -4857,7 +4874,7 @@ fn role_chat_rows_under_roles_show_actual_runtimes_align_titles_and_anchor_linke
     let active_mission_loc_sel = leak_sel(format!("ACTIVE_LOCATION {m_link_node}"));
     let active_outline_sel = leak_sel(format!("LINK_GROUP_OUTLINE {}", f.tab_codex));
     let active_group_sel = leak_sel(format!("ACTIVE_LINK_GROUP {}", f.tab_codex));
-    let active_count_1_sel = leak_sel(format!("LINK_GROUP_COUNT {} 1", f.tab_codex));
+    let active_count_1_sel = leak_sel(format!("LINK_GROUP_PILL {} Expanded 1", f.tab_codex));
 
     let active_codex_mark = f
         .harness
@@ -4951,9 +4968,9 @@ fn role_chat_rows_under_roles_show_actual_runtimes_align_titles_and_anchor_linke
         .debug_bounds(active_mission_row_sel)
         .unwrap();
     assert!(
-        (active_claude_row.left() - outline.left() - px(6.)).abs() <= px(1.0)
-            && outline.left() >= guide.left() + px(2.5),
-        "Active linked role group extends 6px into the 8px gap, staying clear of the straight guide (guide={guide:?}, outline={outline:?}, sibling={active_claude_row:?})"
+        (active_claude_row.left() - outline.left()).abs() <= px(1.0)
+            && outline.left() >= guide.left() + px(8.0),
+        "Active linked role group aligns flush with sibling role chats, clear of the straight guide (guide={guide:?}, outline={outline:?}, sibling={active_claude_row:?})"
     );
     assert!(
         (stub.center().x - active_codex_mark.center().x).abs() <= px(1.0)
@@ -4967,12 +4984,14 @@ fn role_chat_rows_under_roles_show_actual_runtimes_align_titles_and_anchor_linke
         "Active: mission elbow connects stub to mission flag center (stub={stub:?}, branch={branch:?}, flag={mission_flag:?}, row={mission_row:?})"
     );
     assert!(
-        (active_codex_mark.left() - toggle.right() - px(6.)).abs() <= px(1.5)
-            && (head_title.left() - active_codex_mark.right() - px(8.)).abs() <= px(1.5),
-        "Active: runtime mark sits 6px after disclosure and 8px before title (toggle={toggle:?}, mark={active_codex_mark:?}, title={head_title:?})"
+        (active_codex_mark.left() - active_claude_row.left() - px(11.)).abs() <= px(1.5)
+            && (head_title.left() - active_codex_mark.right() - px(8.)).abs() <= px(1.5)
+            && toggle.left() > head_title.left()
+            && toggle.right() < outline.right(),
+        "Active: linked role chat aligns runtime mark with peer role chats and places count button trailing (toggle={toggle:?}, mark={active_codex_mark:?}, title={head_title:?}, outline={outline:?})"
     );
 
-    // Active independent disclosure and hit targets: folding linked missions hides locations and shows summary.
+    // Active independent disclosure and hit targets: folding linked missions keeps location and updates count pill.
     f.harness
         .visual
         .simulate_click(toggle.center(), gpui::Modifiers::default());
@@ -4986,20 +5005,24 @@ fn role_chat_rows_under_roles_show_actual_runtimes_align_titles_and_anchor_linke
             && f.harness
                 .visual
                 .debug_bounds(active_codex_loc_sel)
-                .is_none()
+                .is_some()
             && f.harness
                 .visual
                 .debug_bounds(active_count_1_sel)
                 .is_none()
             && f.harness
                 .visual
-                .debug_bounds(leak_sel(format!("LINK_GROUP_SUMMARY {}", f.tab_codex)))
+                .debug_bounds(leak_sel(format!("LINK_GROUP_PILL {} Working 1", f.tab_codex)))
                 .is_some()
+            && f.harness
+                .visual
+                .debug_bounds(leak_sel(format!("LINK_GROUP_SUMMARY {}", f.tab_codex)))
+                .is_none()
             && f.harness
                 .visual
                 .debug_bounds("SIDEBAR_ROLE_CHILDREN:r-rev")
                 .is_some(),
-        "Active: folding linked missions replaces location with mission summary while keeping role expanded"
+        "Active: folding linked missions keeps location independent, switches count pill to folded signal, and leaves role expanded"
     );
     let collapsed_head_row = f
         .harness
@@ -5149,9 +5172,9 @@ fn role_chat_rows_under_roles_show_actual_runtimes_align_titles_and_anchor_linke
             .is_some()
             && f.harness
                 .visual
-                .debug_bounds(leak_sel(format!("LINK_GROUP_COUNT {} 2", f.tab_codex)))
+                .debug_bounds(leak_sel(format!("LINK_GROUP_PILL {} Expanded 2", f.tab_codex)))
                 .is_some(),
-        "Active: second expanded linked mission renders ACTIVE_LOCATION and head updates count to 2"
+        "Active: second expanded linked mission renders ACTIVE_LOCATION and head updates count pill to 2"
     );
 
     // Inline rename in Active keeps location and actual runtime mark visible for both ordinary and linked role chats.
