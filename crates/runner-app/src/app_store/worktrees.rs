@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui::Context;
@@ -11,9 +11,9 @@ use runner_core::app_paths::{
 };
 use runner_core::protocol::changes::ChangesCommits;
 use runner_core::protocol::node::NodeType;
-use runner_core::protocol::project::deepest_folder_of;
+use runner_core::protocol::project::{deepest_folder_of, ProjectRow};
 use runner_core::protocol::worktree::WorktreeCheckout;
-use runner_core::protocol::DaemonClient;
+use runner_core::protocol::{ClientResult, DaemonClient};
 
 use super::AppStore;
 use crate::surfaces::files::LogicalRootKey;
@@ -47,7 +47,7 @@ pub(crate) struct WorktreeQueryKey {
 /// Isolation domain for fair, bounded worktree RPC scheduling so multiple
 /// checkouts on one stalled volume/symlink/project share at most one in-flight slot.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum WorktreeRpcDomain {
+enum WorktreeRpcDomain {
     Volume(VolumeIdentity),
     Mount(PathBuf),
     SymlinkRoot(PathBuf),
@@ -57,22 +57,27 @@ pub(super) enum WorktreeRpcDomain {
 }
 
 #[derive(Clone)]
-pub(super) struct WatchedWorktreeRoot {
-    pub(super) root: PathBuf,
-    pub(super) conn_gen: u64,
-    pub(super) client: DaemonClient,
+struct WatchedWorktreeRoot {
+    root: PathBuf,
+    conn_gen: u64,
+    client: DaemonClient,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct WatchInFlight {
-    pub(super) op_id: u64,
-    pub(super) conn_gen: u64,
+struct WatchInFlight {
+    op_id: u64,
+    conn_gen: u64,
 }
 
 enum WatchOpOutcome {
     Registered,
     NotExisting,
     SkippedStale,
+}
+
+enum WatchDispatchDecision {
+    Run,
+    Skip { needs_reconcile: bool },
 }
 
 enum WorktreeJob {
@@ -97,6 +102,466 @@ enum WorktreeJob {
     },
 }
 
+/// Off-thread-populated path canonicalization and storage-domain cache shared by
+/// worktree queries and watches so UI-thread reads do zero filesystem syscalls.
+#[derive(Default)]
+struct WorktreePathDomains {
+    canonical_paths: BTreeMap<PathBuf, PathBuf>,
+    rpc_domains: BTreeMap<PathBuf, WorktreeRpcDomain>,
+    local_volume: Option<VolumeIdentity>,
+    local_app_data_canonical: PathBuf,
+}
+
+impl WorktreePathDomains {
+    fn new(local_volume: Option<VolumeIdentity>, local_app_data_canonical: PathBuf) -> Self {
+        Self {
+            local_volume,
+            local_app_data_canonical,
+            ..Self::default()
+        }
+    }
+
+    fn cached_domain(&self, alias_key: &Path) -> Option<WorktreeRpcDomain> {
+        self.rpc_domains.get(alias_key).cloned()
+    }
+
+    fn cached_canonical(&self, alias_key: &Path) -> Option<&PathBuf> {
+        self.canonical_paths.get(alias_key)
+    }
+
+    fn resolve_cached_checkout_path(&self, path: &Path) -> PathBuf {
+        let lookup = checkout_alias_lookup_key(path);
+        if let Some(canonical) = self.canonical_paths.get(&lookup) {
+            return canonical.clone();
+        }
+        if path_contains_parent_dir(path) {
+            normalize_checkout_path_preserve_parents(path)
+        } else {
+            normalize_checkout_path_lexical(path)
+        }
+    }
+
+    fn record_canonical_path(&mut self, raw: &Path, canonical: PathBuf) -> bool {
+        let key = checkout_alias_lookup_key(raw);
+        if self
+            .canonical_paths
+            .get(&key)
+            .is_some_and(|existing| existing == &canonical)
+        {
+            return false;
+        }
+        self.canonical_paths.insert(key, canonical);
+        true
+    }
+
+    fn record_domain(&mut self, raw: &Path, domain: WorktreeRpcDomain) {
+        self.rpc_domains
+            .insert(checkout_alias_lookup_key(raw), domain);
+    }
+
+    fn record_probe_outcome(
+        &mut self,
+        raw_path: &Path,
+        canonical: PathBuf,
+        domain: WorktreeRpcDomain,
+    ) {
+        self.record_canonical_path(raw_path, canonical.clone());
+        self.record_canonical_path(&canonical, canonical.clone());
+        self.record_domain(raw_path, domain.clone());
+        self.record_domain(&canonical, domain);
+    }
+
+    fn rpc_domain(
+        &self,
+        path: &Path,
+        project_id: Option<&str>,
+        projects: &[ProjectRow],
+    ) -> WorktreeRpcDomain {
+        let alias_key = checkout_alias_lookup_key(path);
+        if let Some(domain) = self.rpc_domains.get(&alias_key) {
+            return domain.clone();
+        }
+        let resolved = self.resolve_cached_checkout_path(path);
+        let resolved_key = checkout_alias_lookup_key(&resolved);
+        if let Some(domain) = self.rpc_domains.get(&resolved_key) {
+            return domain.clone();
+        }
+        if let Some(mount) = mount_domain_prefix(&resolved).or_else(|| mount_domain_prefix(path)) {
+            return WorktreeRpcDomain::Mount(mount);
+        }
+        if let Some(project_id) = project_id {
+            return WorktreeRpcDomain::Project(project_id.to_owned());
+        }
+        let raw = resolved.to_string_lossy();
+        let bound: Vec<&ProjectRow> = projects
+            .iter()
+            .filter(|project| project.cwd.is_some())
+            .collect();
+        if let Some(index) = deepest_folder_of(
+            bound.iter().map(|project| project.cwd.as_deref().unwrap()),
+            &raw,
+            false,
+        ) {
+            return WorktreeRpcDomain::Project(bound[index].id.clone());
+        }
+        if let Some(repo_prefix) =
+            worktrees_repo_prefix(&resolved).or_else(|| worktrees_repo_prefix(path))
+        {
+            return WorktreeRpcDomain::Repo(repo_prefix);
+        }
+        WorktreeRpcDomain::Path(resolved_key)
+    }
+}
+
+/// Desired-key and in-flight rerun tracking for `WorktreeJob::Checkout`.
+/// Checkout completions are validated against `desired_keys`, independent of
+/// watch connection generations.
+#[derive(Default)]
+struct CheckoutQueryState {
+    extra_keys: BTreeSet<WorktreeQueryKey>,
+    desired_keys: BTreeSet<WorktreeQueryKey>,
+    in_flight: BTreeSet<WorktreeQueryKey>,
+    refresh_needed: BTreeSet<WorktreeQueryKey>,
+}
+
+struct CheckoutFetchOutcome {
+    result: ClientResult<WorktreeCheckout>,
+    canonical_mappings: Vec<(PathBuf, PathBuf)>,
+}
+
+struct CheckoutCompletion {
+    checkout_changed: bool,
+    canonical_changed: bool,
+    should_rerun: bool,
+}
+
+impl CheckoutQueryState {
+    fn add_extra_key(&mut self, key: WorktreeQueryKey) -> bool {
+        self.extra_keys.insert(key)
+    }
+
+    fn is_desired(&self, key: &WorktreeQueryKey) -> bool {
+        self.desired_keys.contains(key)
+    }
+
+    fn replace_desired(
+        &mut self,
+        desired: BTreeSet<WorktreeQueryKey>,
+        cache: &mut BTreeMap<WorktreeQueryKey, WorktreeCheckout>,
+    ) -> (bool, Vec<WorktreeQueryKey>) {
+        self.desired_keys = desired;
+        let removed_any = cache.keys().any(|key| !self.desired_keys.contains(key));
+        if removed_any {
+            let desired = &self.desired_keys;
+            cache.retain(|key, _| desired.contains(key));
+        }
+        let missing = self
+            .desired_keys
+            .iter()
+            .filter(|key| !cache.contains_key(*key))
+            .cloned()
+            .collect();
+        (removed_any, missing)
+    }
+
+    fn begin_fetch(&mut self, key: &WorktreeQueryKey, mark_refresh_if_busy: bool) -> bool {
+        if self.in_flight.contains(key) {
+            if mark_refresh_if_busy {
+                self.refresh_needed.insert(key.clone());
+            }
+            false
+        } else {
+            self.in_flight.insert(key.clone());
+            true
+        }
+    }
+
+    fn cancel_undesired(&mut self, key: &WorktreeQueryKey) {
+        self.in_flight.remove(key);
+        self.refresh_needed.remove(key);
+    }
+
+    fn finish_fetch(&mut self, key: &WorktreeQueryKey) -> (bool, bool) {
+        self.in_flight.remove(key);
+        let needs_rerun = self.refresh_needed.remove(key);
+        let still_desired = self.desired_keys.contains(key);
+        (still_desired, needs_rerun)
+    }
+}
+
+/// In-flight and rerun tracking for `WorktreeJob::AutoBase`.
+/// AutoBase results cache by canonical path and are neither desired-key nor
+/// watch-connection-generation gated.
+#[derive(Default)]
+struct AutoBaseQueryState {
+    in_flight: BTreeSet<PathBuf>,
+    refresh_needed: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl AutoBaseQueryState {
+    fn begin_fetch(&mut self, lookup_key: &Path, path: &Path, mark_refresh_if_busy: bool) -> bool {
+        if self.in_flight.contains(lookup_key) {
+            if mark_refresh_if_busy {
+                self.refresh_needed
+                    .insert(lookup_key.to_path_buf(), path.to_path_buf());
+            }
+            false
+        } else {
+            self.in_flight.insert(lookup_key.to_path_buf());
+            true
+        }
+    }
+
+    fn finish_fetch(&mut self, lookup_key: &Path) -> Option<PathBuf> {
+        self.in_flight.remove(lookup_key);
+        self.refresh_needed.remove(lookup_key)
+    }
+}
+
+/// Connection-pinned watch lifecycle for `WorktreeJob::Watch` and
+/// `WorktreeJob::Unwatch`. Generations isolate watches across daemon reconnects
+/// so stale replies never drop or duplicate subscriptions on a replacement socket.
+#[derive(Default)]
+struct WorktreeWatchState {
+    desired_roots: BTreeMap<LogicalRootKey, PathBuf>,
+    watched_roots: BTreeMap<LogicalRootKey, WatchedWorktreeRoot>,
+    in_flight: BTreeMap<LogicalRootKey, WatchInFlight>,
+    op_seq: u64,
+    fallback_gen: Arc<AtomicU64>,
+    consumers: usize,
+    sync_scheduled: bool,
+    #[cfg(test)]
+    pre_watch_gate: super::TestGateSlot,
+}
+
+impl WorktreeWatchState {
+    fn next_op_id(&mut self) -> u64 {
+        self.op_seq = self.op_seq.wrapping_add(1);
+        self.op_seq
+    }
+
+    fn pinned_connection(
+        &self,
+        pin: Option<&Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+        client: &DaemonClient,
+    ) -> (u64, DaemonClient) {
+        match pin {
+            Some(pin) => pin.pinned_connection(),
+            None => (self.fallback_gen.load(Ordering::Acquire), client.clone()),
+        }
+    }
+
+    fn current_generation(
+        &self,
+        pin: Option<&Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+    ) -> u64 {
+        match pin {
+            Some(pin) => pin.generation(),
+            None => self.fallback_gen.load(Ordering::Acquire),
+        }
+    }
+
+    fn generation_reader(
+        &self,
+        pin: Option<&Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+    ) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        match pin {
+            Some(pin) => {
+                let pin = Arc::clone(pin);
+                Arc::new(move || pin.generation())
+            }
+            None => {
+                let fallback = Arc::clone(&self.fallback_gen);
+                Arc::new(move || fallback.load(Ordering::Acquire))
+            }
+        }
+    }
+
+    fn on_reconnect(&mut self, pin: Option<&Arc<dyn runner_app::bootstrap::ConnectionPin>>) {
+        if pin.is_none() {
+            self.fallback_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        let current_conn_gen = self.current_generation(pin);
+        self.retain_generation(current_conn_gen);
+    }
+
+    fn retain_generation(&mut self, conn_gen: u64) {
+        self.watched_roots
+            .retain(|_, watched| watched.conn_gen == conn_gen);
+        self.in_flight
+            .retain(|_, flight| flight.conn_gen == conn_gen);
+    }
+
+    fn add_consumer(&mut self) -> bool {
+        self.consumers = self.consumers.saturating_add(1);
+        self.consumers == 1
+    }
+
+    fn remove_consumer(&mut self) -> bool {
+        self.consumers = self.consumers.saturating_sub(1);
+        self.consumers == 0
+    }
+
+    fn has_consumers(&self) -> bool {
+        self.consumers > 0
+    }
+
+    fn mark_sync_scheduled(&mut self) -> bool {
+        if self.sync_scheduled {
+            return false;
+        }
+        self.sync_scheduled = true;
+        true
+    }
+
+    fn take_sync_scheduled(&mut self) -> bool {
+        std::mem::replace(&mut self.sync_scheduled, false)
+    }
+
+    fn replace_desired_roots(&mut self, desired: BTreeMap<LogicalRootKey, PathBuf>) {
+        self.sync_scheduled = false;
+        self.desired_roots = desired;
+    }
+
+    fn prepare_watch_dispatch(
+        &mut self,
+        key: &LogicalRootKey,
+        op_id: u64,
+        conn_gen: u64,
+        current_conn_gen: u64,
+    ) -> WatchDispatchDecision {
+        let is_current_flight = self
+            .in_flight
+            .get(key)
+            .is_some_and(|flight| flight.op_id == op_id);
+        if conn_gen != current_conn_gen
+            || !is_current_flight
+            || !self.desired_roots.contains_key(key)
+            || self
+                .watched_roots
+                .get(key)
+                .is_some_and(|watched| watched.conn_gen == current_conn_gen)
+        {
+            if is_current_flight {
+                self.in_flight.remove(key);
+            }
+            let needs_reconcile = conn_gen != current_conn_gen
+                && self.desired_roots.contains_key(key)
+                && !self.in_flight.contains_key(key);
+            return WatchDispatchDecision::Skip { needs_reconcile };
+        }
+        WatchDispatchDecision::Run
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_watch(
+        &mut self,
+        key: LogicalRootKey,
+        root: PathBuf,
+        op_id: u64,
+        conn_gen: u64,
+        client: DaemonClient,
+        registered: bool,
+        current_conn_gen: u64,
+    ) -> bool {
+        if self
+            .in_flight
+            .get(&key)
+            .is_some_and(|flight| flight.op_id == op_id)
+        {
+            self.in_flight.remove(&key);
+        }
+        if conn_gen == current_conn_gen {
+            if registered {
+                self.watched_roots.insert(
+                    key.clone(),
+                    WatchedWorktreeRoot {
+                        root,
+                        conn_gen,
+                        client,
+                    },
+                );
+                return !self.desired_roots.contains_key(&key);
+            }
+            false
+        } else {
+            // `client` was pinned to a superseded physical connection.
+            // Never issue a compensating `files_unwatch` on the replacement
+            // connection (which could drop another surface's watch on that
+            // socket); discard the old connection's ownership and reconcile.
+            self.desired_roots.contains_key(&key)
+        }
+    }
+
+    fn prepare_unwatch_dispatch(
+        &mut self,
+        key: &LogicalRootKey,
+        op_id: u64,
+        watched_conn_gen: u64,
+        current_conn_gen: u64,
+    ) -> WatchDispatchDecision {
+        let is_current_flight = self
+            .in_flight
+            .get(key)
+            .is_some_and(|flight| flight.op_id == op_id);
+        if watched_conn_gen != current_conn_gen
+            || !is_current_flight
+            || self.desired_roots.contains_key(key)
+            || self
+                .watched_roots
+                .get(key)
+                .is_none_or(|entry| entry.conn_gen != watched_conn_gen)
+        {
+            if is_current_flight {
+                self.in_flight.remove(key);
+            }
+            let mut needs_reconcile = false;
+            if watched_conn_gen != current_conn_gen {
+                if self
+                    .watched_roots
+                    .get(key)
+                    .is_some_and(|entry| entry.conn_gen == watched_conn_gen)
+                {
+                    self.watched_roots.remove(key);
+                }
+                if self.desired_roots.contains_key(key) && !self.in_flight.contains_key(key) {
+                    needs_reconcile = true;
+                }
+            }
+            return WatchDispatchDecision::Skip { needs_reconcile };
+        }
+        WatchDispatchDecision::Run
+    }
+
+    fn finish_unwatch(
+        &mut self,
+        key: &LogicalRootKey,
+        op_id: u64,
+        watched_conn_gen: u64,
+        unwatched: bool,
+        current_conn_gen: u64,
+    ) -> bool {
+        if self
+            .in_flight
+            .get(key)
+            .is_some_and(|flight| flight.op_id == op_id)
+        {
+            self.in_flight.remove(key);
+        }
+        if unwatched || watched_conn_gen != current_conn_gen {
+            if self
+                .watched_roots
+                .get(key)
+                .is_some_and(|entry| entry.conn_gen == watched_conn_gen)
+            {
+                self.watched_roots.remove(key);
+            }
+            return self.desired_roots.contains_key(key);
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WorktreeScheduler {
     total_in_flight: usize,
@@ -104,9 +569,23 @@ pub(super) struct WorktreeScheduler {
     queues: BTreeMap<WorktreeRpcDomain, VecDeque<WorktreeJob>>,
     ring: VecDeque<WorktreeRpcDomain>,
     queued_domains: BTreeSet<WorktreeRpcDomain>,
+    paths: WorktreePathDomains,
+    checkouts: CheckoutQueryState,
+    auto_bases: AutoBaseQueryState,
+    watches: WorktreeWatchState,
 }
 
 impl WorktreeScheduler {
+    pub(super) fn new(
+        local_volume: Option<VolumeIdentity>,
+        local_app_data_canonical: PathBuf,
+    ) -> Self {
+        Self {
+            paths: WorktreePathDomains::new(local_volume, local_app_data_canonical),
+            ..Self::default()
+        }
+    }
+
     fn enqueue(&mut self, domain: WorktreeRpcDomain, job: WorktreeJob) {
         self.queues
             .entry(domain.clone())
@@ -161,6 +640,164 @@ impl WorktreeScheduler {
                 self.domain_in_flight.remove(domain);
             }
         }
+    }
+
+    fn finish_checkout(
+        &mut self,
+        domain: &WorktreeRpcDomain,
+        key: &WorktreeQueryKey,
+        outcome: Option<CheckoutFetchOutcome>,
+        cache: &mut BTreeMap<WorktreeQueryKey, WorktreeCheckout>,
+    ) -> CheckoutCompletion {
+        self.finish_domain(domain);
+        let (still_desired, needs_rerun) = self.checkouts.finish_fetch(key);
+        let mut checkout_changed = false;
+        let mut canonical_changed = false;
+        if let Some(CheckoutFetchOutcome {
+            result,
+            canonical_mappings,
+        }) = outcome
+            && still_desired
+        {
+            for (raw, canonical) in canonical_mappings {
+                self.paths.record_domain(&raw, domain.clone());
+                self.paths.record_domain(&canonical, domain.clone());
+                canonical_changed |= self.paths.record_canonical_path(&raw, canonical);
+            }
+            if let Ok(state) = result
+                && cache.get(key) != Some(&state)
+            {
+                cache.insert(key.clone(), state);
+                checkout_changed = true;
+            }
+        }
+        CheckoutCompletion {
+            checkout_changed,
+            canonical_changed,
+            should_rerun: needs_rerun && still_desired,
+        }
+    }
+
+    fn finish_auto_base(
+        &mut self,
+        domain: &WorktreeRpcDomain,
+        lookup_key: &Path,
+        requested_path: &Path,
+        outcome: Result<
+            (PathBuf, ClientResult<ChangesCommits>),
+            futures::channel::oneshot::Canceled,
+        >,
+        cache: &mut BTreeMap<PathBuf, Option<String>>,
+    ) -> (bool, Option<PathBuf>) {
+        self.finish_domain(domain);
+        let rerun = self.auto_bases.finish_fetch(lookup_key);
+        let mut changed = false;
+        if let Ok((canonical, result)) = outcome {
+            changed |= self
+                .paths
+                .record_canonical_path(requested_path, canonical.clone());
+            changed |= self
+                .paths
+                .record_canonical_path(&canonical, canonical.clone());
+            let next: Option<String> = match result {
+                Ok(ChangesCommits { auto_base, .. }) => auto_base,
+                Err(_) => None,
+            };
+            let existing_key = cache
+                .keys()
+                .find(|existing| {
+                    same_normalized_checkout_path(
+                        &self.paths.resolve_cached_checkout_path(existing),
+                        &canonical,
+                    )
+                })
+                .cloned();
+            let prev_value = existing_key
+                .as_ref()
+                .and_then(|key| cache.get(key))
+                .cloned();
+            if existing_key.as_ref() != Some(&canonical) {
+                if let Some(old_key) = existing_key {
+                    cache.remove(&old_key);
+                }
+                cache.insert(canonical, next);
+                changed = true;
+            } else if prev_value.as_ref() != Some(&next) {
+                cache.insert(canonical, next);
+                changed = true;
+            }
+        }
+        (changed, rerun)
+    }
+
+    fn reconcile_watches(
+        &mut self,
+        pin: Option<&Arc<dyn runner_app::bootstrap::ConnectionPin>>,
+        client: &DaemonClient,
+        projects: &[ProjectRow],
+    ) -> bool {
+        let (conn_gen, pinned_client) = self.watches.pinned_connection(pin, client);
+        self.watches.retain_generation(conn_gen);
+        let to_unwatch = self
+            .watches
+            .watched_roots
+            .iter()
+            .filter(|(key, _)| {
+                !self.watches.desired_roots.contains_key(*key)
+                    && !self.watches.in_flight.contains_key(*key)
+            })
+            .map(|(key, watched)| (key.clone(), watched.clone()))
+            .collect::<Vec<_>>();
+        let to_watch = self
+            .watches
+            .desired_roots
+            .iter()
+            .filter(|(key, _)| {
+                !self.watches.watched_roots.contains_key(*key)
+                    && !self.watches.in_flight.contains_key(*key)
+            })
+            .map(|(key, root)| (key.clone(), root.clone()))
+            .collect::<Vec<_>>();
+        if to_unwatch.is_empty() && to_watch.is_empty() {
+            return false;
+        }
+        for (key, watched) in to_unwatch {
+            let op_id = self.watches.next_op_id();
+            self.watches.in_flight.insert(
+                key.clone(),
+                WatchInFlight {
+                    op_id,
+                    conn_gen: watched.conn_gen,
+                },
+            );
+            let domain = self.paths.rpc_domain(&watched.root, None, projects);
+            self.enqueue(
+                domain,
+                WorktreeJob::Unwatch {
+                    key,
+                    watched,
+                    op_id,
+                },
+            );
+        }
+        for (key, root) in to_watch {
+            let op_id = self.watches.next_op_id();
+            self.watches
+                .in_flight
+                .insert(key.clone(), WatchInFlight { op_id, conn_gen });
+            let domain = self.paths.rpc_domain(&root, None, projects);
+            self.enqueue(
+                domain,
+                WorktreeJob::Watch {
+                    key,
+                    root,
+                    op_id,
+                    conn_gen,
+                    client: pinned_client.clone(),
+                },
+            );
+        }
+        true
     }
 
     #[cfg(test)]
@@ -436,48 +1073,6 @@ fn strip_trailing_components(path: &Path, suffix: &Path) -> Option<PathBuf> {
 }
 
 impl AppStore {
-    fn worktree_rpc_domain(&self, path: &Path, project_id: Option<&str>) -> WorktreeRpcDomain {
-        let alias_key = checkout_alias_lookup_key(path);
-        if let Some(domain) = self.worktree_rpc_domains.get(&alias_key) {
-            return domain.clone();
-        }
-        let resolved = self.resolve_cached_checkout_path(path);
-        let resolved_key = checkout_alias_lookup_key(&resolved);
-        if let Some(domain) = self.worktree_rpc_domains.get(&resolved_key) {
-            return domain.clone();
-        }
-        if let Some(mount) = mount_domain_prefix(&resolved).or_else(|| mount_domain_prefix(path)) {
-            return WorktreeRpcDomain::Mount(mount);
-        }
-        if let Some(project_id) = project_id {
-            return WorktreeRpcDomain::Project(project_id.to_owned());
-        }
-        let raw = resolved.to_string_lossy();
-        let bound: Vec<&runner_core::protocol::project::ProjectRow> = self
-            .projects
-            .iter()
-            .filter(|project| project.cwd.is_some())
-            .collect();
-        if let Some(index) = deepest_folder_of(
-            bound.iter().map(|project| project.cwd.as_deref().unwrap()),
-            &raw,
-            false,
-        ) {
-            return WorktreeRpcDomain::Project(bound[index].id.clone());
-        }
-        if let Some(repo_prefix) =
-            worktrees_repo_prefix(&resolved).or_else(|| worktrees_repo_prefix(path))
-        {
-            return WorktreeRpcDomain::Repo(repo_prefix);
-        }
-        WorktreeRpcDomain::Path(resolved_key)
-    }
-
-    fn record_worktree_domain(&mut self, raw: &Path, domain: WorktreeRpcDomain) {
-        self.worktree_rpc_domains
-            .insert(checkout_alias_lookup_key(raw), domain);
-    }
-
     fn projects_domain_snapshot(&self) -> Vec<(String, String)> {
         self.projects
             .iter()
@@ -497,28 +1092,9 @@ impl AppStore {
     /// canonicalization runs so symlink-parent paths (`a/link/../wt`) never
     /// conflate with `a/wt`.
     pub(crate) fn resolve_cached_checkout_path(&self, path: &Path) -> PathBuf {
-        let lookup = checkout_alias_lookup_key(path);
-        if let Some(canonical) = self.worktree_canonical_paths.get(&lookup) {
-            return canonical.clone();
-        }
-        if path_contains_parent_dir(path) {
-            normalize_checkout_path_preserve_parents(path)
-        } else {
-            normalize_checkout_path_lexical(path)
-        }
-    }
-
-    fn record_canonical_path(&mut self, raw: &Path, canonical: PathBuf) -> bool {
-        let key = checkout_alias_lookup_key(raw);
-        if self
-            .worktree_canonical_paths
-            .get(&key)
-            .is_some_and(|existing| existing == &canonical)
-        {
-            return false;
-        }
-        self.worktree_canonical_paths.insert(key, canonical);
-        true
+        self.worktree_scheduler
+            .paths
+            .resolve_cached_checkout_path(path)
     }
 
     /// Cached worktree checkout state for `(cwd, project_id)`, falling back to any
@@ -573,7 +1149,7 @@ impl AppStore {
             cwd: cwd.to_owned(),
             project_id: project_id.map(str::to_owned),
         };
-        if !self.worktree_extra_keys.insert(key) {
+        if !self.worktree_scheduler.checkouts.add_extra_key(key) {
             return;
         }
         self.sync_worktree_checkouts(cx);
@@ -585,8 +1161,9 @@ impl AppStore {
             return;
         }
         let fetch_target = self
-            .worktree_canonical_paths
-            .get(&checkout_alias_lookup_key(top))
+            .worktree_scheduler
+            .paths
+            .cached_canonical(&checkout_alias_lookup_key(top))
             .cloned()
             .unwrap_or_else(|| top.to_path_buf());
         self.fetch_worktree_auto_bases(vec![fetch_target], false, cx);
@@ -596,24 +1173,14 @@ impl AppStore {
     /// fetching any newly visible keys and synchronizing `#634` watches.
     pub(crate) fn sync_worktree_checkouts(&mut self, cx: &mut Context<Self>) {
         let desired = self.recompute_desired_worktree_keys();
-        self.desired_worktree_keys = desired;
-        let removed_any = self
-            .worktree_checkouts
-            .keys()
-            .any(|key| !self.desired_worktree_keys.contains(key));
+        let (removed_any, missing) = self
+            .worktree_scheduler
+            .checkouts
+            .replace_desired(desired, &mut self.worktree_checkouts);
         if removed_any {
-            let desired = &self.desired_worktree_keys;
-            self.worktree_checkouts
-                .retain(|key, _| desired.contains(key));
             self.revisions.worktrees = self.revisions.worktrees.wrapping_add(1);
             self.sync_worktree_watches(cx);
         }
-        let missing = self
-            .desired_worktree_keys
-            .iter()
-            .filter(|key| !self.worktree_checkouts.contains_key(*key))
-            .cloned()
-            .collect::<Vec<_>>();
         self.fetch_worktree_keys(missing, false, cx);
     }
 
@@ -622,59 +1189,32 @@ impl AppStore {
     /// tracked so stale workers cannot double-register on the replacement socket),
     /// and re-resolve all active checkouts.
     pub(crate) fn rewatch_worktrees_after_reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.watch_connection_pin.is_none() {
-            self.worktree_watch_fallback_gen
-                .fetch_add(1, Ordering::AcqRel);
-        }
-        let current_conn_gen = self.current_watch_connection_generation();
-        self.watched_worktree_roots
-            .retain(|_, watched| watched.conn_gen == current_conn_gen);
-        self.watch_in_flight
-            .retain(|_, flight| flight.conn_gen == current_conn_gen);
+        self.worktree_scheduler
+            .watches
+            .on_reconnect(self.watch_connection_pin.as_ref());
         self.sync_worktree_watches(cx);
         self.refresh_all_worktrees_after_lag(cx);
     }
 
-    fn next_watch_op_id(&mut self) -> u64 {
-        self.watch_op_seq = self.watch_op_seq.wrapping_add(1);
-        self.watch_op_seq
-    }
-
-    fn pinned_watch_connection(&self) -> (u64, DaemonClient) {
-        match &self.watch_connection_pin {
-            Some(pin) => pin.pinned_connection(),
-            None => (
-                self.worktree_watch_fallback_gen.load(Ordering::Acquire),
-                self.client.clone(),
-            ),
-        }
-    }
-
     fn current_watch_connection_generation(&self) -> u64 {
-        match &self.watch_connection_pin {
-            Some(pin) => pin.generation(),
-            None => self.worktree_watch_fallback_gen.load(Ordering::Acquire),
-        }
+        self.worktree_scheduler
+            .watches
+            .current_generation(self.watch_connection_pin.as_ref())
     }
 
     fn watch_connection_gen_reader(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
-        match &self.watch_connection_pin {
-            Some(pin) => {
-                let pin = Arc::clone(pin);
-                Arc::new(move || pin.generation())
-            }
-            None => {
-                let fallback = Arc::clone(&self.worktree_watch_fallback_gen);
-                Arc::new(move || fallback.load(Ordering::Acquire))
-            }
-        }
+        self.worktree_scheduler
+            .watches
+            .generation_reader(self.watch_connection_pin.as_ref())
     }
 
     /// Refreshes cached checkout states and bases after broadcast lag without
     /// re-subscribing file watches on an intact daemon connection.
     pub(crate) fn refresh_all_worktrees_after_lag(&mut self, cx: &mut Context<Self>) {
         let keys = self
-            .desired_worktree_keys
+            .worktree_scheduler
+            .checkouts
+            .desired_keys
             .iter()
             .cloned()
             .collect::<Vec<_>>();
@@ -699,7 +1239,9 @@ impl AppStore {
         };
         let resolved_root = self.resolve_cached_checkout_path(root);
         let keys = self
-            .desired_worktree_keys
+            .worktree_scheduler
+            .checkouts
+            .desired_keys
             .iter()
             .filter(|key| {
                 if let Some(state) = self.worktree_checkouts.get(*key) {
@@ -736,7 +1278,7 @@ impl AppStore {
     }
 
     fn recompute_desired_worktree_keys(&self) -> BTreeSet<WorktreeQueryKey> {
-        let mut keys = self.worktree_extra_keys.clone();
+        let mut keys = self.worktree_scheduler.checkouts.extra_keys.clone();
         let project_by_node_id = self
             .nodes
             .iter()
@@ -843,20 +1385,20 @@ impl AppStore {
         let mut enqueued = false;
         let mut to_probe = Vec::new();
         for key in keys {
-            if self.worktree_in_flight.contains(&key) {
-                if mark_refresh_if_busy {
-                    self.worktree_refresh_needed.insert(key);
-                }
+            if !self
+                .worktree_scheduler
+                .checkouts
+                .begin_fetch(&key, mark_refresh_if_busy)
+            {
+                continue;
+            }
+            let raw_key = checkout_alias_lookup_key(Path::new(&key.cwd));
+            if let Some(domain) = self.worktree_scheduler.paths.cached_domain(&raw_key) {
+                self.worktree_scheduler
+                    .enqueue(domain, WorktreeJob::Checkout { key });
+                enqueued = true;
             } else {
-                self.worktree_in_flight.insert(key.clone());
-                let raw_key = checkout_alias_lookup_key(Path::new(&key.cwd));
-                if let Some(domain) = self.worktree_rpc_domains.get(&raw_key).cloned() {
-                    self.worktree_scheduler
-                        .enqueue(domain, WorktreeJob::Checkout { key });
-                    enqueued = true;
-                } else {
-                    to_probe.push(key);
-                }
+                to_probe.push(key);
             }
         }
         if enqueued {
@@ -866,8 +1408,12 @@ impl AppStore {
             return;
         }
 
-        let local_volume = self.local_volume.clone();
-        let local_app_data = self.local_app_data_canonical.clone();
+        let local_volume = self.worktree_scheduler.paths.local_volume.clone();
+        let local_app_data = self
+            .worktree_scheduler
+            .paths
+            .local_app_data_canonical
+            .clone();
         let projects = self.projects_domain_snapshot();
         for key in to_probe {
             let probe_key = key.clone();
@@ -889,23 +1435,24 @@ impl AppStore {
             cx.spawn(async move |weak, cx| {
                 let outcome = rx.await;
                 let _ = weak.update(cx, |this, cx| {
-                    if !this.desired_worktree_keys.contains(&key) {
-                        this.worktree_in_flight.remove(&key);
-                        this.worktree_refresh_needed.remove(&key);
+                    if !this.worktree_scheduler.checkouts.is_desired(&key) {
+                        this.worktree_scheduler.checkouts.cancel_undesired(&key);
                         return;
                     }
                     let domain = match outcome {
                         Ok((canonical, domain)) => {
-                            let raw_path = Path::new(&key.cwd);
-                            this.record_canonical_path(raw_path, canonical.clone());
-                            this.record_canonical_path(&canonical, canonical.clone());
-                            this.record_worktree_domain(raw_path, domain.clone());
-                            this.record_worktree_domain(&canonical, domain.clone());
+                            this.worktree_scheduler.paths.record_probe_outcome(
+                                Path::new(&key.cwd),
+                                canonical,
+                                domain.clone(),
+                            );
                             domain
                         }
-                        Err(_) => {
-                            this.worktree_rpc_domain(Path::new(&key.cwd), key.project_id.as_deref())
-                        }
+                        Err(_) => this.worktree_scheduler.paths.rpc_domain(
+                            Path::new(&key.cwd),
+                            key.project_id.as_deref(),
+                            &this.projects,
+                        ),
                     };
                     this.worktree_scheduler
                         .enqueue(domain, WorktreeJob::Checkout { key });
@@ -926,24 +1473,24 @@ impl AppStore {
         let mut to_probe = Vec::new();
         for path in paths {
             let lookup_key = checkout_alias_lookup_key(&path);
-            if self.worktree_base_in_flight.contains(&lookup_key) {
-                if mark_refresh_if_busy {
-                    self.worktree_base_refresh_needed.insert(lookup_key, path);
-                }
+            if !self.worktree_scheduler.auto_bases.begin_fetch(
+                &lookup_key,
+                &path,
+                mark_refresh_if_busy,
+            ) {
+                continue;
+            }
+            if let Some(domain) = self.worktree_scheduler.paths.cached_domain(&lookup_key) {
+                self.worktree_scheduler.enqueue(
+                    domain,
+                    WorktreeJob::AutoBase {
+                        lookup_key,
+                        requested_path: path,
+                    },
+                );
+                enqueued = true;
             } else {
-                self.worktree_base_in_flight.insert(lookup_key.clone());
-                if let Some(domain) = self.worktree_rpc_domains.get(&lookup_key).cloned() {
-                    self.worktree_scheduler.enqueue(
-                        domain,
-                        WorktreeJob::AutoBase {
-                            lookup_key,
-                            requested_path: path,
-                        },
-                    );
-                    enqueued = true;
-                } else {
-                    to_probe.push((lookup_key, path));
-                }
+                to_probe.push((lookup_key, path));
             }
         }
         if enqueued {
@@ -953,8 +1500,12 @@ impl AppStore {
             return;
         }
 
-        let local_volume = self.local_volume.clone();
-        let local_app_data = self.local_app_data_canonical.clone();
+        let local_volume = self.worktree_scheduler.paths.local_volume.clone();
+        let local_app_data = self
+            .worktree_scheduler
+            .paths
+            .local_app_data_canonical
+            .clone();
         let projects = self.projects_domain_snapshot();
         for (lookup_key, requested_path) in to_probe {
             let probe_path = requested_path.clone();
@@ -975,13 +1526,18 @@ impl AppStore {
                 let _ = weak.update(cx, |this, cx| {
                     let domain = match outcome {
                         Ok((canonical, domain)) => {
-                            this.record_canonical_path(&requested_path, canonical.clone());
-                            this.record_canonical_path(&canonical, canonical.clone());
-                            this.record_worktree_domain(&requested_path, domain.clone());
-                            this.record_worktree_domain(&canonical, domain.clone());
+                            this.worktree_scheduler.paths.record_probe_outcome(
+                                &requested_path,
+                                canonical,
+                                domain.clone(),
+                            );
                             domain
                         }
-                        Err(_) => this.worktree_rpc_domain(&requested_path, None),
+                        Err(_) => this.worktree_scheduler.paths.rpc_domain(
+                            &requested_path,
+                            None,
+                            &this.projects,
+                        ),
                     };
                     this.worktree_scheduler.enqueue(
                         domain,
@@ -998,14 +1554,12 @@ impl AppStore {
     }
 
     fn schedule_worktree_watch_sync(&mut self, cx: &mut Context<Self>) {
-        if self.worktree_watches_sync_scheduled {
+        if !self.worktree_scheduler.watches.mark_sync_scheduled() {
             return;
         }
-        self.worktree_watches_sync_scheduled = true;
         cx.spawn(async move |weak, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.worktree_watches_sync_scheduled {
-                    this.worktree_watches_sync_scheduled = false;
+                if this.worktree_scheduler.watches.take_sync_scheduled() {
                     this.sync_worktree_watches(cx);
                 }
             });
@@ -1018,9 +1572,8 @@ impl AppStore {
         while let Some((domain, job)) = self.worktree_scheduler.pop_next() {
             match job {
                 WorktreeJob::Checkout { key } => {
-                    if !self.desired_worktree_keys.contains(&key) {
-                        self.worktree_in_flight.remove(&key);
-                        self.worktree_refresh_needed.remove(&key);
+                    if !self.worktree_scheduler.checkouts.is_desired(&key) {
+                        self.worktree_scheduler.checkouts.cancel_undesired(&key);
                         continue;
                     }
                     self.worktree_scheduler.start_domain(&domain);
@@ -1059,41 +1612,28 @@ impl AppStore {
                                     .push((main_checkout.clone(), main_checkout.clone()));
                             }
                         }
-                        (result, canonical_mappings)
+                        CheckoutFetchOutcome {
+                            result,
+                            canonical_mappings,
+                        }
                     });
                     cx.spawn(async move |weak, cx| {
-                        let outcome = rx.await;
+                        let outcome = rx.await.ok();
                         let _ = weak.update(cx, |this, cx| {
-                            this.worktree_scheduler.finish_domain(&domain);
-                            this.worktree_in_flight.remove(&key);
-                            let needs_rerun = this.worktree_refresh_needed.remove(&key);
-                            let still_desired = this.desired_worktree_keys.contains(&key);
-                            let mut changed = false;
-                            let mut canonical_changed = false;
-                            if let Ok((result, canonical_mappings)) = outcome
-                                && still_desired
-                            {
-                                for (raw, canonical) in canonical_mappings {
-                                    this.record_worktree_domain(&raw, domain.clone());
-                                    this.record_worktree_domain(&canonical, domain.clone());
-                                    canonical_changed |=
-                                        this.record_canonical_path(&raw, canonical);
-                                }
-                                if let Ok(state) = result
-                                    && this.worktree_checkouts.get(&key) != Some(&state)
-                                {
-                                    this.worktree_checkouts.insert(key.clone(), state);
-                                    changed = true;
-                                }
-                            }
-                            if changed || canonical_changed {
+                            let completion = this.worktree_scheduler.finish_checkout(
+                                &domain,
+                                &key,
+                                outcome,
+                                &mut this.worktree_checkouts,
+                            );
+                            if completion.checkout_changed || completion.canonical_changed {
                                 this.revisions.worktrees = this.revisions.worktrees.wrapping_add(1);
-                                if changed {
+                                if completion.checkout_changed {
                                     this.schedule_worktree_watch_sync(cx);
                                 }
                                 cx.notify();
                             }
-                            if needs_rerun && still_desired {
+                            if completion.should_rerun {
                                 this.fetch_worktree_keys(vec![key], true, cx);
                             } else {
                                 this.pump_worktree_scheduler(cx);
@@ -1117,44 +1657,13 @@ impl AppStore {
                     cx.spawn(async move |weak, cx| {
                         let outcome = rx.await;
                         let _ = weak.update(cx, |this, cx| {
-                            this.worktree_scheduler.finish_domain(&domain);
-                            this.worktree_base_in_flight.remove(&lookup_key);
-                            let rerun = this.worktree_base_refresh_needed.remove(&lookup_key);
-                            let mut changed = false;
-                            if let Ok((canonical, result)) = outcome {
-                                changed |=
-                                    this.record_canonical_path(&requested_path, canonical.clone());
-                                changed |=
-                                    this.record_canonical_path(&canonical, canonical.clone());
-                                let next: Option<String> = match result {
-                                    Ok(ChangesCommits { auto_base, .. }) => auto_base,
-                                    Err(_) => None,
-                                };
-                                let existing_key = this
-                                    .worktree_auto_bases
-                                    .keys()
-                                    .find(|existing| {
-                                        same_normalized_checkout_path(
-                                            &this.resolve_cached_checkout_path(existing),
-                                            &canonical,
-                                        )
-                                    })
-                                    .cloned();
-                                let prev_value = existing_key
-                                    .as_ref()
-                                    .and_then(|key| this.worktree_auto_bases.get(key))
-                                    .cloned();
-                                if existing_key.as_ref() != Some(&canonical) {
-                                    if let Some(old_key) = existing_key {
-                                        this.worktree_auto_bases.remove(&old_key);
-                                    }
-                                    this.worktree_auto_bases.insert(canonical, next);
-                                    changed = true;
-                                } else if prev_value.as_ref() != Some(&next) {
-                                    this.worktree_auto_bases.insert(canonical, next);
-                                    changed = true;
-                                }
-                            }
+                            let (changed, rerun) = this.worktree_scheduler.finish_auto_base(
+                                &domain,
+                                &lookup_key,
+                                &requested_path,
+                                outcome,
+                                &mut this.worktree_auto_bases,
+                            );
                             if changed {
                                 this.revisions.worktrees = this.revisions.worktrees.wrapping_add(1);
                                 cx.notify();
@@ -1176,28 +1685,19 @@ impl AppStore {
                     client,
                 } => {
                     let current_conn_gen = self.current_watch_connection_generation();
-                    let is_current_flight = self
-                        .watch_in_flight
-                        .get(&key)
-                        .is_some_and(|flight| flight.op_id == op_id);
-                    if conn_gen != current_conn_gen
-                        || !is_current_flight
-                        || !self.desired_watch_roots.contains_key(&key)
-                        || self
-                            .watched_worktree_roots
-                            .get(&key)
-                            .is_some_and(|watched| watched.conn_gen == current_conn_gen)
-                    {
-                        if is_current_flight {
-                            self.watch_in_flight.remove(&key);
+                    match self.worktree_scheduler.watches.prepare_watch_dispatch(
+                        &key,
+                        op_id,
+                        conn_gen,
+                        current_conn_gen,
+                    ) {
+                        WatchDispatchDecision::Skip {
+                            needs_reconcile: reconcile,
+                        } => {
+                            needs_reconcile |= reconcile;
+                            continue;
                         }
-                        if conn_gen != current_conn_gen
-                            && self.desired_watch_roots.contains_key(&key)
-                            && !self.watch_in_flight.contains_key(&key)
-                        {
-                            needs_reconcile = true;
-                        }
-                        continue;
+                        WatchDispatchDecision::Run => {}
                     }
                     self.worktree_scheduler.start_domain(&domain);
                     let watch_root = root.clone();
@@ -1207,7 +1707,8 @@ impl AppStore {
                     let drop_root = root.clone();
                     let drop_client = client.clone();
                     #[cfg(test)]
-                    let pre_watch_gate = Arc::clone(&self.worktree_pre_watch_gate);
+                    let pre_watch_gate =
+                        Arc::clone(&self.worktree_scheduler.watches.pre_watch_gate);
                     let rx = spawn_isolated_blocking("worktree-watch", move || {
                         if runner_core::wsl_paths::parse_wsl_unc(&watch_root.to_string_lossy())
                             .is_none()
@@ -1232,33 +1733,16 @@ impl AppStore {
                         let registered = matches!(outcome, Ok(Ok(WatchOpOutcome::Registered)));
                         let updated = weak.update(cx, |this, cx| {
                             this.worktree_scheduler.finish_domain(&domain);
-                            if this
-                                .watch_in_flight
-                                .get(&key)
-                                .is_some_and(|flight| flight.op_id == op_id)
-                            {
-                                this.watch_in_flight.remove(&key);
-                            }
                             let current_conn_gen = this.current_watch_connection_generation();
-                            if conn_gen == current_conn_gen {
-                                if registered {
-                                    this.watched_worktree_roots.insert(
-                                        key.clone(),
-                                        WatchedWorktreeRoot {
-                                            root,
-                                            conn_gen,
-                                            client,
-                                        },
-                                    );
-                                    if !this.desired_watch_roots.contains_key(&key) {
-                                        this.reconcile_worktree_watches(cx);
-                                    }
-                                }
-                            } else if this.desired_watch_roots.contains_key(&key) {
-                                // `client` was pinned to a superseded physical connection.
-                                // Never issue a compensating `files_unwatch` on the replacement
-                                // connection (which could drop another surface's watch on that
-                                // socket); discard the old connection's ownership and reconcile.
+                            if this.worktree_scheduler.watches.finish_watch(
+                                key,
+                                root,
+                                op_id,
+                                conn_gen,
+                                client,
+                                registered,
+                                current_conn_gen,
+                            ) {
                                 this.reconcile_worktree_watches(cx);
                             }
                             this.pump_worktree_scheduler(cx);
@@ -1278,36 +1762,19 @@ impl AppStore {
                     op_id,
                 } => {
                     let current_conn_gen = self.current_watch_connection_generation();
-                    let is_current_flight = self
-                        .watch_in_flight
-                        .get(&key)
-                        .is_some_and(|flight| flight.op_id == op_id);
-                    if watched.conn_gen != current_conn_gen
-                        || !is_current_flight
-                        || self.desired_watch_roots.contains_key(&key)
-                        || self
-                            .watched_worktree_roots
-                            .get(&key)
-                            .is_none_or(|entry| entry.conn_gen != watched.conn_gen)
-                    {
-                        if is_current_flight {
-                            self.watch_in_flight.remove(&key);
+                    match self.worktree_scheduler.watches.prepare_unwatch_dispatch(
+                        &key,
+                        op_id,
+                        watched.conn_gen,
+                        current_conn_gen,
+                    ) {
+                        WatchDispatchDecision::Skip {
+                            needs_reconcile: reconcile,
+                        } => {
+                            needs_reconcile |= reconcile;
+                            continue;
                         }
-                        if watched.conn_gen != current_conn_gen {
-                            if self
-                                .watched_worktree_roots
-                                .get(&key)
-                                .is_some_and(|entry| entry.conn_gen == watched.conn_gen)
-                            {
-                                self.watched_worktree_roots.remove(&key);
-                            }
-                            if self.desired_watch_roots.contains_key(&key)
-                                && !self.watch_in_flight.contains_key(&key)
-                            {
-                                needs_reconcile = true;
-                            }
-                        }
-                        continue;
+                        WatchDispatchDecision::Run => {}
                     }
                     self.worktree_scheduler.start_domain(&domain);
                     let unwatch_root = watched.root.clone();
@@ -1320,26 +1787,16 @@ impl AppStore {
                         let outcome = rx.await;
                         let _ = weak.update(cx, |this, cx| {
                             this.worktree_scheduler.finish_domain(&domain);
-                            if this
-                                .watch_in_flight
-                                .get(&key)
-                                .is_some_and(|flight| flight.op_id == op_id)
-                            {
-                                this.watch_in_flight.remove(&key);
-                            }
                             let current_conn_gen = this.current_watch_connection_generation();
                             let unwatched = matches!(outcome, Ok(Ok(())));
-                            if unwatched || watched_conn_gen != current_conn_gen {
-                                if this
-                                    .watched_worktree_roots
-                                    .get(&key)
-                                    .is_some_and(|entry| entry.conn_gen == watched_conn_gen)
-                                {
-                                    this.watched_worktree_roots.remove(&key);
-                                }
-                                if this.desired_watch_roots.contains_key(&key) {
-                                    this.reconcile_worktree_watches(cx);
-                                }
+                            if this.worktree_scheduler.watches.finish_unwatch(
+                                &key,
+                                op_id,
+                                watched_conn_gen,
+                                unwatched,
+                                current_conn_gen,
+                            ) {
+                                this.reconcile_worktree_watches(cx);
                             }
                             this.pump_worktree_scheduler(cx);
                         });
@@ -1356,8 +1813,7 @@ impl AppStore {
     /// Registers an active sidebar consumer that needs live `#634` watcher
     /// updates for linked worktree checkouts.
     pub(crate) fn add_worktree_watch_consumer(&mut self, cx: &mut Context<Self>) {
-        self.worktree_watch_consumers = self.worktree_watch_consumers.saturating_add(1);
-        if self.worktree_watch_consumers == 1 {
+        if self.worktree_scheduler.watches.add_consumer() {
             self.sync_worktree_watches(cx);
         }
     }
@@ -1365,16 +1821,14 @@ impl AppStore {
     /// Releases a sidebar consumer and drops background worktree watches once
     /// no sidebar views remain active.
     pub(crate) fn remove_worktree_watch_consumer(&mut self, cx: &mut Context<Self>) {
-        self.worktree_watch_consumers = self.worktree_watch_consumers.saturating_sub(1);
-        if self.worktree_watch_consumers == 0 {
+        if self.worktree_scheduler.watches.remove_consumer() {
             self.sync_worktree_watches(cx);
         }
     }
 
     pub(crate) fn sync_worktree_watches(&mut self, cx: &mut Context<Self>) {
-        self.worktree_watches_sync_scheduled = false;
         let mut desired: BTreeMap<LogicalRootKey, PathBuf> = BTreeMap::new();
-        if self.worktree_watch_consumers > 0 {
+        if self.worktree_scheduler.watches.has_consumers() {
             for state in self.worktree_checkouts.values() {
                 if let WorktreeCheckout::Git {
                     top,
@@ -1391,73 +1845,20 @@ impl AppStore {
                 }
             }
         }
-        self.desired_watch_roots = desired;
+        self.worktree_scheduler
+            .watches
+            .replace_desired_roots(desired);
         self.reconcile_worktree_watches(cx);
     }
 
     fn reconcile_worktree_watches(&mut self, cx: &mut Context<Self>) {
-        let (conn_gen, pinned_client) = self.pinned_watch_connection();
-        self.watched_worktree_roots
-            .retain(|_, watched| watched.conn_gen == conn_gen);
-        self.watch_in_flight
-            .retain(|_, flight| flight.conn_gen == conn_gen);
-        let to_unwatch = self
-            .watched_worktree_roots
-            .iter()
-            .filter(|(key, _)| {
-                !self.desired_watch_roots.contains_key(*key)
-                    && !self.watch_in_flight.contains_key(*key)
-            })
-            .map(|(key, watched)| (key.clone(), watched.clone()))
-            .collect::<Vec<_>>();
-        let to_watch = self
-            .desired_watch_roots
-            .iter()
-            .filter(|(key, _)| {
-                !self.watched_worktree_roots.contains_key(*key)
-                    && !self.watch_in_flight.contains_key(*key)
-            })
-            .map(|(key, root)| (key.clone(), root.clone()))
-            .collect::<Vec<_>>();
-        if to_unwatch.is_empty() && to_watch.is_empty() {
-            return;
+        if self.worktree_scheduler.reconcile_watches(
+            self.watch_connection_pin.as_ref(),
+            &self.client,
+            &self.projects,
+        ) {
+            self.pump_worktree_scheduler(cx);
         }
-        for (key, watched) in to_unwatch {
-            let op_id = self.next_watch_op_id();
-            self.watch_in_flight.insert(
-                key.clone(),
-                WatchInFlight {
-                    op_id,
-                    conn_gen: watched.conn_gen,
-                },
-            );
-            let domain = self.worktree_rpc_domain(&watched.root, None);
-            self.worktree_scheduler.enqueue(
-                domain,
-                WorktreeJob::Unwatch {
-                    key,
-                    watched,
-                    op_id,
-                },
-            );
-        }
-        for (key, root) in to_watch {
-            let op_id = self.next_watch_op_id();
-            self.watch_in_flight
-                .insert(key.clone(), WatchInFlight { op_id, conn_gen });
-            let domain = self.worktree_rpc_domain(&root, None);
-            self.worktree_scheduler.enqueue(
-                domain,
-                WorktreeJob::Watch {
-                    key,
-                    root,
-                    op_id,
-                    conn_gen,
-                    client: pinned_client.clone(),
-                },
-            );
-        }
-        self.pump_worktree_scheduler(cx);
     }
 
     fn worktree_checkout_matches_root(
@@ -2471,7 +2872,7 @@ mod tests {
                         Some(WorktreeCheckout::Git { branch: Some(b), .. }) if b == "feat/local"
                     )
                     && transport.local_watch_attempts.load(Ordering::Acquire) >= 1
-                    && s.watch_in_flight.is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
             },
         );
         assert_eq!(
@@ -2491,7 +2892,7 @@ mod tests {
         //    so a subsequent `sync_worktree_watches` retries and succeeds.
         store.read_with(&cx, |s, _| {
             assert!(
-                s.watched_worktree_roots.is_empty(),
+                s.worktree_scheduler.watches.watched_roots.is_empty(),
                 "failed watch registration must not be recorded as watched"
             );
         });
@@ -2505,7 +2906,9 @@ mod tests {
             "failed watch recovers on retry while stalled mount stays blocked",
             |s| {
                 core.files.watched_roots().contains(&norm_local_wt)
-                    && s.watched_worktree_roots
+                    && s.worktree_scheduler
+                        .watches
+                        .watched_roots
                         .contains_key(&LogicalRootKey::local_normalized(&norm_local_wt))
             },
         );
@@ -2701,7 +3104,9 @@ mod tests {
             // prior to off-thread canonicalization.
             store.update(&mut cx, |store, cx| {
                 store
-                    .worktree_canonical_paths
+                    .worktree_scheduler
+                    .paths
+                    .canonical_paths
                     .remove(&checkout_alias_lookup_key(&symlink_parent_wt));
                 assert_no_fs_syscalls(|| {
                     store.ensure_worktree_auto_base(&symlink_parent_wt, cx);
@@ -3358,7 +3763,9 @@ mod tests {
         // `core_replacement_1` after releasing the last sidebar consumer.
         let (pre_entered_tx, pre_entered_rx) = std::sync::mpsc::channel();
         let (pre_release_tx, pre_release_rx) = std::sync::mpsc::channel();
-        let pre_watch_gate = store.read_with(&cx, |s, _| Arc::clone(&s.worktree_pre_watch_gate));
+        let pre_watch_gate = store.read_with(&cx, |s, _| {
+            Arc::clone(&s.worktree_scheduler.watches.pre_watch_gate)
+        });
         *pre_watch_gate.lock().unwrap() = Some((pre_entered_tx, pre_release_rx));
 
         store.update(&mut cx, |store, cx| {
@@ -3378,10 +3785,12 @@ mod tests {
             "replacement daemon 1 holds active watch after pre-RPC reconnect",
             |s| {
                 core_replacement_1.files.watched_roots().contains(&norm_wt)
-                    && s.watched_worktree_roots
+                    && s.worktree_scheduler
+                        .watches
+                        .watched_roots
                         .get(&LogicalRootKey::local_normalized(&norm_wt))
                         .is_some_and(|w| w.conn_gen == 1)
-                    && s.watch_in_flight.is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
             },
         );
         assert!(
@@ -3396,7 +3805,10 @@ mod tests {
             &mut cx,
             &store,
             "replacement daemon 1 has ZERO subscriptions after releasing last consumer (Case A)",
-            |s| core_replacement_1.files.watched_roots().is_empty() && s.watch_in_flight.is_empty(),
+            |s| {
+                core_replacement_1.files.watched_roots().is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
+            },
         );
 
         // Case B: Transport already swapped to `conn_repl_2` (gen 2) BEFORE `daemon/reconnected`
@@ -3428,10 +3840,12 @@ mod tests {
             "replacement daemon 2 settled with single watch after delayed reconnect notice",
             |s| {
                 core_replacement_2.files.watched_roots().contains(&norm_wt)
-                    && s.watched_worktree_roots
+                    && s.worktree_scheduler
+                        .watches
+                        .watched_roots
                         .get(&LogicalRootKey::local_normalized(&norm_wt))
                         .is_some_and(|w| w.conn_gen == 2)
-                    && s.watch_in_flight.is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
             },
         );
         assert_eq!(
@@ -3451,7 +3865,10 @@ mod tests {
             &mut cx,
             &store,
             "replacement daemon 2 has ZERO subscriptions after releasing last consumer (Case B)",
-            |s| core_replacement_2.files.watched_roots().is_empty() && s.watch_in_flight.is_empty(),
+            |s| {
+                core_replacement_2.files.watched_roots().is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
+            },
         );
 
         // Case C: Old daemon (`conn_repl_2`, gen 2) accepts `files_watch` and holds its `Ok`
@@ -3493,10 +3910,12 @@ mod tests {
             "sidebar watch settled on replacement daemon 3 after stale gen-2 Ok delivered",
             |s| {
                 core_replacement_3.files.watched_roots().contains(&norm_wt)
-                    && s.watched_worktree_roots
+                    && s.worktree_scheduler
+                        .watches
+                        .watched_roots
                         .get(&LogicalRootKey::local_normalized(&norm_wt))
                         .is_some_and(|w| w.conn_gen == 3)
-                    && s.watch_in_flight.is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
             },
         );
         assert_eq!(
@@ -3514,7 +3933,10 @@ mod tests {
             &mut cx,
             &store,
             "sidebar unwatch finished on replacement daemon 3",
-            |s| s.watched_worktree_roots.is_empty() && s.watch_in_flight.is_empty(),
+            |s| {
+                s.worktree_scheduler.watches.watched_roots.is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
+            },
         );
         assert_eq!(conn_repl_3.unwatch_calls.load(Ordering::Acquire), 1);
         assert!(
@@ -3695,5 +4117,1552 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn worktree_scheduler_enforces_four_total_and_one_per_domain_limits_1954() {
+        use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // 1. Direct scheduler cap and round-robin invariant: 4 total, 1 per domain.
+        let mut scheduler = WorktreeScheduler::default();
+        let domains: Vec<WorktreeRpcDomain> = (0..6)
+            .map(|i| WorktreeRpcDomain::Project(format!("proj-{i}")))
+            .collect();
+        let make_job = |name: &str| WorktreeJob::Checkout {
+            key: WorktreeQueryKey {
+                cwd: format!("/tmp/{name}"),
+                project_id: None,
+            },
+        };
+        scheduler.enqueue(domains[0].clone(), make_job("d0-a"));
+        scheduler.enqueue(domains[0].clone(), make_job("d0-b"));
+        for (i, domain) in domains.iter().enumerate().skip(1) {
+            scheduler.enqueue(domain.clone(), make_job(&format!("d{i}")));
+        }
+
+        let mut popped_initial = Vec::new();
+        while let Some((domain, job)) = scheduler.pop_next() {
+            scheduler.start_domain(&domain);
+            let WorktreeJob::Checkout { key } = job else {
+                panic!("expected checkout job");
+            };
+            popped_initial.push((domain, key.cwd));
+        }
+        assert_eq!(popped_initial.len(), MAX_WORKTREE_IN_FLIGHT);
+        assert_eq!(scheduler.total_in_flight, MAX_WORKTREE_IN_FLIGHT);
+        assert_eq!(
+            popped_initial
+                .iter()
+                .map(|(domain, _)| domain.clone())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            MAX_WORKTREE_IN_FLIGHT,
+            "initial four slots must go to four distinct domains"
+        );
+        assert!(
+            scheduler.pop_next().is_none(),
+            "global cap of 4 must block remaining domains while 4 jobs are in flight"
+        );
+
+        // Free d1 -> d0 is still busy with d0-a, so d4 must run instead of d0-b.
+        scheduler.finish_domain(&domains[1]);
+        let (next_domain, next_job) = scheduler.pop_next().expect("d4 should pop");
+        assert_eq!(next_domain, domains[4]);
+        assert!(matches!(next_job, WorktreeJob::Checkout { key } if key.cwd == "/tmp/d4"));
+        scheduler.start_domain(&next_domain);
+        assert!(scheduler.pop_next().is_none());
+
+        // Free d2 -> d5 runs.
+        scheduler.finish_domain(&domains[2]);
+        let (next_domain, next_job) = scheduler.pop_next().expect("d5 should pop");
+        assert_eq!(next_domain, domains[5]);
+        assert!(matches!(next_job, WorktreeJob::Checkout { key } if key.cwd == "/tmp/d5"));
+        scheduler.start_domain(&next_domain);
+
+        // Free d3 -> total_in_flight drops to 3 (< 4), yet d0-b must still wait on d0's 1-per-domain cap.
+        scheduler.finish_domain(&domains[3]);
+        assert_eq!(scheduler.total_in_flight, 3);
+        assert!(
+            scheduler.pop_next().is_none(),
+            "per-domain cap of 1 must hold even with global capacity available"
+        );
+
+        // Free d0 -> d0-b finally runs.
+        scheduler.finish_domain(&domains[0]);
+        let (next_domain, next_job) = scheduler.pop_next().expect("d0-b should pop");
+        assert_eq!(next_domain, domains[0]);
+        assert!(matches!(next_job, WorktreeJob::Checkout { key } if key.cwd == "/tmp/d0-b"));
+        scheduler.start_domain(&next_domain);
+
+        for domain in [&domains[0], &domains[4], &domains[5]] {
+            scheduler.finish_domain(domain);
+        }
+        assert!(scheduler.is_idle());
+
+        // 2. End-to-end through AppStore with 5 distinct projects (2 checkouts in proj-0, 1 each in proj-1..4).
+        struct PerCwdGateTransport {
+            inner: runner_daemon::daemon::InProcessTransport,
+            p0_marker: String,
+            entered_tx: std::sync::mpsc::Sender<String>,
+            releases: Mutex<HashMap<String, std::sync::mpsc::Receiver<()>>>,
+            active_total: AtomicUsize,
+            peak_total: AtomicUsize,
+            active_p0: AtomicUsize,
+            peak_p0: AtomicUsize,
+        }
+
+        impl Transport for PerCwdGateTransport {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                if let Request::worktree_checkout { cwd, .. } = &request {
+                    let cwd_str = cwd.to_string_lossy().into_owned();
+                    let is_p0 = cwd_str.contains(&self.p0_marker);
+                    let total = self.active_total.fetch_add(1, Ordering::AcqRel) + 1;
+                    self.peak_total.fetch_max(total, Ordering::AcqRel);
+                    if is_p0 {
+                        let p0 = self.active_p0.fetch_add(1, Ordering::AcqRel) + 1;
+                        self.peak_p0.fetch_max(p0, Ordering::AcqRel);
+                    }
+                    let rx = self.releases.lock().unwrap().remove(&cwd_str);
+                    if let Some(rx) = rx {
+                        let _ = self.entered_tx.send(cwd_str);
+                        let _ = rx.recv();
+                    }
+                    let res = self.inner.call(request);
+                    if is_p0 {
+                        self.active_p0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    self.active_total.fetch_sub(1, Ordering::AcqRel);
+                    return res;
+                }
+                self.inner.call(request)
+            }
+
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                self.inner.subscribe()
+            }
+        }
+
+        let temp = tempfile::Builder::new()
+            .prefix("1954-caps-")
+            .tempdir()
+            .unwrap();
+        let mut proj_repos = Vec::new();
+        let mut worktree_entries = Vec::new();
+        for i in 0..5usize {
+            let repo = temp.path().join(format!("cap-proj-{i}"));
+            let wt_a = repo.join(format!(".worktrees/wt-{i}-a"));
+            init_repo_with_worktree(&repo, &wt_a, &format!("feat/cap-{i}-a"));
+            proj_repos.push(repo.clone());
+            worktree_entries.push((i, wt_a));
+            if i == 0 {
+                let wt_b = repo.join(".worktrees/wt-0-b");
+                run_git(
+                    &repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "feat/cap-0-b",
+                        wt_b.to_str().unwrap(),
+                    ],
+                );
+                worktree_entries.push((0, wt_b));
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let mut release_txs = HashMap::new();
+        let mut release_rxs = HashMap::new();
+        for (_, wt) in &worktree_entries {
+            let key = wt.to_string_lossy().into_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            release_txs.insert(key.clone(), tx);
+            release_rxs.insert(key, rx);
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let core = store.read_with(&cx, |s, _| s.test_core.clone());
+        let transport = Arc::new(PerCwdGateTransport {
+            inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+            p0_marker: "cap-proj-0".into(),
+            entered_tx,
+            releases: Mutex::new(release_rxs),
+            active_total: AtomicUsize::new(0),
+            peak_total: AtomicUsize::new(0),
+            active_p0: AtomicUsize::new(0),
+            peak_p0: AtomicUsize::new(0),
+        });
+        store.update(&mut cx, |store, _| {
+            store.client = DaemonClient::new(Arc::clone(&transport) as Arc<dyn Transport>);
+        });
+
+        let project_ids = {
+            let conn = core.db.get().unwrap();
+            let ids: Vec<String> = proj_repos
+                .iter()
+                .enumerate()
+                .map(|(i, repo)| {
+                    runner_daemon::repo::project::create(
+                        &conn,
+                        &format!("Cap Proj {i}"),
+                        Some(&repo.to_string_lossy()),
+                    )
+                    .unwrap()
+                    .id
+                })
+                .collect();
+            for (idx, (proj_idx, wt)) in worktree_entries.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command, project_id, cwd)
+                     VALUES (?1, 'stopped', 'codex', 'codex', ?2, ?3)",
+                    [
+                        format!("s-cap-{idx}"),
+                        ids[*proj_idx].clone(),
+                        wt.to_string_lossy().into_owned(),
+                    ],
+                )
+                .unwrap();
+            }
+            ids
+        };
+
+        store.update(&mut cx, |store, cx| {
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+
+        let mut entered = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            cx.run_until_parked();
+            while let Ok(cwd) = entered_rx.try_recv() {
+                entered.push(cwd);
+            }
+            let queued: usize = store.read_with(&cx, |s, _| {
+                s.worktree_scheduler
+                    .queues
+                    .values()
+                    .map(VecDeque::len)
+                    .sum()
+            });
+            if entered.len() == MAX_WORKTREE_IN_FLIGHT && queued == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for 4 active and 2 queued jobs (entered={}, queued={queued})",
+                entered.len()
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            transport.peak_total.load(Ordering::Acquire),
+            MAX_WORKTREE_IN_FLIGHT
+        );
+        assert!(transport.peak_p0.load(Ordering::Acquire) <= MAX_WORKTREE_IN_FLIGHT_PER_DOMAIN);
+        store.read_with(&cx, |s, _| {
+            assert_eq!(s.worktree_scheduler.total_in_flight, MAX_WORKTREE_IN_FLIGHT);
+            assert!(s
+                .worktree_scheduler
+                .domain_in_flight
+                .values()
+                .all(|&count| count <= MAX_WORKTREE_IN_FLIGHT_PER_DOMAIN));
+        });
+
+        // Release one non-p0 job so a 5th job enters; peak_p0 must remain <= 1.
+        let first_non_p0 = entered
+            .iter()
+            .position(|cwd| !cwd.contains("cap-proj-0"))
+            .expect("at least three non-p0 jobs must be active");
+        let released_1 = entered.remove(first_non_p0);
+        let _ = release_txs.remove(&released_1).unwrap().send(());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            cx.run_until_parked();
+            while let Ok(cwd) = entered_rx.try_recv() {
+                entered.push(cwd);
+            }
+            let queued: usize = store.read_with(&cx, |s, _| {
+                s.worktree_scheduler
+                    .queues
+                    .values()
+                    .map(VecDeque::len)
+                    .sum()
+            });
+            if entered.len() == MAX_WORKTREE_IN_FLIGHT && queued == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for 5th job to enter"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            transport.peak_p0.load(Ordering::Acquire),
+            MAX_WORKTREE_IN_FLIGHT_PER_DOMAIN,
+            "second proj-0 checkout must not enter while first proj-0 checkout is active"
+        );
+
+        // Release a second non-p0 job while proj-0's first checkout stays held:
+        // global slots drop to 3 (< 4), yet proj-0's second checkout must remain queued!
+        let second_non_p0 = entered
+            .iter()
+            .position(|cwd| !cwd.contains("cap-proj-0"))
+            .expect("non-p0 job active");
+        let released_2 = entered.remove(second_non_p0);
+        let _ = release_txs.remove(&released_2).unwrap().send(());
+        wait_store_until(
+            &mut cx,
+            &store,
+            "second non-p0 completes while proj-0 second checkout stays queued at 3/4 slots",
+            |s| {
+                s.worktree_checkout_for(&released_2, None).is_some()
+                    && s.worktree_scheduler.total_in_flight == 3
+                    && s.worktree_scheduler
+                        .queues
+                        .values()
+                        .map(VecDeque::len)
+                        .sum::<usize>()
+                        == 1
+            },
+        );
+        assert_eq!(
+            transport.peak_p0.load(Ordering::Acquire),
+            MAX_WORKTREE_IN_FLIGHT_PER_DOMAIN
+        );
+
+        // Release proj-0's active checkout so its second checkout enters immediately.
+        let p0_active_pos = entered
+            .iter()
+            .position(|cwd| cwd.contains("cap-proj-0"))
+            .expect("proj-0 job active");
+        let released_p0 = entered.remove(p0_active_pos);
+        let _ = release_txs.remove(&released_p0).unwrap().send(());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            cx.run_until_parked();
+            while let Ok(cwd) = entered_rx.try_recv() {
+                entered.push(cwd);
+            }
+            if entered.iter().any(|cwd| cwd.contains("cap-proj-0")) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for second proj-0 job to enter"
+            );
+            std::thread::yield_now();
+        }
+
+        // Release all remaining jobs and confirm every checkout settles within the caps.
+        for (_, tx) in release_txs {
+            let _ = tx.send(());
+        }
+        wait_store_until(&mut cx, &store, "all 6 checkouts resolve and settle", |s| {
+            s.refresh_idle()
+                && worktree_entries.iter().all(|(proj_idx, wt)| {
+                    s.worktree_checkout_for(&wt.to_string_lossy(), Some(&project_ids[*proj_idx]))
+                        .is_some()
+                })
+        });
+        assert_eq!(
+            transport.peak_total.load(Ordering::Acquire),
+            MAX_WORKTREE_IN_FLIGHT
+        );
+        assert_eq!(
+            transport.peak_p0.load(Ordering::Acquire),
+            MAX_WORKTREE_IN_FLIGHT_PER_DOMAIN
+        );
+    }
+
+    #[test]
+    fn watch_unwatch_generation_checks_are_distinct_from_checkout_and_autobase_1954() {
+        use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct StepGate {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        struct ConnTransport {
+            core: runner_daemon::AppCore,
+            watch_calls: AtomicUsize,
+            unwatch_calls: AtomicUsize,
+            unwatch_finished: AtomicUsize,
+            before_unwatch_gate: Mutex<Option<StepGate>>,
+            after_checkout_gates: Mutex<HashMap<String, VecDeque<StepGate>>>,
+            after_autobase_gates: Mutex<VecDeque<StepGate>>,
+        }
+
+        impl ConnTransport {
+            fn new(core: runner_daemon::AppCore) -> Arc<Self> {
+                Arc::new(Self {
+                    core,
+                    watch_calls: AtomicUsize::new(0),
+                    unwatch_calls: AtomicUsize::new(0),
+                    unwatch_finished: AtomicUsize::new(0),
+                    before_unwatch_gate: Mutex::new(None),
+                    after_checkout_gates: Mutex::new(HashMap::new()),
+                    after_autobase_gates: Mutex::new(VecDeque::new()),
+                })
+            }
+
+            fn push_checkout_gate(
+                &self,
+                cwd: &str,
+            ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                self.after_checkout_gates
+                    .lock()
+                    .unwrap()
+                    .entry(cwd.to_owned())
+                    .or_default()
+                    .push_back(StepGate {
+                        entered: entered_tx,
+                        release: release_rx,
+                    });
+                (entered_rx, release_tx)
+            }
+        }
+
+        impl Transport for ConnTransport {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                let checkout_cwd = match &request {
+                    Request::worktree_checkout { cwd, .. } => {
+                        Some(cwd.to_string_lossy().into_owned())
+                    }
+                    _ => None,
+                };
+                let is_autobase = matches!(request, Request::changes_commits { .. });
+                let is_unwatch = matches!(request, Request::files_unwatch { .. });
+                if matches!(request, Request::files_watch { .. }) {
+                    self.watch_calls.fetch_add(1, Ordering::AcqRel);
+                } else if is_unwatch {
+                    self.unwatch_calls.fetch_add(1, Ordering::AcqRel);
+                    if let Some(gate) = self.before_unwatch_gate.lock().unwrap().take() {
+                        let _ = gate.entered.send(());
+                        let _ = gate.release.recv();
+                    }
+                }
+                let res =
+                    runner_daemon::daemon::InProcessTransport(self.core.clone()).call(request);
+                if is_unwatch {
+                    self.unwatch_finished.fetch_add(1, Ordering::AcqRel);
+                } else if let Some(cwd) = checkout_cwd
+                    && let Some(gate) = self
+                        .after_checkout_gates
+                        .lock()
+                        .unwrap()
+                        .get_mut(&cwd)
+                        .and_then(VecDeque::pop_front)
+                {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.recv();
+                } else if is_autobase
+                    && let Some(gate) = self.after_autobase_gates.lock().unwrap().pop_front()
+                {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.recv();
+                }
+                res
+            }
+
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                runner_daemon::daemon::InProcessTransport(self.core.clone()).subscribe()
+            }
+        }
+
+        struct SwappablePinTransport {
+            active: Mutex<(u64, Arc<ConnTransport>)>,
+        }
+
+        impl SwappablePinTransport {
+            fn new(initial: Arc<ConnTransport>) -> Arc<Self> {
+                Arc::new(Self {
+                    active: Mutex::new((0, initial)),
+                })
+            }
+
+            fn swap_to(&self, next: Arc<ConnTransport>) -> u64 {
+                let mut slot = self.active.lock().unwrap();
+                slot.0 = slot.0.wrapping_add(1);
+                slot.1 = next;
+                slot.0
+            }
+        }
+
+        impl Transport for SwappablePinTransport {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                let active = Arc::clone(&self.active.lock().unwrap().1);
+                active.call(request)
+            }
+
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                let active = Arc::clone(&self.active.lock().unwrap().1);
+                active.subscribe()
+            }
+        }
+
+        impl runner_app::bootstrap::ConnectionPin for SwappablePinTransport {
+            fn generation(&self) -> u64 {
+                self.active.lock().unwrap().0
+            }
+
+            fn pinned_connection(&self) -> (u64, DaemonClient) {
+                let slot = self.active.lock().unwrap();
+                (
+                    slot.0,
+                    DaemonClient::new(Arc::clone(&slot.1) as Arc<dyn Transport>),
+                )
+            }
+        }
+
+        let wait_gate =
+            |cx: &mut gpui::TestAppContext, rx: &std::sync::mpsc::Receiver<()>, label: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    cx.run_until_parked();
+                    if rx.try_recv().is_ok() {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {label}"
+                    );
+                    std::thread::yield_now();
+                }
+            };
+
+        let new_core = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let env = Arc::new(std::sync::RwLock::new(
+                runner_daemon::shell_path::LoginShellEnv::default(),
+            ));
+            let discovery = Arc::new(std::sync::RwLock::new(
+                runner_daemon::shell_path::DiscoveryState::startup(None, None),
+            ));
+            crate::test_support::core(
+                Arc::new(runner_daemon::db::open_fixture_pool(&dir.join("runner.db")).unwrap()),
+                dir.to_path_buf(),
+                runner_daemon::session::SessionManager::new(
+                    env.clone(),
+                    discovery.clone(),
+                    Arc::new(runner_daemon::session::pty_runtime::PtyRuntime::new()),
+                ),
+                env,
+                discovery,
+            )
+        };
+
+        let temp = tempfile::Builder::new()
+            .prefix("1954-watch-gen-")
+            .tempdir()
+            .unwrap();
+        let repo_w = temp.path().join("repo-watch");
+        let wt_w = repo_w.join(".worktrees/wt-watch");
+        init_repo_with_worktree(&repo_w, &wt_w, "feat/watch");
+        let norm_wt_w = normalize_checkout_path(&wt_w);
+        let wt_w_str = wt_w.to_string_lossy().into_owned();
+        let wt_w_key = LogicalRootKey::local_normalized(&norm_wt_w);
+
+        let repo_c = temp.path().join("repo-checkout");
+        let wt_c = repo_c.join(".worktrees/wt-chk");
+        init_repo_with_worktree(&repo_c, &wt_c, "feat/chk");
+        let wt_c_str = wt_c.to_string_lossy().into_owned();
+
+        let repo_b = temp.path().join("repo-autobase");
+        let wt_b = repo_b.join(".worktrees/wt-base");
+        init_repo_with_worktree(&repo_b, &wt_b, "feat/base");
+        let norm_wt_b = normalize_checkout_path(&wt_b);
+
+        let mut cx = gpui::TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let core_0 = store.read_with(&cx, |s, _| s.test_core.clone());
+        let core_1 = new_core(&temp.path().join("daemon-1"));
+        let core_2 = new_core(&temp.path().join("daemon-2"));
+        for core in [&core_0, &core_1, &core_2] {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id, status, agent_runtime, agent_command, cwd)
+                 VALUES ('s-watch', 'stopped', 'codex', 'codex', ?1)",
+                [wt_w_str.as_str()],
+            )
+            .unwrap();
+        }
+
+        let conn_0 = ConnTransport::new(core_0.clone());
+        let conn_1 = ConnTransport::new(core_1.clone());
+        let conn_2 = ConnTransport::new(core_2.clone());
+        let pin_transport = SwappablePinTransport::new(Arc::clone(&conn_0));
+        store.update(&mut cx, |store, cx| {
+            store.set_watch_connection_for_test(
+                DaemonClient::new(Arc::clone(&pin_transport) as Arc<dyn Transport>),
+                Some(Arc::clone(&pin_transport) as Arc<dyn runner_app::bootstrap::ConnectionPin>),
+            );
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            store.add_worktree_watch_consumer(cx);
+        });
+        wait_store_until(&mut cx, &store, "initial watch registered on gen 0", |s| {
+            core_0.files.watched_roots().contains(&norm_wt_w)
+                && s.worktree_scheduler
+                    .watches
+                    .watched_roots
+                    .get(&wt_w_key)
+                    .is_some_and(|w| w.conn_gen == 0)
+                && s.worktree_scheduler.watches.in_flight.is_empty()
+        });
+
+        // 1. In-flight Unwatch pinned to gen 0 finishes after reconnect to gen 1:
+        //    reconnect replaces `watch_in_flight` with gen 1 and queues Watch(gen 1) on the
+        //    domain; releasing stale Unwatch(gen 0) must not clear gen 1's flight, duplicate
+        //    Watch(gen 1), or issue an unwatch on conn_1.
+        let (u_enter_tx, u_enter_rx) = std::sync::mpsc::channel();
+        let (u_rel_tx, u_rel_rx) = std::sync::mpsc::channel();
+        *conn_0.before_unwatch_gate.lock().unwrap() = Some(StepGate {
+            entered: u_enter_tx,
+            release: u_rel_rx,
+        });
+        store.update(&mut cx, |store, cx| {
+            store.remove_worktree_watch_consumer(cx);
+        });
+        wait_gate(&mut cx, &u_enter_rx, "gen-0 in-flight unwatch gate");
+
+        pin_transport.swap_to(Arc::clone(&conn_1));
+        store.update(&mut cx, |store, cx| {
+            store.add_worktree_watch_consumer(cx);
+            store.rewatch_worktrees_after_reconnect(cx);
+        });
+        store.read_with(&cx, |s, _| {
+            assert_eq!(
+                s.worktree_scheduler
+                    .watches
+                    .in_flight
+                    .get(&wt_w_key)
+                    .map(|f| f.conn_gen),
+                Some(1),
+                "reconnect must track gen-1 Watch in flight while stale gen-0 Unwatch holds domain"
+            );
+        });
+
+        let _ = u_rel_tx.send(());
+        wait_store_until(
+            &mut cx,
+            &store,
+            "stale gen-0 unwatch finishes and gen-1 watch registers cleanly",
+            |s| {
+                conn_0.unwatch_finished.load(Ordering::Acquire) == 1
+                    && core_1.files.watched_roots().contains(&norm_wt_w)
+                    && s.worktree_scheduler
+                        .watches
+                        .watched_roots
+                        .get(&wt_w_key)
+                        .is_some_and(|w| w.conn_gen == 1)
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
+                    && s.refresh_idle()
+            },
+        );
+        store.read_with(&cx, |s, _| {
+            assert_eq!(
+                s.worktree_scheduler
+                    .watches
+                    .watched_roots
+                    .get(&wt_w_key)
+                    .map(|w| w.conn_gen),
+                Some(1),
+                "stale gen-0 unwatch must not evict gen-1 watched root"
+            );
+        });
+        assert!(core_1.files.watched_roots().contains(&norm_wt_w));
+        assert_eq!(conn_1.watch_calls.load(Ordering::Acquire), 1);
+        assert_eq!(conn_1.unwatch_calls.load(Ordering::Acquire), 0);
+
+        // 2. Queued stale Unwatch pinned to gen 1 is skipped before RPC after reconnect to gen 2.
+        let (hold_enter_rx, hold_rel_tx) = conn_1.push_checkout_gate(&wt_w_str);
+        store.update(&mut cx, |store, cx| {
+            store.refresh_worktrees_for_target_root(&wt_w_key, cx);
+        });
+        wait_gate(&mut cx, &hold_enter_rx, "domain hold for queued unwatch");
+        // Removing consumer queues Unwatch(gen 1) behind the active Checkout on the same domain.
+        store.update(&mut cx, |store, cx| {
+            store.remove_worktree_watch_consumer(cx);
+        });
+        // Reconnect swaps to gen 2 before queued Unwatch(gen 1) pops.
+        pin_transport.swap_to(Arc::clone(&conn_2));
+        store.update(&mut cx, |store, cx| {
+            store.rewatch_worktrees_after_reconnect(cx);
+        });
+        let _ = hold_rel_tx.send(());
+        wait_store_until(
+            &mut cx,
+            &store,
+            "queued stale gen-1 unwatch skipped cleanly",
+            |s| {
+                s.refresh_idle()
+                    && s.worktree_scheduler.watches.watched_roots.is_empty()
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
+            },
+        );
+        assert_eq!(
+            conn_1.unwatch_calls.load(Ordering::Acquire),
+            0,
+            "queued stale Unwatch must be skipped before issuing files_unwatch"
+        );
+
+        // 3. Unpinned fallback watch generation (`watch_connection_pin == None`) bumps on reconnect.
+        let conn_fallback = ConnTransport::new(core_2.clone());
+        let (pre_enter_tx, pre_enter_rx) = std::sync::mpsc::channel();
+        let (pre_rel_tx, pre_rel_rx) = std::sync::mpsc::channel();
+        store.update(&mut cx, |store, cx| {
+            store.set_watch_connection_for_test(
+                DaemonClient::new(Arc::clone(&conn_fallback) as Arc<dyn Transport>),
+                None,
+            );
+            *store
+                .worktree_scheduler
+                .watches
+                .pre_watch_gate
+                .lock()
+                .unwrap() = Some((pre_enter_tx, pre_rel_rx));
+            store.add_worktree_watch_consumer(cx);
+        });
+        wait_gate(&mut cx, &pre_enter_rx, "fallback-gen pre-watch gate");
+        store.update(&mut cx, |store, cx| {
+            store.rewatch_worktrees_after_reconnect(cx);
+        });
+        let _ = pre_rel_tx.send(());
+        wait_store_until(
+            &mut cx,
+            &store,
+            "fallback generation advances to 1 and skips stale gen-0 watch",
+            |s| {
+                core_2.files.watched_roots().contains(&norm_wt_w)
+                    && s.worktree_scheduler
+                        .watches
+                        .watched_roots
+                        .get(&wt_w_key)
+                        .is_some_and(|w| w.conn_gen == 1)
+                    && s.worktree_scheduler.watches.in_flight.is_empty()
+                    && s.refresh_idle()
+            },
+        );
+        assert_eq!(
+            conn_fallback.watch_calls.load(Ordering::Acquire),
+            1,
+            "stale fallback gen-0 worker must skip files_watch before calling transport"
+        );
+        store.update(&mut cx, |store, cx| {
+            store.remove_worktree_watch_consumer(cx);
+        });
+        wait_store_until(&mut cx, &store, "fallback watch released cleanly", |s| {
+            core_2.files.watched_roots().is_empty()
+                && s.worktree_scheduler.watches.watched_roots.is_empty()
+                && s.refresh_idle()
+        });
+
+        // 4. Contrast: Checkout (desired-key check) and AutoBase (canonical-path cache)
+        //    are NOT gated by watch connection generation bumps.
+        let (chk1_enter_rx, chk1_rel_tx) = conn_fallback.push_checkout_gate(&wt_c_str);
+        let (chk2_enter_rx, chk2_rel_tx) = conn_fallback.push_checkout_gate(&wt_c_str);
+        let (base_enter_tx, base_enter_rx) = std::sync::mpsc::channel();
+        let (base_rel_tx, base_rel_rx) = std::sync::mpsc::channel();
+        conn_fallback
+            .after_autobase_gates
+            .lock()
+            .unwrap()
+            .push_back(StepGate {
+                entered: base_enter_tx,
+                release: base_rel_rx,
+            });
+
+        store.update(&mut cx, |store, cx| {
+            store.ensure_worktree_checkout(&wt_c_str, None, cx);
+            store.ensure_worktree_auto_base(&wt_b, cx);
+        });
+        wait_gate(&mut cx, &chk1_enter_rx, "pre-reconnect checkout gate");
+        wait_gate(&mut cx, &base_enter_rx, "pre-reconnect autobase gate");
+
+        // Bump watch fallback generation from 1 -> 2 while both Checkout and AutoBase are held.
+        // Note: `rewatch_worktrees_after_reconnect` also triggers lag refresh, which queues a
+        // rerun for `wt_c` (since `wt_c` is desired and in flight), while `wt_b` is not yet in
+        // `worktree_auto_bases`.
+        store.update(&mut cx, |store, cx| {
+            store.rewatch_worktrees_after_reconnect(cx);
+            assert_eq!(store.current_watch_connection_generation(), 2);
+        });
+        let _ = chk1_rel_tx.send(());
+        let _ = base_rel_tx.send(());
+
+        wait_gate(
+            &mut cx,
+            &chk2_enter_rx,
+            "post-reconnect checkout follow-up gate",
+        );
+        wait_store_until(
+            &mut cx,
+            &store,
+            "pre-reconnect Checkout and AutoBase results still populate cache across watch gen bump",
+            |s| {
+                matches!(
+                    s.worktree_checkout_for(&wt_c_str, None),
+                    Some(WorktreeCheckout::Git { branch: Some(b), .. }) if b == "feat/chk"
+                ) && s.worktree_auto_base_for(&norm_wt_b) == Some(Some("main"))
+            },
+        );
+        let _ = chk2_rel_tx.send(());
+        wait_store_until(
+            &mut cx,
+            &store,
+            "all jobs settled after watch gen bump",
+            |s| core_2.files.watched_roots().is_empty() && s.refresh_idle(),
+        );
+    }
+
+    #[test]
+    fn delayed_checkout_characterizes_removal_readd_and_coalesced_refresh_1954() {
+        use crate::surfaces::sidebar::{
+            emptied_managed_worktrees_for_archive, resolve_row_location_with_resolver,
+            LocationKind, LocationMode, PaneLocationInput,
+        };
+        use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct AfterGate {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        struct GatedCheckoutTransport {
+            inner: runner_daemon::daemon::InProcessTransport,
+            checkout_calls: AtomicUsize,
+            after_gates: Mutex<HashMap<String, VecDeque<AfterGate>>>,
+        }
+
+        impl GatedCheckoutTransport {
+            fn push_gate(
+                &self,
+                cwd: &str,
+            ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                self.after_gates
+                    .lock()
+                    .unwrap()
+                    .entry(cwd.to_owned())
+                    .or_default()
+                    .push_back(AfterGate {
+                        entered: entered_tx,
+                        release: release_rx,
+                    });
+                (entered_rx, release_tx)
+            }
+        }
+
+        impl Transport for GatedCheckoutTransport {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                let gated_cwd = match &request {
+                    Request::worktree_checkout { cwd, .. } => {
+                        self.checkout_calls.fetch_add(1, Ordering::AcqRel);
+                        Some(cwd.to_string_lossy().into_owned())
+                    }
+                    _ => None,
+                };
+                let res = self.inner.call(request);
+                if let Some(cwd_str) = gated_cwd
+                    && let Some(gate) = self
+                        .after_gates
+                        .lock()
+                        .unwrap()
+                        .get_mut(&cwd_str)
+                        .and_then(VecDeque::pop_front)
+                {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.recv();
+                }
+                res
+            }
+
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                self.inner.subscribe()
+            }
+        }
+
+        let wait_gate =
+            |cx: &mut gpui::TestAppContext, rx: &std::sync::mpsc::Receiver<()>, label: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    cx.run_until_parked();
+                    if rx.try_recv().is_ok() {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {label}"
+                    );
+                    std::thread::yield_now();
+                }
+            };
+
+        runner_app::i18n::testing::with_locale(crate::i18n::Locale::English, || {
+            let temp = tempfile::Builder::new()
+                .prefix("1954-delayed-checkout-")
+                .tempdir()
+                .unwrap();
+            let repo = temp.path().join("repo");
+            let wt_a = repo.join(".worktrees/wt-a");
+            init_repo_with_worktree(&repo, &wt_a, "feat/alpha");
+            run_git(&wt_a, &["branch", "feat/beta"]);
+            let wt_c = repo.join(".worktrees/wt-c");
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feat/gamma",
+                    wt_c.to_str().unwrap(),
+                ],
+            );
+            run_git(&wt_c, &["branch", "feat/delta"]);
+
+            let wt_a_str = wt_a.to_string_lossy().into_owned();
+            let wt_c_str = wt_c.to_string_lossy().into_owned();
+            let norm_wt_c = normalize_checkout_path(&wt_c);
+
+            let mut cx = gpui::TestAppContext::single();
+            let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+            let core = store.read_with(&cx, |s, _| s.test_core.clone());
+            let transport = Arc::new(GatedCheckoutTransport {
+                inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+                checkout_calls: AtomicUsize::new(0),
+                after_gates: Mutex::new(HashMap::new()),
+            });
+            store.update(&mut cx, |store, _| {
+                store.client = DaemonClient::new(Arc::clone(&transport) as Arc<dyn Transport>);
+            });
+            let project = runner_daemon::ops::project::project_create_checked(
+                &core,
+                "Delayed Repo".into(),
+                Some(repo.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+
+            // Case A: Delayed Checkout for K finishes after K is removed (and not re-added) -> discarded.
+            let (enter_a, release_a) = transport.push_gate(&wt_a_str);
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command, project_id, cwd)
+                     VALUES ('s-a', 'stopped', 'codex', 'codex', ?1, ?2)",
+                    [project.id.as_str(), wt_a_str.as_str()],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_gate(&mut cx, &enter_a, "Case A checkout captured feat/alpha");
+
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "UPDATE sessions SET archived_at = '2027-01-02T00:00:00Z' WHERE id = 's-a'",
+                    [],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_store_until(
+                &mut cx,
+                &store,
+                "Case A key removed from desired set",
+                |s| {
+                    !s.worktree_scheduler
+                        .checkouts
+                        .desired_keys
+                        .contains(&WorktreeQueryKey {
+                            cwd: wt_a_str.clone(),
+                            project_id: Some(project.id.clone()),
+                        })
+                },
+            );
+            let calls_after_a = transport.checkout_calls.load(Ordering::Acquire);
+            let _ = release_a.send(());
+            wait_store_until(&mut cx, &store, "Case A delayed checkout discarded", |s| {
+                s.refresh_idle()
+            });
+            store.read_with(&cx, |s, _| {
+                assert_eq!(s.worktree_checkout_for(&wt_a_str, Some(&project.id)), None);
+            });
+            assert_eq!(
+                transport.checkout_calls.load(Ordering::Acquire),
+                calls_after_a
+            );
+
+            // Case B (baseline #1960 characterization): Delayed Checkout captures `feat/alpha`,
+            // K is removed, branch switches to `feat/beta`, K is re-added via sync (mark_refresh_if_busy=false)
+            // with NO intervening root refresh, then the original response is released.
+            let (enter_b, release_b) = transport.push_gate(&wt_a_str);
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command, project_id, cwd)
+                     VALUES ('s-b1', 'stopped', 'codex', 'codex', ?1, ?2)",
+                    [project.id.as_str(), wt_a_str.as_str()],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_gate(&mut cx, &enter_b, "Case B checkout captured feat/alpha");
+
+            // Remove K, switch checkout to feat/beta, then re-add K with a new session.
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "UPDATE sessions SET archived_at = '2027-01-02T00:00:01Z' WHERE id = 's-b1'",
+                    [],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_store_until(&mut cx, &store, "Case B key removed", |s| {
+                !s.worktree_scheduler
+                    .checkouts
+                    .desired_keys
+                    .contains(&WorktreeQueryKey {
+                        cwd: wt_a_str.clone(),
+                        project_id: Some(project.id.clone()),
+                    })
+            });
+            run_git(&wt_a, &["switch", "-q", "feat/beta"]);
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command, project_id, cwd)
+                     VALUES ('s-b2', 'stopped', 'codex', 'codex', ?1, ?2)",
+                    [project.id.as_str(), wt_a_str.as_str()],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_store_until(
+                &mut cx,
+                &store,
+                "Case B key re-added while old RPC in flight",
+                |s| {
+                    s.worktree_scheduler
+                        .checkouts
+                        .desired_keys
+                        .contains(&WorktreeQueryKey {
+                            cwd: wt_a_str.clone(),
+                            project_id: Some(project.id.clone()),
+                        })
+                        && s.sessions.iter().any(|sess| sess.session_id == "s-b2")
+                },
+            );
+
+            // Intermediate state before releasing delayed reply: cache empty, archive suppressed.
+            store.read_with(&cx, |s, _| {
+                assert_eq!(s.worktree_checkout_for(&wt_a_str, Some(&project.id)), None);
+                let loc = resolve_row_location_with_resolver(
+                    Some(&project),
+                    &[PaneLocationInput {
+                        label: "B",
+                        cwd: Some(&wt_a_str),
+                        checkout: None,
+                    }],
+                    None,
+                    LocationMode::Local,
+                    |path| s.resolve_cached_checkout_path(path),
+                );
+                assert_eq!(loc.kind, LocationKind::Folder);
+                assert!(emptied_managed_worktrees_for_archive(s, &["s-b2".into()], &[]).is_empty());
+            });
+
+            let calls_before_b_release = transport.checkout_calls.load(Ordering::Acquire);
+            let _ = release_b.send(());
+            wait_store_until(&mut cx, &store, "Case B settled after delayed reply", |s| {
+                s.refresh_idle()
+            });
+            // Baseline behavior (#1960): re-add passed mark_refresh_if_busy=false while in-flight,
+            // so no follow-up RPC ran and the delayed `feat/alpha` populates cache, label, and archive action.
+            assert_eq!(
+                transport.checkout_calls.load(Ordering::Acquire),
+                calls_before_b_release
+            );
+            store.read_with(&cx, |s, _| {
+                let checkout = s.worktree_checkout_for(&wt_a_str, Some(&project.id));
+                assert!(matches!(
+                    checkout,
+                    Some(WorktreeCheckout::Git { branch: Some(b), .. }) if b == "feat/alpha"
+                ));
+                let loc = resolve_row_location_with_resolver(
+                    Some(&project),
+                    &[PaneLocationInput {
+                        label: "B",
+                        cwd: Some(&wt_a_str),
+                        checkout,
+                    }],
+                    None,
+                    LocationMode::Local,
+                    |path| s.resolve_cached_checkout_path(path),
+                );
+                assert_eq!(loc.kind, LocationKind::Branch);
+                assert_eq!(loc.projects_line.as_deref(), Some("feat/alpha"));
+                let emptied = emptied_managed_worktrees_for_archive(s, &["s-b2".into()], &[]);
+                assert_eq!(emptied.len(), 1);
+                assert_eq!(emptied[0].branch, "feat/alpha");
+            });
+
+            // Case C: Delayed Checkout across removal + branch switch (`feat/gamma` -> `feat/delta`)
+            // + re-addition WITH a coalesced root refresh (`mark_refresh_if_busy=true`):
+            // intermediate state transiently exposes `feat/gamma`, then follow-up settles on `feat/delta`.
+            let (enter_c1, release_c1) = transport.push_gate(&wt_c_str);
+            let (enter_c2, release_c2) = transport.push_gate(&wt_c_str);
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "UPDATE sessions SET archived_at = '2027-01-02T00:00:02Z' WHERE id = 's-b2'",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command, project_id, cwd)
+                     VALUES ('s-c1', 'stopped', 'codex', 'codex', ?1, ?2)",
+                    [project.id.as_str(), wt_c_str.as_str()],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_gate(
+                &mut cx,
+                &enter_c1,
+                "Case C initial checkout captured feat/gamma",
+            );
+
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "UPDATE sessions SET archived_at = '2027-01-02T00:00:03Z' WHERE id = 's-c1'",
+                    [],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_store_until(&mut cx, &store, "Case C key removed", |s| {
+                !s.worktree_scheduler
+                    .checkouts
+                    .desired_keys
+                    .contains(&WorktreeQueryKey {
+                        cwd: wt_c_str.clone(),
+                        project_id: Some(project.id.clone()),
+                    })
+            });
+            run_git(&wt_c, &["switch", "-q", "feat/delta"]);
+            {
+                let conn = core.db.get().unwrap();
+                conn.execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command, project_id, cwd)
+                     VALUES ('s-c2', 'stopped', 'codex', 'codex', ?1, ?2)",
+                    [project.id.as_str(), wt_c_str.as_str()],
+                )
+                .unwrap();
+            }
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+            });
+            wait_store_until(&mut cx, &store, "Case C key re-added", |s| {
+                s.worktree_scheduler
+                    .checkouts
+                    .desired_keys
+                    .contains(&WorktreeQueryKey {
+                        cwd: wt_c_str.clone(),
+                        project_id: Some(project.id.clone()),
+                    })
+                    && s.sessions.iter().any(|sess| sess.session_id == "s-c2")
+            });
+            // Watcher/root refresh queues a follow-up rerun for the in-flight key.
+            store.update(&mut cx, |store, cx| {
+                store.refresh_worktrees_for_target_root(
+                    &LogicalRootKey::local_normalized(&norm_wt_c),
+                    cx,
+                );
+            });
+
+            let _ = release_c1.send(());
+            wait_gate(
+                &mut cx,
+                &enter_c2,
+                "Case C follow-up checkout captured feat/delta",
+            );
+
+            // Intermediate state: delayed `feat/gamma` is visible while follow-up is held at gate 2.
+            store.read_with(&cx, |s, _| {
+                let checkout = s.worktree_checkout_for(&wt_c_str, Some(&project.id));
+                assert!(matches!(
+                    checkout,
+                    Some(WorktreeCheckout::Git { branch: Some(b), .. }) if b == "feat/gamma"
+                ));
+                let loc = resolve_row_location_with_resolver(
+                    Some(&project),
+                    &[PaneLocationInput {
+                        label: "C",
+                        cwd: Some(&wt_c_str),
+                        checkout,
+                    }],
+                    None,
+                    LocationMode::Local,
+                    |path| s.resolve_cached_checkout_path(path),
+                );
+                assert_eq!(loc.projects_line.as_deref(), Some("feat/gamma"));
+                let emptied = emptied_managed_worktrees_for_archive(s, &["s-c2".into()], &[]);
+                assert_eq!(emptied.len(), 1);
+                assert_eq!(emptied[0].branch, "feat/gamma");
+            });
+
+            // Final state: releasing gate 2 replaces transient state with `feat/delta`.
+            let _ = release_c2.send(());
+            wait_store_until(
+                &mut cx,
+                &store,
+                "Case C follow-up settles on feat/delta",
+                |s| {
+                    s.refresh_idle()
+                        && matches!(
+                            s.worktree_checkout_for(&wt_c_str, Some(&project.id)),
+                            Some(WorktreeCheckout::Git { branch: Some(b), .. }) if b == "feat/delta"
+                        )
+                },
+            );
+            store.read_with(&cx, |s, _| {
+                let checkout = s.worktree_checkout_for(&wt_c_str, Some(&project.id));
+                let loc = resolve_row_location_with_resolver(
+                    Some(&project),
+                    &[PaneLocationInput {
+                        label: "C",
+                        cwd: Some(&wt_c_str),
+                        checkout,
+                    }],
+                    None,
+                    LocationMode::Local,
+                    |path| s.resolve_cached_checkout_path(path),
+                );
+                assert_eq!(loc.projects_line.as_deref(), Some("feat/delta"));
+                let emptied = emptied_managed_worktrees_for_archive(s, &["s-c2".into()], &[]);
+                assert_eq!(emptied.len(), 1);
+                assert_eq!(emptied[0].branch, "feat/delta");
+            });
+        });
+    }
+
+    #[test]
+    fn delayed_autobase_characterizes_branch_change_reruns_and_removal_1954() {
+        use runner_core::protocol::{ClientError, EventSubscription, Request, Response, Transport};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct AfterGate {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        struct GatedBaseTransport {
+            inner: runner_daemon::daemon::InProcessTransport,
+            base_calls: AtomicUsize,
+            after_gates: Mutex<HashMap<PathBuf, VecDeque<AfterGate>>>,
+        }
+
+        impl GatedBaseTransport {
+            fn push_gate(
+                &self,
+                canonical_root: &Path,
+            ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                self.after_gates
+                    .lock()
+                    .unwrap()
+                    .entry(canonical_root.to_path_buf())
+                    .or_default()
+                    .push_back(AfterGate {
+                        entered: entered_tx,
+                        release: release_rx,
+                    });
+                (entered_rx, release_tx)
+            }
+        }
+
+        impl Transport for GatedBaseTransport {
+            fn call(&self, request: Request) -> Result<Response, ClientError> {
+                let gated_root = match &request {
+                    Request::changes_commits { root, .. } => {
+                        self.base_calls.fetch_add(1, Ordering::AcqRel);
+                        Some(normalize_checkout_path(root))
+                    }
+                    _ => None,
+                };
+                let res = self.inner.call(request);
+                if let Some(root) = gated_root
+                    && let Some(gate) = self
+                        .after_gates
+                        .lock()
+                        .unwrap()
+                        .get_mut(&root)
+                        .and_then(VecDeque::pop_front)
+                {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.recv();
+                }
+                res
+            }
+
+            fn subscribe(&self) -> Box<dyn EventSubscription> {
+                self.inner.subscribe()
+            }
+        }
+
+        let wait_gate =
+            |cx: &mut gpui::TestAppContext, rx: &std::sync::mpsc::Receiver<()>, label: &str| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    cx.run_until_parked();
+                    if rx.try_recv().is_ok() {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {label}"
+                    );
+                    std::thread::yield_now();
+                }
+            };
+
+        let temp = tempfile::Builder::new()
+            .prefix("1954-delayed-autobase-")
+            .tempdir()
+            .unwrap();
+
+        let repo_a = temp.path().join("repo-a");
+        let wt_a = repo_a.join(".worktrees/wt-a");
+        init_repo_with_worktree(&repo_a, &wt_a, "feat/alpha");
+        run_git(&wt_a, &["branch", "feat/beta"]);
+        let norm_wt_a = normalize_checkout_path(&wt_a);
+        let wt_a_str = wt_a.to_string_lossy().into_owned();
+
+        let repo_b = temp.path().join("repo-b");
+        let wt_b = repo_b.join(".worktrees/wt-b");
+        init_repo_with_worktree(&repo_b, &wt_b, "feat/alpha");
+        run_git(&wt_b, &["branch", "feat/beta"]);
+        let norm_wt_b = normalize_checkout_path(&wt_b);
+        let wt_b_str = wt_b.to_string_lossy().into_owned();
+
+        let repo_c = temp.path().join("repo-c");
+        let wt_c = repo_c.join(".worktrees/wt-c");
+        init_repo_with_worktree(&repo_c, &wt_c, "feat/alpha");
+        let norm_wt_c = normalize_checkout_path(&wt_c);
+        let wt_c_str = wt_c.to_string_lossy().into_owned();
+
+        let mut cx = gpui::TestAppContext::single();
+        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+        let core = store.read_with(&cx, |s, _| s.test_core.clone());
+        let transport = Arc::new(GatedBaseTransport {
+            inner: runner_daemon::daemon::InProcessTransport(core.clone()),
+            base_calls: AtomicUsize::new(0),
+            after_gates: Mutex::new(HashMap::new()),
+        });
+        store.update(&mut cx, |store, _| {
+            store.client = DaemonClient::new(Arc::clone(&transport) as Arc<dyn Transport>);
+        });
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id, status, agent_runtime, agent_command, cwd)
+                 VALUES ('s-a', 'stopped', 'codex', 'codex', ?1),
+                        ('s-b', 'stopped', 'codex', 'codex', ?2),
+                        ('s-c', 'stopped', 'codex', 'codex', ?3)",
+                [wt_a_str.as_str(), wt_b_str.as_str(), wt_c_str.as_str()],
+            )
+            .unwrap();
+        }
+        store.update(&mut cx, |store, cx| {
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        wait_store_until(&mut cx, &store, "initial checkouts resolved", |s| {
+            s.refresh_idle()
+                && s.worktree_checkout_for(&wt_a_str, None).is_some()
+                && s.worktree_checkout_for(&wt_b_str, None).is_some()
+                && s.worktree_checkout_for(&wt_c_str, None).is_some()
+        });
+
+        // Case A: Warm AutoBase refresh delayed across branch/base change (`main` -> `master`)
+        // with a queued follow-up refresh: intermediate state keeps `main`, follow-up settles `master`.
+        store.update(&mut cx, |store, cx| {
+            store.ensure_worktree_auto_base(&wt_a, cx);
+        });
+        wait_store_until(&mut cx, &store, "Case A initial auto_base cached", |s| {
+            s.refresh_idle() && s.worktree_auto_base_for(&wt_a) == Some(Some("main"))
+        });
+
+        let (enter_a1, release_a1) = transport.push_gate(&norm_wt_a);
+        let (enter_a2, release_a2) = transport.push_gate(&norm_wt_a);
+        store.update(&mut cx, |store, cx| {
+            store.refresh_worktrees_for_target_root(
+                &LogicalRootKey::local_normalized(&norm_wt_a),
+                cx,
+            );
+        });
+        wait_gate(
+            &mut cx,
+            &enter_a1,
+            "Case A warm AutoBase refresh captured main",
+        );
+
+        // Switch branch and default base ref, then queue a coalesced root refresh.
+        run_git(&wt_a, &["switch", "-q", "feat/beta"]);
+        run_git(&repo_a, &["branch", "-m", "main", "master"]);
+        store.update(&mut cx, |store, cx| {
+            store.refresh_worktrees_for_target_root(
+                &LogicalRootKey::local_normalized(&norm_wt_a),
+                cx,
+            );
+        });
+
+        let _ = release_a1.send(());
+        wait_gate(
+            &mut cx,
+            &enter_a2,
+            "Case A follow-up AutoBase captured master",
+        );
+        // Intermediate state: checkout already reflects `feat/beta`, while cached auto_base still
+        // shows delayed `main` until gate 2 releases.
+        store.read_with(&cx, |s, _| {
+            assert!(matches!(
+                s.worktree_checkout_for(&wt_a_str, None),
+                Some(WorktreeCheckout::Git { branch: Some(b), .. }) if b == "feat/beta"
+            ));
+            assert_eq!(s.worktree_auto_base_for(&wt_a), Some(Some("main")));
+        });
+
+        let _ = release_a2.send(());
+        wait_store_until(
+            &mut cx,
+            &store,
+            "Case A follow-up updates auto_base to master",
+            |s| s.refresh_idle() && s.worktree_auto_base_for(&wt_a) == Some(Some("master")),
+        );
+
+        // Case B (baseline #1960 characterization): Cold first `ensure_worktree_auto_base` is held
+        // across branch/base change while `refresh_worktrees_for_target_root` fires before cache
+        // contains `wt_b` -> no AutoBase rerun is queued, so cache settles on stale `main`.
+        let calls_before_b = transport.base_calls.load(Ordering::Acquire);
+        let (enter_b, release_b) = transport.push_gate(&norm_wt_b);
+        store.update(&mut cx, |store, cx| {
+            store.ensure_worktree_auto_base(&wt_b, cx);
+        });
+        wait_gate(&mut cx, &enter_b, "Case B cold AutoBase captured main");
+
+        run_git(&wt_b, &["switch", "-q", "feat/beta"]);
+        run_git(&repo_b, &["branch", "-m", "main", "master"]);
+        store.update(&mut cx, |store, cx| {
+            store.refresh_worktrees_for_target_root(
+                &LogicalRootKey::local_normalized(&norm_wt_b),
+                cx,
+            );
+        });
+        store.read_with(&cx, |s, _| {
+            assert_eq!(
+                s.worktree_auto_base_for(&wt_b),
+                None,
+                "cache remains empty before cold AutoBase completes"
+            );
+        });
+        let _ = release_b.send(());
+        wait_store_until(
+            &mut cx,
+            &store,
+            "Case B settles after delayed cold AutoBase",
+            |s| {
+                s.refresh_idle()
+                    && matches!(
+                        s.worktree_checkout_for(&wt_b_str, None),
+                        Some(WorktreeCheckout::Git { branch: Some(b), .. }) if b == "feat/beta"
+                    )
+            },
+        );
+        assert_eq!(
+            transport.base_calls.load(Ordering::Acquire),
+            calls_before_b + 1,
+            "cold AutoBase missed by root refresh queues no follow-up RPC"
+        );
+        store.read_with(&cx, |s, _| {
+            assert_eq!(
+                s.worktree_auto_base_for(&wt_b),
+                Some(Some("main")),
+                "baseline settles on stale pre-switch auto_base when cache was empty at refresh time"
+            );
+        });
+
+        // Case C: Delayed AutoBase finishes after the checkout key is removed ->
+        // unlike Checkout, AutoBase caches by canonical path without checking desired keys.
+        let (enter_c, release_c) = transport.push_gate(&norm_wt_c);
+        store.update(&mut cx, |store, cx| {
+            store.ensure_worktree_auto_base(&wt_c, cx);
+        });
+        wait_gate(&mut cx, &enter_c, "Case C AutoBase captured main");
+
+        {
+            let conn = core.db.get().unwrap();
+            conn.execute(
+                "UPDATE sessions SET archived_at = '2027-01-02T00:00:05Z' WHERE id = 's-c'",
+                [],
+            )
+            .unwrap();
+        }
+        store.update(&mut cx, |store, cx| {
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        wait_store_until(&mut cx, &store, "Case C checkout removed", |s| {
+            s.worktree_checkout_for(&wt_c_str, None).is_none()
+        });
+        store.read_with(&cx, |s, _| {
+            assert_eq!(s.worktree_auto_base_for(&wt_c), None);
+        });
+
+        let _ = release_c.send(());
+        wait_store_until(&mut cx, &store, "Case C delayed AutoBase settles", |s| {
+            s.refresh_idle() && s.worktree_auto_base_for(&norm_wt_c) == Some(Some("main"))
+        });
+        store.read_with(&cx, |s, _| {
+            assert_eq!(
+                s.worktree_checkout_for(&wt_c_str, None),
+                None,
+                "checkout remains absent after removal"
+            );
+            assert_eq!(
+                s.worktree_auto_base_for(&norm_wt_c),
+                Some(Some("main")),
+                "AutoBase stores canonical-path cache entry even after checkout key removal"
+            );
+        });
     }
 }
