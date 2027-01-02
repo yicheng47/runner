@@ -4,6 +4,7 @@ mod client;
 pub(crate) use client::TestClientDecoder;
 mod direct_config;
 mod direct_listener;
+mod host_wake;
 mod liveness;
 mod machine;
 mod pairing_window;
@@ -14,6 +15,7 @@ mod trust;
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use host_wake::{reconcile_power, resolve_pending_start, wait_for_rpc_fence};
 use machine::{Command, Effect, Input, Machine};
 use persistence::Saved;
 use runner_core::remote::{self, RemoteLogout, RemoteStatus, RemoteTrust, SLEEPING_ERROR};
@@ -2949,29 +2951,13 @@ async fn run(
                 None => std::future::pending().await,
             }
         };
-        enum Wake {
-            Step(Input, Option<oneshot::Sender<Result<Reply, String>>>),
-            IdentityRequest(ClientIdentityRequest),
-            SocketLost(transport::Failure),
-            PowerChanged,
-            PairingWindowChanged,
-            DirectStatusChanged,
-            DirectAccepted(Box<direct_listener::AcceptedDirect>),
-            DirectChannel(channels::Event),
-            Probe,
-            Trust(Box<channels::Completion>),
-            TrustReceipt(Box<channels::SaveReceipt>),
-            Channel(channels::Event),
-            Continue,
-            Closed,
-        }
         let wake = tokio::select! {
-            _ = cancel.cancelled() => Wake::Step(Input::Command(Command::Shutdown), None),
+            _ = cancel.cancelled() => host_wake::Wake::Step(Input::Command(Command::Shutdown), None),
             changed = power_rx.changed() => {
                 if changed.is_err() {
-                    Wake::Closed
+                    host_wake::Wake::Closed
                 } else {
-                    Wake::PowerChanged
+                    host_wake::Wake::PowerChanged
                 }
             }
             _ = async {
@@ -2980,7 +2966,7 @@ async fn run(
                 }
             } => {
                 let _ = *pairing_changed.borrow_and_update();
-                Wake::PairingWindowChanged
+                host_wake::Wake::PairingWindowChanged
             }
             _ = async {
                 if direct_status_rx.changed().await.is_err() {
@@ -2988,175 +2974,69 @@ async fn run(
                 }
             } => {
                 let _ = direct_status_rx.borrow_and_update();
-                Wake::DirectStatusChanged
+                host_wake::Wake::DirectStatusChanged
             }
             conn = async {
                 match direct_accepted.recv().await {
                     Some(conn) => conn,
                     None => std::future::pending().await,
                 }
-            } => Wake::DirectAccepted(Box::new(conn)),
+            } => host_wake::Wake::DirectAccepted(Box::new(conn)),
             event = async {
                 match &mut direct_channels {
                     Some(routes) => routes.next().await,
                     None => std::future::pending().await,
                 }
-            } => Wake::DirectChannel(event),
+            } => host_wake::Wake::DirectChannel(event),
             envelope = rx.recv() => match envelope {
-                Some(e) => Wake::Step(Input::Command(e.command), Some(e.reply)),
-                None => Wake::Closed,
+                Some(e) => host_wake::Wake::Step(Input::Command(e.command), Some(e.reply)),
+                None => host_wake::Wake::Closed,
             },
             req = async {
                 match identity_requests.recv().await {
                     Some(req) => req,
                     None => std::future::pending().await,
                 }
-            } => Wake::IdentityRequest(req),
-            _ = delay => Wake::Step(Input::Deadline, None),
-            _ = watcher.next() => Wake::Probe,
-            _ = clock_tick => Wake::Continue,
+            } => host_wake::Wake::IdentityRequest(req),
+            _ = delay => host_wake::Wake::Step(Input::Deadline, None),
+            _ = watcher.next() => host_wake::Wake::Probe,
+            _ = clock_tick => host_wake::Wake::Continue,
             _ = async { match task { Some(task) => { let _ = task.await; }, None => std::future::pending().await } } => {
-                let snap = *power_rx.borrow();
-                if socket_close_handle.as_ref().is_some_and(|h| h.sleep_gen() > applied_sleep_gen)
-                    || snap.sleeping
-                    || snap.last_sleep_gen > applied_sleep_gen
-                {
-                    Wake::PowerChanged
+                if host_wake::power_interrupted(
+                    socket_close_handle.as_ref().map(WriterCloseHandle::sleep_gen),
+                    *power_rx.borrow(),
+                    applied_sleep_gen,
+                ) {
+                    host_wake::Wake::PowerChanged
                 } else {
-                    Wake::SocketLost(transport::Failure::network())
+                    host_wake::Wake::SocketLost(transport::Failure::network())
                 }
             },
-            _ = async { match &writer { Some(tx) => { let _ = tx.reserve_many(CONTROL_HEADROOM + 1).await; }, None => std::future::pending().await } }, if !writer_ready => Wake::Continue,
-            completion = trust_writes.next() => Wake::Trust(Box::new(completion)),
-            receipt = trust_writes.next_receipt() => Wake::TrustReceipt(Box::new(receipt)),
+            _ = async { match &writer { Some(tx) => { let _ = tx.reserve_many(CONTROL_HEADROOM + 1).await; }, None => std::future::pending().await } }, if !writer_ready => host_wake::Wake::Continue,
+            completion = trust_writes.next() => host_wake::Wake::Trust(Box::new(completion)),
+            receipt = trust_writes.next_receipt() => host_wake::Wake::TrustReceipt(Box::new(receipt)),
             event = async {
                 match &mut channels { Some(routes) => routes.next().await, None => std::future::pending().await }
-            }, if writer_ready => Wake::Channel(event),
-            frame = read => {
-                let power_interrupted = || {
-                    let snap = *power_rx.borrow();
-                    socket_close_handle.as_ref().is_some_and(|h| h.sleep_gen() > applied_sleep_gen)
-                        || snap.sleeping
-                        || snap.last_sleep_gen > applied_sleep_gen
-                };
-                match frame {
-                    Some(Ok(Message::Text(text))) => {
-                        let mut failure = None;
-                        if text.len() <= remote::MAX_CONTROL_SIZE && matches!(machine.status.state, remote::RemoteState::Connected { .. }) {
-                            match serde_json::from_str::<remote::Control>(&text) {
-                                Ok(remote::Control::ChannelOpen { channel }) => {
-                                    if !matches!(identity_state, IdentityState::Ready) {
-                                        let frames = [
-                                            Message::Binary(
-                                                runner_core::companion::channel::wrap(
-                                                    channel,
-                                                    &runner_core::companion::channel::Reject::NoPin
-                                                        .frame(),
-                                                )
-                                                .into(),
-                                            ),
-                                            channels::close_message(channel),
-                                        ];
-                                        failure = send_frames(&socket, frames).err();
-                                    } else {
-                                        let writes = trust_writes.clone();
-                                        let routes = channels.get_or_insert_with(|| {
-                                            let mut pool = channels::Channels::new(
-                                                writes,
-                                                inbox.companion.clone(),
-                                                linger.0.clone(),
-                                            );
-                                            #[cfg(any(test, feature = "test-support"))]
-                                            if let Some(features) = &inbox.test_features {
-                                                pool.features = features.clone();
-                                            }
-                                            pool.set_endpoint_provider(endpoint_provider.clone());
-                                            pool.set_route_usage_recorder(Some(
-                                                route_usage_cb.clone(),
-                                            ));
-                                            pool
-                                        });
-                                        if let Err(reason) = routes.open(channel, &machine) {
-                                            let frames = [
-                                                Message::Binary(
-                                                    runner_core::companion::channel::wrap(
-                                                        channel,
-                                                        &reason.frame(),
-                                                    )
-                                                    .into(),
-                                                ),
-                                                channels::close_message(channel),
-                                            ];
-                                            failure = send_frames(&socket, frames).err();
-                                        }
-                                    }
-                                }
-                                Ok(remote::Control::ChannelClosed { channel }) => {
-                                    if let Some(routes) = &mut channels { routes.closed(channel); }
-                                }
-                                _ => {}
-                            }
-                        }
-                        match failure {
-                            Some(_) if power_interrupted() => Wake::PowerChanged,
-                            Some(failure) => Wake::SocketLost(failure),
-                            None => Wake::Step(Input::Text(text.to_string()), None),
-                        }
-                    },
-                    Some(Ok(Message::Close(frame))) => {
-                        let code = frame.map(|f| u16::from(f.code)).unwrap_or(1006);
-                        let retry = remote::close_action(code);
-                        let authoritative_stop = matches!(retry, remote::Retry::Stop(_));
-                        if !authoritative_stop && power_interrupted() {
-                            Wake::PowerChanged
-                        } else {
-                            log::info!("remote close: {code}");
-                            let failure = transport::Failure {
-                                retry,
-                                message: format!("Remote connection closed ({code})."),
-                                code: "unknown".into(),
-                            };
-                            if code == 1006 {
-                                Wake::SocketLost(failure)
-                            } else {
-                                Wake::Step(Input::Failure(failure), None)
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Ping(_))) => {
-                        if let Some(writer) = &writer { let _ = writer.try_send(Write::Flush); }
-                        Wake::Step(Input::Frame, None)
-                    },
-                    Some(Ok(Message::Pong(_))) => Wake::Step(Input::Frame, None),
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let mut lost = None;
-                        if let (Some(routes), Some((id, frame))) = (&mut channels, runner_core::companion::channel::unwrap(&bytes)) {
-                            if !routes.feed(id, frame) {
-                                channels::sync_devices(
-                                    &mut machine,
-                                    Some(routes),
-                                    direct_channels.as_ref(),
-                                );
-                                publish(&machine, &events, &status_tx);
-                                if let Err(failure) = send_frames(&socket, [channels::close_message(id)]) { lost = Some(failure); }
-                            }
-                        }
-                        match lost {
-                            Some(_) if power_interrupted() => Wake::PowerChanged,
-                            Some(failure) => Wake::SocketLost(failure),
-                            None => Wake::Step(Input::Frame, None),
-                        }
-                    }
-                    Some(Ok(_)) => Wake::Step(Input::Frame, None),
-                    _ => {
-                        if power_interrupted() {
-                            Wake::PowerChanged
-                        } else {
-                            Wake::SocketLost(transport::Failure::network())
-                        }
-                    }
-                }
-            }
+            }, if writer_ready => host_wake::Wake::Channel(event),
+            frame = read => host_wake::classify_relay_frame(
+                frame,
+                &socket,
+                &writer,
+                &socket_close_handle,
+                &power_rx,
+                applied_sleep_gen,
+                &identity_state,
+                &mut machine,
+                &mut channels,
+                &direct_channels,
+                trust_writes,
+                &inbox,
+                &linger.0,
+                &endpoint_provider,
+                &route_usage_cb,
+                &events,
+                &status_tx,
+            ),
         };
         let after_wall = clock.now();
         let after_mono = clock.monotonic();
@@ -3166,245 +3046,36 @@ async fn run(
             }
             last_clock = Some((after_wall, after_mono));
         }
-        let (input, reply) = match wake {
-            Wake::Closed => {
-                if let Some(routes) = &mut direct_channels {
-                    routes.clear();
-                }
-                close_relay(
-                    &mut socket,
-                    &host_gate,
-                    None,
-                    tokio::time::Instant::now() + Duration::from_secs(1),
-                )
-                .await;
-                return Ok(());
-            }
-            Wake::Continue | Wake::PowerChanged => {
-                inbox.pairing_window.recheck_expiry();
-                continue;
-            }
-            Wake::PairingWindowChanged => {
-                machine.status.pairing_window = inbox.pairing_window.status();
-                publish(&machine, &events, &status_tx);
-                continue;
-            }
-            Wake::DirectStatusChanged => {
-                let next_direct = direct_status_rx.borrow().clone();
-                let prev_window = machine.status.pairing_window.clone();
-                let direct_changed = machine.status.lan != next_direct.lan
-                    || machine.status.tailscale != next_direct.tailscale;
-                if direct_changed {
-                    machine.status.lan = next_direct.lan;
-                    machine.status.tailscale = next_direct.tailscale;
-                }
-                reconcile_pairing_window(
-                    &mut machine,
-                    &direct_config,
-                    &inbox.pairing_window,
-                    &root,
-                    trust_writes,
-                )
-                .await
-                .map_err(String::from)?;
-                if direct_changed || machine.status.pairing_window != prev_window {
-                    publish(&machine, &events, &status_tx);
-                }
-                continue;
-            }
-            Wake::IdentityRequest(req) => {
-                if req.reply.is_closed()
-                    || tokio::time::Instant::now() >= req.deadline
-                    || machine.sleeping
-                    || power_rx.borrow().sleeping
-                {
-                    continue;
-                }
-                let result = if let Some(identity) = &machine.identity {
-                    if identity_state.unavailable_error().is_some() {
-                        None
-                    } else {
-                        identity
-                            .host_key()
-                            .ok()
-                            .map(|key| (key, machine.identity_generation))
-                    }
-                } else {
-                    let ensure = ensure_host_identity(
-                        &mut machine,
-                        &mut identity_state,
-                        &store,
-                        trust_writes,
-                        #[cfg(test)]
-                        &inbox.hooks,
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            if let Some(routes) = &mut direct_channels {
-                                routes.clear();
-                            }
-                            close_relay(
-                                &mut socket,
-                                &host_gate,
-                                None,
-                                tokio::time::Instant::now() + Duration::from_secs(1),
-                            )
-                            .await;
-                            return Ok(());
-                        }
-                        res = ensure => res.ok().map(|key| (key, machine.identity_generation)),
-                    }
-                };
-                let _ = req.reply.send(result);
-                continue;
-            }
-            Wake::DirectAccepted(conn) => {
-                let conn = *conn;
-                let route_enabled = matches!(identity_state, IdentityState::Ready)
-                    && match conn.route {
-                        remote::RouteKind::Lan => direct_config.lan_enabled,
-                        remote::RouteKind::Tailscale => direct_config.tailscale_enabled,
-                        remote::RouteKind::Relay => false,
-                    };
-                if route_enabled
-                    && !machine.sleeping
-                    && !power_rx.borrow().sleeping
-                    && !conn.binding_cancel.is_cancelled()
-                    && tokio::time::Instant::now() < conn.deadline
-                {
-                    let writes = trust_writes.clone();
-                    let routes = direct_channels.get_or_insert_with(|| {
-                        let mut pool = channels::Channels::new(
-                            writes,
-                            inbox.companion.clone(),
-                            linger.0.clone(),
-                        );
-                        #[cfg(any(test, feature = "test-support"))]
-                        if let Some(features) = &inbox.test_features {
-                            pool.features = features.clone();
-                        }
-                        pool.set_endpoint_provider(endpoint_provider.clone());
-                        pool.set_route_usage_recorder(Some(route_usage_cb.clone()));
-                        pool
-                    });
-                    routes.open_direct(conn, &machine);
-                }
-                continue;
-            }
-            Wake::DirectChannel(event) => {
-                let changed = !matches!(
-                    event,
-                    channels::Event::Send { .. } | channels::Event::InstallationProof { .. }
-                );
-                if let Some(routes) = &mut direct_channels {
-                    let _ = routes.handle(
-                        event,
-                        &mut machine,
-                        &inbox.pairing_window,
-                        &root,
-                        &clock,
-                        &events,
-                    );
-                }
-                if changed {
-                    channels::sync_devices(
-                        &mut machine,
-                        channels.as_ref(),
-                        direct_channels.as_ref(),
-                    );
-                    machine.status.pairing_window = inbox.pairing_window.status();
-                    publish(&machine, &events, &status_tx);
-                }
-                continue;
-            }
-            Wake::SocketLost(failure) => {
-                invalidate_socket(&client, &socket);
-                (Input::Failure(failure), None)
-            }
-            Wake::Probe => {
-                if machine.sleeping || power_rx.borrow().sleeping {
-                    continue;
-                }
-                log::info!("remote: network or proxy change detected; refreshing HTTP clients");
-                client.refresh();
-                (Input::Probe, None)
-            }
-            Wake::Trust(completion) => {
-                let completion = *completion;
-                let outcome = trust_writes.complete_in_pools(
-                    completion,
-                    channels.as_mut(),
-                    direct_channels.as_mut(),
-                    &mut machine,
-                    &inbox.pairing_window,
-                    &root,
-                    &events,
-                );
-                channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
-                machine.status.pairing_window = inbox.pairing_window.status();
-                publish(&machine, &events, &status_tx);
-                if outcome.private_match_changed {
-                    emit_device_matches_changed(&events, &inbox.match_revision);
-                }
-                continue;
-            }
-            Wake::TrustReceipt(receipt) => {
-                let receipt = *receipt;
-                let outcome = trust_writes.reconcile_receipt(&receipt, &mut machine);
-                if outcome.changed {
-                    channels::sync_devices(
-                        &mut machine,
-                        channels.as_ref(),
-                        direct_channels.as_ref(),
-                    );
-                    publish(&machine, &events, &status_tx);
-                }
-                if outcome.private_match_changed {
-                    emit_device_matches_changed(&events, &inbox.match_revision);
-                }
-                continue;
-            }
-            Wake::Channel(event) => {
-                let changed = !matches!(
-                    event,
-                    channels::Event::Send { .. } | channels::Event::InstallationProof { .. }
-                );
-                let output = channels.as_mut().unwrap().handle(
-                    event,
-                    &mut machine,
-                    &inbox.pairing_window,
-                    &root,
-                    &clock,
-                    &events,
-                );
-                if changed {
-                    channels::sync_devices(
-                        &mut machine,
-                        channels.as_ref(),
-                        direct_channels.as_ref(),
-                    );
-                    machine.status.pairing_window = inbox.pairing_window.status();
-                    publish(&machine, &events, &status_tx);
-                }
-                match output.map(|frame| send_frames(&socket, [frame])) {
-                    Some(Err(f)) => {
-                        let snap = *power_rx.borrow();
-                        if socket
-                            .as_ref()
-                            .is_some_and(|s| s.close_handle.sleep_gen() > applied_sleep_gen)
-                            || snap.sleeping
-                            || snap.last_sleep_gen > applied_sleep_gen
-                        {
-                            continue;
-                        }
-                        invalidate_socket(&client, &socket);
-                        (Input::Failure(f), None)
-                    }
-                    _ => continue,
-                }
-            }
-            Wake::Step(input, reply) => (input, reply),
+        let (input, reply) = match host_wake::handle_wake(
+            wake,
+            &mut machine,
+            &mut identity_state,
+            &direct_config,
+            &mut socket,
+            &mut channels,
+            &mut direct_channels,
+            &direct_status_rx,
+            &power_rx,
+            applied_sleep_gen,
+            &host_gate,
+            &client,
+            &store,
+            &root,
+            &events,
+            &status_tx,
+            &clock,
+            trust_writes,
+            &inbox,
+            &linger.0,
+            &endpoint_provider,
+            &route_usage_cb,
+            &cancel,
+        )
+        .await?
+        {
+            host_wake::WakeDispatch::Exit => return Ok(()),
+            host_wake::WakeDispatch::Continue => continue,
+            host_wake::WakeDispatch::Step(input, reply) => (input, reply),
         };
         let quiet_frame = matches!(&input, Input::Frame);
         #[cfg(test)]
@@ -3439,203 +3110,38 @@ async fn run(
         ) {
             inbox.signal.recheck_startup_dark_wake();
         }
-        let is_command = matches!(&input, Input::Command(_));
-        let is_authoritative_stop = matches!(
-            &input,
-            Input::Failure(f) if matches!(f.retry, remote::Retry::Stop(_))
-        );
-        let is_transport_input =
-            !is_command && !is_authoritative_stop && !matches!(&input, Input::Deadline);
-        if !matches!(&input, Input::Command(Command::Shutdown)) && !is_authoritative_stop {
-            let sleep_gen_before = applied_sleep_gen;
-            let initial_snap = *power_rx.borrow();
-            let retry_fast_path = matches!(&input, Input::Command(Command::Retry))
-                && machine.can_retry()
-                && !initial_snap.sleeping
-                && initial_snap.generation != applied_gen;
-            if retry_fast_path {
-                #[cfg(test)]
-                if let Some(gate) = TestHooks::take(&inbox.hooks.retry_before_release_wait_gate) {
-                    gate.wait().await;
-                }
-                let mut ready = *wake_released_rx.borrow_and_update() >= initial_snap.generation;
-                loop {
-                    let cur = *power_rx.borrow_and_update();
-                    if cur.sleeping || cur.generation != initial_snap.generation || ready {
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            close_relay(
-                                &mut socket,
-                                &host_gate,
-                                None,
-                                tokio::time::Instant::now() + Duration::from_secs(1),
-                            )
-                            .await;
-                            return Ok(());
-                        }
-                        changed = power_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        changed = wake_released_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                            ready = *wake_released_rx.borrow_and_update() >= initial_snap.generation;
-                        }
-                    }
-                }
-                let cur = *power_rx.borrow_and_update();
-                if !cur.sleeping && cur.generation == initial_snap.generation && ready {
-                    if cur.last_sleep_gen > applied_sleep_gen {
-                        if !step_power_input(
-                            Input::Sleep,
-                            Some((cur.last_sleep_gen, cur.close_deadline())),
-                            applied_sleep_gen,
-                            &mut machine,
-                            &mut socket,
-                            &mut channels,
-                            &mut direct_channels,
-                            &linger.0,
-                            &mut power_rx,
-                            &wake_released_rx,
-                            &host_gate,
-                            &client,
-                            &store,
-                            &root,
-                            &events,
-                            &status_tx,
-                            &clock,
-                            trust_writes,
-                            &cancel,
-                            #[cfg(test)]
-                            &inbox.hooks,
-                        )
-                        .await?
-                        {
-                            return Ok(());
-                        }
-                        if socket.is_some() {
-                            close_relay(
-                                &mut socket,
-                                &host_gate,
-                                Some(cur.last_sleep_gen),
-                                cur.close_deadline(),
-                            )
-                            .await;
-                        } else {
-                            host_gate.clear_active(Some(cur.last_sleep_gen), None);
-                        }
-                        applied_sleep_gen = cur.last_sleep_gen;
-                        resolve_pending_start(&machine, &mut pending_start);
-                    }
-                    if machine.can_retry() {
-                        applied_gen = cur.generation;
-                        applied_sleep_gen = cur.last_sleep_gen;
-                        last_clock = None;
-                        machine.wake_for_manual_command();
-                    } else if !reconcile_power(
-                        &mut machine,
-                        &mut socket,
-                        &mut channels,
-                        &mut direct_channels,
-                        &linger.0,
-                        &mut applied_gen,
-                        &mut applied_sleep_gen,
-                        &mut last_clock,
-                        &mut power_rx,
-                        &mut wake_released_rx,
-                        &host_gate,
-                        &client,
-                        &store,
-                        &root,
-                        &events,
-                        &status_tx,
-                        &clock,
-                        trust_writes,
-                        &cancel,
-                        #[cfg(test)]
-                        &inbox.hooks,
-                    )
-                    .await?
-                    {
-                        return Ok(());
-                    } else {
-                        resolve_pending_start(&machine, &mut pending_start);
-                    }
-                } else if !reconcile_power(
-                    &mut machine,
-                    &mut socket,
-                    &mut channels,
-                    &mut direct_channels,
-                    &linger.0,
-                    &mut applied_gen,
-                    &mut applied_sleep_gen,
-                    &mut last_clock,
-                    &mut power_rx,
-                    &mut wake_released_rx,
-                    &host_gate,
-                    &client,
-                    &store,
-                    &root,
-                    &events,
-                    &status_tx,
-                    &clock,
-                    trust_writes,
-                    &cancel,
-                    #[cfg(test)]
-                    &inbox.hooks,
-                )
-                .await?
-                {
-                    return Ok(());
-                } else {
-                    resolve_pending_start(&machine, &mut pending_start);
-                }
-            } else if power_rx.borrow().generation != applied_gen
-                || power_rx.borrow().last_sleep_gen > applied_sleep_gen
-                || power_rx.borrow().sleeping != machine.sleeping
-            {
-                if !reconcile_power(
-                    &mut machine,
-                    &mut socket,
-                    &mut channels,
-                    &mut direct_channels,
-                    &linger.0,
-                    &mut applied_gen,
-                    &mut applied_sleep_gen,
-                    &mut last_clock,
-                    &mut power_rx,
-                    &mut wake_released_rx,
-                    &host_gate,
-                    &client,
-                    &store,
-                    &root,
-                    &events,
-                    &status_tx,
-                    &clock,
-                    trust_writes,
-                    &cancel,
-                    #[cfg(test)]
-                    &inbox.hooks,
-                )
-                .await?
-                {
-                    return Ok(());
-                }
-                resolve_pending_start(&machine, &mut pending_start);
-            }
-            let retired_transport = applied_sleep_gen > sleep_gen_before;
-            if (is_transport_input
-                && (retired_transport || machine.sleeping || power_rx.borrow().sleeping))
-                || (matches!(&input, Input::Deadline) && retired_transport)
-            {
-                continue;
-            }
+        let step_class = host_wake::StepInputClass::classify(&input);
+        let is_authoritative_stop = step_class.is_authoritative_stop;
+        match host_wake::reconcile_step_power(
+            step_class,
+            &mut machine,
+            &mut socket,
+            &mut channels,
+            &mut direct_channels,
+            &linger.0,
+            &mut pending_start,
+            &mut applied_gen,
+            &mut applied_sleep_gen,
+            &mut last_clock,
+            &mut power_rx,
+            &mut wake_released_rx,
+            &host_gate,
+            &client,
+            &store,
+            &root,
+            &events,
+            &status_tx,
+            &clock,
+            trust_writes,
+            &cancel,
+            #[cfg(test)]
+            &inbox.hooks,
+        )
+        .await?
+        {
+            host_wake::StepPowerAction::Proceed => {}
+            host_wake::StepPowerAction::Skip => continue,
+            host_wake::StepPowerAction::Exit => return Ok(()),
         }
         if let Input::Command(Command::ResetIdentity(proposed)) = input {
             // Serialize with any in-flight client pairing/routes without deleting stored
@@ -4163,12 +3669,11 @@ async fn run(
             channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
             if !frames.is_empty() {
                 if let Err(failure) = send_frames(&socket, frames) {
-                    let snap = *power_rx.borrow();
-                    let power_closed = socket
-                        .as_ref()
-                        .is_some_and(|s| s.close_handle.sleep_gen() > applied_sleep_gen)
-                        || snap.sleeping
-                        || snap.last_sleep_gen > applied_sleep_gen;
+                    let power_closed = host_wake::power_interrupted(
+                        socket.as_ref().map(|s| s.close_handle.sleep_gen()),
+                        *power_rx.borrow(),
+                        applied_sleep_gen,
+                    );
                     if !power_closed {
                         invalidate_socket(&client, &socket);
                         let fail_effects = apply_input(
@@ -4333,9 +3838,12 @@ async fn run(
                 continue;
             }
             if starting
-                && (power_rx.borrow().generation != applied_gen
-                    || power_rx.borrow().last_sleep_gen > applied_sleep_gen
-                    || power_rx.borrow().sleeping != machine.sleeping)
+                && host_wake::needs_power_reconcile(
+                    *power_rx.borrow(),
+                    applied_gen,
+                    applied_sleep_gen,
+                    machine.sleeping,
+                )
             {
                 if !reconcile_power(
                     &mut machine,
@@ -4552,12 +4060,11 @@ async fn run(
         channels::sync_devices(&mut machine, channels.as_ref(), direct_channels.as_ref());
         if !frames.is_empty() {
             if let Err(failure) = send_frames(&socket, frames) {
-                let snap = *power_rx.borrow();
-                let power_closed = socket
-                    .as_ref()
-                    .is_some_and(|s| s.close_handle.sleep_gen() > applied_sleep_gen)
-                    || snap.sleeping
-                    || snap.last_sleep_gen > applied_sleep_gen;
+                let power_closed = host_wake::power_interrupted(
+                    socket.as_ref().map(|s| s.close_handle.sleep_gen()),
+                    *power_rx.borrow(),
+                    applied_sleep_gen,
+                );
                 if !power_closed {
                     invalidate_socket(&client, &socket);
                     effects.extend(
@@ -4690,9 +4197,12 @@ async fn run(
             publish(&machine, &events, &status_tx);
         }
         if is_authoritative_stop
-            && (power_rx.borrow().generation != applied_gen
-                || power_rx.borrow().last_sleep_gen > applied_sleep_gen
-                || power_rx.borrow().sleeping != machine.sleeping)
+            && host_wake::needs_power_reconcile(
+                *power_rx.borrow(),
+                applied_gen,
+                applied_sleep_gen,
+                machine.sleeping,
+            )
         {
             if !reconcile_power(
                 &mut machine,
@@ -4754,298 +4264,6 @@ async fn run(
     }
 }
 
-fn resolve_pending_start(
-    machine: &Machine,
-    pending_start: &mut Option<oneshot::Sender<Result<Reply, String>>>,
-) {
-    let waiting_for_code =
-        matches!(machine.status.state, remote::RemoteState::Off) && machine.deadline.is_some();
-    if !waiting_for_code {
-        if let Some(pending) = pending_start.take() {
-            let _ = pending.send(Ok(Reply::Status(Box::new(machine.status.clone()))));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn reconcile_power(
-    machine: &mut Machine,
-    socket: &mut Option<Relay>,
-    channels: &mut Option<channels::Channels>,
-    direct_channels: &mut Option<channels::Channels>,
-    linger: &crate::companion::LingerStore,
-    applied_gen: &mut u64,
-    applied_sleep_gen: &mut u64,
-    last_clock: &mut Option<(chrono::DateTime<Utc>, tokio::time::Instant)>,
-    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
-    wake_released_rx: &mut watch::Receiver<u64>,
-    host_gate: &HostSleepGate,
-    client: &transport::HttpClient,
-    store: &Arc<dyn SecretStore>,
-    root: &std::path::Path,
-    events: &crate::events::EventChannel,
-    status_tx: &Snapshots,
-    clock: &Clock,
-    trust_writes: &Arc<channels::TrustWrites>,
-    cancel: &CancellationToken,
-    #[cfg(test)] hooks: &TestHooks,
-) -> Result<bool, String> {
-    loop {
-        let snap = *power_rx.borrow_and_update();
-        if snap.sleeping {
-            if *applied_gen != snap.generation
-                || *applied_sleep_gen < snap.last_sleep_gen
-                || !machine.sleeping
-                || socket.is_some()
-                || direct_channels.as_ref().is_some_and(|c| !c.is_empty())
-            {
-                if let Some(routes) = direct_channels.as_mut() {
-                    routes.clear();
-                }
-                if !step_power_input(
-                    Input::Sleep,
-                    Some((snap.last_sleep_gen, snap.close_deadline())),
-                    *applied_sleep_gen,
-                    machine,
-                    socket,
-                    channels,
-                    direct_channels,
-                    linger,
-                    power_rx,
-                    wake_released_rx,
-                    host_gate,
-                    client,
-                    store,
-                    root,
-                    events,
-                    status_tx,
-                    clock,
-                    trust_writes,
-                    cancel,
-                    #[cfg(test)]
-                    hooks,
-                )
-                .await?
-                {
-                    return Ok(false);
-                }
-                if socket.is_some() {
-                    close_relay(
-                        socket,
-                        host_gate,
-                        Some(snap.last_sleep_gen),
-                        snap.close_deadline(),
-                    )
-                    .await;
-                } else {
-                    host_gate.clear_active(Some(snap.last_sleep_gen), None);
-                }
-                *applied_gen = snap.generation;
-                *applied_sleep_gen = snap.last_sleep_gen;
-                *last_clock = None;
-                host_gate.mark_parked(snap.generation);
-                continue;
-            }
-            host_gate.mark_parked(snap.generation);
-            return Ok(true);
-        } else if snap.generation != *applied_gen
-            || snap.last_sleep_gen > *applied_sleep_gen
-            || machine.sleeping
-        {
-            if *wake_released_rx.borrow_and_update() < snap.generation {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        if let Some(routes) = direct_channels.as_mut() {
-                            routes.clear();
-                        }
-                        close_relay(
-                            socket,
-                            host_gate,
-                            None,
-                            tokio::time::Instant::now() + Duration::from_secs(1),
-                        )
-                        .await;
-                        return Ok(false);
-                    }
-                    changed = power_rx.changed() => {
-                        if changed.is_err() {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                    changed = wake_released_rx.changed() => {
-                        if changed.is_err() {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                }
-            }
-            let current = *power_rx.borrow_and_update();
-            if current.sleeping || current.generation != snap.generation {
-                continue;
-            }
-            if snap.last_sleep_gen > *applied_sleep_gen {
-                if let Some(routes) = direct_channels.as_mut() {
-                    routes.clear();
-                }
-                if !step_power_input(
-                    Input::Sleep,
-                    Some((snap.last_sleep_gen, snap.close_deadline())),
-                    *applied_sleep_gen,
-                    machine,
-                    socket,
-                    channels,
-                    direct_channels,
-                    linger,
-                    power_rx,
-                    wake_released_rx,
-                    host_gate,
-                    client,
-                    store,
-                    root,
-                    events,
-                    status_tx,
-                    clock,
-                    trust_writes,
-                    cancel,
-                    #[cfg(test)]
-                    hooks,
-                )
-                .await?
-                {
-                    return Ok(false);
-                }
-                if socket.is_some() {
-                    close_relay(
-                        socket,
-                        host_gate,
-                        Some(snap.last_sleep_gen),
-                        snap.close_deadline(),
-                    )
-                    .await;
-                } else {
-                    host_gate.clear_active(Some(snap.last_sleep_gen), None);
-                }
-                *applied_sleep_gen = snap.last_sleep_gen;
-            }
-            if !step_power_input(
-                Input::Wake,
-                None,
-                *applied_sleep_gen,
-                machine,
-                socket,
-                channels,
-                direct_channels,
-                linger,
-                power_rx,
-                wake_released_rx,
-                host_gate,
-                client,
-                store,
-                root,
-                events,
-                status_tx,
-                clock,
-                trust_writes,
-                cancel,
-                #[cfg(test)]
-                hooks,
-            )
-            .await?
-            {
-                return Ok(false);
-            }
-            *applied_gen = snap.generation;
-            *applied_sleep_gen = snap.last_sleep_gen;
-            *last_clock = None;
-            continue;
-        } else {
-            return Ok(true);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn step_power_input(
-    input: Input,
-    sleep_close: Option<(u64, tokio::time::Instant)>,
-    applied_sleep_gen: u64,
-    machine: &mut Machine,
-    socket: &mut Option<Relay>,
-    channels: &mut Option<channels::Channels>,
-    direct_channels: &mut Option<channels::Channels>,
-    linger: &crate::companion::LingerStore,
-    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
-    wake_released_rx: &watch::Receiver<u64>,
-    host_gate: &HostSleepGate,
-    client: &transport::HttpClient,
-    store: &Arc<dyn SecretStore>,
-    root: &std::path::Path,
-    events: &crate::events::EventChannel,
-    status_tx: &Snapshots,
-    clock: &Clock,
-    trust_writes: &Arc<channels::TrustWrites>,
-    cancel: &CancellationToken,
-    #[cfg(test)] hooks: &TestHooks,
-) -> Result<bool, String> {
-    let effects = apply_input(machine, input, clock, root, trust_writes)
-        .await
-        .map_err(|error| match error {
-            ApplyError::Command(error) => error,
-            ApplyError::Persistence(error) => error.into(),
-        })?;
-    let _ = channels::transition(channels, linger, machine, &effects, None);
-    let completed = tokio::select! {
-        result = perform(
-            machine,
-            effects,
-            socket,
-            client,
-            store,
-            root,
-            events,
-            status_tx,
-            clock,
-            trust_writes,
-            host_gate,
-            power_rx,
-            wake_released_rx,
-            applied_sleep_gen,
-            sleep_close,
-            #[cfg(test)]
-            hooks,
-        ) => Some(result),
-        _ = cancel.cancelled() => None,
-    };
-    match completed {
-        Some(Ok(_)) => {}
-        Some(Err(err)) => return Err(err.into()),
-        None => {
-            if let Some(routes) = direct_channels.as_mut() {
-                routes.clear();
-            }
-            close_relay(
-                socket,
-                host_gate,
-                sleep_close.map(|(g, _)| g),
-                sleep_close
-                    .map(|(_, d)| d)
-                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1)),
-            )
-            .await;
-            return Ok(false);
-        }
-    }
-    if socket.is_none() {
-        *channels = None;
-    }
-    channels::sync_devices(machine, channels.as_ref(), direct_channels.as_ref());
-    publish(machine, events, status_tx);
-    Ok(true)
-}
-
 fn publish(machine: &Machine, events: &crate::events::EventChannel, tx: &Snapshots) {
     let trust = machine.trust();
     if *tx.trust.borrow() != trust {
@@ -5074,35 +4292,6 @@ fn publish_status(machine: &Machine, events: &crate::events::EventChannel, tx: &
         events.emit("remote/status", &machine.status);
     }
 }
-async fn wait_for_rpc_fence(
-    power_rx: &mut watch::Receiver<liveness::PowerSnapshot>,
-    wake_released_rx: &watch::Receiver<u64>,
-) -> Option<liveness::PowerSnapshot> {
-    let mut released_rx = wake_released_rx.clone();
-    loop {
-        let snap = *power_rx.borrow_and_update();
-        if snap.sleeping {
-            return None;
-        }
-        if *released_rx.borrow_and_update() >= snap.generation {
-            return Some(snap);
-        }
-        tokio::select! {
-            biased;
-            changed = power_rx.changed() => {
-                if changed.is_err() {
-                    return None;
-                }
-            }
-            changed = released_rx.changed() => {
-                if changed.is_err() {
-                    return None;
-                }
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn perform(
     machine: &mut Machine,

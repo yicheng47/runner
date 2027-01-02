@@ -1071,12 +1071,7 @@ impl Client {
         active: &DialTarget,
     ) -> (bool, Vec<DialTarget>) {
         let plan = self.effective_dial_plan(fingerprint, fallback_relay).await;
-        let active_allowed = plan.iter().any(|target| target.same_target(active));
-        let higher = plan
-            .into_iter()
-            .take_while(|t| !t.same_target(active))
-            .collect();
-        (active_allowed, higher)
+        route::higher_route_targets_for_plan(plan, active)
     }
 
     fn emit_route_diagnostic(

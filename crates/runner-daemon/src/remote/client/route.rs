@@ -17,7 +17,17 @@ use std::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
+mod commands;
+mod inbound;
+mod policy;
+mod probes;
 mod replies;
+
+use policy::*;
+pub(super) use policy::{
+    classify_direct_open_failure, delays_route_upgrade, higher_route_targets_for_plan,
+    UPLOAD_UNSUPPORTED_ERROR,
+};
 
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1296,43 +1306,6 @@ pub(super) fn request_error(error: &c::ErrorMessage) -> &'static str {
         _ => "The remote computer refused the request.",
     }
 }
-fn close_error(code: u16) -> RouteError {
-    let reason = match code {
-        4401 => "unauthenticated",
-        4404 => "notFound",
-        4409 => "offline",
-        4426 => "channelsUnsupported",
-        4429 => "tooManyChannels",
-        _ => "routeClosed",
-    };
-    let message = format!("Remote route closed: {reason} ({code}).");
-    if code == 1006 {
-        RouteError::transport(message)
-    } else {
-        RouteError::protocol(message)
-    }
-}
-fn direct_route_closed(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale route closed.",
-        _ => "Local network route closed.",
-    }
-}
-
-fn direct_pairing_failed(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale pairing failed.",
-        _ => "Local network pairing failed.",
-    }
-}
-
-fn direct_pairing_timed_out(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale pairing timed out.",
-        _ => "Local network pairing timed out.",
-    }
-}
-
 async fn read(
     socket: &mut transport::Socket,
     route: RouteKind,
@@ -1535,9 +1508,7 @@ struct ConnectFailure {
 }
 impl From<String> for ConnectFailure {
     fn from(message: String) -> Self {
-        let fatal = ["unknownDevice", "pinned", "badHandshake", "Pair with"]
-            .iter()
-            .any(|s| message.contains(s));
+        let fatal = is_fatal_connect_message(&message);
         Self {
             message,
             after: None,
@@ -1560,44 +1531,6 @@ enum ConnectOutcome {
     Failed(ConnectFailure),
     Power(liveness::PowerSnapshot, Option<liveness::CloseOutcome>),
     Cancelled,
-}
-
-fn direct_timeout_for(target: &DialTarget) -> Option<Duration> {
-    match target {
-        DialTarget::Lan(_) => Some(DIRECT_LAN_TIMEOUT),
-        DialTarget::Tailscale(_) => Some(DIRECT_TAILSCALE_TIMEOUT),
-        DialTarget::Relay { .. } => None,
-    }
-}
-
-fn direct_route_unavailable(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale route unavailable.",
-        _ => "Local network route unavailable.",
-    }
-}
-
-fn direct_route_timed_out(route: RouteKind) -> &'static str {
-    match route {
-        RouteKind::Tailscale => "Tailscale connection timed out.",
-        _ => "Local network connection timed out.",
-    }
-}
-
-pub(super) fn classify_direct_open_failure(f: &transport::Failure) -> DirectProbeFailureKind {
-    match f.code.as_str() {
-        "timed_out" | "timeout" => DirectProbeFailureKind::TimedOut,
-        "connection_refused" => DirectProbeFailureKind::ConnectionRefused,
-        "host_mismatch" => DirectProbeFailureKind::HostMismatch,
-        "unreachable" => DirectProbeFailureKind::Unreachable,
-        _ if f.message.to_ascii_lowercase().contains("timed out") => {
-            DirectProbeFailureKind::TimedOut
-        }
-        _ if f.message.to_ascii_lowercase().contains("refused") => {
-            DirectProbeFailureKind::ConnectionRefused
-        }
-        _ => DirectProbeFailureKind::Unreachable,
-    }
 }
 
 #[derive(Clone)]
@@ -2000,19 +1933,12 @@ fn spawn_higher_watcher(
                 }
                 return None;
             }
-            if !connected.is_empty() {
-                connected.sort_by_key(|(idx, _)| *idx);
-                let mut iter = connected.into_iter();
-                let (better_idx, mut better) = iter.next().unwrap();
-                drop(iter);
-                let mut still_higher = HashMap::new();
-                for (other_idx, (token, abort)) in guard.tasks.drain() {
-                    if other_idx < better_idx {
-                        still_higher.insert(other_idx, (token, abort));
-                    } else {
-                        token.cancel();
-                        abort.abort();
-                    }
+            if let Some((better_idx, mut better)) = select_best_connected(connected) {
+                let (still_higher, lower) =
+                    split_higher_tasks(std::mem::take(&mut guard.tasks), better_idx);
+                for (token, abort) in lower {
+                    token.cancel();
+                    abort.abort();
                 }
                 if !still_higher.is_empty() {
                     better.pending_higher = Some(spawn_higher_watcher(
@@ -2051,20 +1977,6 @@ enum RaceResult {
         failure: Option<ConnectFailure>,
         fresh_relay_after: Option<Duration>,
     },
-}
-
-fn merge_close_outcome(
-    current: Option<liveness::CloseOutcome>,
-    next: Option<liveness::CloseOutcome>,
-) -> Option<liveness::CloseOutcome> {
-    match (current, next) {
-        (Some(liveness::CloseOutcome::TimedOut), _)
-        | (_, Some(liveness::CloseOutcome::TimedOut)) => Some(liveness::CloseOutcome::TimedOut),
-        (Some(liveness::CloseOutcome::Sent), _) | (_, Some(liveness::CloseOutcome::Sent)) => {
-            Some(liveness::CloseOutcome::Sent)
-        }
-        (a, b) => a.or(b),
-    }
 }
 
 async fn finish_race_on_power(
@@ -2182,15 +2094,16 @@ async fn race_direct_and_optional_relay(
 
     let mut pending_directs = directs.len();
     let mut relay_started = false;
-    let mut head_start_deadline = if pending_directs > 0 && relay.is_some() {
-        Some(Instant::now() + DIRECT_RELAY_HEAD_START)
-    } else {
-        if let Some(relay_target) = relay {
-            relay_started = true;
-            spawn_dial(&mut join_set, &mut guard, usize::MAX, relay_target.clone());
-        }
-        None
-    };
+    let mut head_start_deadline =
+        if should_start_relay_with_head_start(pending_directs, relay.is_some()) {
+            Some(Instant::now() + DIRECT_RELAY_HEAD_START)
+        } else {
+            if let Some(relay_target) = relay {
+                relay_started = true;
+                spawn_dial(&mut join_set, &mut guard, usize::MAX, relay_target.clone());
+            }
+            None
+        };
 
     let mut last_direct_failure: Option<ConnectFailure> = None;
     let mut relay_failure: Option<ConnectFailure> = None;
@@ -2281,19 +2194,12 @@ async fn race_direct_and_optional_relay(
                     return RaceResult::Power(snap, outcome);
                 }
 
-                if !connected.is_empty() {
-                    connected.sort_by_key(|(idx, _)| *idx);
-                    let mut iter = connected.into_iter();
-                    let (winner_idx, mut winner) = iter.next().unwrap();
-                    drop(iter);
-                    let mut higher_tasks = HashMap::new();
-                    for (other_idx, (token, abort)) in guard.tasks.drain() {
-                        if other_idx < winner_idx {
-                            higher_tasks.insert(other_idx, (token, abort));
-                        } else {
-                            token.cancel();
-                            abort.abort();
-                        }
+                if let Some((winner_idx, mut winner)) = select_best_connected(connected) {
+                    let (higher_tasks, lower) =
+                        split_higher_tasks(std::mem::take(&mut guard.tasks), winner_idx);
+                    for (token, abort) in lower {
+                        token.cancel();
+                        abort.abort();
                     }
                     if !higher_tasks.is_empty() {
                         winner.pending_higher = Some(spawn_higher_watcher(
@@ -2327,7 +2233,7 @@ async fn race_direct_and_optional_relay(
                         if let Some(after) = failure.relay_after.take() {
                             fresh_relay_after = fresh_relay_after.max(Some(after));
                         }
-                        if failure.stop_plan && pending_directs == 0 {
+                        if relay_failure_stops_race(failure.stop_plan, pending_directs) {
                             guard.cancel_all();
                             join_set.abort_all();
                             while let Some(res) = join_set.join_next().await {
@@ -2362,7 +2268,7 @@ async fn race_direct_and_optional_relay(
         return RaceResult::Cancelled;
     }
     RaceResult::AllFailed {
-        failure: relay_failure.or(last_direct_failure),
+        failure: pick_race_failure(relay_failure, last_direct_failure),
         fresh_relay_after,
     }
 }
@@ -2454,7 +2360,7 @@ async fn connect(
             }
         }
     }
-    let mut plan = client
+    let plan = client
         .effective_dial_plan(&computer.fingerprint, fallback_relay)
         .await;
     let probe_ctx = DirectProbeContext {
@@ -2462,49 +2368,17 @@ async fn connect(
         host_name: computer.name.clone(),
         next_retry_s: HIGHER_ROUTE_PROBE_BACKOFF[0].as_secs(),
     };
-    let has_direct_in_plan = plan
-        .iter()
-        .any(|target| !matches!(target, DialTarget::Relay { .. }));
-    if let Some(skipped) = skip_route {
-        if plan.iter().any(|target| target.kind() != skipped) {
-            plan.retain(|target| target.kind() != skipped);
-        }
-    }
     let active_cooldown = relay_cooldown.remaining(client.0.clock.now());
-    if active_cooldown.is_some() {
-        plan.retain(|target| !matches!(target, DialTarget::Relay { .. }));
-    }
-    if plan.is_empty() {
-        if let Some(remaining) = active_cooldown {
-            return ConnectOutcome::Failed(ConnectFailure {
-                message: "Remote relay rate limited; waiting to retry.".into(),
-                after: (!has_direct_in_plan).then_some(remaining),
-                relay_after: None,
-                fatal: false,
-                stop_plan: false,
-                has_direct: has_direct_in_plan,
-                attempted_relay: None,
-            });
-        }
-        return ConnectOutcome::Failed(ConnectFailure {
-            message: "This computer is offline.".into(),
-            after: None,
-            relay_after: None,
-            fatal: false,
-            stop_plan: false,
-            has_direct: false,
-            attempted_relay: None,
-        });
-    }
-
-    let relay_idx = plan
-        .iter()
-        .position(|target| matches!(target, DialTarget::Relay { .. }));
-    let (preferred_directs, relay_target, trailing_directs) = match relay_idx {
-        Some(idx) => (&plan[..idx], Some(&plan[idx]), &plan[idx + 1..]),
-        None => (&plan[..], None, &[][..]),
+    let DialPlanPartition {
+        has_direct_in_plan,
+        preferred_directs,
+        relay: relay_target,
+        trailing_directs,
+    } = match select_dial_plan(plan, skip_route, active_cooldown) {
+        DialPlanChoice::Empty(failure) => return ConnectOutcome::Failed(failure),
+        DialPlanChoice::Ready(partition) => partition,
     };
-    let attempted_relay = relay_target.cloned().map(Box::new);
+    let attempted_relay = relay_target.clone().map(Box::new);
 
     let mut last_failure: Option<ConnectFailure> = None;
     let mut fresh_relay_after: Option<Duration> = None;
@@ -2514,8 +2388,8 @@ async fn connect(
         &service,
         &private,
         &public,
-        preferred_directs,
-        relay_target,
+        &preferred_directs,
+        relay_target.as_ref(),
         &probe_ctx,
         relay_cooldown,
         cancel,
@@ -2550,7 +2424,7 @@ async fn connect(
             &service,
             &private,
             &public,
-            trailing_directs,
+            &trailing_directs,
             None,
             &probe_ctx,
             relay_cooldown,
@@ -2572,27 +2446,12 @@ async fn connect(
         }
     }
 
-    let mut failure = last_failure.unwrap_or_else(|| ConnectFailure {
-        message: "This computer is offline.".into(),
-        after: None,
-        relay_after: None,
-        fatal: false,
-        stop_plan: false,
-        has_direct: has_direct_in_plan,
-        attempted_relay: None,
-    });
-    failure.relay_after = None;
-    failure.has_direct = has_direct_in_plan;
-    failure.attempted_relay = attempted_relay;
-    if has_direct_in_plan {
-        failure.after = None;
-        if !failure.stop_plan {
-            failure.fatal = false;
-        }
-    } else {
-        failure.after = failure.after.or(fresh_relay_after);
-    }
-    ConnectOutcome::Failed(failure)
+    ConnectOutcome::Failed(finalize_connect_failure(
+        last_failure,
+        has_direct_in_plan,
+        fresh_relay_after,
+        attempted_relay,
+    ))
 }
 struct Pending {
     subscription: Option<(String, bool)>,
@@ -2619,188 +2478,6 @@ struct ShareableOverview {
     id: u64,
     owners: HashSet<u64>,
 }
-pub(super) fn delays_route_upgrade(message: &c::ClientMessage) -> bool {
-    match message {
-        c::ClientMessage::Answer(_)
-        | c::ClientMessage::Post(_)
-        | c::ClientMessage::UploadStart(_)
-        | c::ClientMessage::UploadChunk(_)
-        | c::ClientMessage::UploadCancel(_)
-        | c::ClientMessage::TerminalPasteUploads(_)
-        | c::ClientMessage::Unknown(_) => true,
-        c::ClientMessage::Action(action) => !matches!(
-            action.as_ref(),
-            c::ActionRequest::Role { .. }
-                | c::ActionRequest::Crew { .. }
-                | c::ActionRequest::Catalog { .. }
-                | c::ActionRequest::Folders { .. }
-                | c::ActionRequest::Usage { .. }
-                | c::ActionRequest::RuntimeTask { .. }
-                | c::ActionRequest::WorktreeCheckout { .. }
-                | c::ActionRequest::WorktreeList { .. }
-                | c::ActionRequest::WorktreeBranches { .. }
-                | c::ActionRequest::WorktreeCheck { .. }
-                | c::ActionRequest::WorktreeArchivePreview { .. }
-        ),
-        c::ClientMessage::Hello(_)
-        | c::ClientMessage::Overview(_)
-        | c::ClientMessage::Feed(_)
-        | c::ClientMessage::Follow(_)
-        | c::ClientMessage::Unfollow(_)
-        | c::ClientMessage::Attach(_)
-        | c::ClientMessage::Input(_)
-        | c::ClientMessage::TakeControl(_)
-        | c::ClientMessage::Viewport(_)
-        | c::ClientMessage::Detach(_)
-        | c::ClientMessage::StreamPriority(_)
-        | c::ClientMessage::AttachmentFetch(_)
-        | c::ClientMessage::InstallationProof(_)
-        | c::ClientMessage::Ping(_) => false,
-    }
-}
-fn required_worktree_features(message: &c::ClientMessage) -> &'static [&'static str] {
-    let c::ClientMessage::Action(action) = message else {
-        return &[];
-    };
-    match action.as_ref() {
-        c::ActionRequest::WorktreeCheckout { .. } => &["worktreeCheckout"],
-        c::ActionRequest::WorktreeList { .. } => &["worktreeList"],
-        c::ActionRequest::WorktreeBranches { .. } => &["worktreeBranches"],
-        c::ActionRequest::WorktreeCheck { .. } => &["worktreeCheck"],
-        c::ActionRequest::WorktreeArchivePreview { .. } => &["worktreeArchivePreview"],
-        c::ActionRequest::WorktreeRemove { .. } => &["worktreeArchivePreview", "worktreeRemove"],
-        c::ActionRequest::StartChat {
-            worktree: Some(_), ..
-        } => &["startChat", "worktreeStart"],
-        c::ActionRequest::StartShell {
-            worktree: Some(_), ..
-        } => &["startShell", "worktreeStart"],
-        c::ActionRequest::StartMission {
-            worktree: Some(_), ..
-        } => &["startMission", "worktreeStart"],
-        c::ActionRequest::Resume {
-            restore_in_main: true,
-            ..
-        } => &["resume", "worktreeRestore"],
-        c::ActionRequest::ResumeMission {
-            restore_in_main: true,
-            ..
-        } => &["resumeMission", "worktreeRestore"],
-        _ => &[],
-    }
-}
-fn required_feature_error(
-    message: &c::ClientMessage,
-    features: &HashSet<String>,
-) -> Option<&'static str> {
-    let required_worktree = required_worktree_features(message);
-    if !required_worktree.is_empty()
-        && !required_worktree
-            .iter()
-            .all(|feature| features.contains(*feature))
-    {
-        return Some(WORKTREE_UNSUPPORTED_ERROR);
-    }
-    if let c::ClientMessage::Action(action) = message {
-        match action.as_ref() {
-            c::ActionRequest::StartMission { crew: None, .. } => {
-                if !["startMission", c::CREWLESS_MISSION_START_FEATURE]
-                    .iter()
-                    .all(|feature| features.contains(*feature))
-                {
-                    return Some(CREWLESS_MISSION_UNSUPPORTED_ERROR);
-                }
-            }
-            c::ActionRequest::StartChat {
-                initial_prompt,
-                create_tab,
-                ..
-            } => {
-                if initial_prompt.is_some()
-                    && !["startChat", c::START_CHAT_PROMPT_FEATURE]
-                        .iter()
-                        .all(|feature| features.contains(*feature))
-                {
-                    return Some(START_CHAT_PROMPT_UNSUPPORTED_ERROR);
-                }
-                if *create_tab
-                    && !["startChat", c::CREATE_TAB_FEATURE]
-                        .iter()
-                        .all(|feature| features.contains(*feature))
-                {
-                    return Some(CREATE_TAB_UNSUPPORTED_ERROR);
-                }
-            }
-            c::ActionRequest::StartShell {
-                create_tab: true, ..
-            } if !["startShell", c::CREATE_TAB_FEATURE]
-                .iter()
-                .all(|feature| features.contains(*feature)) =>
-            {
-                return Some(CREATE_TAB_UNSUPPORTED_ERROR);
-            }
-            c::ActionRequest::Fork {
-                create_tab: true, ..
-            } if !["fork", c::CREATE_TAB_FEATURE]
-                .iter()
-                .all(|feature| features.contains(*feature)) =>
-            {
-                return Some(CREATE_TAB_UNSUPPORTED_ERROR);
-            }
-            _ => {}
-        }
-    }
-    match message {
-        c::ClientMessage::Feed(feed)
-            if feed.include_all
-                && !["feed", c::FEED_INCLUDE_ALL_FEATURE]
-                    .iter()
-                    .all(|feature| features.contains(*feature)) =>
-        {
-            return Some(runner_core::remote::FEED_INCLUDE_ALL_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::Answer(answer)
-            if answer.note.is_some()
-                && !["answer", c::ANSWER_NOTE_FEATURE]
-                    .iter()
-                    .all(|feature| features.contains(*feature)) =>
-        {
-            return Some(runner_core::remote::ANSWER_NOTE_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::UploadStart(_)
-        | c::ClientMessage::UploadChunk(_)
-        | c::ClientMessage::UploadCancel(_)
-            if !features.contains(c::UPLOAD_FEATURE) =>
-        {
-            return Some(UPLOAD_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::TerminalPasteUploads(_)
-            if !features.contains(c::UPLOAD_FEATURE)
-                || !features.contains(c::TERMINAL_PASTE_UPLOADS_FEATURE) =>
-        {
-            return Some(UPLOAD_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::Post(post)
-            if !post.uploads.is_empty()
-                && (!features.contains(c::UPLOAD_FEATURE)
-                    || !features.contains(c::POST_ATTACHMENTS_FEATURE)) =>
-        {
-            return Some(runner_core::remote::POST_ATTACHMENTS_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::AttachmentFetch(_) if !features.contains(c::POST_ATTACHMENTS_FEATURE) => {
-            return Some(runner_core::remote::POST_ATTACHMENTS_UNSUPPORTED_ERROR);
-        }
-        c::ClientMessage::InstallationProof(_)
-            if !features.contains(c::INSTALLATION_PROOF_FEATURE) =>
-        {
-            return Some("The remote computer does not support installation verification.");
-        }
-        _ => {}
-    }
-    None
-}
-pub(super) const UPLOAD_UNSUPPORTED_ERROR: &str =
-    "Update Runner on the remote computer to paste images or files.";
 pub(super) struct Session {
     writer: Writer,
     records: Records,
@@ -3256,8 +2933,7 @@ impl Session {
         message: c::ClientMessage,
         reply: oneshot::Sender<runner_core::protocol::ClientResult<serde_json::Value>>,
     ) -> bool {
-        let delays_upgrade =
-            matches!(message, c::ClientMessage::Viewport(_)) || delays_route_upgrade(&message);
+        let delays_upgrade = delays_route_upgrade_for_claim(&message);
         self.request_with_upgrade_delay(message, reply, delays_upgrade, None)
     }
 
@@ -4831,23 +4507,21 @@ async fn run(
                             InitialRefreshWait::Settled => {
                                 let same_account =
                                     account_matches_context(context.as_ref(), &status.borrow());
-                                let next_relay = if same_account
-                                    && relay_cooldown.remaining(client.0.clock.now()).is_none()
-                                {
+                                let relay_cooldown_active =
+                                    relay_cooldown.remaining(client.0.clock.now()).is_some();
+                                let plan = if same_account && !relay_cooldown_active {
                                     client
                                         .effective_dial_plan(&computer.fingerprint, relay_fallback)
                                         .await
-                                        .into_iter()
-                                        .find(|t| matches!(t, DialTarget::Relay { .. }))
-                                        .filter(|t| {
-                                            error
-                                                .attempted_relay
-                                                .as_ref()
-                                                .is_none_or(|prev| !prev.same_target(t))
-                                        })
                                 } else {
-                                    None
+                                    Vec::new()
                                 };
+                                let next_relay = select_initial_refresh_relay_target(
+                                    plan,
+                                    error.attempted_relay.as_deref(),
+                                    same_account,
+                                    relay_cooldown_active,
+                                );
                                 if let Some(relay_target) = next_relay {
                                     let prev_has_direct = error.has_direct;
                                     let mut turned_off_during_relay = false;
@@ -4909,16 +4583,13 @@ async fn run(
                                         continue 'outer;
                                     }
                                     connect_outcome = match relay_outcome {
-                                        ConnectOutcome::Failed(mut relay_err) => {
-                                            relay_err.relay_after = None;
-                                            relay_err.has_direct = prev_has_direct;
-                                            if prev_has_direct {
-                                                relay_err.after = None;
-                                                if !relay_err.stop_plan {
-                                                    relay_err.fatal = false;
-                                                }
-                                            }
-                                            ConnectOutcome::Failed(relay_err)
+                                        ConnectOutcome::Failed(relay_err) => {
+                                            ConnectOutcome::Failed(finalize_connect_failure(
+                                                Some(relay_err),
+                                                prev_has_direct,
+                                                None,
+                                                None,
+                                            ))
                                         }
                                         other => other,
                                     };
@@ -5003,16 +4674,14 @@ async fn run(
                     let directory_offline = handle.take_directory_offline();
                     let delay = error.after.unwrap_or_else(|| reconnect_delay(attempt));
                     recovery_failures = recovery_failures.saturating_add(1);
-                    let grace_exhausted = !ever_connected
-                        || offline
-                        || directory_offline
-                        || recovery_failures >= RECONNECT_GRACE_ATTEMPTS
-                        || disconnected_at.is_some_and(|at| {
-                            at.elapsed() >= RECONNECT_GRACE_DURATION
-                                || error.after.is_some_and(|after| {
-                                    at.elapsed().saturating_add(after) >= RECONNECT_GRACE_DURATION
-                                })
-                        });
+                    let grace_exhausted = reconnect_grace_exhausted(
+                        ever_connected,
+                        offline,
+                        directory_offline,
+                        recovery_failures,
+                        disconnected_at.map(|at| at.elapsed()),
+                        error.after,
+                    );
                     let state = if grace_exhausted {
                         offline = true;
                         "offline"
@@ -5050,7 +4719,8 @@ async fn run(
                     let grace_deadline = (!offline && ever_connected)
                         .then(|| disconnected_at.map(|at| at + RECONNECT_GRACE_DURATION))
                         .flatten();
-                    let respect_retry_after = error.after.is_some() && !error.has_direct;
+                    let respect_retry_after =
+                        respect_retry_after_on_backoff(error.after, error.has_direct);
                     if matches!(
                         wait_backoff(
                             &client,
@@ -5222,7 +4892,7 @@ async fn run(
         let _ = policy_epoch.borrow_and_update();
         let mut last_status_identity = status_identity(&status.borrow_and_update());
         let mut last_user_policy_epoch = handle.user_policy_epoch();
-        let (active_allowed, mut higher_targets) = client
+        let (active_allowed, higher_targets) = client
             .higher_route_targets(&computer.fingerprint, relay_fallback, &active_target)
             .await;
         if handle.cancel.is_cancelled() {
@@ -5249,53 +4919,13 @@ async fn run(
             attempt = 0;
             continue 'outer;
         }
-        let (mut next_higher_probe, mut next_probe_backoff_idx, mut probe_cancel, mut higher_probe) =
-            match (pending_higher, !higher_targets.is_empty()) {
-                (Some(in_flight), true) => {
-                    let (cancel_tok, task) = in_flight.take();
-                    (None, 0usize, cancel_tok, task)
-                }
-                (dropped_probe, has_higher) => {
-                    drop(dropped_probe);
-                    let next = has_higher.then(|| {
-                        let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
-                        if higher_targets
-                            .iter()
-                            .all(|t| matches!(t, DialTarget::Relay { .. }))
-                        {
-                            if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
-                                delay = delay.max(rem);
-                            }
-                        }
-                        Instant::now() + delay
-                    });
-                    (next, 1usize, handle.cancel.child_token(), None)
-                }
-            };
-        struct ProbeAbortGuard<'a>(
-            &'a mut CancellationToken,
-            &'a mut Option<tokio::task::JoinHandle<Option<Box<InitialRoute>>>>,
+        let probes = probes::HigherRouteProbes::new(
+            pending_higher,
+            higher_targets,
+            &handle.cancel,
+            &relay_cooldown,
+            &client.0.clock,
         );
-        impl ProbeAbortGuard<'_> {
-            fn cancel_and_reset(&mut self, parent: &CancellationToken) -> bool {
-                if let Some(task) = self.1.take() {
-                    self.0.cancel();
-                    task.abort();
-                    *self.0 = parent.child_token();
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-        impl Drop for ProbeAbortGuard<'_> {
-            fn drop(&mut self) {
-                self.0.cancel();
-                if let Some(task) = self.1.take() {
-                    task.abort();
-                }
-            }
-        }
         let tx = writer.tx.clone();
         let writer_close = writer.close_handle();
         let mut session = Session {
@@ -5397,7 +5027,7 @@ async fn run(
             }
         };
         let outcome: SessionOutcome = async {
-            let mut probe_guard = ProbeAbortGuard(&mut probe_cancel, &mut higher_probe);
+            let mut probes = probes;
             struct CancelOnDrop(CancellationToken);
             impl Drop for CancelOnDrop {
                 fn drop(&mut self) {
@@ -5455,47 +5085,31 @@ async fn run(
                 }
                 let writer_full = loop {
                     match tx.try_reserve() {
-                        Ok(permit) => {
-                            if writer_close.sleep_gen() > applied_sleep_gen {
-                                return SessionOutcome::Power(*power_rx.borrow_and_update());
-                            }
-                            if probe.take_ping() {
-                                permit.send(Frame {
-                                    message: Message::Ping(Vec::new().into()),
-                                    completion: None,
-                                });
-                                continue;
-                            }
-                            if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
-                                return SessionOutcome::Lost(err.into());
-                            }
-                            session.queue_stream_priority(
-                                &handle,
-                                &client,
-                                &computer.fingerprint,
-                                computer.relay_host_id.as_deref(),
-                                &computer.relay_host_aliases,
-                            );
-                            match session.frame() {
-                                Ok(Some(frame)) => {
-                                    permit.send(frame);
-                                }
-                                Ok(None) => break false,
-                                Err(err) => return SessionOutcome::Lost(err.into()),
-                            }
-                        }
+                        Ok(permit) => match commands::send_next_writer_frame(
+                            permit,
+                            &mut session,
+                            &mut probe,
+                            &handle,
+                            &client,
+                            &computer,
+                            &mut terminals,
+                            &commands,
+                            &mut power_rx,
+                            &writer_close,
+                            applied_sleep_gen,
+                        ) {
+                            commands::WriterStep::Sent => continue,
+                            commands::WriterStep::Idle => break false,
+                            commands::WriterStep::Outcome(outcome) => return outcome,
+                        },
                         Err(mpsc::error::TrySendError::Full(_)) => break true,
                         Err(_) => {
-                            let snap = *power_rx.borrow_and_update();
-                            if writer_close.sleep_gen() > applied_sleep_gen
-                                || snap.sleeping
-                                || snap.last_sleep_gen > applied_sleep_gen
-                            {
-                                return SessionOutcome::Power(snap);
-                            }
-                            return SessionOutcome::Lost(RouteError::transport(
+                            return commands::closed_writer_outcome(
+                                &mut power_rx,
+                                &writer_close,
+                                applied_sleep_gen,
                                 "Remote route closed",
-                            ));
+                            );
                         }
                     }
                 };
@@ -5510,22 +5124,22 @@ async fn run(
                 });
                 let deadline = session.deadline();
                 let liveness_deadline = probe.deadline(last_received);
-                if session.has_pending_write() && probe_guard.cancel_and_reset(&handle.cancel) {
-                    // Never park an in-flight or unread speculative candidate across a pending
-                    // write or claim-derived Viewport (a parked direct socket can miss its idle
-                    // heartbeat before the protected reply settles).
-                    next_higher_probe = Some(Instant::now());
+                if session.has_pending_write() {
+                    probes.cancel_for_pending_write(&handle.cancel);
                 }
+                let next_probe_deadline = probes.next_deadline();
                 let higher_probe_sleep = async {
-                    match next_higher_probe {
+                    match next_probe_deadline {
                         Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
                 };
-                let has_probe_task = probe_guard.1.is_some();
-                let defer_higher_switch = !session.attachments.is_empty()
-                    || terminals.has_pending_attach()
-                    || session.has_pending_write();
+                let has_probe_task = probes.has_task();
+                let defer_higher_switch = should_defer_higher_switch(
+                    !session.attachments.is_empty(),
+                    terminals.has_pending_attach(),
+                    session.has_pending_write(),
+                );
                 let pending_refresh = liveness_net.has_changed().unwrap_or(false)
                     || network.has_changed().unwrap_or(false);
                 tokio::select! {
@@ -5537,305 +5151,107 @@ async fn run(
                         }
                     }
                     changed = status.changed() => {
-                        let current = status.borrow_and_update().clone();
-                        if changed.is_err() {
-                            return SessionOutcome::Lost(RouteError::protocol("Remote account changed"));
-                        }
-                        if active_route_kind == RouteKind::Relay {
-                            if relay_account_lost(&current) {
-                                let (_, higher) = client
-                                    .higher_route_targets(
-                                        &computer.fingerprint,
-                                        relay_fallback,
-                                        &active_target,
-                                    )
-                                    .await;
-                                if !higher.is_empty() {
-                                    return SessionOutcome::RouteDisabled;
-                                }
-                                return SessionOutcome::Lost(RouteError::protocol("Remote account changed"));
-                            }
-                        } else {
-                            let next_identity = status_identity(&current);
-                            if next_identity != last_status_identity {
-                                last_status_identity = next_identity;
-                                let (active_allowed, next_higher) = client
-                                    .higher_route_targets(
-                                        &computer.fingerprint,
-                                        relay_fallback,
-                                        &active_target,
-                                    )
-                                    .await;
-                                if !active_allowed {
-                                    return SessionOutcome::RouteDisabled;
-                                }
-                                if next_higher.len() != higher_targets.len()
-                                    || next_higher
-                                        .iter()
-                                        .zip(higher_targets.iter())
-                                        .any(|(a, b)| !a.same_target(b))
-                                {
-                                    higher_targets = next_higher;
-                                    probe_guard.cancel_and_reset(&handle.cancel);
-                                    if higher_targets.is_empty() {
-                                        next_higher_probe = None;
-                                    } else {
-                                        next_probe_backoff_idx = 0;
-                                        next_higher_probe = Some(Instant::now());
-                                    }
-                                }
-                            }
+                        if let Some(outcome) = probes
+                            .on_status_changed(
+                                changed,
+                                &mut status,
+                                active_route_kind,
+                                &active_target,
+                                &relay_account_lost,
+                                &mut last_status_identity,
+                                &client,
+                                &computer.fingerprint,
+                                relay_fallback,
+                                &handle,
+                            )
+                            .await
+                        {
+                            return outcome;
                         }
                     }
                     _ = wait_watch_changed(&mut route_priority) => {
-                        let _ = route_priority.borrow_and_update();
-                        let (active_allowed, next_higher) = client
-                            .higher_route_targets(
+                        if let Some(outcome) = probes
+                            .on_route_priority_changed(
+                                &mut route_priority,
+                                &client,
                                 &computer.fingerprint,
                                 relay_fallback,
                                 &active_target,
+                                &handle,
                             )
-                            .await;
-                        if !active_allowed {
-                            return SessionOutcome::RouteDisabled;
-                        }
-                        higher_targets = next_higher;
-                        probe_guard.cancel_and_reset(&handle.cancel);
-                        if higher_targets.is_empty() {
-                            next_higher_probe = None;
-                        } else {
-                            next_probe_backoff_idx = 0;
-                            next_higher_probe = Some(Instant::now());
+                            .await
+                        {
+                            return outcome;
                         }
                     }
                     _ = wait_watch_changed(&mut policy_epoch) => {
-                        let _ = policy_epoch.borrow_and_update();
-                        if client.is_computer_turned_off(&computer.fingerprint).await {
-                            return SessionOutcome::TurnedOff;
-                        }
-                        let (active_allowed, next_higher) = client
-                            .higher_route_targets(
+                        if let Some(outcome) = probes
+                            .on_policy_epoch_changed(
+                                &mut policy_epoch,
+                                &mut last_user_policy_epoch,
+                                &client,
                                 &computer.fingerprint,
                                 relay_fallback,
                                 &active_target,
+                                &relay_cooldown,
+                                &handle,
                             )
-                            .await;
-                        if !active_allowed {
-                            return SessionOutcome::RouteDisabled;
-                        }
-                        let cur_user_epoch = handle.user_policy_epoch();
-                        let user_changed = cur_user_epoch != last_user_policy_epoch;
-                        last_user_policy_epoch = cur_user_epoch;
-                        let higher_changed = next_higher.len() != higher_targets.len()
-                            || next_higher
-                                .iter()
-                                .zip(higher_targets.iter())
-                                .any(|(a, b)| !a.same_target(b));
-                        if user_changed {
-                            higher_targets = next_higher;
-                            probe_guard.cancel_and_reset(&handle.cancel);
-                            if higher_targets.is_empty() {
-                                next_higher_probe = None;
-                            } else {
-                                next_probe_backoff_idx = 0;
-                                next_higher_probe = Some(Instant::now());
-                            }
-                        } else if higher_changed {
-                            higher_targets = next_higher;
-                            probe_guard.cancel_and_reset(&handle.cancel);
-                            if higher_targets.is_empty() {
-                                next_higher_probe = None;
-                            } else if next_higher_probe.is_none() {
-                                let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[0];
-                                if higher_targets
-                                    .iter()
-                                    .all(|t| matches!(t, DialTarget::Relay { .. }))
-                                {
-                                    if let Some(rem) = relay_cooldown.remaining(client.0.clock.now())
-                                    {
-                                        delay = delay.max(rem);
-                                    }
-                                }
-                                next_higher_probe = Some(Instant::now() + delay);
-                                next_probe_backoff_idx = 1;
-                            }
+                            .await
+                        {
+                            return outcome;
                         }
                     }
                     _ = wait_for_refresh(&mut liveness_net) => {
-                        if !higher_targets.is_empty() {
-                            probe_guard.cancel_and_reset(&handle.cancel);
-                            next_probe_backoff_idx = 0;
-                            next_higher_probe = Some(Instant::now());
-                        }
+                        probes.on_network_refresh(&handle.cancel);
                     }
-                    _ = higher_probe_sleep, if !has_probe_task && next_higher_probe.is_some() && !defer_higher_switch && !pending_refresh => {
-                        next_higher_probe = None;
-                        // Recheck current route policy even if its watch arm has not run yet.
-                        let cur_user_epoch = handle.user_policy_epoch();
-                        let policy_changed = route_priority.has_changed().unwrap_or(false)
-                            || cur_user_epoch != last_user_policy_epoch;
-                        last_user_policy_epoch = cur_user_epoch;
-                        let _ = route_priority.borrow_and_update();
-                        let _ = policy_epoch.borrow_and_update();
-                        let (active_allowed, fresh_higher) = client
-                            .higher_route_targets(
-                                &computer.fingerprint,
+                    _ = higher_probe_sleep, if !has_probe_task && next_probe_deadline.is_some() && !defer_higher_switch && !pending_refresh => {
+                        if let Some(outcome) = probes
+                            .start_scheduled_probe(
+                                &client,
+                                &computer,
                                 relay_fallback,
+                                active_route_kind,
                                 &active_target,
+                                &relay_account_lost,
+                                &mut last_user_policy_epoch,
+                                &status,
+                                &mut route_priority,
+                                &mut policy_epoch,
+                                &liveness_net,
+                                &network,
+                                &mut power_rx,
+                                &wake_released_rx,
+                                &relay_cooldown,
+                                &handle,
+                                defer_power,
+                                applied_sleep_gen,
+                                admitted_sleep_gen,
                             )
-                            .await;
-                        if handle.cancel.is_cancelled() {
-                            return SessionOutcome::Lost(RouteError::protocol("Remote channel closed"));
-                        }
-                        if !defer_power {
-                            let snap = *power_rx.borrow_and_update();
-                            if snap.sleeping || snap.last_sleep_gen > applied_sleep_gen {
-                                return SessionOutcome::Power(snap);
-                            }
-                        }
-                        if client.is_computer_turned_off(&computer.fingerprint).await {
-                            return SessionOutcome::TurnedOff;
-                        }
-                        if !active_allowed {
-                            if active_route_kind == RouteKind::Relay
-                                && fresh_higher.is_empty()
-                                && relay_account_lost(&status.borrow())
-                            {
-                                return SessionOutcome::Lost(RouteError::protocol("Remote account changed"));
-                            }
-                            return SessionOutcome::RouteDisabled;
-                        }
-                        higher_targets = fresh_higher;
-                        if policy_changed {
-                            next_probe_backoff_idx = 0;
-                        }
-                        if liveness_net.has_changed().unwrap_or(false)
-                            || network.has_changed().unwrap_or(false)
-                            || route_priority.has_changed().unwrap_or(false)
-                            || policy_epoch.has_changed().unwrap_or(false)
+                            .await
                         {
-                            if !higher_targets.is_empty() {
-                                next_higher_probe = Some(Instant::now());
-                            }
-                            continue;
-                        }
-                        if !higher_targets.is_empty() {
-                            let relay_cd = relay_cooldown.remaining(client.0.clock.now());
-                            let probe_targets: Vec<DialTarget> = higher_targets
-                                .iter()
-                                .filter(|t| {
-                                    relay_cd.is_none() || !matches!(t, DialTarget::Relay { .. })
-                                })
-                                .cloned()
-                                .collect();
-                            if probe_targets.is_empty() {
-                                if let Some(rem) = relay_cd {
-                                    next_higher_probe = Some(Instant::now() + rem);
-                                }
-                            } else {
-                                let retry_idx = next_probe_backoff_idx
-                                    .min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
-                                let next_retry_s = HIGHER_ROUTE_PROBE_BACKOFF[retry_idx].as_secs();
-                                *probe_guard.0 = handle.cancel.child_token();
-                                *probe_guard.1 = Some(spawn_higher_route_probe(
-                                    client.clone(),
-                                    computer.fingerprint.clone(),
-                                    computer.name.clone(),
-                                    probe_targets,
-                                    next_retry_s,
-                                    relay_cooldown.clone(),
-                                    probe_guard.0.clone(),
-                                    power_rx.clone(),
-                                    wake_released_rx.clone(),
-                                    admitted_sleep_gen,
-                                ));
-                            }
+                            return outcome;
                         }
                     }
                     probed = async {
-                        match probe_guard.1.as_mut() {
+                        match probes.task_mut() {
                             Some(task) => task.await,
                             None => std::future::pending().await,
                         }
                     }, if has_probe_task && !defer_higher_switch => {
-                        *probe_guard.1 = None;
-                        if let Ok(Some(mut new_route)) = probed {
-                            let prio_before = route_priority.borrow().clone();
-                            let epoch_before = *policy_epoch.borrow();
-                            let (_, current_higher) = client
-                                .higher_route_targets(
-                                    &computer.fingerprint,
-                                    relay_fallback,
-                                    &active_target,
-                                )
-                                .await;
-                            #[cfg(test)]
-                            {
-                                let gate = client
-                                    .0
-                                    .hooks
-                                    .probe_recheck_gate
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .take();
-                                if let Some(gate) = gate {
-                                    gate.wait().await;
-                                }
-                            }
-                            let changed_during_recheck =
-                                *route_priority.borrow() != prio_before
-                                    || *policy_epoch.borrow() != epoch_before;
-                            if client.is_computer_turned_off(&computer.fingerprint).await {
-                                let _ = new_route
-                                    .writer
-                                    .close(
-                                        CloseCode::Normal,
-                                        Instant::now() + Duration::from_millis(500),
-                                    )
-                                    .await;
-                                drop(new_route);
-                                return SessionOutcome::TurnedOff;
-                            }
-                            if !changed_during_recheck
-                                && current_higher
-                                    .iter()
-                                    .any(|target| target.same_target(&new_route.target))
-                            {
-                                return SessionOutcome::Switched(new_route);
-                            }
-                            let _ = new_route
-                                .writer
-                                .close(
-                                    CloseCode::Normal,
-                                    Instant::now() + Duration::from_millis(500),
-                                )
-                                .await;
-                            drop(new_route);
-                            #[cfg(test)]
-                            if let Some(notify) = client
-                                .0
-                                .hooks
-                                .probe_recheck_rejected
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_ref()
-                            {
-                                notify.notify_waiters();
-                            }
-                        }
-                        if !higher_targets.is_empty() {
-                            let idx = next_probe_backoff_idx.min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
-                            let mut delay = HIGHER_ROUTE_PROBE_BACKOFF[idx];
-                            next_probe_backoff_idx = (idx + 1).min(HIGHER_ROUTE_PROBE_BACKOFF.len() - 1);
-                            if higher_targets
-                                .iter()
-                                .all(|t| matches!(t, DialTarget::Relay { .. }))
-                            {
-                                if let Some(rem) = relay_cooldown.remaining(client.0.clock.now()) {
-                                    delay = delay.max(rem);
-                                }
-                            }
-                            next_higher_probe = Some(Instant::now() + delay);
+                        if let Some(outcome) = probes
+                            .finish_probe(
+                                probed,
+                                &client,
+                                &computer.fingerprint,
+                                relay_fallback,
+                                &active_target,
+                                &route_priority,
+                                &policy_epoch,
+                                &relay_cooldown,
+                            )
+                            .await
+                        {
+                            return outcome;
                         }
                     }
                     _ = tokio::time::sleep_until(last_use + Duration::from_secs(60)), if followers.is_empty() && feeds.is_empty() && terminals.is_empty() && !session.has_pending_replies() => {
@@ -5863,11 +5279,7 @@ async fn run(
                         if let Err(err) = probe.on_refresh(Instant::now(), last_received) {
                             return SessionOutcome::Lost(err);
                         }
-                        if !higher_targets.is_empty() {
-                            probe_guard.cancel_and_reset(&handle.cancel);
-                            next_probe_backoff_idx = 0;
-                            next_higher_probe = Some(Instant::now());
-                        }
+                        probes.on_network_refresh(&handle.cancel);
                         #[cfg(test)]
                         handle.refreshes_handled_tx.send_modify(|n| *n = n.saturating_add(1));
                         log::info!(
@@ -5877,85 +5289,40 @@ async fn run(
                     }
                     Some((target, sent)) = session.writer.sent.recv() => session.echo.input(&target, sent),
                     result = &mut session.writer.task => {
-                        match result {
-                            Ok(Ok(WriterExit::SleepClosed { generation, .. })) => {
-                                if generation == 0 && handle.cancel.is_cancelled() {
-                                    return SessionOutcome::Lost(RouteError::protocol(
-                                        "Remote channel closed",
-                                    ));
-                                }
-                                return SessionOutcome::Power(*power_rx.borrow_and_update());
-                            }
-                            Ok(Ok(WriterExit::ChannelClosed)) => {
-                                let snap = *power_rx.borrow_and_update();
-                                if writer_close.sleep_gen() > applied_sleep_gen
-                                    || snap.sleeping
-                                    || snap.last_sleep_gen > applied_sleep_gen
-                                {
-                                    return SessionOutcome::Power(snap);
-                                }
-                                return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
-                            }
-                            Ok(Err(err)) => {
-                                let snap = *power_rx.borrow_and_update();
-                                if writer_close.sleep_gen() > applied_sleep_gen
-                                    || snap.sleeping
-                                    || snap.last_sleep_gen > applied_sleep_gen
-                                {
-                                    return SessionOutcome::Power(snap);
-                                }
-                                return SessionOutcome::Lost(err);
-                            }
-                            Err(_) => {
-                                let snap = *power_rx.borrow_and_update();
-                                if writer_close.sleep_gen() > applied_sleep_gen
-                                    || snap.sleeping
-                                    || snap.last_sleep_gen > applied_sleep_gen
-                                {
-                                    return SessionOutcome::Power(snap);
-                                }
-                                return SessionOutcome::Lost(RouteError::transport("Remote route writer stopped"));
-                            }
-                        }
+                        return inbound::handle_writer_exit(
+                            result,
+                            &handle,
+                            &mut power_rx,
+                            &writer_close,
+                            applied_sleep_gen,
+                        );
                     }
                     permit = tx.reserve(), if writer_full => {
                         let permit = match permit {
                             Ok(permit) => permit,
                             Err(_) => {
-                                let snap = *power_rx.borrow_and_update();
-                                if writer_close.sleep_gen() > applied_sleep_gen
-                                    || snap.sleeping
-                                    || snap.last_sleep_gen > applied_sleep_gen
-                                {
-                                    return SessionOutcome::Power(snap);
-                                }
-                                return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
+                                return commands::closed_writer_outcome(
+                                    &mut power_rx,
+                                    &writer_close,
+                                    applied_sleep_gen,
+                                    "Remote route closed",
+                                );
                             }
                         };
-                        if writer_close.sleep_gen() > applied_sleep_gen {
-                            return SessionOutcome::Power(*power_rx.borrow_and_update());
-                        }
-                        if probe.take_ping() {
-                            permit.send(Frame {
-                                message: Message::Ping(Vec::new().into()),
-                                completion: None,
-                            });
-                        } else {
-                            if let Err(err) = session.viewport(&handle, &mut terminals, &commands) {
-                                return SessionOutcome::Lost(err.into());
-                            }
-                            session.queue_stream_priority(
-                                &handle,
-                                &client,
-                                &computer.fingerprint,
-                                computer.relay_host_id.as_deref(),
-                                &computer.relay_host_aliases,
-                            );
-                            match session.frame() {
-                                Ok(Some(frame)) => permit.send(frame),
-                                Ok(None) => {}
-                                Err(err) => return SessionOutcome::Lost(err.into()),
-                            }
+                        if let commands::WriterStep::Outcome(outcome) = commands::send_next_writer_frame(
+                            permit,
+                            &mut session,
+                            &mut probe,
+                            &handle,
+                            &client,
+                            &computer,
+                            &mut terminals,
+                            &commands,
+                            &mut power_rx,
+                            &writer_close,
+                            applied_sleep_gen,
+                        ) {
+                            return outcome;
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -5975,75 +5342,22 @@ async fn run(
                         }
                     }, if proof_identity_fut.is_some() => {
                         proof_identity_fut = None;
-                        if let Some((host_key, identity_gen)) = identity_res {
-                            if handle.cancel.is_cancelled()
-                                || !client.is_installation_identity_current(identity_gen)
-                            {
-                                #[cfg(test)]
-                                client.notify_installation_proof_finished(Err(
-                                    "installation proof cancelled or stale identity generation"
-                                        .into(),
-                                ));
-                                continue;
-                            }
-                            match channel::InstallationProofInitiator::start(
-                                NoiseKeys {
-                                    private: &host_key.private,
-                                    fixed_ephemeral: None,
-                                },
-                                &handshake_context,
-                            ) {
-                                Ok((initiator, proof_bytes)) => {
-                                    let id = handle.next_id();
-                                    let message = c::ClientMessage::InstallationProof(
-                                        c::InstallationProofRequest {
-                                            id,
-                                            proof: c::ProofBytes(proof_bytes),
-                                        },
-                                    );
-                                    if session.queue_installation_proof(
-                                        id,
-                                        message,
-                                        initiator,
-                                        identity_gen,
-                                        Instant::now() + INSTALLATION_PROOF_REPLY_TIMEOUT,
-                                    ) {
-                                        #[cfg(test)]
-                                        client.notify_installation_proof_sent(id);
-                                    } else {
-                                        #[cfg(test)]
-                                        client.notify_installation_proof_finished(Err(
-                                            "installation proof queue full".into(),
-                                        ));
-                                    }
-                                }
-                                Err(err) => {
-                                    log::debug!(
-                                        "remote route: skipping installation proof ({err:?})"
-                                    );
-                                    #[cfg(test)]
-                                    client.notify_installation_proof_finished(Err(format!(
-                                        "{err:?}"
-                                    )));
-                                }
-                            }
-                        } else {
-                            #[cfg(test)]
-                            client.notify_installation_proof_finished(Err(
-                                "installation identity unavailable".into(),
-                            ));
-                        }
+                        inbound::handle_installation_proof_identity(
+                            identity_res,
+                            &mut session,
+                            &handshake_context,
+                            &client,
+                            &handle,
+                        );
                     }
                     _ = tokio::time::sleep_until(relay_ping), if !answers_ping && !writer_full => {
                         if tx.try_send(Frame { message: Message::Ping(Vec::new().into()), completion: None }).is_err() {
-                            let snap = *power_rx.borrow_and_update();
-                            if writer_close.sleep_gen() > applied_sleep_gen
-                                || snap.sleeping
-                                || snap.last_sleep_gen > applied_sleep_gen
-                            {
-                                return SessionOutcome::Power(snap);
-                            }
-                            return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
+                            return commands::closed_writer_outcome(
+                                &mut power_rx,
+                                &writer_close,
+                                applied_sleep_gen,
+                                "Remote route closed",
+                            );
                         }
                         relay_ping = Instant::now() + PING_INTERVAL;
                     }
@@ -6084,298 +5398,20 @@ async fn run(
                         let Some(queued) = queued else {
                             return SessionOutcome::Lost(RouteError::protocol("Remote channel closed"));
                         };
-                        let stale_sleep = queued.admitted_sleep_gen < admitted_sleep_gen;
-                        match queued.command {
-                            Command::Request(message, reply, guard) => {
-                                terminals.viewport(&message);
-                                if stale_sleep {
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else {
-                                    if session.admit_request(message, reply, guard)
-                                        && probe_guard.cancel_and_reset(&handle.cancel)
-                                    {
-                                        // Never park an in-flight or unread speculative candidate across a pending write.
-                                        next_higher_probe = Some(Instant::now());
-                                    }
-                                    #[cfg(test)]
-                                    if let Some(notify) = client
-                                        .0
-                                        .hooks
-                                        .request_sent
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .as_ref()
-                                    {
-                                        notify.notify_one();
-                                    }
-                                }
-                            }
-                            Command::Overview { owner, reply } => {
-                                if stale_sleep {
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else {
-                                    let joined =
-                                        session.explicit_overview(owner, handle.next_id(), reply);
-                                    #[cfg(test)]
-                                    {
-                                        let slot = if joined {
-                                            &client.0.hooks.shared_overview_joined
-                                        } else {
-                                            &client.0.hooks.explicit_overview_sent
-                                        };
-                                        if let Some(notify) =
-                                            slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                                        {
-                                            notify.notify_one();
-                                        }
-                                    }
-                                    let _ = joined;
-                                }
-                            }
-                            Command::Claim {
-                                session: target,
-                                cols,
-                                rows,
-                                cell_width,
-                                cell_height,
-                                reply,
-                            } => {
-                                if stale_sleep {
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned().into()));
-                                } else {
-                                    terminals.claim(
-                                        target,
-                                        cols,
-                                        rows,
-                                        cell_width,
-                                        cell_height,
-                                        reply,
-                                        &mut session,
-                                        &handle,
-                                    );
-                                }
-                            }
-                            Command::Follow(owner, follow) => {
-                                if follow {
-                                    if followers.insert(owner) {
-                                        if let Err(err) = session
-                                            .overview(handle.next_id(), HashSet::from([owner]))
-                                        {
-                                            return SessionOutcome::Lost(err.into());
-                                        }
-                                    }
-                                } else {
-                                    followers.remove(&owner);
-                                    session.revoke_shareable_owner(owner);
-                                }
-                            }
-                            Command::Attach(config, reply) => {
-                                if stale_sleep {
-                                    let _ = reply.send(Err(SLEEPING_ERROR.to_owned()));
-                                } else if let Err(err) = terminals.attach(config, reply, &mut session, &handle) {
-                                    return SessionOutcome::Lost(err.into());
-                                }
-                            }
-                            Command::Detach(target, subscriber) => {
-                                if let Err(err) = terminals.detach(&target, subscriber, &mut session, &handle) {
-                                    return SessionOutcome::Lost(err.into());
-                                }
-                            }
-                            Command::BeginUpload {
-                                generation,
-                                terminal_session,
-                                required_features,
-                                reply,
-                            } => {
-                                if stale_sleep || generation != handle.generation() {
-                                    let _ = reply.send(Err(
-                                        runner_core::attachments::RemoteUploadError::Disconnected,
-                                    ));
-                                } else if !required_features
-                                    .iter()
-                                    .all(|feature| session.features.contains(*feature))
-                                {
-                                    let _ = reply.send(Err(
-                                        runner_core::attachments::RemoteUploadError::HostUpdateRequired,
-                                    ));
-                                } else {
-                                    let control_watch = match terminal_session.as_deref() {
-                                        Some(sess) => match terminals.watch_controlled_terminal(sess) {
-                                            Ok(token) => Ok(Some(token)),
-                                            Err(err) => Err(err),
-                                        },
-                                        None => Ok(None),
-                                    };
-                                    match control_watch {
-                                        Ok(control_cancel) => {
-                                            let guard = session.active_write();
-                                            if probe_guard.cancel_and_reset(&handle.cancel) {
-                                                next_higher_probe = Some(Instant::now());
-                                            }
-                                            let _ = reply.send(Ok(UploadRouteSession {
-                                                _guard: guard,
-                                                outgoing_bytes: session.outgoing_bytes_tx.subscribe(),
-                                                control_cancel,
-                                                session_closed: session.session_closed.clone(),
-                                            }));
-                                        }
-                                        Err(err) => {
-                                            let _ = reply.send(Err(err));
-                                        }
-                                    }
-                                }
-                            }
-                            Command::UploadRequest {
-                                generation,
-                                message,
-                                deadline,
-                                cancel,
-                                headroom_bytes,
-                                reply,
-                            } => {
-                                if stale_sleep || generation != handle.generation() {
-                                    let _ = reply.send(UploadAdmit::Rejected(
-                                        runner_core::protocol::ClientError::upload(
-                                            runner_core::attachments::RemoteUploadError::Disconnected,
-                                        ),
-                                    ));
-                                } else if session.upload_request(
-                                    message,
-                                    deadline,
-                                    cancel,
-                                    headroom_bytes,
-                                    reply,
-                                ) && probe_guard.cancel_and_reset(&handle.cancel)
-                                {
-                                    next_higher_probe = Some(Instant::now());
-                                }
-                            }
-                            Command::AttachmentFetch {
-                                generation,
-                                request,
-                                deadline,
-                                cancel,
-                                headroom_bytes,
-                                reply,
-                            } => {
-                                if stale_sleep || generation != handle.generation() {
-                                    let _ = reply.send(UploadAdmit::Rejected(
-                                        runner_core::protocol::ClientError::msg(
-                                            "Remote connection dropped during download.",
-                                        ),
-                                    ));
-                                } else {
-                                    session.upload_request_inner(
-                                        c::ClientMessage::AttachmentFetch(request),
-                                        deadline,
-                                        cancel,
-                                        headroom_bytes,
-                                        false,
-                                        reply,
-                                    );
-                                }
-                            }
-                            Command::CommitMissionPost {
-                                generation,
-                                mission,
-                                to,
-                                text,
-                                uploads,
-                                request_id,
-                                deadline,
-                                cancel,
-                                commit_state,
-                                reply,
-                            } => {
-                                if stale_sleep || generation != handle.generation() {
-                                    let _ = reply.send(CommitReply::PreDispatch(
-                                        runner_core::attachments::RemoteUploadError::Disconnected,
-                                    ));
-                                } else if session.commit_mission_post(
-                                    mission,
-                                    to,
-                                    text,
-                                    uploads,
-                                    request_id,
-                                    deadline,
-                                    cancel,
-                                    commit_state,
-                                    reply,
-                                ) && probe_guard.cancel_and_reset(&handle.cancel)
-                                {
-                                    next_higher_probe = Some(Instant::now());
-                                }
-                            }
-                            Command::CommitTerminalPaste {
-                                generation,
-                                session: target_session,
-                                uploads,
-                                request_id,
-                                deadline,
-                                cancel,
-                                commit_state,
-                                reply,
-                            } => {
-                                if stale_sleep || generation != handle.generation() {
-                                    let _ = reply.send(CommitReply::PreDispatch(
-                                        runner_core::attachments::RemoteUploadError::Disconnected,
-                                    ));
-                                } else if let Err(err) =
-                                    terminals.check_controlled_terminal(&target_session)
-                                {
-                                    let _ = reply.send(CommitReply::PreDispatch(err));
-                                } else {
-                                    #[cfg(test)]
-                                    {
-                                        let gate = client
-                                            .0
-                                            .hooks
-                                            .route_before_commit_drain_gate
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .take();
-                                        if let Some(gate) = gate {
-                                            gate.wait().await;
-                                        }
-                                    }
-                                    // Drain any earlier accepted terminal input into the route's outgoing
-                                    // FIFO before enqueueing `terminalPasteUploads`.
-                                    while let Ok(pending_input) = inputs.try_recv() {
-                                        if pending_input.generation == handle.generation() {
-                                            let _ = session.input(pending_input, &handle);
-                                        }
-                                    }
-                                    if session.commit_terminal_paste(
-                                        target_session,
-                                        uploads,
-                                        request_id,
-                                        deadline,
-                                        cancel,
-                                        commit_state,
-                                        reply,
-                                    ) && probe_guard.cancel_and_reset(&handle.cancel)
-                                    {
-                                        next_higher_probe = Some(Instant::now());
-                                    }
-                                }
-                            }
-                            Command::CancelUpload {
-                                generation,
-                                upload_id,
-                            } => {
-                                if !stale_sleep
-                                    && generation == handle.generation()
-                                    && session.features.contains(c::UPLOAD_FEATURE)
-                                {
-                                    session.purge_cancelled_outgoing();
-                                    let _ = session.queue(c::ClientMessage::UploadCancel(
-                                        c::UploadCancelRequest {
-                                            id: handle.next_id(),
-                                            upload_id,
-                                        },
-                                    ));
-                                }
-                            }
+                        if let Some(outcome) = commands::handle_session_command(
+                            queued,
+                            admitted_sleep_gen,
+                            &mut session,
+                            &mut terminals,
+                            &mut followers,
+                            &mut inputs,
+                            &mut probes,
+                            &client,
+                            &handle,
+                        )
+                        .await
+                        {
+                            return outcome;
                         }
                     }
                     input = inputs.recv() => {
@@ -6386,158 +5422,25 @@ async fn run(
                         if input.generation == handle.generation() { let _ = session.input(input, &handle); }
                     }
                     message = incoming.next() => {
-                        let power_interrupted = || {
-                            let snap = *power_rx.borrow();
-                            writer_close.sleep_gen() > applied_sleep_gen
-                                || snap.sleeping
-                                || snap.last_sleep_gen > applied_sleep_gen
-                        };
-                        let bytes = match message {
-                            Some(Ok(Message::Binary(bytes))) => {
-                                last_received = Instant::now();
-                                probe.clear_deadline();
-                                if let Some(reason) = rejection(&bytes) {
-                                    if active_route_kind != RouteKind::Relay {
-                                        return SessionOutcome::Lost(RouteError::transport(
-                                            direct_route_unavailable(active_route_kind),
-                                        ));
-                                    }
-                                    return SessionOutcome::Lost(RouteError::protocol(format!(
-                                        "Remote channel: {reason}."
-                                    )));
-                                }
-                                bytes
-                            }
-                            Some(Ok(Message::Close(frame))) => {
-                                if power_interrupted() {
-                                    return SessionOutcome::Power(*power_rx.borrow_and_update());
-                                }
-                                return SessionOutcome::Lost(close_error(frame.map(|f| f.code.into()).unwrap_or(1006)));
-                            }
-                            Some(Ok(Message::Pong(_))) => {
-                                last_received = Instant::now();
-                                probe.clear_deadline();
-                                #[cfg(test)]
-                                handle.pongs_handled_tx.send_modify(|n| *n = n.saturating_add(1));
-                                continue;
-                            }
-                            Some(Ok(_)) => {
-                                last_received = Instant::now();
-                                probe.clear_deadline();
-                                continue;
-                            }
-                            _ => {
-                                if power_interrupted() {
-                                    return SessionOutcome::Power(*power_rx.borrow_and_update());
-                                }
-                                return SessionOutcome::Lost(RouteError::transport("Remote route closed"));
-                            }
-                        };
-                        while let Ok((target, sent)) = session.writer.sent.try_recv() { session.echo.input(&target, sent); }
-                        let received = match session.records.receive(&bytes) {
-                            Ok(received) => received,
-                            Err(err) => {
-                                return SessionOutcome::Lost(if active_route_kind != RouteKind::Relay {
-                                    RouteError::transport(direct_route_unavailable(active_route_kind))
-                                } else {
-                                    bad_handshake(err).into()
-                                });
-                            }
-                        };
-                        if let Some(bytes) = received {
-                            let message: c::HostMessage = match serde_json::from_slice(&bytes) {
-                                Ok(message) => message,
-                                Err(_) => return SessionOutcome::Lost(RouteError::protocol("Invalid companion message")),
-                            };
-                            match message {
-                                c::HostMessage::Result(result) => {
-                                    if let Some(proof_outcome) =
-                                        session.take_proof_result(result.id, &result.result)
-                                    {
-                                        match proof_outcome {
-                                            Ok(()) => {
-                                                log::debug!(
-                                                    "remote route: verified installation proof reply"
-                                                );
-                                                #[cfg(test)]
-                                                client.notify_installation_proof_finished(Ok(()));
-                                            }
-                                            Err(err) => {
-                                                log::debug!(
-                                                    "remote route: ignoring invalid installation proof reply ({err})"
-                                                );
-                                                #[cfg(test)]
-                                                client.notify_installation_proof_finished(Err(err));
-                                            }
-                                        }
-                                    } else {
-                                        if session.awaiting_reply(result.id) {
-                                            last_use = Instant::now();
-                                        }
-                                        if let Err(err) = terminals.attach_result(result.id, &result.result, &mut session, &handle) {
-                                            return SessionOutcome::Lost(err.into());
-                                        }
-                                        if let Some(overview) = session.result(result, &mut feeds) {
-                                            if !followers.is_empty() { client.0.events.emit("remote/overview", &serde_json::json!({"computer":computer.id,"overview":overview})); }
-                                        }
-                                    }
-                                }
-                                c::HostMessage::Error(error) => {
-                                    if let Some(id) = error.id {
-                                        if session.take_proof_error(id) {
-                                            log::debug!(
-                                                "remote route: optional installation proof declined ({:?})",
-                                                error.code
-                                            );
-                                            #[cfg(test)]
-                                            client.notify_installation_proof_finished(Err(
-                                                format!("host error: {:?}", error.code),
-                                            ));
-                                        } else {
-                                            session.refused(id, &error);
-                                            terminals.refused(
-                                                id,
-                                                "The remote computer refused terminal attachment.",
-                                                error.code == c::ErrorCode::NotRunning,
-                                                &handle,
-                                            );
-                                        }
-                                    } else { return SessionOutcome::Lost(RouteError::protocol("The remote computer refused the channel.")); }
-                                }
-                                c::HostMessage::FeedAppended(feed) => { client.0.events.emit("remote/feed", &serde_json::json!({"computer":computer.id,"feed":feed})); }
-                                c::HostMessage::Overview(overview) => { if !followers.is_empty() { client.0.events.emit("remote/overview", &serde_json::json!({"computer":computer.id,"overview":overview})); } }
-                                c::HostMessage::Status(status) => { if !followers.is_empty() { client.0.events.emit("remote/session-status", &serde_json::json!({"computer":computer.id,"status":status})); } }
-                                c::HostMessage::Clipboard(push) => {
-                                    if let Some(push) = clipboards.receive(push) { clipboard(&client, &computer.id, push); }
-                                }
-                                c::HostMessage::Pong(pong) => {
-                                    if let Some(ms) = session.latency.pong(pong.id, Instant::now()) {
-                                        session.ping_ms = Some(ms);
-                                        handle.set_active_rtt_ms(Some(ms.min(u32::MAX as u64) as u32));
-                                        latency(&client, &computer.id, Some(ms), session.echo.median(), active_route_kind);
-                                        #[cfg(test)]
-                                        handle.companion_pongs_tx.send_modify(|n| *n = n.saturating_add(1));
-                                    }
-                                }
-                                c::HostMessage::Closing(closing) => {
-                                    match closing.reason.effective() {
-                                        c::ClosingReason::Paused => return SessionOutcome::Paused,
-                                        c::ClosingReason::RouteDisabled => {
-                                            return SessionOutcome::RouteDisabled;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                message => {
-                                    if let c::HostMessage::Output(output) = &message {
-                                        session.echo.output(&output.session, Instant::now());
-                                    }
-                                    if let Err(err) = terminals.message(message, &mut session, &handle) {
-                                        return SessionOutcome::Lost(err.into());
-                                    }
-                                }
-                            }
-                            session.records.handled();
+                        if let inbound::InboundAction::Outcome(outcome) = inbound::handle_incoming_frame(
+                            message,
+                            &mut session,
+                            &mut terminals,
+                            &followers,
+                            &mut feeds,
+                            &mut clipboards,
+                            &mut probe,
+                            &mut last_received,
+                            &mut last_use,
+                            active_route_kind,
+                            &client,
+                            &computer,
+                            &handle,
+                            &mut power_rx,
+                            &writer_close,
+                            applied_sleep_gen,
+                        ) {
+                            return outcome;
                         }
                     }
                 }
@@ -6791,22 +5694,12 @@ async fn run(
                     break 'outer;
                 }
             }
-            SessionOutcome::Lost(mut error) => {
-                if active_route_kind != RouteKind::Relay && !handle.cancel.is_cancelled() {
-                    if [
-                        "unknownDevice",
-                        "pinLocked",
-                        "pinned",
-                        "badHandshake",
-                        "Pair with",
-                        "identity does not match",
-                    ]
-                    .iter()
-                    .any(|s| error.message.contains(s))
-                    {
-                        error = RouteError::transport(direct_route_unavailable(active_route_kind));
-                    }
-                }
+            SessionOutcome::Lost(error) => {
+                let error = sanitize_direct_lost_error(
+                    active_route_kind,
+                    handle.cancel.is_cancelled(),
+                    error,
+                );
                 terminals.disconnected(&error.message);
                 if !handle.cancel.is_cancelled() {
                     log::warn!("{}", format_drop_log(relay_id, &error));
@@ -6940,6 +5833,8 @@ pub(crate) use tests::TestClientDecoder;
 mod tests {
     use super::*;
     mod expiry;
+    mod handlers;
+    mod policy;
 
     #[test]
     fn wake_drains_local_commands_and_only_keeps_current_requests_in_order() {
