@@ -5486,4 +5486,373 @@ mod tests {
         assert!(err.message.contains("mixed sidebar"), "{}", err.message);
         assert_eq!(legacy_mixed_caller.write_count(), 0);
     }
+
+    fn serialized_status_parity_overview_json() -> Value {
+        json!({
+            "projects": [{ "id": "proj-1", "name": "Runner" }],
+            "tabs": [],
+            "missions": [
+                {
+                    "id": "01M_KNOWN_LIVE",
+                    "project": "proj-1",
+                    "title": "Known Live",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "h-starting", "session": "s-starting", "lead": true },
+                        { "handle": "h-idle", "session": "s-idle", "lead": false },
+                        { "handle": "h-working", "session": "s-working", "lead": false },
+                        { "handle": "h-needs", "session": "s-needs-you", "lead": false }
+                    ],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_UNKNOWN_ONLY",
+                    "project": "proj-1",
+                    "title": "Unknown Only",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "coder", "session": "s-paused-only", "lead": true }
+                    ],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_MIXED_LIVE_UNKNOWN",
+                    "project": "proj-1",
+                    "title": "Live Plus Unknown",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "coder", "session": "s-mixed-working", "lead": true },
+                        { "handle": "reviewer", "session": "s-mixed-paused", "lead": false }
+                    ],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_MIXED_STOPPED_UNKNOWN",
+                    "project": "proj-1",
+                    "title": "Stopped Plus Unknown",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "coder", "session": "s-mixed-stopped", "lead": true },
+                        { "handle": "reviewer", "session": "s-mixed-paused-2", "lead": false }
+                    ],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_ALL_STOPPED",
+                    "project": "proj-1",
+                    "title": "All Stopped",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "coder", "session": "s-stopped-only", "lead": true }
+                    ],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_ALL_ERROR",
+                    "project": "proj-1",
+                    "title": "All Error",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "coder", "session": "s-error-only", "lead": true }
+                    ],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_MISSING_MEMBER",
+                    "project": "proj-1",
+                    "title": "Missing Member",
+                    "crew": "Duo",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "coder", "session": "s-absent-from-overview", "lead": true }
+                    ],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_EMPTY_ROSTER",
+                    "project": "proj-1",
+                    "title": "Empty Roster",
+                    "crew": "",
+                    "state": "running",
+                    "pinned": false,
+                    "members": [],
+                    "asks": [],
+                    "shells": []
+                },
+                {
+                    "id": "01M_FUTURE_MISSION_STATE",
+                    "project": "proj-1",
+                    "title": "Future State",
+                    "crew": "Duo",
+                    "state": "draining",
+                    "pinned": false,
+                    "members": [
+                        { "handle": "coder", "session": "s-paused-future-state", "lead": true }
+                    ],
+                    "asks": [],
+                    "shells": []
+                }
+            ],
+            "sessions": {
+                "s-starting": {
+                    "kind": "agent", "title": "starting", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "starting", "reason": null, "unread": false
+                },
+                "s-idle": {
+                    "kind": "agent", "title": "idle", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "idle", "reason": null, "unread": false
+                },
+                "s-working": {
+                    "kind": "agent", "title": "working", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "working", "reason": null, "unread": false
+                },
+                "s-needs-you": {
+                    "kind": "agent", "title": "needs", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "needsYou", "reason": "answer", "unread": true
+                },
+                "s-paused-only": {
+                    "kind": "agent", "title": "paused-only", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "paused", "reason": null, "unread": false
+                },
+                "s-mixed-working": {
+                    "kind": "agent", "title": "mixed-working", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "working", "reason": null, "unread": false
+                },
+                "s-mixed-paused": {
+                    "kind": "agent", "title": "mixed-paused", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "paused", "reason": null, "unread": false
+                },
+                "s-mixed-stopped": {
+                    "kind": "agent", "title": "mixed-stopped", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "stopped", "reason": null, "unread": false
+                },
+                "s-mixed-paused-2": {
+                    "kind": "agent", "title": "mixed-paused-2", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "paused", "reason": null, "unread": false
+                },
+                "s-stopped-only": {
+                    "kind": "agent", "title": "stopped-only", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "stopped", "reason": null, "unread": false
+                },
+                "s-error-only": {
+                    "kind": "agent", "title": "error-only", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "error", "reason": null, "unread": false
+                },
+                "s-paused-future-state": {
+                    "kind": "agent", "title": "paused-future-state", "runtime": "codex",
+                    "cwd": "/remote/runner", "status": "paused", "reason": null, "unread": false
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn characterize_remote_session_and_mission_future_member_status_1950() {
+        let overview: Overview = serde_json::from_value(serialized_status_parity_overview_json())
+            .expect("serialized overview must decode");
+        let mut caller = FakeRemoteMissionCaller::new(vec!["overview", "catalog"], true);
+        caller.overview = overview;
+        let node = studio_node();
+
+        // Session CLI reads raw status: future `paused` is `unknown` and excluded from `--live`.
+        let session_all = run_remote_session_with_stdin(
+            &caller,
+            &node,
+            &SessionCommand::List {
+                live: false,
+                kind: None,
+                project: None,
+                mission: None,
+                tab: None,
+                search: None,
+                archived: false,
+            },
+            std::io::empty(),
+        )
+        .await
+        .unwrap();
+        let paused_row = session_all
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["session_id"] == "s-paused-only")
+            .unwrap();
+        assert_eq!(paused_row["status"], "unknown");
+
+        let session_live = run_remote_session_with_stdin(
+            &caller,
+            &node,
+            &SessionCommand::List {
+                live: true,
+                kind: None,
+                project: None,
+                mission: None,
+                tab: None,
+                search: None,
+                archived: false,
+            },
+            std::io::empty(),
+        )
+        .await
+        .unwrap();
+        let live_ids: Vec<&str> = session_live
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["session_id"].as_str().unwrap())
+            .collect();
+        assert!(!live_ids.contains(&"s-paused-only"));
+
+        let session_show = run_remote_session_with_stdin(
+            &caller,
+            &node,
+            &SessionCommand::Show {
+                session: Some("s-paused-only".into()),
+            },
+            std::io::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session_show.value["status"], "unknown");
+
+        let mut session_list_text = Vec::new();
+        output::write_output_for_host(
+            &mut session_list_text,
+            &session_all,
+            false,
+            false,
+            output::View::SessionList,
+            Some(&node.name),
+        )
+        .unwrap();
+        let session_list_text = String::from_utf8(session_list_text).unwrap();
+        assert!(
+            session_list_text
+                .lines()
+                .any(|line| line.contains("s-paused-only") && line.contains("unknown")),
+            "{session_list_text}"
+        );
+
+        let mut session_show_text = Vec::new();
+        output::write_output_for_host(
+            &mut session_show_text,
+            &session_show,
+            false,
+            false,
+            output::View::SessionShow,
+            Some(&node.name),
+        )
+        .unwrap();
+        let session_show_text = String::from_utf8(session_show_text).unwrap();
+        assert!(
+            session_show_text
+                .lines()
+                .any(|line| line.starts_with("STATUS") && line.trim_end().ends_with("unknown")),
+            "{session_show_text}"
+        );
+
+        // Baseline characterization before #1950 fix: mission CLI currently calls `.effective()`,
+        // turning unrecognized `paused` into `idle` / `running` / live.
+        let mission_list = run_remote_mission(
+            &caller,
+            &node,
+            &MissionCommand::List {
+                crew: None,
+                linked_here: false,
+            },
+        )
+        .await
+        .unwrap();
+        let unknown_only = mission_list
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "01M_UNKNOWN_ONLY")
+            .unwrap();
+        assert_eq!(
+            unknown_only["session_statuses"][0][1]["lifecycle"],
+            "running"
+        );
+        assert_eq!(unknown_only["any_session_live"], true);
+        assert_eq!(unknown_only["all_sessions_live"], true);
+
+        let mut mission_list_text = Vec::new();
+        output::write_output(
+            &mut mission_list_text,
+            &mission_list,
+            false,
+            false,
+            output::View::MissionList,
+        )
+        .unwrap();
+        let mission_list_text = String::from_utf8(mission_list_text).unwrap();
+        let unknown_only_line = mission_list_text
+            .lines()
+            .find(|line| line.contains("01M_UNKNOWN_ONLY"))
+            .unwrap();
+        assert!(
+            unknown_only_line.contains("running") && unknown_only_line.contains("1/1"),
+            "{unknown_only_line}"
+        );
+
+        let mission_show = run_remote_mission(
+            &caller,
+            &node,
+            &MissionCommand::Show {
+                mission: Some("01M_UNKNOWN_ONLY".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mission_show.value["sessions"][0]["status"], "running");
+        assert_eq!(
+            mission_show.value["latest_session_status_by_handle"]["coder"]["state"],
+            "idle"
+        );
+        assert_eq!(mission_show.value["live_session_count"], 1);
+        assert_eq!(mission_show.value["stopped_session_count"], 0);
+        assert_eq!(mission_show.value["crashed_session_count"], 0);
+
+        let mut mission_show_text = Vec::new();
+        output::write_output(
+            &mut mission_show_text,
+            &mission_show,
+            false,
+            false,
+            output::View::MissionShow,
+        )
+        .unwrap();
+        let mission_show_text = String::from_utf8(mission_show_text).unwrap();
+        assert!(
+            mission_show_text
+                .lines()
+                .any(|line| line.contains("s-paused-only")
+                    && line.contains("running")
+                    && line.contains("idle")),
+            "{mission_show_text}"
+        );
+    }
 }
